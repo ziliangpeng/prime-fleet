@@ -52,8 +52,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - The first user message of a session (the bot's start prompt) is collapsed into `▸ session start prompt`.
 - A compaction shows as a thin divider `context compacted`.
 - Failed or aborted assistant turns show a short red line with the error.
-- New transcript lines appear without manual refresh (target: within 1 s of being written).
-- No token-by-token streaming in v1; a `working` indicator shows at the bottom while the bot is busy.
+- New output appears live, as in the terminal UI (streamed from daemon events); a `working` indicator
+  shows at the bottom while the bot is busy.
 
 ## P6. Input — CONFIRMED
 
@@ -75,7 +75,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 ## P8. Out of scope for v1 — CONFIRMED
 
-Streaming output; aborting a turn; showing bot state files, question counts, costs, models, subagents or
+Aborting a turn; showing bot state files, question counts, costs, models, subagents or
 heartbeats; notifications or Dock badges; bot lifecycle actions (create, rebirth, retire, rename);
 non-bot sessions; history of previous sessions of a reborn bot; images and attachments; search; settings
 UI (settings are edited in the state file); menu bar icon; login item; Developer ID signing.

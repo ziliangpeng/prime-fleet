@@ -2,17 +2,17 @@
 
 ## M1 — usable prototype
 
-Dependency graph: #2 → (#3, #4, #5 in parallel) → #6 → #7. #1 runs in parallel with #2–#6; #7 needs #1.
+Dependency graph: (#1, #2) → (#3, #4, #5) → #6 → #7. #5 needs only #2.
 
 | # | Title | Depends on |
 |---|---|---|
-| 1 | Transport spike: choose the send channel | none |
+| 1 | Daemon client spike: handshake, list, attach, prompt/steer/follow-up, open saved session | none |
 | 2 | Scaffold: package, scripts, fixtures, empty window | none |
-| 3 | FleetCore: roster | 2 |
-| 4 | FleetCore: transcript parser, tailer, Markdown blocks | 2 |
+| 3 | FleetCore: roster (fleet.json + daemon session list) | 1, 2 |
+| 4 | FleetCore: conversation model from snapshot + events, Markdown blocks | 1, 2 |
 | 5 | FleetCore: ordering and persistence | 2 |
 | 6 | UI: sidebar and read-only conversation | 3, 4, 5 |
-| 7 | Send, wake, Open in Terminal | 1, 6 |
+| 7 | Send (follow-up/steer), wake offline bot, Open in Terminal | 6 |
 
 The detailed Objective / Scope / Acceptance criteria live in each GitHub Issue.
 
