@@ -1,0 +1,4 @@
+{"type": "session", "sessionId": "fake-session-alpha", "cwd": "~/demo"}
+{"type": "message", "role": "user", "content": "Hello from a fake bot.", "timestamp": "2026-01-01T00:01:00Z"}
+{"type": "message", "role": "assistant", "content": "Fake reply with `code` and **bold**.", "timestamp": "2026-01-01T00:02:00Z"}
+{"type": "compaction", "tokensBefore": 1234, "timestamp": "2026-01-01T00:03:00Z"}

@@ -1,0 +1,2 @@
+{"type": "session", "sessionId": "fake-session-beta", "cwd": "~/demo"}
+{"type": "message", "role": "user", "content": "Hello from a fake bot.", "timestamp": "2026-01-02T00:01:00Z"}
