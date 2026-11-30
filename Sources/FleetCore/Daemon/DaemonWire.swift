@@ -94,6 +94,11 @@ public enum DaemonCommand: Equatable, Sendable {
     case kill(activeSessionId: String)
     case deleteSavedSession(sessionPath: String)
     case listSavedSessions
+    case getAvailableModels(activeSessionId: String)
+    case setModel(activeSessionId: String, provider: String, modelId: String)
+    case setThinkingLevel(activeSessionId: String, level: String)
+    case cronList(activeSessionId: String, includeInactive: Bool?)
+    case getRlmChildren(activeSessionId: String)
 
     /// The daemon's `type` tag for this command.
     public var type: String {
@@ -108,6 +113,11 @@ public enum DaemonCommand: Equatable, Sendable {
         case .kill: return "kill"
         case .deleteSavedSession: return "delete_saved_session"
         case .listSavedSessions: return "list_saved_sessions"
+        case .getAvailableModels: return "get_available_models"
+        case .setModel: return "set_model"
+        case .setThinkingLevel: return "set_thinking_level"
+        case .cronList: return "cron_list"
+        case .getRlmChildren: return "get_rlm_children"
         }
     }
 
@@ -145,6 +155,20 @@ public enum DaemonCommand: Equatable, Sendable {
             fields["sessionPath"] = .string(sessionPath)
         case .listSavedSessions:
             fields["scope"] = .string("all")
+        case let .getAvailableModels(activeSessionId):
+            fields["activeSessionId"] = .string(activeSessionId)
+        case let .setModel(activeSessionId, provider, modelId):
+            fields["activeSessionId"] = .string(activeSessionId)
+            fields["provider"] = .string(provider)
+            fields["modelId"] = .string(modelId)
+        case let .setThinkingLevel(activeSessionId, level):
+            fields["activeSessionId"] = .string(activeSessionId)
+            fields["level"] = .string(level)
+        case let .cronList(activeSessionId, includeInactive):
+            fields["activeSessionId"] = .string(activeSessionId)
+            if let includeInactive { fields["includeInactive"] = .bool(includeInactive) }
+        case let .getRlmChildren(activeSessionId):
+            fields["activeSessionId"] = .string(activeSessionId)
         }
         return .object(fields)
     }

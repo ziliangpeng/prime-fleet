@@ -1,0 +1,305 @@
+/// Status-line actions (issue #38): switching the selected session's model and
+/// thinking level (write, confirmed first) and viewing its heartbeats and
+/// subagents (read only), all through the daemon socket
+/// (requirements/product.md P5; docs/daemon-protocol.md).
+///
+/// The daemon sends NO session event after `set_model` / `set_thinking_level`,
+/// so the caller refreshes the roster right after a success; a `success:false`
+/// response is a definitive refusal surfaced as an error string.
+import Foundation
+
+/// One model the session can switch to, from `get_available_models`
+/// (`data.models[]`: `provider`, `id`, `name`).
+public struct AvailableModel: Equatable, Identifiable, Sendable {
+    public let provider: String
+    public let id: String
+    public let name: String?
+
+    public init(provider: String, id: String, name: String? = nil) {
+        self.provider = provider
+        self.id = id
+        self.name = name
+    }
+
+    /// Stable identity: the provider/id pair the daemon uses in `set_model`.
+    public var modelID: String { "\(provider)/\(id)" }
+
+    /// What the menu shows: `name` falling back to `id`.
+    public var displayName: String { name ?? id }
+
+    public init?(value: JSONValue) {
+        guard let provider = value["provider"]?.stringValue,
+            let id = value["id"]?.stringValue,
+            !provider.isEmpty, !id.isEmpty
+        else { return nil }
+        self.init(provider: provider, id: id, name: value["name"]?.stringValue)
+    }
+
+    /// Decode the `data.models[]` array of a `get_available_models` response;
+    /// entries without a provider/id pair are skipped.
+    public static func models(from data: JSONValue) -> [AvailableModel] {
+        (data["models"]?.arrayValue ?? []).compactMap(AvailableModel.init(value:))
+    }
+}
+
+/// The thinking levels the daemon accepts in `set_thinking_level`
+/// (off, minimal, low, medium, high, xhigh, max).
+public enum ThinkingLevel: String, CaseIterable, Equatable, Sendable {
+    case off
+    case minimal
+    case low
+    case medium
+    case high
+    case xhigh
+    case max
+
+    /// The menu label (`thinking off`, matching the status line item).
+    public var label: String { rawValue }
+}
+
+/// Which thinking levels the model menu may offer (issue #38): the attach
+/// snapshot's `state.availableThinkingLevels` when the daemon reported it,
+/// else only `off` for `reasoning: false` models, else every level.
+public enum ThinkingLevelMenu {
+    public static func supportedLevels(
+        availableThinkingLevels: [String]?,
+        modelReasoning: Bool?
+    ) -> [ThinkingLevel] {
+        if let snapshot = availableThinkingLevels, !snapshot.isEmpty {
+            let known = Set(ThinkingLevel.allCases.map(\.rawValue))
+            // Canonical order, filtered to what the daemon reported.
+            return ThinkingLevel.allCases.filter { known.contains($0.rawValue) && snapshot.contains($0.rawValue) }
+        }
+        if modelReasoning == false {
+            return [.off]
+        }
+        return ThinkingLevel.allCases
+    }
+}
+
+/// One registered cron job (heartbeat) from `cron_list` (`data.jobs[]`).
+/// Prompt text is kept so the popover can show it truncated.
+public struct HeartbeatJob: Equatable, Sendable {
+    public let label: String?
+    /// `schedule.expression` (for example `*/5 * * * *` or an interval text).
+    public let scheduleExpression: String?
+    public let nextRunAt: Date?
+    public let lastRunAt: Date?
+    public let status: String?
+    public let deliveryMode: String?
+    public let runCount: Int
+    public let prompt: String?
+
+    public init(
+        label: String? = nil,
+        scheduleExpression: String? = nil,
+        nextRunAt: Date? = nil,
+        lastRunAt: Date? = nil,
+        status: String? = nil,
+        deliveryMode: String? = nil,
+        runCount: Int = 0,
+        prompt: String? = nil
+    ) {
+        self.label = label
+        self.scheduleExpression = scheduleExpression
+        self.nextRunAt = nextRunAt
+        self.lastRunAt = lastRunAt
+        self.status = status
+        self.deliveryMode = deliveryMode
+        self.runCount = runCount
+        self.prompt = prompt
+    }
+
+    public init?(value: JSONValue) {
+        self.init(
+            label: value["label"]?.stringValue,
+            scheduleExpression: value["schedule"]?["expression"]?.stringValue,
+            nextRunAt: value["nextRunAt"]?.stringValue.flatMap(RosterDates.parse),
+            lastRunAt: value["lastRunAt"]?.stringValue.flatMap(RosterDates.parse),
+            status: value["status"]?.stringValue,
+            deliveryMode: value["deliveryMode"]?.stringValue,
+            runCount: Int(value["runCount"]?.intValue ?? 0),
+            prompt: value["prompt"]?.stringValue
+        )
+    }
+
+    /// Decode the `data.jobs[]` array of a `cron_list` response.
+    public static func jobs(from data: JSONValue) -> [HeartbeatJob] {
+        (data["jobs"]?.arrayValue ?? []).compactMap(HeartbeatJob.init(value:))
+    }
+}
+
+/// One running subagent from `get_rlm_children` (`data.children[]`:
+/// `sessionName`, `model`, `status`, `durationMs`, `label` = task preview).
+public struct SubagentChild: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let sessionName: String?
+    public let model: String?
+    public let status: String?
+    public let durationMs: Int?
+    public let label: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        sessionName: String? = nil,
+        model: String? = nil,
+        status: String? = nil,
+        durationMs: Int? = nil,
+        label: String? = nil
+    ) {
+        self.id = id
+        self.sessionName = sessionName
+        self.model = model
+        self.status = status
+        self.durationMs = durationMs
+        self.label = label
+    }
+
+    public init?(value: JSONValue) {
+        let model = value["model"]?.stringValue
+            ?? value["model"]?["name"]?.stringValue
+            ?? value["model"]?["id"]?.stringValue
+        let identifier = value["id"]?.stringValue
+            ?? value["activeSessionId"]?.stringValue
+            ?? value["sessionName"]?.stringValue
+        guard let identifier, !identifier.isEmpty else { return nil }
+        self.init(
+            id: identifier,
+            sessionName: value["sessionName"]?.stringValue,
+            model: model,
+            status: value["status"]?.stringValue,
+            durationMs: value["durationMs"]?.intValue.map(Int.init),
+            label: value["label"]?.stringValue
+        )
+    }
+
+    /// Decode the `data.children[]` array of a `get_rlm_children` response.
+    public static func children(from data: JSONValue) -> [SubagentChild] {
+        (data["children"]?.arrayValue ?? []).compactMap(SubagentChild.init(value:))
+    }
+}
+
+/// Abstraction over the status-line's daemon commands (issue #38) so
+/// `FleetViewModel` is unit-tested with fakes while production speaks the
+/// daemon protocol (A3, A7).
+public protocol SessionStatusController: Sendable {
+    /// The models the session can switch to (`get_available_models`).
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel]
+
+    /// Switch the session's model (`set_model`); returns the new model.
+    func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel
+
+    /// Switch the session's thinking level (`set_thinking_level`).
+    func setThinkingLevel(activeSessionId: String, level: String) async throws
+
+    /// The session's registered cron jobs, active ones only (`cron_list`).
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob]
+
+    /// The session's running subagents (`get_rlm_children`).
+    func subagents(activeSessionId: String) async throws -> [SubagentChild]
+}
+
+/// Production `SessionStatusController`: discovers the daemon socket (unless
+/// an explicit `socketPath` is given), opens a short-lived `DaemonClient` per
+/// command — the same shape as the roster lister and sender.
+public struct DaemonStatusController: SessionStatusController {
+    public let cliPath: String
+    public let socketPath: String?
+    public let handshakeTimeout: TimeInterval
+    public let requestTimeout: TimeInterval
+
+    public init(
+        cliPath: String = DaemonDiscovery.cliPath,
+        socketPath: String? = nil,
+        handshakeTimeout: TimeInterval = DaemonClient.handshakeTimeout,
+        requestTimeout: TimeInterval = DaemonClient.requestTimeout
+    ) {
+        self.cliPath = cliPath
+        self.socketPath = socketPath
+        self.handshakeTimeout = handshakeTimeout
+        self.requestTimeout = requestTimeout
+    }
+
+    public func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
+        let models = try await withClient {
+            try await $0.getAvailableModels(activeSessionId: activeSessionId, timeout: self.requestTimeout)
+        }
+        return models.compactMap(AvailableModel.init(value:))
+    }
+
+    public func setModel(
+        activeSessionId: String,
+        provider: String,
+        modelId: String
+    ) async throws -> AvailableModel {
+        let data = try await withClient {
+            try await $0.setModel(
+                activeSessionId: activeSessionId,
+                provider: provider,
+                modelId: modelId,
+                timeout: self.requestTimeout
+            )
+        }
+        return AvailableModel(
+            provider: data["provider"]?.stringValue ?? provider,
+            id: data["id"]?.stringValue ?? modelId,
+            name: data["name"]?.stringValue
+        )
+    }
+
+    public func setThinkingLevel(activeSessionId: String, level: String) async throws {
+        _ = try await withClient {
+            try await $0.setThinkingLevel(
+                activeSessionId: activeSessionId,
+                level: level,
+                timeout: self.requestTimeout
+            )
+        }
+    }
+
+    public func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] {
+        let jobs = try await withClient {
+            try await $0.cronList(
+                activeSessionId: activeSessionId,
+                includeInactive: false,
+                timeout: self.requestTimeout
+            )
+        }
+        return jobs.compactMap(HeartbeatJob.init(value:))
+    }
+
+    public func subagents(activeSessionId: String) async throws -> [SubagentChild] {
+        let children = try await withClient {
+            try await $0.getRlmChildren(activeSessionId: activeSessionId, timeout: self.requestTimeout)
+        }
+        return children.compactMap(SubagentChild.init(value:))
+    }
+
+    /// Run one command on a short-lived connection and return its result.
+    private func withClient<T: Sendable>(
+        _ call: @escaping @Sendable (DaemonClient) async throws -> T
+    ) async throws -> T {
+        let client = try await connectClient()
+        defer { client.disconnect() }
+        return try await call(client)
+    }
+
+    private func connectClient() async throws -> DaemonClient {
+        let cliPath = self.cliPath
+        let explicitSocketPath = self.socketPath
+        let handshakeTimeout = self.handshakeTimeout
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let path = try explicitSocketPath ?? DaemonDiscovery.socketPath(cliPath: cliPath)
+                    let client = DaemonClient(socketPath: path, clientId: "prime-fleet-status")
+                    try client.connect(timeout: handshakeTimeout)
+                    continuation.resume(returning: client)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+}

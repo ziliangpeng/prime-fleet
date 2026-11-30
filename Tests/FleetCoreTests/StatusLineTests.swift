@@ -246,7 +246,7 @@ private func row(_ fields: String) -> JSONValue {
 @Test func demoFixturesIncludeStatusRows() {
     let sessions = DemoFixtures.defaultSessions()
     let alpha = sessions.first { $0.sessionName == "bot-alpha" }
-    #expect(alpha?.status?.modelName == "opus-5.5")
+    #expect(alpha?.status?.modelName == "demo-opus-5.5")
     #expect(alpha?.status?.hasRunningSubagents == true)
     let beta = sessions.first { $0.sessionName == "bot-beta" }
     #expect(beta?.status?.isBashRunning == true)

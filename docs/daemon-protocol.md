@@ -74,6 +74,27 @@ A command travels as an envelope:
     message** (see below).
   - `kill` — stop a session. `delete_saved_session` with `sessionPath` — delete
     a saved session file.
+  - Status-line commands (all session-scoped: they carry `activeSessionId`
+    inside the `command` object, like `prompt`):
+    - `get_available_models` — the models the session can switch to;
+      `data.models[]` carries `provider`, `id`, `name` (plus metadata such as
+      `reasoning`).
+    - `set_model` with `provider` and `modelId` — switch the session's model;
+      the response `data` is the new model object. The daemon sends NO session
+      event afterwards, so a client refreshes its roster itself after a
+      success.
+    - `set_thinking_level` with `level` (`off`, `minimal`, `low`, `medium`,
+      `high`, `xhigh`, `max`). Also without a follow-up event: refresh after
+      success. Which levels the current model supports comes from the attach
+      snapshot's `state.availableThinkingLevels`, or `off` only for models
+      with `reasoning: false`.
+    - `cron_list` with `includeInactive` — the session's registered cron jobs
+      (heartbeats); `data.jobs[]` carries `label`, `schedule.expression`,
+      `nextRunAt`, `lastRunAt`, `status`, `deliveryMode`, `runCount` and the
+      `prompt` text.
+    - `get_rlm_children` — the session's subagents; `data.children[]` carries
+      `sessionName`, `model`, `status`, `durationMs` and `label` (a task
+      preview).
 
 ## Attach, snapshot, and events
 
@@ -104,6 +125,9 @@ After the snapshot, every session activity arrives as:
   (assistant streaming deltas are full-message `message_update` frames),
   `agent_start`/`turn_start`, `turn_end`, `agent_end`, `compaction_*`,
   `session_info_changed`, and more; treat unknown types as opaque.
+- The daemon also broadcasts bare frames such as
+  `{"type": "heartbeats_changed"}` (no `activeSessionId`) when a session's
+  cron jobs change; a client showing a heartbeats list refetches it then.
 - `meta.sequence` is the reconnect cursor: re-attach with
   `resumeCursor: {generation, sequence}` to get only the events after it
   (plus `replay` info in the response).

@@ -16,6 +16,12 @@
 /// Issue #36 makes that flow immune to roster lag: the create response's ids
 /// select and attach the new session immediately, and a provisional Sessions
 /// row stands in until the roster lists the real one.
+///
+/// Issue #38 adds the status line's actions for the selected entry: switching
+/// its model and thinking level (each behind an explicit confirmation — no
+/// command is sent until the user confirms) and viewing its heartbeats and
+/// subagents in popovers. The daemon sends no session event after
+/// `set_model` / `set_thinking_level`, so both refresh the roster on success.
 import Foundation
 import Observation
 
@@ -49,6 +55,34 @@ public final class FleetViewModel {
     public private(set) var terminalError: String?
     public let isDemoMode: Bool
 
+    // MARK: - Status-line action state (issue #38)
+
+    /// Models the selected entry can switch to (`get_available_models`).
+    public private(set) var availableModels: [AvailableModel] = []
+    public private(set) var isFetchingModels: Bool = false
+    /// Error of the last `get_available_models` fetch; shown inline.
+    public private(set) var modelsError: String?
+    /// A model switch awaiting the user's confirmation; `nil` when none.
+    public private(set) var pendingModelSwitch: PendingModelSwitch?
+    /// A thinking-level change awaiting the user's confirmation.
+    public private(set) var pendingThinkingChange: PendingThinkingChange?
+    /// Error of the last `set_model` / `set_thinking_level`; shown inline.
+    public private(set) var statusActionError: String?
+    /// Thinking levels the selected session's snapshot reported
+    /// (`state.availableThinkingLevels`); empty when the daemon sent none.
+    public private(set) var availableThinkingLevels: [String] = []
+    /// Heartbeat jobs shown in the ⏱ popover (`cron_list`).
+    public private(set) var heartbeatJobs: [HeartbeatJob] = []
+    public private(set) var isFetchingHeartbeats: Bool = false
+    public private(set) var heartbeatError: String?
+    /// True while the ⏱ popover is shown: a `heartbeats_changed` broadcast
+    /// then refetches the list (issue #38).
+    public private(set) var isHeartbeatPopoverOpen: Bool = false
+    /// Subagents shown in the ⑂ popover (`get_rlm_children`).
+    public private(set) var subagentChildren: [SubagentChild] = []
+    public private(set) var isFetchingSubagents: Bool = false
+    public private(set) var subagentsError: String?
+
     // MARK: - New-session sheet state (issue #27)
 
     /// True while a `create` command is in flight; Create is disabled and a
@@ -68,6 +102,7 @@ public final class FleetViewModel {
     private let attacher: any SessionAttacher
     private let sender: any SessionSender
     private let creator: any SessionCreator
+    private let statusController: any SessionStatusController
     private let terminalLauncher: any TerminalLaunching
     private let sessionPath: @Sendable (String) -> String
     private let cliPath: String
@@ -114,6 +149,7 @@ public final class FleetViewModel {
         attacher: any SessionAttacher,
         sender: any SessionSender = DaemonSessionSender(),
         creator: any SessionCreator = DaemonSessionCreator(),
+        statusController: any SessionStatusController = DaemonStatusController(),
         terminalLauncher: any TerminalLaunching = AppleScriptTerminalLauncher(),
         sessionPath: @escaping @Sendable (String) -> String = {
             AgentPaths.transcriptURL(sessionId: $0).path
@@ -130,6 +166,7 @@ public final class FleetViewModel {
         self.attacher = attacher
         self.sender = sender
         self.creator = creator
+        self.statusController = statusController
         self.terminalLauncher = terminalLauncher
         self.sessionPath = sessionPath
         self.cliPath = cliPath
@@ -168,6 +205,7 @@ public final class FleetViewModel {
         let attacher = DaemonSessionAttacher(cliPath: cliPath, socketPath: socketPath)
         let sender = DaemonSessionSender(cliPath: cliPath, socketPath: socketPath)
         let creator = DaemonSessionCreator(cliPath: cliPath, socketPath: socketPath)
+        let statusController = DaemonStatusController(cliPath: cliPath, socketPath: socketPath)
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: agentDirectory).path
         }
@@ -177,6 +215,7 @@ public final class FleetViewModel {
             attacher: attacher,
             sender: sender,
             creator: creator,
+            statusController: statusController,
             terminalLauncher: AppleScriptTerminalLauncher(),
             sessionPath: resolveSessionPath,
             cliPath: cliPath,
@@ -339,6 +378,7 @@ public final class FleetViewModel {
         if let key = selectedKeys[list] {
             markEntrySeen(SidebarEntryID(list, key))
         }
+        syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)
     }
 
@@ -365,6 +405,7 @@ public final class FleetViewModel {
         if let key {
             markEntrySeen(SidebarEntryID(list, key))
         }
+        syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)
     }
 
@@ -675,7 +716,240 @@ public final class FleetViewModel {
         }
     }
 
+    // MARK: - Status-line actions (issue #38)
+
+    /// A model switch awaiting confirmation ("Switch <name> from <old> to
+    /// <new>?"). No `set_model` is sent until the user confirms.
+    public struct PendingModelSwitch: Equatable, Sendable {
+        /// The entry's display name (bot or session).
+        public let entryName: String
+        /// The model the entry runs now, if known.
+        public let fromModelName: String?
+        /// The model the user picked.
+        public let toModel: AvailableModel
+
+        public init(entryName: String, fromModelName: String?, toModel: AvailableModel) {
+            self.entryName = entryName
+            self.fromModelName = fromModelName
+            self.toModel = toModel
+        }
+    }
+
+    /// A thinking-level change awaiting confirmation.
+    public struct PendingThinkingChange: Equatable, Sendable {
+        public let entryName: String
+        public let fromLevel: String?
+        public let toLevel: String
+
+        public init(entryName: String, fromLevel: String?, toLevel: String) {
+            self.entryName = entryName
+            self.fromLevel = fromLevel
+            self.toLevel = toLevel
+        }
+    }
+
+    /// The thinking levels the model menu may offer for the selected entry:
+    /// the session snapshot's levels when the daemon reported them, else only
+    /// `off` for `reasoning: false` models, else every level (issue #38).
+    public var supportedThinkingLevels: [ThinkingLevel] {
+        ThinkingLevelMenu.supportedLevels(
+            availableThinkingLevels: availableThinkingLevels.isEmpty ? nil : availableThinkingLevels,
+            modelReasoning: selectedEntry?.status?.modelReasoning
+        )
+    }
+
+    /// Fetch the models the selected entry can switch to (`get_available_models`).
+    /// A no-op for offline or unselected entries (menus are disabled offline).
+    public func loadAvailableModels() async {
+        guard let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId else {
+            availableModels = []
+            return
+        }
+        isFetchingModels = true
+        defer { isFetchingModels = false }
+        do {
+            let models = try await statusController.availableModels(activeSessionId: activeId)
+            if selectedEntry?.listID == entry.listID {
+                availableModels = models
+                modelsError = nil
+            }
+        } catch {
+            if selectedEntry?.listID == entry.listID {
+                modelsError = String(describing: error)
+            }
+        }
+    }
+
+    /// Record the user's model choice; shows the confirmation dialog. The
+    /// command is only sent by `confirmModelSwitch()`.
+    public func requestModelSwitch(to model: AvailableModel) {
+        guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return }
+        pendingModelSwitch = PendingModelSwitch(
+            entryName: entry.displayName,
+            fromModelName: entry.status?.modelName,
+            toModel: model
+        )
+    }
+
+    /// Send the confirmed `set_model` and refresh the roster (the daemon sends
+    /// no session event afterwards). A refusal shows in `statusActionError`.
+    public func confirmModelSwitch() async {
+        guard let pending = pendingModelSwitch,
+            let entry = selectedEntry,
+            entry.isOnline,
+            let activeId = entry.activeSessionId
+        else {
+            pendingModelSwitch = nil
+            return
+        }
+        pendingModelSwitch = nil
+        statusActionError = nil
+        do {
+            _ = try await statusController.setModel(
+                activeSessionId: activeId,
+                provider: pending.toModel.provider,
+                modelId: pending.toModel.id
+            )
+            await refreshNow()
+        } catch {
+            statusActionError = String(describing: error)
+        }
+    }
+
+    /// Dismiss the model confirmation without sending anything.
+    public func cancelModelSwitch() {
+        pendingModelSwitch = nil
+    }
+
+    /// Record the user's thinking-level choice; shows the confirmation dialog.
+    /// The command is only sent by `confirmThinkingChange()`.
+    public func requestThinkingChange(to level: ThinkingLevel) {
+        guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return }
+        pendingThinkingChange = PendingThinkingChange(
+            entryName: entry.displayName,
+            fromLevel: entry.status?.thinkingLevel,
+            toLevel: level.rawValue
+        )
+    }
+
+    /// Send the confirmed `set_thinking_level` and refresh the roster.
+    public func confirmThinkingChange() async {
+        guard let pending = pendingThinkingChange,
+            let entry = selectedEntry,
+            entry.isOnline,
+            let activeId = entry.activeSessionId
+        else {
+            pendingThinkingChange = nil
+            return
+        }
+        pendingThinkingChange = nil
+        statusActionError = nil
+        do {
+            try await statusController.setThinkingLevel(
+                activeSessionId: activeId,
+                level: pending.toLevel
+            )
+            await refreshNow()
+        } catch {
+            statusActionError = String(describing: error)
+        }
+    }
+
+    /// Dismiss the thinking confirmation without sending anything.
+    public func cancelThinkingChange() {
+        pendingThinkingChange = nil
+    }
+
+    public func clearStatusActionError() {
+        statusActionError = nil
+    }
+
+    /// The ⏱ popover opened/closed. Opening fetches the session's heartbeats;
+    /// while open, a `heartbeats_changed` broadcast refetches them (#38).
+    public func setHeartbeatPopoverOpen(_ isOpen: Bool) {
+        isHeartbeatPopoverOpen = isOpen
+        if isOpen {
+            Task { await loadHeartbeats() }
+        }
+    }
+
+    /// Fetch the selected entry's heartbeats (`cron_list`, active jobs only).
+    public func loadHeartbeats() async {
+        guard let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId else {
+            heartbeatJobs = []
+            return
+        }
+        isFetchingHeartbeats = true
+        defer { isFetchingHeartbeats = false }
+        do {
+            let jobs = try await statusController.heartbeats(activeSessionId: activeId)
+            if selectedEntry?.listID == entry.listID {
+                heartbeatJobs = jobs
+                heartbeatError = nil
+            }
+        } catch {
+            if selectedEntry?.listID == entry.listID {
+                heartbeatError = String(describing: error)
+            }
+        }
+    }
+
+    /// Fetch the selected entry's running subagents (`get_rlm_children`) for
+    /// the ⑂ popover.
+    public func loadSubagents() async {
+        guard let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId else {
+            subagentChildren = []
+            return
+        }
+        isFetchingSubagents = true
+        defer { isFetchingSubagents = false }
+        do {
+            let children = try await statusController.subagents(activeSessionId: activeId)
+            if selectedEntry?.listID == entry.listID {
+                subagentChildren = children
+                subagentsError = nil
+            }
+        } catch {
+            if selectedEntry?.listID == entry.listID {
+                subagentsError = String(describing: error)
+            }
+        }
+    }
+
+    /// Reset the per-entry status-line state (menus, popovers, pending
+    /// confirmations) when the selected row changes, so data from one entry
+    /// never leaks into another's status line.
+    private func resetStatusActionState() {
+        isHeartbeatPopoverOpen = false
+        availableModels = []
+        modelsError = nil
+        statusActionError = nil
+        pendingModelSwitch = nil
+        pendingThinkingChange = nil
+        availableThinkingLevels = []
+        heartbeatJobs = []
+        heartbeatError = nil
+        subagentChildren = []
+        subagentsError = nil
+    }
+
+    /// Key of the row the current status-line state belongs to.
+    private var statusActionStateKey: SidebarEntryID?
+
+    private func syncStatusActionState() {
+        let key = selectedEntry?.listID
+        guard key != statusActionStateKey else { return }
+        statusActionStateKey = key
+        resetStatusActionState()
+    }
+
     // MARK: - Creating a new session (issue #27, P9; #36)
+
+    /// How many roster refreshes `createSession` tries before giving up on
+    /// finding the just-created row in the Sessions list.
+    private static let newSessionListAttempts = 8
+    /// Pause between those refresh attempts (list lag is normally zero).
+    private static let newSessionListRetryDelay: UInt64 = 250_000_000
 
     /// Create a new root Prime Agent session through the daemon ("+" in the
     /// Sessions sidebar, P9). On success the new session is selected and
@@ -946,6 +1220,7 @@ public final class FleetViewModel {
             persistState()
         }
 
+        syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)
     }
 
@@ -1166,6 +1441,9 @@ public final class FleetViewModel {
                 if !keepExistingOnReplay {
                     self.conversation.load(snapshot: result.snapshot)
                 }
+                // The thinking-level menu needs the session's supported levels
+                // (issue #38); absent in older snapshots.
+                self.availableThinkingLevels = Self.thinkingLevels(from: result.snapshot)
                 self.connectionState = .attached
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
                 self.markEntrySeen(SidebarEntryID(target.list, target.key))
@@ -1193,6 +1471,15 @@ public final class FleetViewModel {
         target: AttachTarget
     ) {
         guard attachGeneration == generation, currentTarget == target else { return }
+
+        // A bare `heartbeats_changed` broadcast: refetch the ⏱ popover's list
+        // while it is open (issue #38). It is not a session transcript event.
+        if frame.type == "heartbeats_changed" {
+            if isHeartbeatPopoverOpen {
+                Task { await loadHeartbeats() }
+            }
+            return
+        }
 
         if frame.type == "daemon_closing" {
             handleUnexpectedDisconnect(generation: generation, target: target)
@@ -1257,6 +1544,7 @@ public final class FleetViewModel {
         }
         if resetConversation {
             conversation = ConversationModel()
+            availableThinkingLevels = []
         }
     }
 
@@ -1305,6 +1593,7 @@ public final class FleetViewModel {
             }
             activeHandle = result.handle
             conversation.load(snapshot: result.snapshot)
+            availableThinkingLevels = Self.thinkingLevels(from: result.snapshot)
             connectionState = .attached
             reconcilePendingMessages(for: id)
             markEntrySeen(id)
@@ -1392,6 +1681,12 @@ public final class FleetViewModel {
     }
 
     // MARK: - Helpers
+
+    /// `state.availableThinkingLevels` of an attach snapshot, when present.
+    private static func thinkingLevels(from snapshot: DaemonSnapshot) -> [String] {
+        (snapshot.snapshot["state"]?["availableThinkingLevels"]?.arrayValue ?? [])
+            .compactMap(\.stringValue)
+    }
 
     private func recomputeSections(_ list: SidebarListKind) {
         let entries = Array((entriesByList[list] ?? [:]).values)
