@@ -372,6 +372,16 @@ public final class DaemonClient: @unchecked Sendable {
         return data["children"]?.arrayValue ?? []
     }
 
+    /// The session's cumulative stats (`get_session_stats`; issue #42). The
+    /// response `data` carries message counts, cumulative token/cost totals
+    /// and the `contextUsage` object the status line's context item reads.
+    public func getSessionStats(
+        activeSessionId: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> JSONValue {
+        try await request(.getSessionStats(activeSessionId: activeSessionId), timeout: timeout)
+    }
+
     public func deleteSavedSession(
         sessionPath: String,
         timeout: TimeInterval = DaemonClient.requestTimeout

@@ -99,6 +99,7 @@ public enum DaemonCommand: Equatable, Sendable {
     case setThinkingLevel(activeSessionId: String, level: String)
     case cronList(activeSessionId: String, includeInactive: Bool?)
     case getRlmChildren(activeSessionId: String)
+    case getSessionStats(activeSessionId: String)
 
     /// The daemon's `type` tag for this command.
     public var type: String {
@@ -118,6 +119,7 @@ public enum DaemonCommand: Equatable, Sendable {
         case .setThinkingLevel: return "set_thinking_level"
         case .cronList: return "cron_list"
         case .getRlmChildren: return "get_rlm_children"
+        case .getSessionStats: return "get_session_stats"
         }
     }
 
@@ -168,6 +170,8 @@ public enum DaemonCommand: Equatable, Sendable {
             fields["activeSessionId"] = .string(activeSessionId)
             if let includeInactive { fields["includeInactive"] = .bool(includeInactive) }
         case let .getRlmChildren(activeSessionId):
+            fields["activeSessionId"] = .string(activeSessionId)
+        case let .getSessionStats(activeSessionId):
             fields["activeSessionId"] = .string(activeSessionId)
         }
         return .object(fields)

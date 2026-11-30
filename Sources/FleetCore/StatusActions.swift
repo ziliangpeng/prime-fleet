@@ -1,7 +1,8 @@
 /// Status-line actions (issue #38): switching the selected session's model and
 /// thinking level (write, confirmed first) and viewing its heartbeats and
 /// subagents (read only), all through the daemon socket
-/// (requirements/product.md P5; docs/daemon-protocol.md).
+/// (requirements/product.md P5; docs/daemon-protocol.md). Issue #42 adds the
+/// read-only `get_session_stats` query behind the context item.
 ///
 /// The daemon sends NO session event after `set_model` / `set_thinking_level`,
 /// so the caller refreshes the roster right after a success; a `success:false`
@@ -197,6 +198,11 @@ public protocol SessionStatusController: Sendable {
 
     /// The session's running subagents (`get_rlm_children`).
     func subagents(activeSessionId: String) async throws -> [SubagentChild]
+
+    /// The session's context size against its model's context window
+    /// (`get_session_stats`, issue #42); `nil` when the daemon's response
+    /// carried no `contextUsage` (older daemon — the item is hidden).
+    func contextStats(activeSessionId: String) async throws -> ContextStats?
 }
 
 /// Production `SessionStatusController`: discovers the daemon socket (unless
@@ -273,6 +279,13 @@ public struct DaemonStatusController: SessionStatusController {
             try await $0.getRlmChildren(activeSessionId: activeSessionId, timeout: self.requestTimeout)
         }
         return children.compactMap(SubagentChild.init(value:))
+    }
+
+    public func contextStats(activeSessionId: String) async throws -> ContextStats? {
+        let data = try await withClient {
+            try await $0.getSessionStats(activeSessionId: activeSessionId, timeout: self.requestTimeout)
+        }
+        return ContextStats(value: data)
     }
 
     /// Run one command on a short-lived connection and return its result.

@@ -81,11 +81,17 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - A read-only status line under the input bar shows what the selected bot or session is running:
   model (`model.name`, falling back to `model.id`), thinking level, current activity detail
   (compacting, quota parked, running bash, running tools, streaming — the most specific one),
-  running subagents, registered cron, queued messages (plus steering / follow-up counts) and usage
-  (`257k in / 2.4k out · $0.29`; token counts in k/M, cost with two decimals). Items that are false
-  or empty are left out; an offline entry shows only what is known (the model) or nothing. The data
-  comes from the daemon `list` row the roster refresh already fetched (no extra requests) and updates
-  with the refresh cadence (P2). The fields are optional, so older daemons keep working.
+  running subagents, registered cron, queued messages (plus steering / follow-up counts) and the
+  context size against the model's context window (`ctx 103k / 300k (34%)`; token counts in k/M).
+  At >= 80% of the window the context item uses a warning color. The cumulative usage
+  (`257k in / 2.4k out · $0.29`, cost with two decimals) is not a line item; it shows in the
+  context item's tooltip. Items that are false or empty are left out; an offline entry shows only
+  what is known (the model) or nothing. Most items come from the daemon `list` row the roster
+  refresh already fetched and update with the refresh cadence (P2); the context item comes from a
+  read-only session-scoped `get_session_stats` request, fetched when an entry is selected/attached
+  and after each `turn_end` / `agent_end` / compaction event of the attached session — no polling
+  beyond that. The fields are optional, so older daemons keep working (a missing context field
+  simply hides the context item).
 
 ## P6. Input — CONFIRMED
 

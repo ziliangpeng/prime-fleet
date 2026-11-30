@@ -155,8 +155,10 @@ struct InputBarView: View {
 /// read-only from the daemon `list` row; issue #38 makes it interactive: the
 /// model and thinking level become switch menus (each behind a confirmation
 /// dialog — nothing is sent until the user confirms) and the subagents / cron
-/// items open read-only popovers. Offline entries show only what is known
-/// (the model) and their menus are disabled.
+/// items open read-only popovers. Issue #42 adds the read-only context item
+/// (`ctx 103k / 300k (34%)`, orange at >= 80%) whose tooltip holds the
+/// cumulative usage that used to be a line item. Offline entries show only
+/// what is known (the model) and their menus are disabled.
 struct StatusLineView: View {
     let viewModel: FleetViewModel
     let entry: SidebarEntry
@@ -165,7 +167,31 @@ struct StatusLineView: View {
     @State private var isSubagentsPopoverShown = false
 
     private var items: [StatusLineItem] {
-        entry.status.map { StatusLineFormat.items($0, isOnline: entry.isOnline) } ?? []
+        if let status = entry.status {
+            return StatusLineFormat.items(status, context: viewModel.contextStats, isOnline: entry.isOnline)
+        }
+        // A row without list-row status fields can still carry a context item.
+        if entry.isOnline, let context = viewModel.contextStats {
+            return [.context(context)]
+        }
+        return []
+    }
+
+    /// The context item's tooltip: the cumulative usage (issue #42).
+    var contextTooltip: String {
+        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
+            return "Context usage · cumulative \(usage)"
+        }
+        return "Context usage against the model's context window"
+    }
+
+    /// Line-level fallback tooltip holding cumulative usage when hovering the
+    /// status line itself (including on older daemons without `contextUsage`).
+    var lineUsageTooltip: String {
+        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
+            return "Cumulative usage: \(usage)"
+        }
+        return ""
     }
 
     private var currentModelId: String? {
@@ -214,6 +240,7 @@ struct StatusLineView: View {
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .help(lineUsageTooltip)
                 .task(id: statusLoadKey) {
                     if entry.isOnline {
                         await viewModel.loadAvailableModels()
@@ -300,6 +327,11 @@ struct StatusLineView: View {
             .popover(isPresented: $isHeartbeatPopoverShown, arrowEdge: .top) {
                 HeartbeatsPopoverView(viewModel: viewModel)
             }
+
+        case let .context(stats):
+            Text(item.text)
+                .foregroundStyle(stats.isWarning ? Color.orange : Color.secondary)
+                .help(contextTooltip)
 
         default:
             Text(item.text)

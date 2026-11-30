@@ -38,6 +38,10 @@ public struct DemoSession: Sendable {
     /// Thinking levels echoed into the attach snapshot's `state`
     /// (issue #38); nil means the snapshot omits the field.
     public var availableThinkingLevels: [String]?
+    /// Fake context usage served by `get_session_stats` (issue #42); nil
+    /// means the response omits `contextUsage` (older-daemon shape, so the
+    /// context item hides).
+    public var stats: ContextStats?
 
     public init(
         activeSessionId: String,
@@ -54,7 +58,8 @@ public struct DemoSession: Sendable {
         status: SessionStatus? = nil,
         heartbeats: [HeartbeatJob] = [],
         children: [SubagentChild] = [],
-        availableThinkingLevels: [String]? = nil
+        availableThinkingLevels: [String]? = nil,
+        stats: ContextStats? = nil
     ) {
         self.activeSessionId = activeSessionId
         self.sessionId = sessionId ?? activeSessionId
@@ -71,6 +76,7 @@ public struct DemoSession: Sendable {
         self.heartbeats = heartbeats
         self.children = children
         self.availableThinkingLevels = availableThinkingLevels
+        self.stats = stats
     }
 
     /// The session's first user message, as the daemon reports it in `firstMessage`.
@@ -1049,6 +1055,57 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 writeAll(fd: fd, text: encoded)
             }
 
+        case "get_session_stats":
+            // Issue #42: the context item's read-only source. The response
+            // mirrors the real daemon's `data` shape with fake values;
+            // a session without `stats` omits `contextUsage` (older daemon),
+            // so the context item simply hides.
+            recordStatusCommand(type, cmd)
+            let activeId = cmd["activeSessionId"]?.stringValue ?? ""
+            let outcome: (session: DemoSession?, err: String?) = lock.withLock {
+                if let err = statusQueryFailureMessage { return (nil, err) }
+                return (sessions[activeId], nil)
+            }
+            let response: JSONValue
+            if let err = outcome.err {
+                response = refusal(id, type, err)
+            } else if let session = outcome.session {
+                var data: [String: JSONValue] = [
+                    "sessionFile": .string(session.sessionFile),
+                    "sessionId": .string(session.sessionId),
+                    "userMessages": .int(Int64(session.messages.filter { $0["role"]?.stringValue == "user" }.count)),
+                    "assistantMessages": .int(Int64(session.messages.filter { $0["role"]?.stringValue == "assistant" }.count)),
+                    "totalMessages": .int(Int64(session.messages.count)),
+                    "tokens": .object([
+                        "input": .int(6),
+                        "output": .int(1_219),
+                        "cacheRead": .int(0),
+                        "cacheWrite": .int(56_830),
+                        "total": .int(58_055),
+                    ]),
+                    "cost": .double(0.31),
+                ]
+                if let stats = session.stats {
+                    data["contextUsage"] = .object([
+                        "tokens": .int(Int64(stats.contextTokens)),
+                        "contextWindow": .int(Int64(stats.contextWindow)),
+                        "percent": .double(Double(stats.percent)),
+                    ])
+                }
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string(type),
+                    "success": .bool(true),
+                    "data": .object(data),
+                ])
+            } else {
+                response = refusal(id, type, "no such session: \(activeId)")
+            }
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
         default:
             let err: JSONValue = .object([
                 "type": .string("response"),
@@ -1571,7 +1628,8 @@ public enum DemoFixtures {
                         label: "Run the synthetic audit and report."
                     ),
                 ],
-                availableThinkingLevels: ["off", "low", "high"]
+                availableThinkingLevels: ["off", "low", "high"],
+                stats: ContextStats(contextTokens: 90_000, contextWindow: 300_000)
             ),
             DemoSession(
                 activeSessionId: "fake-session-beta",
@@ -1615,7 +1673,9 @@ public enum DemoFixtures {
                         prompt: "Write the weekly fake digest."
                     ),
                 ],
-                availableThinkingLevels: ["off", "low", "medium", "high"]
+                availableThinkingLevels: ["off", "low", "medium", "high"],
+                // 85% of the window: the demo shows the orange warning color.
+                stats: ContextStats(contextTokens: 255_000, contextWindow: 300_000)
             ),
             // bot-gamma is an active bot whose worker is not live: a saved
             // row with history, woken through `create` on demand.
@@ -1658,7 +1718,8 @@ public enum DemoFixtures {
                     inputTokens: 4_511_168,
                     outputTokens: 12_245,
                     cost: 6.1483
-                )
+                ),
+                stats: ContextStats(contextTokens: 120_000, contextWindow: 200_000)
             ),
             DemoSession(
                 activeSessionId: "fake-session-unnamed",

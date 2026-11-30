@@ -82,6 +82,10 @@ public final class FleetViewModel {
     public private(set) var subagentChildren: [SubagentChild] = []
     public private(set) var isFetchingSubagents: Bool = false
     public private(set) var subagentsError: String?
+    /// Context size vs window of the selected entry (`get_session_stats`,
+    /// issue #42); `nil` hides the status line's context item (older daemons,
+    /// offline entries, or a failed query).
+    public private(set) var contextStats: ContextStats?
 
     // MARK: - New-session sheet state (issue #27)
 
@@ -102,7 +106,7 @@ public final class FleetViewModel {
     private let attacher: any SessionAttacher
     private let sender: any SessionSender
     private let creator: any SessionCreator
-    private let statusController: any SessionStatusController
+    private let statusController: (any SessionStatusController)?
     private let terminalLauncher: any TerminalLaunching
     private let sessionPath: @Sendable (String) -> String
     private let cliPath: String
@@ -149,7 +153,7 @@ public final class FleetViewModel {
         attacher: any SessionAttacher,
         sender: any SessionSender = DaemonSessionSender(),
         creator: any SessionCreator = DaemonSessionCreator(),
-        statusController: any SessionStatusController = DaemonStatusController(),
+        statusController: (any SessionStatusController)? = nil,
         terminalLauncher: any TerminalLaunching = AppleScriptTerminalLauncher(),
         sessionPath: @escaping @Sendable (String) -> String = {
             AgentPaths.transcriptURL(sessionId: $0).path
@@ -751,7 +755,9 @@ public final class FleetViewModel {
     /// Fetch the models the selected entry can switch to (`get_available_models`).
     /// A no-op for offline or unselected entries (menus are disabled offline).
     public func loadAvailableModels() async {
-        guard let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId else {
+        guard let statusController,
+            let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId
+        else {
             availableModels = []
             return
         }
@@ -784,7 +790,8 @@ public final class FleetViewModel {
     /// Send the confirmed `set_model` and refresh the roster (the daemon sends
     /// no session event afterwards). A refusal shows in `statusActionError`.
     public func confirmModelSwitch() async {
-        guard let pending = pendingModelSwitch,
+        guard let statusController,
+            let pending = pendingModelSwitch,
             let entry = selectedEntry,
             entry.isOnline,
             let activeId = entry.activeSessionId
@@ -801,6 +808,7 @@ public final class FleetViewModel {
                 modelId: pending.toModel.id
             )
             await refreshNow()
+            await loadContextStats()
         } catch {
             statusActionError = String(describing: error)
         }
@@ -824,7 +832,8 @@ public final class FleetViewModel {
 
     /// Send the confirmed `set_thinking_level` and refresh the roster.
     public func confirmThinkingChange() async {
-        guard let pending = pendingThinkingChange,
+        guard let statusController,
+            let pending = pendingThinkingChange,
             let entry = selectedEntry,
             entry.isOnline,
             let activeId = entry.activeSessionId
@@ -865,7 +874,9 @@ public final class FleetViewModel {
 
     /// Fetch the selected entry's heartbeats (`cron_list`, active jobs only).
     public func loadHeartbeats() async {
-        guard let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId else {
+        guard let statusController,
+            let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId
+        else {
             heartbeatJobs = []
             return
         }
@@ -887,7 +898,9 @@ public final class FleetViewModel {
     /// Fetch the selected entry's running subagents (`get_rlm_children`) for
     /// the ⑂ popover.
     public func loadSubagents() async {
-        guard let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId else {
+        guard let statusController,
+            let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId
+        else {
             subagentChildren = []
             return
         }
@@ -906,6 +919,48 @@ public final class FleetViewModel {
         }
     }
 
+    /// Monotonic counter invalidating stale in-flight `get_session_stats`
+    /// responses across row switches, rebirths, offline transitions and
+    /// back-to-back events (issue #42).
+    private var contextStatsGeneration: UInt64 = 0
+
+    /// Fetch the selected entry's context size against its model's context
+    /// window (`get_session_stats`, issue #42). Called when an entry is
+    /// selected/attached and after each `turn_end` / `agent_end` /
+    /// compaction event of the attached session — never on a timer. A missing
+    /// `contextUsage` (older daemon), a refusal or a transport error simply
+    /// hides the context item: no error line, the rest of the status line
+    /// stays as it is.
+    public func loadContextStats() async {
+        guard let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId else {
+            contextStatsGeneration &+= 1
+            contextStats = nil
+            return
+        }
+        await loadContextStats(for: entry.listID, activeSessionId: activeId)
+    }
+
+    private func loadContextStats(for listID: SidebarEntryID, activeSessionId: String) async {
+        contextStatsGeneration &+= 1
+        guard let statusController else {
+            contextStats = nil
+            return
+        }
+        let generation = contextStatsGeneration
+        do {
+            let stats = try await statusController.contextStats(activeSessionId: activeSessionId)
+            guard contextStatsGeneration == generation, selectedEntry?.listID == listID else {
+                return
+            }
+            contextStats = stats
+        } catch {
+            guard contextStatsGeneration == generation, selectedEntry?.listID == listID else {
+                return
+            }
+            contextStats = nil
+        }
+    }
+
     /// Reset the per-entry status-line state (menus, popovers, pending
     /// confirmations) when the selected row changes, so data from one entry
     /// never leaks into another's status line.
@@ -921,6 +976,8 @@ public final class FleetViewModel {
         heartbeatError = nil
         subagentChildren = []
         subagentsError = nil
+        contextStatsGeneration &+= 1
+        contextStats = nil
     }
 
     /// Key of the row the current status-line state belongs to.
@@ -931,6 +988,11 @@ public final class FleetViewModel {
         guard key != statusActionStateKey else { return }
         statusActionStateKey = key
         resetStatusActionState()
+        // Selecting an online entry fetches its context size right away
+        // (issue #42); the attach that follows refetches after the snapshot.
+        if let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil {
+            Task { await loadContextStats() }
+        }
     }
 
     // MARK: - Creating a new session (issue #27, P9; #36)
@@ -1359,6 +1421,8 @@ public final class FleetViewModel {
             loadedTarget = entry.listID
             loadedSessionId = entry.sessionId
             connectionState = .offline
+            contextStatsGeneration &+= 1
+            contextStats = nil
             return
         }
 
@@ -1438,6 +1502,12 @@ public final class FleetViewModel {
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
                 self.markEntrySeen(SidebarEntryID(target.list, target.key))
                 result.handle.startDeliveringEvents()
+                // The context item follows the (possibly new) attached
+                // session (issue #42), including rebirths and reconnects.
+                await self.loadContextStats(
+                    for: SidebarEntryID(target.list, target.key),
+                    activeSessionId: target.activeSessionId
+                )
             } catch {
                 guard let self, self.attachGeneration == generation, !Task.isCancelled else {
                     return
@@ -1482,6 +1552,8 @@ public final class FleetViewModel {
             activeHandle = nil
             currentTarget = nil
             connectionState = .offline
+            contextStatsGeneration &+= 1
+            contextStats = nil
             if let handle {
                 Task { await handle.detach() }
             }
@@ -1498,6 +1570,15 @@ public final class FleetViewModel {
             if selectedKeys[target.list] == target.key {
                 markEntrySeen(id)
             }
+        }
+        // The context size only moves at turn boundaries and compactions, so
+        // it is refetched exactly there — no polling loop (issue #42).
+        if let eventType = frame.sessionEventType,
+            eventType == "turn_end" || eventType == "agent_end" || eventType.contains("compaction")
+        {
+            let targetID = SidebarEntryID(target.list, target.key)
+            let activeId = target.activeSessionId
+            Task { await loadContextStats(for: targetID, activeSessionId: activeId) }
         }
     }
 
@@ -1588,6 +1669,7 @@ public final class FleetViewModel {
             reconcilePendingMessages(for: id)
             markEntrySeen(id)
             result.handle.startDeliveringEvents()
+            await loadContextStats(for: id, activeSessionId: activeSessionId)
         } catch {
             // Do not abort the send if pre-send attach failed; the post-wake roster
             // refresh or user retry will attach cleanly.

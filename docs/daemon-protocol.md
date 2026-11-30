@@ -95,6 +95,19 @@ A command travels as an envelope:
     - `get_rlm_children` — the session's subagents; `data.children[]` carries
       `sessionName`, `model`, `status`, `durationMs` and `label` (a task
       preview).
+    - `get_session_stats` — the session's cumulative stats, the source of the
+      status line's context item. `data` carries message counts
+      (`userMessages`, `assistantMessages`, `toolCalls`, `toolResults`,
+      `totalMessages`), cumulative `tokens` (`input`, `output`, `cacheRead`,
+      `cacheWrite`, `total`), `cost`, and — the part the app reads —
+      `contextUsage`: `tokens` (the current context size), `contextWindow`
+      (the model's window) and `percent`. Example with fake values:
+      `{"contextUsage": {"tokens": 103000, "contextWindow": 300000,
+      "percent": 34.33}}`. An older daemon that omits `contextUsage` simply
+      hides the context item.
+    - `get_state` — the session's current runtime state; the response `data`
+      is the same shape as a `list` row (the app reads the roster's `list`
+      rows instead, so it has no need to call this).
 
 ## Attach, snapshot, and events
 

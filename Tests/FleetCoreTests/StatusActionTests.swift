@@ -97,13 +97,17 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
     private var models: [AvailableModel] = []
     private var jobs: [HeartbeatJob] = []
     private var children: [SubagentChild] = []
+    private var stats: ContextStats?
+    private var statsBySession: [String: ContextStats] = [:]
     private var setModelFailure: String?
     private var setThinkingFailure: String?
     private var queryFailure: String?
+    private var statsFailure: String?
     private var modelsDelayNanos: UInt64 = 0
     private var recordedModels: [String] = []
     private var recordedHeartbeats: [String] = []
     private var recordedSubagents: [String] = []
+    private var recordedStats: [String] = []
     private(set) var setModelCalls: [SetModelCall] = []
     private(set) var setThinkingCalls: [SetThinkingCall] = []
 
@@ -111,18 +115,22 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
         models: [AvailableModel] = [],
         jobs: [HeartbeatJob] = [],
         children: [SubagentChild] = [],
+        stats: ContextStats? = nil,
         setModelFailure: String? = nil,
         setThinkingFailure: String? = nil,
         queryFailure: String? = nil,
+        statsFailure: String? = nil,
         modelsDelayNanos: UInt64 = 0
     ) {
         lock.withLock {
             self.models = models
             self.jobs = jobs
             self.children = children
+            self.stats = stats
             self.setModelFailure = setModelFailure
             self.setThinkingFailure = setThinkingFailure
             self.queryFailure = queryFailure
+            self.statsFailure = statsFailure
             self.modelsDelayNanos = modelsDelayNanos
         }
     }
@@ -179,9 +187,24 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
         return children
     }
 
+    func contextStats(activeSessionId: String) async throws -> ContextStats? {
+        let (stats, failure) = lock.withLock {
+            recordedStats.append(activeSessionId)
+            return (statsBySession[activeSessionId] ?? self.stats, statsFailure)
+        }
+        if let failure { throw refusal("get_session_stats", failure) }
+        return stats
+    }
+
+    /// Serve context stats for one session only (default `stats` for the rest).
+    func setStats(_ stats: ContextStats?, for activeSessionId: String) {
+        lock.withLock { statsBySession[activeSessionId] = stats }
+    }
+
     func modelsFetchCount() -> Int { lock.withLock { recordedModels.count } }
     func heartbeatFetchCount() -> Int { lock.withLock { recordedHeartbeats.count } }
     func subagentFetchCount() -> Int { lock.withLock { recordedSubagents.count } }
+    func statsFetchCount() -> Int { lock.withLock { recordedStats.count } }
 }
 
 private final class FakeAttachedHandle: AttachedSessionHandle, @unchecked Sendable {
@@ -319,6 +342,10 @@ private func makeStatusViewModel(
     let children = DaemonCommand.getRlmChildren(activeSessionId: "bot-alpha").json
     #expect(children["type"]?.stringValue == "get_rlm_children")
     #expect(children["activeSessionId"]?.stringValue == "bot-alpha")
+
+    let stats = DaemonCommand.getSessionStats(activeSessionId: "bot-alpha").json
+    #expect(stats["type"]?.stringValue == "get_session_stats")
+    #expect(stats["activeSessionId"]?.stringValue == "bot-alpha")
 }
 
 // MARK: - Decoding
@@ -1003,5 +1030,247 @@ private func makeStatusViewModel(
     #expect(vm.subagentChildren.count == 2)
     #expect(vm.subagentChildren.first?.sessionName == "research-worker")
 
+    vm.stop()
+}
+
+// MARK: - View-model: the context item (issue #42)
+
+/// A `session_event` frame for the fake attacher's live handle, with a fresh
+/// sequence number so the conversation model accepts it.
+@MainActor private var nextFakeSequence: UInt64 = 100
+
+@MainActor
+private func sessionEventFrame(_ type: String, activeSessionId: String) -> DaemonEventFrame {
+    nextFakeSequence += 1
+    let raw = #"{"type":"session_event","activeSessionId":"\#(activeSessionId)","event":{"type":"\#(type)"},"meta":{"sequence":\#(nextFakeSequence),"cursor":{"generation":"g1","sequence":\#(nextFakeSequence)}}}"#
+    return DaemonEventFrame(type: "session_event", value: jsonValue(raw))
+}
+
+@Test @MainActor func contextStatsFetchOnSelectAndAfterAttach() async throws {
+    let dir = makeTempDir("pf-vm-ctx-select")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.configure(stats: ContextStats(contextTokens: 103_000, contextWindow: 300_000))
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    // Selecting the online entry fetches its context size right away, and the
+    // attach that follows refetches it after the snapshot (issue #42).
+    vm.select("bot-alpha")
+    _ = await waitUntil { status.statsFetchCount() >= 1 }
+    _ = await waitUntil { vm.connectionState == .attached }
+    _ = await waitUntil { status.statsFetchCount() >= 2 }
+    #expect(vm.contextStats == ContextStats(contextTokens: 103_000, contextWindow: 300_000))
+    vm.stop()
+}
+
+@Test @MainActor func contextStatsRefetchOnTurnEndAgentEndAndCompactionOnly() async throws {
+    let dir = makeTempDir("pf-vm-ctx-events")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.configure(stats: ContextStats(contextTokens: 90_000, contextWindow: 300_000))
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)
+    ])
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: attacher,
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    let afterAttach = status.statsFetchCount()
+
+    // turn_end refetches.
+    attacher.handle()?.sendEvent(sessionEventFrame("turn_end", activeSessionId: "live-alpha-1"))
+    _ = await waitUntil { status.statsFetchCount() == afterAttach + 1 }
+
+    // agent_end refetches.
+    attacher.handle()?.sendEvent(sessionEventFrame("agent_end", activeSessionId: "live-alpha-1"))
+    _ = await waitUntil { status.statsFetchCount() == afterAttach + 2 }
+
+    // compaction events refetch.
+    attacher.handle()?.sendEvent(sessionEventFrame("compaction_start", activeSessionId: "live-alpha-1"))
+    _ = await waitUntil { status.statsFetchCount() == afterAttach + 3 }
+    attacher.handle()?.sendEvent(sessionEventFrame("compaction_end", activeSessionId: "live-alpha-1"))
+    _ = await waitUntil { status.statsFetchCount() == afterAttach + 4 }
+
+    // Streaming deltas and other events do not: no polling loop.
+    attacher.handle()?.sendEvent(sessionEventFrame("message_update", activeSessionId: "live-alpha-1"))
+    attacher.handle()?.sendEvent(sessionEventFrame("message_end", activeSessionId: "live-alpha-1"))
+    try? await Task.sleep(nanoseconds: 200_000_000)
+    #expect(status.statsFetchCount() == afterAttach + 4)
+    vm.stop()
+}
+
+@Test @MainActor func contextStatsHiddenForOlderDaemonsErrorsAndOffline() async throws {
+    let dir = makeTempDir("pf-vm-ctx-hidden")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    // Older daemon: the response has no contextUsage (the fake returns nil).
+    status.configure(stats: nil)
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    _ = await waitUntil { status.statsFetchCount() >= 2 }
+    #expect(vm.contextStats == nil)
+
+    // A refusal (or transport error) also just hides the item, no error line.
+    status.configure(statsFailure: "simulated stats refusal")
+    await vm.loadContextStats()
+    #expect(vm.contextStats == nil)
+    #expect(vm.statusActionError == nil)
+
+    // An offline entry never queries at all.
+    let offlineLister = CountingLister(sessions: [])
+    let offlineStatus = FakeStatusController()
+    let vmOffline = makeStatusViewModel(
+        lister: offlineLister,
+        attacher: FakeAttacher(),
+        statusController: offlineStatus,
+        storeDir: makeTempDir("pf-vm-ctx-offline")
+    )
+    await vmOffline.refreshNow()
+    #expect(vmOffline.selectedEntry?.isOnline == false)
+    await vmOffline.loadContextStats()
+    #expect(vmOffline.contextStats == nil)
+    #expect(offlineStatus.statsFetchCount() == 0)
+    vm.stop()
+    vmOffline.stop()
+}
+
+@Test @MainActor func contextStatsNeverLeaksAcrossRowSwitches() async throws {
+    let dir = makeTempDir("pf-vm-ctx-switch")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "live-gamma-1",
+            sessionId: "fake-session-gamma",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: nil
+        ),
+    ])
+    let status = FakeStatusController()
+    // Only bot-alpha's session reports contextUsage; bot-gamma's response
+    // omits it (older daemon), so its item must stay hidden.
+    status.setStats(ContextStats(contextTokens: 103_000, contextWindow: 300_000), for: "live-alpha-1")
+    let fleetFile = writeFleetJSON(
+        dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+            """#
+    )
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeAttacher(snapshots: [
+            "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil),
+            "live-gamma-1": snapshotWithThinkingLevels(sessionId: "live-gamma-1", levels: nil),
+        ]),
+        statusController: status
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached && vm.contextStats != nil }
+
+    // Switching rows resets the context state; bot-gamma's own query returns
+    // no contextUsage, so bot-alpha's numbers never stay mounted on its line.
+    vm.select("bot-gamma")
+    #expect(vm.contextStats == nil)
+    _ = await waitUntil { vm.connectionState == .attached }
+    _ = await waitUntil { status.statsFetchCount() >= 4 }
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    #expect(vm.contextStats == nil)
+    vm.stop()
+}
+
+@Test @MainActor func contextStatsClearsOnSessionClosedAndRefreshesOnModelSwitch() async throws {
+    let dir = makeTempDir("pf-vm-ctx-lifecycle")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", modelId: "demo/opus", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.configure(
+        models: [AvailableModel(provider: "demo", id: "demo/sonnet", name: "demo-sonnet")],
+        stats: ContextStats(contextTokens: 100_000, contextWindow: 200_000)
+    )
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)
+    ])
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: attacher,
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached && vm.contextStats != nil }
+    #expect(vm.contextStats == ContextStats(contextTokens: 100_000, contextWindow: 200_000))
+
+    // Switching the model refreshes context stats (the window may change).
+    status.configure(stats: ContextStats(contextTokens: 100_000, contextWindow: 1_000_000))
+    vm.requestModelSwitch(to: AvailableModel(provider: "demo", id: "demo/sonnet", name: "demo-sonnet"))
+    await vm.confirmModelSwitch()
+    #expect(vm.contextStats == ContextStats(contextTokens: 100_000, contextWindow: 1_000_000))
+
+    // Closing the session clears stale context stats immediately.
+    let closedFrame = DaemonEventFrame(
+        type: "session_closed",
+        value: jsonValue(#"{"type":"session_closed","activeSessionId":"live-alpha-1","reason":"evicted"}"#)
+    )
+    attacher.handle()?.sendEvent(closedFrame)
+    _ = await waitUntil { vm.connectionState == .offline }
+    #expect(vm.contextStats == nil)
     vm.stop()
 }

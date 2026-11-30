@@ -129,9 +129,15 @@ private func row(_ fields: String) -> JSONValue {
         outputTokens: 2_400,
         cost: 0.29
     )
+    // Issue #42: the cumulative usage left the line (it lives in the context
+    // item's tooltip now); without context stats there is no context item.
     #expect(
         StatusLineFormat.line(status, isOnline: true)
-            == "opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued · 257k in / 2.4k out · $0.29"
+            == "opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued"
+    )
+    #expect(
+        StatusLineFormat.line(status, context: ContextStats(contextTokens: 103_000, contextWindow: 300_000), isOnline: true)
+            == "opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued · ctx 103k / 300k (34%)"
     )
 }
 
@@ -158,13 +164,9 @@ private func row(_ fields: String) -> JSONValue {
     // No model either: nothing at all.
     #expect(StatusLineFormat.line(SessionStatus(), isOnline: true) == "")
 
-    // Zero usage and zero cost are omitted.
-    let zeroUsage = SessionStatus(modelName: "opus-5.5", inputTokens: 0, outputTokens: 0, cost: 0)
-    #expect(StatusLineFormat.line(zeroUsage, isOnline: true) == "opus-5.5")
-
-    // One-sided usage shows only the present side.
-    let inputOnly = SessionStatus(modelName: "opus-5.5", inputTokens: 858)
-    #expect(StatusLineFormat.line(inputOnly, isOnline: true) == "opus-5.5 · 858 in")
+    // Cumulative usage never shows in the line (issue #42: tooltip only).
+    let used = SessionStatus(modelName: "opus-5.5", inputTokens: 858, outputTokens: 2, cost: 0.01)
+    #expect(StatusLineFormat.line(used, isOnline: true) == "opus-5.5")
 
     // Queued breakdown: counts of steering and follow-ups get their own items.
     let queued = SessionStatus(modelName: "opus-5.5", queuedCount: 3, steeringCount: 1, followUpCount: 2)
