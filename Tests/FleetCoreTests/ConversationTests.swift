@@ -1,0 +1,744 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+#if canImport(Darwin)
+import Darwin
+#endif
+
+// Unit tests for ConversationModel against fake snapshots, fake events, and a fake
+// Unix-socket daemon (requirements/product.md P5; architecture.md A3, A5).
+
+private func json(_ raw: String) throws -> JSONValue {
+    try JSONValue.fromString(raw)
+}
+
+private func makeSnapshot(
+    sessionId: String = "fake-session-1",
+    header: JSONValue = .object(["state": .object(["status": .string("idle")])]),
+    messages: [JSONValue] = [],
+    lastEventSequence: UInt64? = 1,
+    lastEventGeneration: String? = "g1"
+) -> DaemonSnapshot {
+    DaemonSnapshot(
+        activeSessionId: sessionId,
+        sessionFile: "/tmp/\(sessionId).jsonl",
+        snapshot: header,
+        messages: messages,
+        lastEventSequence: lastEventSequence,
+        lastEventGeneration: lastEventGeneration,
+        chunkCount: 1
+    )
+}
+
+private func sessionEventFrame(
+    sessionId: String = "fake-session-1",
+    sequence: UInt64? = nil,
+    generation: String? = "g1",
+    event: JSONValue
+) -> DaemonEventFrame {
+    var payload: [String: JSONValue] = [
+        "type": .string("session_event"),
+        "activeSessionId": .string(sessionId),
+        "event": event,
+    ]
+    if let sequence {
+        var meta: [String: JSONValue] = ["sequence": .int(Int64(sequence))]
+        if let generation {
+            meta["cursor"] = .object([
+                "generation": .string(generation),
+                "sequence": .int(Int64(sequence)),
+            ])
+        }
+        payload["meta"] = .object(meta)
+    }
+    return DaemonEventFrame(type: "session_event", value: .object(payload))
+}
+
+@Test func firstUserMessageCollapsesToStartPromptAndLaterOnesStayUserBubbles() throws {
+    let snapshot = makeSnapshot(
+        messages: [
+            try json(#"{"role":"user","content":"You are fake bot alpha.","timestamp":"2026-01-01T00:00:00Z"}"#),
+            try json(#"{"role":"assistant","content":[{"type":"text","text":"Ready."}],"timestamp":"2026-01-01T00:00:05Z"}"#),
+            try json(#"{"role":"user","content":[{"type":"text","text":"Check status"}],"timestamp":1767225610000}"#),
+            try json(#"{"role":"user","content":[{"type":"image","data":"AAAA","mimeType":"image/png"}]}"#),
+        ]
+    )
+
+    let model = ConversationModel(snapshot: snapshot)
+    #expect(!model.isWorking)
+    #expect(model.items.count == 4)
+
+    guard case let .startPrompt(start) = model.items[0] else {
+        Issue.record("expected startPrompt as first item")
+        return
+    }
+    #expect(start.text == "You are fake bot alpha.")
+    #expect(start.timestamp != nil)
+
+    guard case let .assistant(reply) = model.items[1] else {
+        Issue.record("expected assistant item")
+        return
+    }
+    #expect(reply.text == "Ready.")
+    #expect(!reply.isStreaming)
+    #expect(reply.blocks == [.paragraph("Ready.")])
+    #expect(model.lastAssistantReplyAt == reply.timestamp)
+
+    guard case let .user(second) = model.items[2] else {
+        Issue.record("expected normal user bubble for second user message")
+        return
+    }
+    #expect(second.text == "Check status")
+    #expect(second.timestamp != nil)
+
+    guard case let .user(imageOnly) = model.items[3] else {
+        Issue.record("expected [image] placeholder for image-only user message")
+        return
+    }
+    #expect(imageOnly.text == "[image]")
+}
+
+@Test func assistantTextParsesMarkdownBlocks() throws {
+    let markdown = "# Status\n\nAll **systems** ok.\n\n- item one\n- item two\n\n```bash\necho ok\n```"
+    let snapshot = makeSnapshot(
+        messages: [
+            .object([
+                "role": .string("assistant"),
+                "content": .array([
+                    .object(["type": .string("text"), "text": .string(markdown)])
+                ]),
+            ])
+        ]
+    )
+
+    let model = ConversationModel(snapshot: snapshot)
+    guard case let .assistant(msg) = model.items.first else {
+        Issue.record("expected assistant item")
+        return
+    }
+    #expect(
+        msg.blocks == [
+            .heading(level: 1, text: "Status"),
+            .paragraph("All **systems** ok."),
+            .bulletList(["item one", "item two"]),
+            .codeBlock(language: "bash", code: "echo ok"),
+        ]
+    )
+}
+
+@Test func nonChatActivityBetweenVisibleMessagesGroupsIntoCollapsedLine() throws {
+    let snapshot = makeSnapshot(
+        messages: [
+            try json(#"{"role":"user","content":"Start prompt"}"#),
+            try json(#"{"role":"user","content":"Run checks"}"#),
+            // Hidden bookkeeping custom message must be skipped completely.
+            try json(#"{"role":"custom","customType":"harness_digest","content":"[harness-digest]\nsecret","display":false}"#),
+            try json(#"{"role":"user","content":"[harness-digest]\nhidden"}"#),
+            // Assistant turn with thinking + two tool calls.
+            try json(#"""
+            {
+              "role": "assistant",
+              "content": [
+                {"type": "thinking", "thinking": "Inspect workspace first."},
+                {"type": "toolCall", "id": "tc-1", "name": "bash", "arguments": {"command": "ls -la"}},
+                {"type": "toolCall", "id": "tc-2", "name": "python_repl", "arguments": {"code": "print(42)"}}
+              ],
+              "timestamp": 1767225600000
+            }
+            """#),
+            // Matching tool results pair with tc-1 and tc-2 (no extra tool count).
+            try json(#"{"role":"toolResult","toolCallId":"tc-1","toolName":"bash","content":[{"type":"text","text":"README.md"}],"isError":false,"timestamp":1767225602000}"#),
+            try json(#"{"role":"toolResult","toolCallId":"tc-2","toolName":"python_repl","content":[{"type":"text","text":"42"}],"isError":false,"timestamp":1767225603000}"#),
+            // Subagent reply, peer agent message, and heartbeat between the same visible messages.
+            try json(#"{"role":"custom","customType":"agent_message","display":true,"content":"[agent-message from child worker]\nWorker done.","details":{"senderRole":"child"}}"#),
+            try json(#"{"role":"custom","customType":"agent_message","display":true,"content":"[agent-message from sibling bot-beta]\nHeads up.","details":{"senderRole":"sibling"}}"#),
+            try json(#"{"role":"custom","customType":"heartbeat_prompt","display":true,"content":"Check queue status"}"#),
+            try json(#"{"role":"user","content":"[fleet] from: bot-beta\nRelay ping"}"#),
+            // Visible assistant text closes the group.
+            try json(#"{"role":"assistant","content":[{"type":"text","text":"All checks passed."}]}"#),
+            // Orphan tool result after the assistant text forms a new group.
+            try json(#"{"role":"toolResult","toolCallId":"tc-orphan","toolName":"read","content":[{"type":"text","text":"orphan output"}],"isError":true}"#),
+        ]
+    )
+
+    let model = ConversationModel(snapshot: snapshot)
+    #expect(model.items.count == 5)
+    guard case .startPrompt = model.items[0],
+        case .user = model.items[1],
+        case let .activityGroup(group) = model.items[2],
+        case let .assistant(reply) = model.items[3],
+        case let .activityGroup(trailing) = model.items[4]
+    else {
+        Issue.record("unexpected item layout: \(model.items)")
+        return
+    }
+
+    #expect(reply.text == "All checks passed.")
+    // 1 thinking + 2 paired tool calls + 1 subagent reply + 2 agent messages + 1 heartbeat = 7 entries.
+    #expect(group.entries.count == 7)
+    #expect(group.toolCount == 2)
+    #expect(group.summary == "ran 2 tools · 1 subagent reply · 2 agent messages · 1 heartbeat · thinking")
+    #expect(group.duration == 5.0) // 2s + 3s
+
+    let bashEntry = group.entries[1]
+    #expect(bashEntry.kind == .toolCall(name: "bash"))
+    #expect(bashEntry.title == "bash: ls -la")
+    #expect(bashEntry.detail.contains("ls -la"))
+    #expect(bashEntry.detail.contains("README.md"))
+    #expect(!bashEntry.isError)
+
+    #expect(trailing.toolCount == 1)
+    #expect(trailing.summary == "ran 1 tool")
+    #expect(trailing.entries[0].isError)
+    #expect(trailing.entries[0].detail == "orphan output")
+}
+
+@Test func activityDetailTruncatesLongContentToSaneLength() throws {
+    let longOutput = String(repeating: "x", count: 250)
+    let snapshot = makeSnapshot(
+        messages: [
+            try json(#"{"role":"assistant","content":[{"type":"toolCall","id":"tc-big","name":"bash","arguments":{"command":"cat big.log"}}]}"#),
+            .object([
+                "role": .string("toolResult"),
+                "toolCallId": .string("tc-big"),
+                "toolName": .string("bash"),
+                "content": .array([.object(["type": .string("text"), "text": .string(longOutput)])]),
+                "isError": .bool(false),
+            ]),
+        ]
+    )
+
+    let model = ConversationModel(snapshot: snapshot, maxActivityDetailLength: 100)
+    guard case let .activityGroup(group) = model.items.first,
+        let entry = group.entries.first
+    else {
+        Issue.record("expected activity group")
+        return
+    }
+    #expect(entry.isTruncated)
+    #expect(entry.detail.hasSuffix("\n… (truncated)"))
+    #expect(entry.detail.count < longOutput.count)
+}
+
+@Test func compactionPreservesPreCompactionHistoryAndShowsDivider() throws {
+    let snapshot = makeSnapshot(
+        messages: [
+            try json(#"{"role":"user","content":"Start prompt"}"#),
+            try json(#"{"role":"assistant","content":[{"type":"text","text":"Before compaction."}]}"#),
+            try json(#"{"role":"compactionSummary","summary":"Earlier summary","tokensBefore":157000,"timestamp":1767225700000}"#),
+            try json(#"{"role":"user","content":"After compaction question"}"#),
+            try json(#"{"role":"assistant","content":[{"type":"text","text":"After compaction reply."}]}"#),
+        ],
+        lastEventSequence: 5
+    )
+
+    var model = ConversationModel(snapshot: snapshot)
+    #expect(model.items.count == 5)
+    guard case let .compaction(divider) = model.items[2] else {
+        Issue.record("expected compaction divider at index 2")
+        return
+    }
+    #expect(divider.label == "context compacted")
+    #expect(divider.tokensBefore == 157_000)
+    #expect(divider.summary == "Earlier summary")
+
+    // Live compaction_end on success appends another divider.
+    let liveCompaction = sessionEventFrame(
+        sequence: 6,
+        event: try json(#"{"type":"compaction_end","reason":"threshold","result":{"summary":"Second summary","tokensBefore":180000},"aborted":false}"#)
+    )
+    let compactionApplied = model.apply(liveCompaction)
+    #expect(compactionApplied)
+    guard case let .compaction(secondDivider) = model.items.last else {
+        Issue.record("expected live compaction divider")
+        return
+    }
+    #expect(secondDivider.label == "context compacted")
+    #expect(secondDivider.tokensBefore == 180_000)
+
+    // Skipped or aborted compaction_end does NOT append a divider.
+    let skipped = sessionEventFrame(
+        sequence: 7,
+        event: try json(#"{"type":"compaction_end","reason":"manual","result":null,"aborted":false,"errorMessage":"Nothing to compact","errorSeverity":"warning"}"#)
+    )
+    let skippedApplied = model.apply(skipped)
+    #expect(!skippedApplied)
+    let aborted = sessionEventFrame(
+        sequence: 8,
+        event: try json(#"{"type":"compaction_end","reason":"manual","result":null,"aborted":true}"#)
+    )
+    let abortedApplied = model.apply(aborted)
+    #expect(!abortedApplied)
+    #expect(model.items.count == 6)
+}
+
+@Test func failedAndAbortedAssistantTurnsProduceErrorItems() throws {
+    let snapshot = makeSnapshot(
+        messages: [
+            try json(#"{"role":"user","content":"Start prompt"}"#),
+            try json(#"{"role":"assistant","content":[{"type":"text","text":"Partial output"}],"stopReason":"error","errorMessage":"Provider timeout"}"#),
+            try json(#"{"role":"assistant","content":[],"stopReason":"aborted","errorMessage":"Request was aborted"}"#),
+        ],
+        lastEventSequence: 3
+    )
+
+    var model = ConversationModel(snapshot: snapshot)
+    #expect(model.items.count == 4)
+
+    guard case let .assistant(partial) = model.items[1],
+        case let .error(providerErr) = model.items[2],
+        case let .error(abortedErr) = model.items[3]
+    else {
+        Issue.record("expected partial assistant + 2 errors, got \(model.items)")
+        return
+    }
+    #expect(partial.text == "Partial output")
+    #expect(providerErr.message == "Provider timeout")
+    #expect(!providerErr.isAborted)
+    #expect(abortedErr.message == "Operation aborted")
+    #expect(abortedErr.isAborted)
+
+    // Live turn_end error after message_end with same error does not duplicate.
+    let msgEnd = sessionEventFrame(
+        sequence: 4,
+        event: try json(#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Rate limit"}}"#)
+    )
+    let msgEndApplied = model.apply(msgEnd)
+    #expect(msgEndApplied)
+    let turnEndDup = sessionEventFrame(
+        sequence: 5,
+        event: try json(#"{"type":"turn_end","error":"Rate limit"}"#)
+    )
+    let turnEndDupApplied = model.apply(turnEndDup)
+    #expect(!turnEndDupApplied)
+
+    // Live turn_end error with a new error message appends an error item.
+    let turnEndNew = sessionEventFrame(
+        sequence: 6,
+        event: try json(#"{"type":"turn_end","error":"Stream disconnected"}"#)
+    )
+    let turnEndNewApplied = model.apply(turnEndNew)
+    #expect(turnEndNewApplied)
+    guard case let .error(lastErr) = model.items.last else {
+        Issue.record("expected error item from turn_end")
+        return
+    }
+    #expect(lastErr.message == "Stream disconnected")
+}
+
+@Test func streamingAssistantDeltasReplaceInProgressMessageInPlace() throws {
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+
+    // First user message arriving live still collapses as startPrompt.
+    let userStart = sessionEventFrame(
+        sequence: 1,
+        event: try json(#"{"type":"message_start","message":{"role":"user","content":"Boot prompt"}}"#)
+    )
+    let userEnd = sessionEventFrame(
+        sequence: 2,
+        event: try json(#"{"type":"message_end","message":{"role":"user","content":"Boot prompt"}}"#)
+    )
+    let userStartApplied = model.apply(userStart)
+    let userEndApplied = model.apply(userEnd) // message_end twin does not duplicate
+    #expect(userStartApplied)
+    #expect(!userEndApplied)
+    #expect(model.items.count == 1)
+
+    // Turn begins and streams assistant deltas.
+    let agentStarted = model.apply(sessionEventFrame(sequence: 3, event: try json(#"{"type":"agent_start"}"#)))
+    #expect(agentStarted)
+    #expect(model.isWorking)
+
+    _ = model.apply(sessionEventFrame(
+        sequence: 4,
+        event: try json(#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#)
+    ))
+    let delta1Applied = model.apply(sessionEventFrame(
+        sequence: 5,
+        event: try json(#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Thinking..."},{"type":"text","text":"Hel"}]}}"#)
+    ))
+    #expect(delta1Applied)
+    #expect(model.items.count == 3)
+    guard case let .assistant(delta1) = model.items[2] else {
+        Issue.record("expected streaming assistant item")
+        return
+    }
+    #expect(delta1.isStreaming)
+    #expect(delta1.text == "Hel")
+    let stableId = delta1.id
+
+    // Second delta replaces the same in-progress message and skips nameless placeholder toolCall.
+    let delta2Applied = model.apply(sessionEventFrame(
+        sequence: 6,
+        event: try json(#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Thinking done."},{"type":"text","text":"Hello **world**"},{"type":"toolCall","id":"tc-live","name":"","arguments":{}}]}}"#)
+    ))
+    #expect(delta2Applied)
+    #expect(model.items.count == 3)
+    guard case let .activityGroup(thinkGroup) = model.items[1],
+        case let .assistant(delta2) = model.items[2]
+    else {
+        Issue.record("expected updated thinking + assistant")
+        return
+    }
+    #expect(thinkGroup.entries.count == 1)
+    #expect(thinkGroup.entries[0].detail == "Thinking done.")
+    #expect(delta2.id == stableId)
+    #expect(delta2.isStreaming)
+    #expect(delta2.text == "Hello **world**")
+
+    // message_end finalizes the SAME assistant item without duplicating it.
+    let finalApplied = model.apply(sessionEventFrame(
+        sequence: 7,
+        event: try json(#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Thinking done."},{"type":"text","text":"Hello **world**!"},{"type":"toolCall","id":"tc-live","name":"bash","arguments":{"command":"pwd"}}],"stopReason":"toolUse"}}"#)
+    ))
+    #expect(finalApplied)
+    #expect(model.items.count == 4)
+    guard case let .assistant(finalMsg) = model.items[2],
+        case let .activityGroup(toolGroup) = model.items[3]
+    else {
+        Issue.record("expected finalized assistant + tool group")
+        return
+    }
+    #expect(finalMsg.id == stableId)
+    #expect(!finalMsg.isStreaming)
+    #expect(finalMsg.text == "Hello **world**!")
+    #expect(toolGroup.toolCount == 1)
+    let toolGroupId = toolGroup.id
+
+    // Live tool execution updates the paired entry in place.
+    let toolStartApplied = model.apply(sessionEventFrame(
+        sequence: 8,
+        event: try json(#"{"type":"tool_execution_start","toolCallId":"tc-live","toolName":"bash","args":{"command":"pwd"}}"#)
+    ))
+    let toolUpdateApplied = model.apply(sessionEventFrame(
+        sequence: 9,
+        event: try json(#"{"type":"tool_execution_update","toolCallId":"tc-live","partialResult":{"content":[{"type":"text","text":"/tmp"}]}}"#)
+    ))
+    let toolEndApplied = model.apply(sessionEventFrame(
+        sequence: 10,
+        event: try json(#"{"type":"tool_execution_end","toolCallId":"tc-live","toolName":"bash","result":{"content":[{"type":"text","text":"/tmp/demo"}]},"isError":false}"#)
+    ))
+    #expect(toolStartApplied)
+    #expect(toolUpdateApplied)
+    #expect(toolEndApplied)
+    // Follow-up toolResult message updates same entry without duplicating.
+    _ = model.apply(sessionEventFrame(
+        sequence: 11,
+        event: try json(#"{"type":"message_start","message":{"role":"toolResult","toolCallId":"tc-live","toolName":"bash","content":[{"type":"text","text":"/tmp/demo"}],"isError":false}}"#)
+    ))
+
+    guard case let .activityGroup(settledGroup) = model.items[3] else {
+        Issue.record("expected settled tool group")
+        return
+    }
+    #expect(settledGroup.id == toolGroupId)
+    #expect(settledGroup.entries.count == 1)
+    #expect(!settledGroup.entries[0].isRunning)
+    #expect(settledGroup.entries[0].detail.contains("/tmp/demo"))
+    #expect(!settledGroup.entries[0].detail.contains("/tmp\n")) // partial was replaced
+
+    let agentEnded = model.apply(sessionEventFrame(sequence: 12, event: try json(#"{"type":"agent_end"}"#)))
+    #expect(agentEnded)
+    #expect(!model.isWorking)
+    #expect(model.resumeCursor == ResumeCursor(activeSessionId: "fake-session-1", generation: "g1", sequence: 12))
+}
+
+@Test func unknownTypesWrongSessionAndDuplicateSequencesAreSkipped() throws {
+    let snapshot = makeSnapshot(
+        sessionId: "fake-session-1",
+        messages: [
+            try json(#"{"role":"future_role","content":"ignored"}"#),
+            try json(#"{"role":"assistant","content":[{"type":"future_block","value":1},{"type":"text","text":"Visible"}]}"#),
+        ],
+        lastEventSequence: 10,
+        lastEventGeneration: "g1"
+    )
+
+    var model = ConversationModel(snapshot: snapshot)
+    #expect(model.items.count == 1)
+
+    // Unknown frame type.
+    let unknownFrame = DaemonEventFrame(
+        type: "future_daemon_frame",
+        value: try json(#"{"type":"future_daemon_frame","activeSessionId":"fake-session-1"}"#)
+    )
+    let unknownFrameApplied = model.apply(unknownFrame)
+    #expect(!unknownFrameApplied)
+
+    // Unknown inner session_event type.
+    let unknownInner = sessionEventFrame(
+        sequence: 11,
+        event: try json(#"{"type":"model_change","provider":"fake","modelId":"fake-1"}"#)
+    )
+    let unknownInnerApplied = model.apply(unknownInner)
+    #expect(!unknownInnerApplied)
+    #expect(model.lastEventSequence == 11)
+
+    // Stale / duplicate sequence in the same generation is ignored.
+    let staleEvent = sessionEventFrame(
+        sequence: 10,
+        generation: "g1",
+        event: try json(#"{"type":"message_start","message":{"role":"user","content":"Stale duplicate"}}"#)
+    )
+    let staleApplied = model.apply(staleEvent)
+    #expect(!staleApplied)
+    #expect(model.items.count == 1)
+
+    // Event for another session is ignored.
+    let otherSession = sessionEventFrame(
+        sessionId: "fake-session-other",
+        sequence: 12,
+        event: try json(#"{"type":"message_start","message":{"role":"user","content":"Wrong bot"}}"#)
+    )
+    let otherSessionApplied = model.apply(otherSession)
+    #expect(!otherSessionApplied)
+    #expect(model.items.count == 1)
+
+    // New worker generation resets sequence numbering cleanly.
+    let newGen = sessionEventFrame(
+        sequence: 1,
+        generation: "g2",
+        event: try json(#"{"type":"message_start","message":{"role":"user","content":"After worker restart"}}"#)
+    )
+    let newGenApplied = model.apply(newGen)
+    #expect(newGenApplied)
+    #expect(model.items.count == 2)
+    #expect(model.resumeCursor == ResumeCursor(activeSessionId: "fake-session-1", generation: "g2", sequence: 1))
+
+    // session_closed finalizes streaming and clears isWorking.
+    _ = model.apply(sessionEventFrame(
+        sequence: 2,
+        generation: "g2",
+        event: try json(#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"In flight"}]}}"#)
+    ))
+    #expect(model.isWorking)
+    let closedFrame = DaemonEventFrame(
+        type: "session_closed",
+        value: try json(#"{"type":"session_closed","activeSessionId":"fake-session-1","reason":"killed"}"#)
+    )
+    let closedApplied = model.apply(closedFrame)
+    #expect(closedApplied)
+    #expect(!model.isWorking)
+    if case let .assistant(msg) = model.items.last {
+        #expect(!msg.isStreaming)
+    } else {
+        Issue.record("expected finalized assistant message on session_closed")
+    }
+}
+
+/// Minimal fake Unix-socket daemon that serves an attach snapshot plus live
+/// streaming events so we can verify `DaemonClient` -> `ConversationModel` end to end.
+private final class FakeConversationDaemon: @unchecked Sendable {
+    let socketPath: String
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var stopped = false
+
+    init() throws {
+        let shortId = UUID().uuidString.prefix(8)
+        self.socketPath = "/tmp/pf-conv-\(shortId).sock"
+        unlink(socketPath)
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: "FakeConversationDaemon", code: 1) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(socketPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for (i, b) in bytes.enumerated() { buf[i] = b }
+        }
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 4) == 0 else {
+            close(fd)
+            throw NSError(domain: "FakeConversationDaemon", code: 2)
+        }
+        self.listenFD = fd
+
+        let thread = Thread { [weak self] in self?.serve() }
+        thread.name = "fake-conversation-daemon"
+        thread.start()
+    }
+
+    deinit { stop() }
+
+    func stop() {
+        lock.withLock {
+            if stopped { return }
+            stopped = true
+        }
+        shutdown(listenFD, Int32(SHUT_RDWR))
+        close(listenFD)
+        unlink(socketPath)
+    }
+
+    private func serve() {
+        let clientFD = accept(listenFD, nil, nil)
+        guard clientFD >= 0 else { return }
+        defer { close(clientFD) }
+
+        writeAll(
+            clientFD,
+            #"{"type":"daemon_hello","protocol":{"name":"prime-agent.daemon","version":7},"serverCapabilities":["chunked_snapshot"]}"# + "\n"
+        )
+
+        var buffer = [UInt8]()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let line = String(decoding: buffer[..<nl], as: UTF8.self)
+                buffer.removeSubrange(...nl)
+                handleLine(line, fd: clientFD)
+            }
+            let n = read(clientFD, &chunk, chunk.count)
+            guard n > 0 else { break }
+            buffer.append(contentsOf: chunk[..<n])
+        }
+    }
+
+    private func handleLine(_ line: String, fd: Int32) {
+        guard let data = line.data(using: .utf8),
+            let envelope = try? JSONDecoder().decode(JSONValue.self, from: data),
+            let id = envelope["id"]?.stringValue,
+            let type = envelope["command"]?["type"]?.stringValue
+        else { return }
+
+        if type == "attach" {
+            let frames = [
+                #"{"type":"response","id":"\#(id)","command":"attach","success":true,"data":{"activeSessionId":"fake-bot-1","snapshot":{"state":{"status":"idle"}},"snapshotStream":{"id":"snap-1","messageCount":1,"targetChunkBytes":524288},"lastEventSequence":1,"lastEventCursor":{"generation":"g1","sequence":1}}}"#,
+                #"{"type":"session_snapshot_begin","activeSessionId":"fake-bot-1","snapshotId":"snap-1","snapshot":{"state":{"status":"idle"}},"messageCount":1}"#,
+                #"{"type":"session_snapshot_chunk","activeSessionId":"fake-bot-1","snapshotId":"snap-1","index":0,"messages":[{"role":"user","content":"Fake start prompt"}]}"#,
+                #"{"type":"session_snapshot_end","activeSessionId":"fake-bot-1","snapshotId":"snap-1","chunkCount":1,"lastEventSequence":1,"lastEventCursor":{"generation":"g1","sequence":1}}"#,
+                #"{"type":"session_event","activeSessionId":"fake-bot-1","event":{"type":"agent_start"},"meta":{"sequence":2,"cursor":{"generation":"g1","sequence":2}}}"#,
+                #"{"type":"session_event","activeSessionId":"fake-bot-1","event":{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"Work"}]}},"meta":{"sequence":3,"cursor":{"generation":"g1","sequence":3}}}"#,
+                #"{"type":"session_event","activeSessionId":"fake-bot-1","event":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Working complete.\n\n- done"}],"stopReason":"stop"}},"meta":{"sequence":4,"cursor":{"generation":"g1","sequence":4}}}"#,
+                #"{"type":"session_event","activeSessionId":"fake-bot-1","event":{"type":"agent_end"},"meta":{"sequence":5,"cursor":{"generation":"g1","sequence":5}}}"#,
+            ].joined(separator: "\n") + "\n"
+            writeAll(fd, frames)
+        } else {
+            writeAll(fd, #"{"type":"response","id":"\#(id)","command":"\#(type)","success":true,"data":{}}"# + "\n")
+        }
+    }
+
+    private func writeAll(_ fd: Int32, _ text: String) {
+        let data = Data(text.utf8)
+        data.withUnsafeBytes { buf in
+            guard let base = buf.baseAddress else { return }
+            var offset = 0
+            while offset < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), buf.count - offset)
+                if n <= 0 { return }
+                offset += n
+            }
+        }
+    }
+}
+
+@Test func conversationModelIntegratesWithDaemonClientOverFakeSocket() async throws {
+    let server = try FakeConversationDaemon()
+    defer { server.stop() }
+
+    let lock = NSLock()
+    var bufferedFrames: [DaemonEventFrame] = []
+
+    let client = DaemonClient(socketPath: server.socketPath, clientId: "conv-test")
+    try client.connect(timeout: 5) { frame in
+        if frame.type == "session_event" {
+            lock.withLock { bufferedFrames.append(frame) }
+        }
+    }
+    defer { client.disconnect() }
+
+    let snapshot = try await client.attach(activeSessionId: "fake-bot-1")
+
+    let deadline = Date().addingTimeInterval(2)
+    while Date() < deadline {
+        if lock.withLock({ bufferedFrames.count >= 4 }) { break }
+        try await Task.sleep(nanoseconds: 20_000_000)
+    }
+
+    var model = ConversationModel(snapshot: snapshot)
+    for frame in lock.withLock({ bufferedFrames }) {
+        model.apply(frame)
+    }
+
+    #expect(!model.isWorking)
+    #expect(model.items.count == 2)
+    guard case let .startPrompt(start) = model.items[0],
+        case let .assistant(reply) = model.items[1]
+    else {
+        Issue.record("expected startPrompt + assistant, got \(model.items)")
+        return
+    }
+    #expect(start.text == "Fake start prompt")
+    #expect(!reply.isStreaming)
+    #expect(reply.blocks == [.paragraph("Working complete."), .bulletList(["done"])])
+    #expect(model.resumeCursor == ResumeCursor(activeSessionId: "fake-bot-1", generation: "g1", sequence: 5))
+}
+
+@Test func snapshotWorkingStateBashExecutionAndReloadResetConversation() throws {
+    let busySnapshot = makeSnapshot(
+        sessionId: "fake-session-busy",
+        header: try json(#"{"state":{"isStreaming":true},"summary":{"activity":"working"}}"#),
+        messages: [
+            try json(#"{"role":"user","content":"Start prompt"}"#),
+            try json(#"{"role":"bashExecution","command":"false","output":"failed","exitCode":1,"cancelled":false,"truncated":false}"#),
+        ],
+        lastEventSequence: 4
+    )
+
+    var model = ConversationModel(snapshot: busySnapshot)
+    #expect(model.isWorking)
+    #expect(model.items.count == 2)
+    guard case let .activityGroup(group) = model.items[1],
+        let bashEntry = group.entries.first
+    else {
+        Issue.record("expected bashExecution activity entry")
+        return
+    }
+    #expect(bashEntry.kind == .toolCall(name: "bash"))
+    #expect(bashEntry.isError)
+    #expect(bashEntry.detail.contains("false"))
+    #expect(bashEntry.detail.contains("failed"))
+
+    // message_update arriving without a prior message_start still streams and replaces in place.
+    let update1 = model.apply(sessionEventFrame(
+        sessionId: "fake-session-busy",
+        sequence: 5,
+        event: try json(#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"First"}]}}"#)
+    ))
+    let update2 = model.apply(sessionEventFrame(
+        sessionId: "fake-session-busy",
+        sequence: 6,
+        event: try json(#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"First and second"}]}}"#)
+    ))
+    #expect(update1)
+    #expect(update2)
+    #expect(model.items.count == 3)
+    guard case let .assistant(streaming) = model.items[2] else {
+        Issue.record("expected streaming assistant item")
+        return
+    }
+    #expect(streaming.isStreaming)
+    #expect(streaming.text == "First and second")
+
+    // Reloading a fresh snapshot resets previous session state cleanly.
+    let fresh = makeSnapshot(
+        sessionId: "fake-session-2",
+        messages: [try json(#"{"role":"user","content":"Fresh bot start"}"#)],
+        lastEventSequence: 1
+    )
+    model.load(snapshot: fresh)
+    #expect(model.activeSessionId == "fake-session-2")
+    #expect(!model.isWorking)
+    #expect(model.items.count == 1)
+    guard case let .startPrompt(freshStart) = model.items[0] else {
+        Issue.record("expected fresh startPrompt after reload")
+        return
+    }
+    #expect(freshStart.text == "Fresh bot start")
+}

@@ -1,0 +1,1361 @@
+/// Conversation model built from a daemon attach snapshot plus live session events
+/// (requirements/product.md P5; requirements/architecture.md A3, A5).
+import Foundation
+
+public enum ConversationLimits {
+    /// Maximum character length kept in an expanded activity entry's full detail
+    /// before truncation (product.md P5).
+    public static let maxActivityDetailLength = 20_000
+}
+
+/// A plain-text user message (either the collapsed session start prompt or a normal bubble).
+public struct UserMessageItem: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let text: String
+    public let timestamp: Date?
+
+    public init(id: String, text: String, timestamp: Date? = nil) {
+        self.id = id
+        self.text = text
+        self.timestamp = timestamp
+    }
+}
+
+/// A rendered assistant text message (block-level Markdown, plus live streaming state).
+public struct AssistantMessageItem: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let text: String
+    public let blocks: [MarkdownBlock]
+    public let isStreaming: Bool
+    public let timestamp: Date?
+
+    public init(
+        id: String,
+        text: String,
+        blocks: [MarkdownBlock]? = nil,
+        isStreaming: Bool = false,
+        timestamp: Date? = nil
+    ) {
+        self.id = id
+        self.text = text
+        self.blocks = blocks ?? MarkdownParser.parse(text)
+        self.isStreaming = isStreaming
+        self.timestamp = timestamp
+    }
+}
+
+/// One non-chat event collapsed inside an `ActivityGroup` (tool call/result, subagent reply,
+/// agent message, heartbeat, thinking, or other displayed custom event).
+public struct ActivityEntry: Equatable, Sendable, Identifiable {
+    public enum Kind: Equatable, Sendable {
+        case toolCall(name: String)
+        case subagentReply
+        case agentMessage
+        case heartbeat
+        case thinking
+        case other(String)
+    }
+
+    public let id: String
+    public let toolCallId: String?
+    public let kind: Kind
+    /// One-line summary shown on the first expansion click.
+    public let title: String
+    /// Full content shown on the second expansion click, truncated to `maxActivityDetailLength`.
+    public let detail: String
+    public let isTruncated: Bool
+    public let isError: Bool
+    public let isRunning: Bool
+    public let timestamp: Date?
+    public let duration: TimeInterval?
+
+    public init(
+        id: String,
+        toolCallId: String? = nil,
+        kind: Kind,
+        title: String,
+        detail: String,
+        isTruncated: Bool = false,
+        isError: Bool = false,
+        isRunning: Bool = false,
+        timestamp: Date? = nil,
+        duration: TimeInterval? = nil
+    ) {
+        self.id = id
+        self.toolCallId = toolCallId
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.isTruncated = isTruncated
+        self.isError = isError
+        self.isRunning = isRunning
+        self.timestamp = timestamp
+        self.duration = duration
+    }
+}
+
+/// A contiguous run of non-chat activity between two visible messages, collapsed into one line.
+public struct ActivityGroup: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let entries: [ActivityEntry]
+
+    public init(id: String, entries: [ActivityEntry]) {
+        self.id = id
+        self.entries = entries
+    }
+
+    /// Number of tool executions in this group.
+    public var toolCount: Int {
+        entries.reduce(0) { count, entry in
+            if case .toolCall = entry.kind { return count + 1 }
+            return count
+        }
+    }
+
+    /// Collapsed one-line label (e.g. `ran 3 tools`, `ran 2 tools · 1 subagent reply`).
+    public var summary: String {
+        var tools = 0
+        var subagentReplies = 0
+        var agentMessages = 0
+        var heartbeats = 0
+        var thinking = 0
+        var other = 0
+
+        for entry in entries {
+            switch entry.kind {
+            case .toolCall: tools += 1
+            case .subagentReply: subagentReplies += 1
+            case .agentMessage: agentMessages += 1
+            case .heartbeat: heartbeats += 1
+            case .thinking: thinking += 1
+            case .other: other += 1
+            }
+        }
+
+        var parts: [String] = []
+        if tools > 0 {
+            parts.append(tools == 1 ? "ran 1 tool" : "ran \(tools) tools")
+        }
+        if subagentReplies > 0 {
+            parts.append(subagentReplies == 1 ? "1 subagent reply" : "\(subagentReplies) subagent replies")
+        }
+        if agentMessages > 0 {
+            parts.append(agentMessages == 1 ? "1 agent message" : "\(agentMessages) agent messages")
+        }
+        if heartbeats > 0 {
+            parts.append(heartbeats == 1 ? "1 heartbeat" : "\(heartbeats) heartbeats")
+        }
+        if thinking > 0 {
+            parts.append("thinking")
+        }
+        if other > 0 {
+            parts.append(other == 1 ? "1 event" : "\(other) events")
+        }
+        return parts.isEmpty ? "ran 0 tools" : parts.joined(separator: " · ")
+    }
+
+    /// Total known duration across entries in this group, if any entry carries one.
+    public var duration: TimeInterval? {
+        let durations = entries.compactMap(\.duration)
+        guard !durations.isEmpty else { return nil }
+        return durations.reduce(0, +)
+    }
+}
+
+/// Thin divider representing a context compaction point in the transcript.
+public struct CompactionItem: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let tokensBefore: Int?
+    public let summary: String?
+    public let timestamp: Date?
+
+    public var label: String { "context compacted" }
+
+    public init(
+        id: String,
+        tokensBefore: Int? = nil,
+        summary: String? = nil,
+        timestamp: Date? = nil
+    ) {
+        self.id = id
+        self.tokensBefore = tokensBefore
+        self.summary = summary
+        self.timestamp = timestamp
+    }
+}
+
+/// Short error line for a failed or aborted assistant turn.
+public struct ErrorItem: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let message: String
+    public let isAborted: Bool
+    public let timestamp: Date?
+
+    public init(
+        id: String,
+        message: String,
+        isAborted: Bool = false,
+        timestamp: Date? = nil
+    ) {
+        self.id = id
+        self.message = message
+        self.isAborted = isAborted
+        self.timestamp = timestamp
+    }
+}
+
+/// One visible item in the conversation pane (product.md P5).
+public enum ConversationItem: Equatable, Sendable, Identifiable {
+    /// First user message of the session, collapsed into `▸ session start prompt`.
+    case startPrompt(UserMessageItem)
+    /// Subsequent user messages (right-aligned bubbles, plain text).
+    case user(UserMessageItem)
+    /// Assistant text (left, full width, Markdown blocks).
+    case assistant(AssistantMessageItem)
+    /// Collapsed non-chat activity between visible messages (`▸ ran N tools`).
+    case activityGroup(ActivityGroup)
+    /// Thin `context compacted` divider.
+    case compaction(CompactionItem)
+    /// Short red error/abort line.
+    case error(ErrorItem)
+
+    public var id: String {
+        switch self {
+        case let .startPrompt(item): return item.id
+        case let .user(item): return item.id
+        case let .assistant(item): return item.id
+        case let .activityGroup(group): return group.id
+        case let .compaction(item): return item.id
+        case let .error(item): return item.id
+        }
+    }
+}
+
+/// Stateful conversation projection fed by a `DaemonSnapshot` and subsequent live
+/// `DaemonEventFrame` values from `DaemonClient`.
+public struct ConversationModel: Equatable, Sendable {
+    public private(set) var activeSessionId: String?
+    public private(set) var items: [ConversationItem] = []
+    public private(set) var isWorking: Bool = false
+    public private(set) var lastEventSequence: UInt64?
+    public private(set) var lastEventGeneration: String?
+    public let maxActivityDetailLength: Int
+
+    private var committedRecords: [Record] = []
+    private var streamingAssistant: StreamingAssistantState?
+    private var hasSeenStartPrompt: Bool = false
+    private var lastStartedNonAssistantRole: String?
+    private var nextIdCounter: Int = 0
+
+    /// Cursor for reconnecting with `DaemonClient.attach(activeSessionId:resumeCursor:)`.
+    public var resumeCursor: ResumeCursor? {
+        guard let sequence = lastEventSequence else { return nil }
+        if let generation = lastEventGeneration {
+            return ResumeCursor(
+                activeSessionId: activeSessionId,
+                generation: generation,
+                sequence: sequence
+            )
+        }
+        return ResumeCursor(activeSessionId: activeSessionId, eventSequence: sequence)
+    }
+
+    /// Timestamp of the latest finalized assistant text message (for unread tracking).
+    public var lastAssistantReplyAt: Date? {
+        for item in items.reversed() {
+            if case let .assistant(assistant) = item, !assistant.isStreaming, let ts = assistant.timestamp {
+                return ts
+            }
+        }
+        return nil
+    }
+
+    public init(maxActivityDetailLength: Int = ConversationLimits.maxActivityDetailLength) {
+        self.maxActivityDetailLength = max(1, maxActivityDetailLength)
+    }
+
+    public init(
+        snapshot: DaemonSnapshot,
+        maxActivityDetailLength: Int = ConversationLimits.maxActivityDetailLength
+    ) {
+        self.maxActivityDetailLength = max(1, maxActivityDetailLength)
+        load(snapshot: snapshot)
+    }
+
+    /// Replace the conversation state with an attach snapshot.
+    public mutating func load(snapshot: DaemonSnapshot) {
+        activeSessionId = snapshot.activeSessionId
+        committedRecords = []
+        streamingAssistant = nil
+        hasSeenStartPrompt = false
+        lastStartedNonAssistantRole = nil
+        nextIdCounter = 0
+        lastEventSequence = snapshot.lastEventSequence
+        lastEventGeneration = snapshot.lastEventGeneration
+        isWorking = snapshotIndicatesWorking(snapshot.snapshot)
+
+        for message in snapshot.messages {
+            appendTranscriptMessage(message)
+        }
+        rebuildItems()
+    }
+
+    /// Apply one live daemon frame (typically `type == "session_event"`).
+    /// Frames for other sessions, duplicate sequence numbers, and unknown event types
+    /// are ignored. Returns `true` when visible items or `isWorking` changed.
+    @discardableResult
+    public mutating func apply(_ frame: DaemonEventFrame) -> Bool {
+        if let expected = activeSessionId,
+            let frameSession = frame.activeSessionId,
+            frameSession != expected
+        {
+            return false
+        }
+
+        if frame.type == "session_closed" {
+            let hadStreaming = streamingAssistant != nil
+            let wasWorking = isWorking
+            finalizeStreamingAssistant()
+            isWorking = false
+            if hadStreaming {
+                rebuildItems()
+            }
+            return hadStreaming || wasWorking
+        }
+
+        guard frame.type == "session_event" else {
+            return false
+        }
+
+        if !acceptCursor(sequence: frame.eventSequence, generation: frame.eventGeneration) {
+            return false
+        }
+
+        guard let event = frame.value["event"],
+            let eventType = event["type"]?.stringValue
+        else {
+            return false
+        }
+
+        let previousItems = items
+        let previousWorking = isWorking
+        let handled = applySessionEvent(type: eventType, event: event)
+        if handled {
+            rebuildItems()
+        }
+        return items != previousItems || isWorking != previousWorking
+    }
+
+    // MARK: - Internal record storage
+
+    private struct ActivityRecord: Equatable, Sendable {
+        var id: String
+        var toolCallId: String?
+        var kind: ActivityEntry.Kind
+        var title: String
+        var inputText: String?
+        var outputText: String?
+        var isError: Bool
+        var isRunning: Bool
+        var timestamp: Date?
+        var duration: TimeInterval?
+
+        func toEntry(maxDetailLength: Int) -> ActivityEntry {
+            let combined = Self.composeDetail(input: inputText, output: outputText)
+            let (detail, truncated) = Self.truncate(combined, maxLength: maxDetailLength)
+            return ActivityEntry(
+                id: id,
+                toolCallId: toolCallId,
+                kind: kind,
+                title: title,
+                detail: detail,
+                isTruncated: truncated,
+                isError: isError,
+                isRunning: isRunning,
+                timestamp: timestamp,
+                duration: duration
+            )
+        }
+
+        private static func composeDetail(input: String?, output: String?) -> String {
+            let cleanInput = input?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanOutput = output?.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch (cleanInput?.isEmpty == false ? cleanInput : nil,
+                    cleanOutput?.isEmpty == false ? cleanOutput : nil)
+            {
+            case let (i?, o?):
+                return "\(i)\n\n--- output ---\n\(o)"
+            case let (i?, nil):
+                return i
+            case let (nil, o?):
+                return o
+            case (nil, nil):
+                return ""
+            }
+        }
+
+        private static func truncate(_ text: String, maxLength: Int) -> (String, Bool) {
+            guard text.count > maxLength else {
+                return (text, false)
+            }
+            let prefix = String(text.prefix(maxLength))
+            return (prefix + "\n… (truncated)", true)
+        }
+    }
+
+    private enum Record: Equatable, Sendable {
+        case startPrompt(UserMessageItem)
+        case user(UserMessageItem)
+        case assistant(AssistantMessageItem)
+        case activity(ActivityRecord)
+        case compaction(CompactionItem)
+        case error(ErrorItem)
+    }
+
+    private struct StreamingAssistantState: Equatable, Sendable {
+        let baseId: String
+        var message: JSONValue
+    }
+
+    // MARK: - Cursor tracking
+
+    private mutating func acceptCursor(sequence: UInt64?, generation: String?) -> Bool {
+        if let sequence {
+            if let generation {
+                if lastEventGeneration == generation,
+                    let lastSeq = lastEventSequence,
+                    sequence <= lastSeq
+                {
+                    return false
+                }
+                lastEventGeneration = generation
+                lastEventSequence = sequence
+            } else {
+                if let lastSeq = lastEventSequence, sequence <= lastSeq {
+                    return false
+                }
+                lastEventSequence = sequence
+            }
+        }
+        return true
+    }
+
+    private mutating func nextId(_ prefix: String = "item") -> String {
+        nextIdCounter += 1
+        return "\(prefix)-\(nextIdCounter)"
+    }
+
+    // MARK: - Live event handling
+
+    private mutating func applySessionEvent(type: String, event: JSONValue) -> Bool {
+        switch type {
+        case "agent_start", "turn_start":
+            isWorking = true
+            return false
+
+        case "agent_end":
+            let hadStreaming = streamingAssistant != nil
+            finalizeStreamingAssistant()
+            isWorking = false
+            return hadStreaming
+
+        case "turn_end":
+            let hadStreaming = streamingAssistant != nil
+            finalizeStreamingAssistant()
+            var appendedError = false
+            if let errorText = event["error"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !errorText.isEmpty
+            {
+                appendedError = appendErrorIfNotDuplicate(
+                    message: errorText,
+                    isAborted: false,
+                    timestamp: parseTimestamp(event["timestamp"])
+                )
+            } else if let message = event["message"],
+                let errorRecord = assistantErrorRecord(from: message, id: nextId("error"))
+            {
+                if case let .error(item) = errorRecord {
+                    appendedError = appendErrorIfNotDuplicate(
+                        message: item.message,
+                        isAborted: item.isAborted,
+                        timestamp: item.timestamp
+                    )
+                }
+            }
+            return hadStreaming || appendedError
+
+        case "message_start":
+            guard let message = event["message"] else { return false }
+            let role = message["role"]?.stringValue ?? ""
+            lastStartedNonAssistantRole = nil
+            if role == "assistant" {
+                finalizeStreamingAssistant()
+                streamingAssistant = StreamingAssistantState(baseId: nextId("assistant"), message: message)
+                isWorking = true
+                return true
+            }
+            if role == "toolResult" {
+                finalizeStreamingAssistant()
+                applyToolResultMessage(message)
+                let callId = message["toolCallId"]?.stringValue ?? ""
+                if callId.isEmpty {
+                    lastStartedNonAssistantRole = role
+                }
+                return true
+            }
+            if Self.isKnownNonAssistantRole(role) {
+                finalizeStreamingAssistant()
+                appendTranscriptMessage(message)
+                lastStartedNonAssistantRole = role
+                return true
+            }
+            return false
+
+        case "message_update":
+            guard let rawMessage = event["message"] ?? event["assistantMessageEvent"]?["partial"] else {
+                return false
+            }
+            guard rawMessage["role"]?.stringValue == "assistant" else {
+                return false
+            }
+            if streamingAssistant != nil {
+                streamingAssistant?.message = rawMessage
+            } else {
+                streamingAssistant = StreamingAssistantState(
+                    baseId: nextId("assistant"),
+                    message: rawMessage
+                )
+            }
+            isWorking = true
+            return true
+
+        case "message_end":
+            guard let message = event["message"] else { return false }
+            let role = message["role"]?.stringValue ?? ""
+            if role == "assistant" {
+                let baseId = streamingAssistant?.baseId ?? nextId("assistant")
+                streamingAssistant = nil
+                let records = expandAssistantMessage(message, baseId: baseId, isStreaming: false)
+                committedRecords.append(contentsOf: records)
+                return true
+            }
+            if role == "toolResult" {
+                let callId = message["toolCallId"]?.stringValue ?? ""
+                if callId.isEmpty, lastStartedNonAssistantRole == role {
+                    lastStartedNonAssistantRole = nil
+                    return false
+                }
+                applyToolResultMessage(message)
+                return true
+            }
+            if Self.isKnownNonAssistantRole(role) {
+                if lastStartedNonAssistantRole == role {
+                    lastStartedNonAssistantRole = nil
+                    return false
+                }
+                finalizeStreamingAssistant()
+                appendTranscriptMessage(message)
+                return true
+            }
+            return false
+
+        case "tool_execution_start":
+            finalizeStreamingAssistant()
+            let callId = event["toolCallId"]?.stringValue ?? ""
+            let toolName = event["toolName"]?.stringValue ?? "tool"
+            let args = event["args"]
+            let timestamp = parseTimestamp(event["timestamp"])
+            applyToolExecutionStart(
+                toolCallId: callId,
+                toolName: toolName,
+                args: args,
+                timestamp: timestamp
+            )
+            isWorking = true
+            return true
+
+        case "tool_execution_update":
+            let callId = event["toolCallId"]?.stringValue ?? ""
+            let partial = extractToolOutput(from: event["partialResult"])
+            return applyToolExecutionUpdate(toolCallId: callId, output: partial)
+
+        case "tool_execution_end":
+            let callId = event["toolCallId"]?.stringValue ?? ""
+            let toolName = event["toolName"]?.stringValue ?? "tool"
+            let output = extractToolOutput(from: event["result"])
+            let isError = event["isError"]?.boolValue ?? false
+            let timestamp = parseTimestamp(event["timestamp"])
+            applyToolExecutionEnd(
+                toolCallId: callId,
+                toolName: toolName,
+                output: output,
+                isError: isError,
+                timestamp: timestamp
+            )
+            return true
+
+        case "compaction_start":
+            isWorking = true
+            return false
+
+        case "compaction_end":
+            let aborted = event["aborted"]?.boolValue ?? false
+            let skipped = event["skipped"]?.boolValue ?? false
+            let errorMessage = event["errorMessage"]?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let result = event["result"]
+            let explicitNullResult = result?.isNull == true
+                && event["tokensBefore"] == nil
+                && event["summary"] == nil
+            if !aborted && !skipped && !explicitNullResult
+                && (errorMessage == nil || errorMessage?.isEmpty == true)
+            {
+                finalizeStreamingAssistant()
+                let tokens = (result?["tokensBefore"] ?? event["tokensBefore"])?.intValue.map(Int.init)
+                let summary = (result?["summary"] ?? event["summary"])?.stringValue
+                committedRecords.append(
+                    .compaction(
+                        CompactionItem(
+                            id: nextId("compaction"),
+                            tokensBefore: tokens,
+                            summary: summary,
+                            timestamp: parseTimestamp(event["timestamp"])
+                        )
+                    )
+                )
+                return true
+            }
+            if let errorMessage, !errorMessage.isEmpty,
+                event["errorSeverity"]?.stringValue == "error"
+            {
+                return appendErrorIfNotDuplicate(
+                    message: errorMessage,
+                    isAborted: aborted,
+                    timestamp: parseTimestamp(event["timestamp"])
+                )
+            }
+            return false
+
+        default:
+            // Unknown event types (model_change, session_info_changed, goal_update, etc.)
+            // are skipped cleanly.
+            return false
+        }
+    }
+
+    private mutating func finalizeStreamingAssistant() {
+        guard let streaming = streamingAssistant else { return }
+        streamingAssistant = nil
+        let records = expandAssistantMessage(streaming.message, baseId: streaming.baseId, isStreaming: false)
+        committedRecords.append(contentsOf: records)
+    }
+
+    private mutating func appendErrorIfNotDuplicate(
+        message: String,
+        isAborted: Bool,
+        timestamp: Date?
+    ) -> Bool {
+        if case let .error(last) = committedRecords.last,
+            last.message == message && last.isAborted == isAborted
+        {
+            return false
+        }
+        committedRecords.append(
+            .error(ErrorItem(id: nextId("error"), message: message, isAborted: isAborted, timestamp: timestamp))
+        )
+        return true
+    }
+
+    // MARK: - Transcript message decoding
+
+    private static func isKnownNonAssistantRole(_ role: String) -> Bool {
+        switch role {
+        case "user", "custom", "compactionSummary", "bashExecution", "branchSummary":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private mutating func appendTranscriptMessage(_ message: JSONValue) {
+        if let role = message["role"]?.stringValue {
+            switch role {
+            case "user":
+                appendUserMessage(message)
+            case "assistant":
+                let baseId = nextId("assistant")
+                committedRecords.append(
+                    contentsOf: expandAssistantMessage(message, baseId: baseId, isStreaming: false)
+                )
+            case "toolResult":
+                applyToolResultMessage(message)
+            case "custom":
+                appendCustomMessage(message)
+            case "compactionSummary":
+                committedRecords.append(
+                    .compaction(
+                        CompactionItem(
+                            id: nextId("compaction"),
+                            tokensBefore: message["tokensBefore"]?.intValue.map(Int.init),
+                            summary: message["summary"]?.stringValue,
+                            timestamp: parseTimestamp(message["timestamp"])
+                        )
+                    )
+                )
+            case "bashExecution":
+                appendBashExecutionMessage(message)
+            case "branchSummary":
+                let summary = message["summary"]?.stringValue ?? ""
+                if !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    committedRecords.append(
+                        .activity(
+                            ActivityRecord(
+                                id: nextId("activity"),
+                                toolCallId: nil,
+                                kind: .other("branch summary"),
+                                title: oneLineTitle(prefix: "branch summary", body: summary),
+                                inputText: summary,
+                                outputText: nil,
+                                isError: false,
+                                isRunning: false,
+                                timestamp: parseTimestamp(message["timestamp"]),
+                                duration: nil
+                            )
+                        )
+                    )
+                }
+            default:
+                // Unknown roles are skipped cleanly.
+                break
+            }
+            return
+        }
+
+        // Also tolerate JSONL compaction entries (`{"type": "compaction", ...}`).
+        if message["type"]?.stringValue == "compaction" {
+            committedRecords.append(
+                .compaction(
+                    CompactionItem(
+                        id: nextId("compaction"),
+                        tokensBefore: message["tokensBefore"]?.intValue.map(Int.init),
+                        summary: message["summary"]?.stringValue,
+                        timestamp: parseTimestamp(message["timestamp"])
+                    )
+                )
+            )
+        }
+    }
+
+    private mutating func appendUserMessage(_ message: JSONValue) {
+        guard let text = extractUserDisplayText(message) else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let timestamp = parseTimestamp(message["timestamp"])
+
+        // Harness-injected invisible bookkeeping.
+        if trimmed.hasPrefix("[harness-digest]") {
+            return
+        }
+
+        // Relayed agent/heartbeat/bash-completion notices delivered with role: "user".
+        if let activityKind = classifyBracketedUserActivity(trimmed) {
+            let prefix = labelForKind(activityKind)
+            committedRecords.append(
+                .activity(
+                    ActivityRecord(
+                        id: nextId("activity"),
+                        toolCallId: nil,
+                        kind: activityKind,
+                        title: oneLineTitle(prefix: prefix, body: trimmed),
+                        inputText: trimmed,
+                        outputText: nil,
+                        isError: false,
+                        isRunning: false,
+                        timestamp: timestamp,
+                        duration: nil
+                    )
+                )
+            )
+            return
+        }
+
+        let item = UserMessageItem(id: nextId("user"), text: text, timestamp: timestamp)
+        if !hasSeenStartPrompt {
+            hasSeenStartPrompt = true
+            committedRecords.append(.startPrompt(item))
+        } else {
+            committedRecords.append(.user(item))
+        }
+    }
+
+    private mutating func appendCustomMessage(_ message: JSONValue) {
+        let customType = message["customType"]?.stringValue ?? "custom"
+        let display = message["display"]?.boolValue
+
+        // Hidden bookkeeping custom messages are never shown.
+        if display == false {
+            return
+        }
+        if display == nil && Self.hiddenCustomTypes.contains(customType) {
+            return
+        }
+
+        let contentText = extractContentText(message["content"])
+        let details = message["details"]
+        let timestamp = parseTimestamp(message["timestamp"])
+        let kind = classifyCustomActivity(customType: customType, content: contentText, details: details)
+        let prefix = labelForKind(kind)
+        let body = contentText.isEmpty ? formatJSONPreview(details) : contentText
+
+        committedRecords.append(
+            .activity(
+                ActivityRecord(
+                    id: nextId("activity"),
+                    toolCallId: nil,
+                    kind: kind,
+                    title: oneLineTitle(prefix: prefix, body: body),
+                    inputText: body,
+                    outputText: nil,
+                    isError: false,
+                    isRunning: false,
+                    timestamp: timestamp,
+                    duration: nil
+                )
+            )
+        )
+    }
+
+    private mutating func appendBashExecutionMessage(_ message: JSONValue) {
+        let command = message["command"]?.stringValue ?? ""
+        let output = message["output"]?.stringValue
+        let exitCode = message["exitCode"]?.intValue
+        let cancelled = message["cancelled"]?.boolValue ?? false
+        let isError = cancelled || (exitCode != nil && exitCode != 0)
+        let timestamp = parseTimestamp(message["timestamp"])
+        committedRecords.append(
+            .activity(
+                ActivityRecord(
+                    id: nextId("tool"),
+                    toolCallId: nil,
+                    kind: .toolCall(name: "bash"),
+                    title: oneLineTitle(prefix: "bash", body: command),
+                    inputText: command,
+                    outputText: output,
+                    isError: isError,
+                    isRunning: false,
+                    timestamp: timestamp,
+                    duration: nil
+                )
+            )
+        )
+    }
+
+    private func expandAssistantMessage(
+        _ message: JSONValue,
+        baseId: String,
+        isStreaming: Bool
+    ) -> [Record] {
+        var result: [Record] = []
+        let timestamp = parseTimestamp(message["timestamp"])
+        var textIndex = 0
+        var thinkingIndex = 0
+        var toolIndex = 0
+        var pendingTextChunks: [String] = []
+
+        func flushPendingText() {
+            let joined = pendingTextChunks
+                .map { $0 }
+                .joined(separator: "\n")
+            pendingTextChunks = []
+            guard !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let id = "\(baseId)-text-\(textIndex)"
+            textIndex += 1
+            result.append(
+                .assistant(
+                    AssistantMessageItem(
+                        id: id,
+                        text: joined,
+                        isStreaming: isStreaming,
+                        timestamp: timestamp
+                    )
+                )
+            )
+        }
+
+        if let plain = message["content"]?.stringValue {
+            if !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pendingTextChunks.append(plain)
+            }
+        } else if let blocks = message["content"]?.arrayValue {
+            for block in blocks {
+                let blockType = block["type"]?.stringValue
+                switch blockType {
+                case "text":
+                    if let text = block["text"]?.stringValue,
+                        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    {
+                        pendingTextChunks.append(text)
+                    }
+                case nil:
+                    // Untagged text blocks (`{"text": "..."}`).
+                    if let text = block["text"]?.stringValue,
+                        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    {
+                        pendingTextChunks.append(text)
+                    }
+                case "thinking":
+                    flushPendingText()
+                    if let thinking = block["thinking"]?.stringValue,
+                        !thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    {
+                        let id = "\(baseId)-thinking-\(thinkingIndex)"
+                        thinkingIndex += 1
+                        result.append(
+                            .activity(
+                                ActivityRecord(
+                                    id: id,
+                                    toolCallId: nil,
+                                    kind: .thinking,
+                                    title: oneLineTitle(prefix: "thinking", body: thinking),
+                                    inputText: thinking,
+                                    outputText: nil,
+                                    isError: false,
+                                    isRunning: isStreaming,
+                                    timestamp: timestamp,
+                                    duration: nil
+                                )
+                            )
+                        )
+                    }
+                case "toolCall":
+                    flushPendingText()
+                    let callId = block["id"]?.stringValue ?? ""
+                    let rawName = block["name"]?.stringValue ?? ""
+                    // While streaming, skip nameless placeholder tool calls until named.
+                    if isStreaming && rawName.isEmpty {
+                        continue
+                    }
+                    let name = rawName.isEmpty ? "tool" : rawName
+                    let args = block["arguments"]
+                    let inputText = formatToolArguments(args)
+                    let id = callId.isEmpty ? "\(baseId)-tool-\(toolIndex)" : "\(baseId)-tool-\(callId)"
+                    toolIndex += 1
+                    result.append(
+                        .activity(
+                            ActivityRecord(
+                                id: id,
+                                toolCallId: callId.isEmpty ? nil : callId,
+                                kind: .toolCall(name: name),
+                                title: oneLineTitle(prefix: name, body: toolPreviewLine(args)),
+                                inputText: inputText,
+                                outputText: nil,
+                                isError: false,
+                                isRunning: false,
+                                timestamp: timestamp,
+                                duration: nil
+                            )
+                        )
+                    )
+                default:
+                    // Unknown content block types are skipped cleanly.
+                    break
+                }
+            }
+        }
+
+        flushPendingText()
+
+        if !isStreaming,
+            let errorRecord = assistantErrorRecord(from: message, id: "\(baseId)-error")
+        {
+            result.append(errorRecord)
+        }
+
+        return result
+    }
+
+    private func assistantErrorRecord(from message: JSONValue, id: String) -> Record? {
+        let stopReason = message["stopReason"]?.stringValue
+        let timestamp = parseTimestamp(message["timestamp"])
+        let rawError = message["errorMessage"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch stopReason {
+        case "aborted":
+            let text: String
+            if let rawError, !rawError.isEmpty, rawError != "Request was aborted" {
+                text = rawError
+            } else {
+                text = "Operation aborted"
+            }
+            return .error(ErrorItem(id: id, message: text, isAborted: true, timestamp: timestamp))
+        case "error":
+            let text = (rawError?.isEmpty == false ? rawError! : "Unknown error")
+            return .error(ErrorItem(id: id, message: text, isAborted: false, timestamp: timestamp))
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Tool call pairing & live execution updates
+
+    private func findToolRecordIndex(toolCallId: String) -> Int? {
+        guard !toolCallId.isEmpty else { return nil }
+        for idx in committedRecords.indices.reversed() {
+            if case let .activity(record) = committedRecords[idx],
+                record.toolCallId == toolCallId
+            {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    private mutating func applyToolExecutionStart(
+        toolCallId: String,
+        toolName: String,
+        args: JSONValue?,
+        timestamp: Date?
+    ) {
+        let resolvedName = toolName.isEmpty ? "tool" : toolName
+        let inputText = formatToolArguments(args)
+        let preview = toolPreviewLine(args)
+
+        if let index = findToolRecordIndex(toolCallId: toolCallId),
+            case var .activity(record) = committedRecords[index]
+        {
+            record.isRunning = true
+            if case let .toolCall(existing) = record.kind, existing.isEmpty || existing == "tool" {
+                record.kind = .toolCall(name: resolvedName)
+            }
+            if record.inputText?.isEmpty != false, let inputText, !inputText.isEmpty {
+                record.inputText = inputText
+                record.title = oneLineTitle(prefix: resolvedName, body: preview)
+            }
+            if record.timestamp == nil {
+                record.timestamp = timestamp
+            }
+            committedRecords[index] = .activity(record)
+            return
+        }
+
+        committedRecords.append(
+            .activity(
+                ActivityRecord(
+                    id: toolCallId.isEmpty ? nextId("tool") : "tool-\(toolCallId)",
+                    toolCallId: toolCallId.isEmpty ? nil : toolCallId,
+                    kind: .toolCall(name: resolvedName),
+                    title: oneLineTitle(prefix: resolvedName, body: preview),
+                    inputText: inputText,
+                    outputText: nil,
+                    isError: false,
+                    isRunning: true,
+                    timestamp: timestamp,
+                    duration: nil
+                )
+            )
+        )
+    }
+
+    private mutating func applyToolExecutionUpdate(toolCallId: String, output: String) -> Bool {
+        guard let index = findToolRecordIndex(toolCallId: toolCallId),
+            case var .activity(record) = committedRecords[index]
+        else { return false }
+        if !output.isEmpty {
+            record.outputText = output
+        }
+        record.isRunning = true
+        committedRecords[index] = .activity(record)
+        return true
+    }
+
+    private mutating func applyToolExecutionEnd(
+        toolCallId: String,
+        toolName: String,
+        output: String,
+        isError: Bool,
+        timestamp: Date?
+    ) {
+        let resolvedName = toolName.isEmpty ? "tool" : toolName
+        if let index = findToolRecordIndex(toolCallId: toolCallId),
+            case var .activity(record) = committedRecords[index]
+        {
+            record.isRunning = false
+            record.isError = isError
+            if !output.isEmpty {
+                record.outputText = output
+            }
+            if let start = record.timestamp, let end = timestamp, end >= start {
+                record.duration = end.timeIntervalSince(start)
+            }
+            committedRecords[index] = .activity(record)
+            return
+        }
+
+        committedRecords.append(
+            .activity(
+                ActivityRecord(
+                    id: toolCallId.isEmpty ? nextId("tool") : "tool-\(toolCallId)",
+                    toolCallId: toolCallId.isEmpty ? nil : toolCallId,
+                    kind: .toolCall(name: resolvedName),
+                    title: oneLineTitle(prefix: resolvedName, body: output),
+                    inputText: nil,
+                    outputText: output,
+                    isError: isError,
+                    isRunning: false,
+                    timestamp: timestamp,
+                    duration: nil
+                )
+            )
+        )
+    }
+
+    private mutating func applyToolResultMessage(_ message: JSONValue) {
+        let callId = message["toolCallId"]?.stringValue ?? ""
+        let toolName = message["toolName"]?.stringValue ?? "tool"
+        let output = extractContentText(message["content"])
+        let isError = message["isError"]?.boolValue ?? false
+        let timestamp = parseTimestamp(message["timestamp"])
+        applyToolExecutionEnd(
+            toolCallId: callId,
+            toolName: toolName,
+            output: output,
+            isError: isError,
+            timestamp: timestamp
+        )
+    }
+
+    // MARK: - Grouping into visible ConversationItems
+
+    private mutating func rebuildItems() {
+        var allRecords = committedRecords
+        if let streaming = streamingAssistant {
+            allRecords.append(
+                contentsOf: expandAssistantMessage(
+                    streaming.message,
+                    baseId: streaming.baseId,
+                    isStreaming: true
+                )
+            )
+        }
+
+        var projected: [ConversationItem] = []
+        var pendingActivities: [ActivityEntry] = []
+
+        func flushActivities() {
+            guard !pendingActivities.isEmpty else { return }
+            let groupId = "group-\(pendingActivities[0].id)"
+            projected.append(.activityGroup(ActivityGroup(id: groupId, entries: pendingActivities)))
+            pendingActivities = []
+        }
+
+        for record in allRecords {
+            switch record {
+            case let .activity(activity):
+                pendingActivities.append(activity.toEntry(maxDetailLength: maxActivityDetailLength))
+            case let .startPrompt(item):
+                flushActivities()
+                projected.append(.startPrompt(item))
+            case let .user(item):
+                flushActivities()
+                projected.append(.user(item))
+            case let .assistant(item):
+                flushActivities()
+                projected.append(.assistant(item))
+            case let .compaction(item):
+                flushActivities()
+                projected.append(.compaction(item))
+            case let .error(item):
+                flushActivities()
+                projected.append(.error(item))
+            }
+        }
+        flushActivities()
+        items = projected
+    }
+
+    // MARK: - Classification & extraction helpers
+
+    private static let hiddenCustomTypes: Set<String> = [
+        "harness_digest",
+        "ipython_state",
+        "refinement_notice",
+    ]
+
+    private func snapshotIndicatesWorking(_ snapshotHeader: JSONValue) -> Bool {
+        if snapshotHeader["state"]?["isStreaming"]?.boolValue == true {
+            return true
+        }
+        if snapshotHeader["summary"]?["activity"]?.stringValue == "working" {
+            return true
+        }
+        if snapshotHeader["state"]?["status"]?.stringValue == "working" {
+            return true
+        }
+        return false
+    }
+
+    private func classifyBracketedUserActivity(_ text: String) -> ActivityEntry.Kind? {
+        if text.hasPrefix("[agent-message from child") || text.hasPrefix("[subagent") {
+            return .subagentReply
+        }
+        if text.hasPrefix("[agent-message") || text.hasPrefix("[fleet] from:") {
+            return .agentMessage
+        }
+        if text.hasPrefix("[heartbeat") {
+            return .heartbeat
+        }
+        if text.hasPrefix("[bash-done") {
+            return .other("async bash")
+        }
+        return nil
+    }
+
+    private func classifyCustomActivity(
+        customType: String,
+        content: String,
+        details: JSONValue?
+    ) -> ActivityEntry.Kind {
+        switch customType {
+        case "heartbeat_prompt", "heartbeat":
+            return .heartbeat
+        case "subagent_result", "rlm_child_result", "rlm_child_status":
+            return .subagentReply
+        case "agent_message":
+            let senderRole = details?["senderRole"]?.stringValue
+                ?? details?["fromRole"]?.stringValue
+                ?? details?["role"]?.stringValue
+            if senderRole == "child"
+                || content.hasPrefix("[agent-message from child")
+                || content.hasPrefix("[subagent")
+            {
+                return .subagentReply
+            }
+            return .agentMessage
+        case "async_bash_completion":
+            return .other("async bash")
+        default:
+            return .other(customType)
+        }
+    }
+
+    private func labelForKind(_ kind: ActivityEntry.Kind) -> String {
+        switch kind {
+        case let .toolCall(name): return name
+        case .subagentReply: return "subagent reply"
+        case .agentMessage: return "agent message"
+        case .heartbeat: return "heartbeat"
+        case .thinking: return "thinking"
+        case let .other(label): return label
+        }
+    }
+
+    private func extractUserDisplayText(_ message: JSONValue) -> String? {
+        let text = extractContentText(message["content"])
+        if !text.isEmpty {
+            return text
+        }
+        if let blocks = message["content"]?.arrayValue, !blocks.isEmpty {
+            return "[image]"
+        }
+        return nil
+    }
+
+    private func extractContentText(_ content: JSONValue?) -> String {
+        guard let content else { return "" }
+        if let plain = content.stringValue {
+            return plain
+        }
+        guard let blocks = content.arrayValue else { return "" }
+        return blocks.compactMap { block -> String? in
+            if let plain = block.stringValue { return plain }
+            let type = block["type"]?.stringValue
+            if type == nil || type == "text" {
+                return block["text"]?.stringValue
+            }
+            return nil
+        }.joined(separator: "\n")
+    }
+
+    private func extractToolOutput(from value: JSONValue?) -> String {
+        guard let value, !value.isNull else { return "" }
+        if let plain = value.stringValue {
+            return plain
+        }
+        if let content = value["content"] {
+            let text = extractContentText(content)
+            if !text.isEmpty { return text }
+        }
+        if let output = value["output"]?.stringValue {
+            return output
+        }
+        return formatJSONPreview(value)
+    }
+
+    private func toolPreviewLine(_ args: JSONValue?) -> String {
+        guard let args, !args.isNull else { return "" }
+        if let obj = args.objectValue {
+            for key in ["code", "command", "path", "query", "message", "prompt", "url"] {
+                if let value = obj[key]?.stringValue, !value.isEmpty {
+                    return value
+                }
+            }
+        }
+        return formatJSONPreview(args)
+    }
+
+    private func formatToolArguments(_ args: JSONValue?) -> String? {
+        guard let args, !args.isNull else { return nil }
+        if let plain = args.stringValue {
+            return plain
+        }
+        if let obj = args.objectValue, obj.isEmpty {
+            return nil
+        }
+        if let obj = args.objectValue, obj.count == 1 {
+            if let code = obj["code"]?.stringValue { return code }
+            if let cmd = obj["command"]?.stringValue { return cmd }
+        }
+        return formatJSONPreview(args)
+    }
+
+    private func formatJSONPreview(_ value: JSONValue?) -> String {
+        guard let value, !value.isNull else { return "" }
+        if let plain = value.stringValue { return plain }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value) else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func oneLineTitle(prefix: String, body: String) -> String {
+        let firstLine = body
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        guard !firstLine.isEmpty else { return prefix }
+        let maxPreview = 80
+        let clipped = firstLine.count > maxPreview
+            ? String(firstLine.prefix(maxPreview)) + "…"
+            : firstLine
+        return "\(prefix): \(clipped)"
+    }
+
+    private func parseTimestamp(_ value: JSONValue?) -> Date? {
+        guard let value else { return nil }
+        if let iso = value.stringValue {
+            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(iso) {
+                return date
+            }
+            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(iso) {
+                return date
+            }
+            return nil
+        }
+        if let ms = value.doubleValue, ms.isFinite, ms > 0 {
+            return Date(timeIntervalSince1970: ms / 1000.0)
+        }
+        return nil
+    }
+}
