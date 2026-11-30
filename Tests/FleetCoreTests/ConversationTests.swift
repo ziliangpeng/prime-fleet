@@ -528,79 +528,19 @@ private func sessionEventFrame(
 }
 
 /// Minimal fake Unix-socket daemon that serves an attach snapshot plus live
-/// streaming events so we can verify `DaemonClient` -> `ConversationModel` end to end.
-private final class FakeConversationDaemon: @unchecked Sendable {
-    let socketPath: String
-    private let listenFD: Int32
-    private let lock = NSLock()
-    private var stopped = false
-
+/// streaming events so we can verify `DaemonClient` -> `ConversationModel` end
+/// to end. Socket-server lifecycle (unique path, accept-once, idempotent
+/// single-closer stop) comes from `FakeSocketDaemon`.
+final class FakeConversationDaemon: FakeSocketDaemon {
     init() throws {
-        let shortId = UUID().uuidString.prefix(8)
-        self.socketPath = "/tmp/pf-conv-\(shortId).sock"
-        unlink(socketPath)
-
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw NSError(domain: "FakeConversationDaemon", code: 1) }
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        let bytes = Array(socketPath.utf8)
-        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
-            for (i, b) in bytes.enumerated() { buf[i] = b }
-        }
-        let bound = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard bound == 0, listen(fd, 4) == 0 else {
-            close(fd)
-            throw NSError(domain: "FakeConversationDaemon", code: 2)
-        }
-        self.listenFD = fd
-
-        let thread = Thread { [weak self] in self?.serve() }
-        thread.name = "fake-conversation-daemon"
-        thread.start()
+        try super.init(pathPrefix: "pf-conv")
     }
 
-    deinit { stop() }
-
-    func stop() {
-        lock.withLock {
-            if stopped { return }
-            stopped = true
-        }
-        shutdown(listenFD, Int32(SHUT_RDWR))
-        close(listenFD)
-        unlink(socketPath)
+    override func helloLine() -> String {
+        #"{"type":"daemon_hello","protocol":{"name":"prime-agent.daemon","version":7},"serverCapabilities":["chunked_snapshot"]}"# + "\n"
     }
 
-    private func serve() {
-        let clientFD = accept(listenFD, nil, nil)
-        guard clientFD >= 0 else { return }
-        defer { close(clientFD) }
-
-        writeAll(
-            clientFD,
-            #"{"type":"daemon_hello","protocol":{"name":"prime-agent.daemon","version":7},"serverCapabilities":["chunked_snapshot"]}"# + "\n"
-        )
-
-        var buffer = [UInt8]()
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        while true {
-            while let nl = buffer.firstIndex(of: 0x0A) {
-                let line = String(decoding: buffer[..<nl], as: UTF8.self)
-                buffer.removeSubrange(...nl)
-                handleLine(line, fd: clientFD)
-            }
-            let n = read(clientFD, &chunk, chunk.count)
-            guard n > 0 else { break }
-            buffer.append(contentsOf: chunk[..<n])
-        }
-    }
-
-    private func handleLine(_ line: String, fd: Int32) {
+    override func handle(line: String, fd: Int32) {
         guard let data = line.data(using: .utf8),
             let envelope = try? JSONDecoder().decode(JSONValue.self, from: data),
             let id = envelope["id"]?.stringValue,
@@ -621,19 +561,6 @@ private final class FakeConversationDaemon: @unchecked Sendable {
             writeAll(fd, frames)
         } else {
             writeAll(fd, #"{"type":"response","id":"\#(id)","command":"\#(type)","success":true,"data":{}}"# + "\n")
-        }
-    }
-
-    private func writeAll(_ fd: Int32, _ text: String) {
-        let data = Data(text.utf8)
-        data.withUnsafeBytes { buf in
-            guard let base = buf.baseAddress else { return }
-            var offset = 0
-            while offset < buf.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), buf.count - offset)
-                if n <= 0 { return }
-                offset += n
-            }
         }
     }
 }

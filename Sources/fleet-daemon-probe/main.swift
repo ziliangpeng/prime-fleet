@@ -333,6 +333,7 @@ enum TerminalClient {
         let pid: pid_t
         private let masterFD: Int32
         private let drainThread: Thread
+        private var terminated = false
 
         init(pid: pid_t, masterFD: Int32) {
             self.pid = pid
@@ -348,7 +349,12 @@ enum TerminalClient {
             drainThread.start()
         }
 
+        // Idempotent: the scenario may call terminate() directly and again
+        // via a defer; without the guard the second call would close the PTY
+        // master fd twice (the same double-close class as #37).
         func terminate() {
+            guard !terminated else { return }
+            terminated = true
             kill(pid, SIGTERM)
             var status: Int32 = 0
             for _ in 0..<20 {

@@ -14,6 +14,7 @@ Requires macOS 14+ and the Swift toolchain (Xcode Command Line Tools are enough)
 
 ```
 scripts/test.sh             # unit tests
+scripts/test.sh --filter X  # unit tests matching X (forwarded to swift test)
 scripts/build.sh --install  # builds PrimeFleet.app and copies it to ~/Applications
 python3 scripts/check_hygiene.py
 ```

@@ -103,6 +103,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
     private let enablePeriodicDemoEvents: Bool
     private let lock = NSLock()
     private var stopped = false
+    /// Signals that the accept thread has exited, so it can no longer call
+    /// `accept()`; `stop()` closes the listening socket only after this (#37).
+    private let acceptExited = DispatchSemaphore(value: 0)
     private var sessions: [String: DemoSession] = [:]
     private var savedSessions: [String: DemoSession] = [:]
     private var sequenceBySession: [String: UInt64] = [:]
@@ -125,8 +128,10 @@ public final class DemoDaemonServer: @unchecked Sendable {
         sessions: [DemoSession] = DemoFixtures.defaultSessions(),
         enablePeriodicDemoEvents: Bool = false
     ) throws {
-        let shortId = UUID().uuidString.prefix(8)
-        self.socketPath = "/tmp/pf-demo-\(shortId).sock"
+        // Full UUID: an 8-char prefix left a real (if tiny) collision chance
+        // between the parallel test servers, and the full id still fits the
+        // sockaddr_un sun_path limit with room to spare (#37).
+        self.socketPath = "/tmp/pf-demo-\(UUID().uuidString).sock"
         self.enablePeriodicDemoEvents = enablePeriodicDemoEvents
         unlink(socketPath)
 
@@ -142,7 +147,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            throw NSError(domain: "DemoDaemonServer", code: 1)
+            throw Self.socketSetupError(code: 1, step: "socket")
         }
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -160,12 +165,16 @@ public final class DemoDaemonServer: @unchecked Sendable {
             }
         }
         guard bound == 0, listen(fd, 16) == 0 else {
+            let error = Self.socketSetupError(code: 3, step: bound != 0 ? "bind" : "listen")
             close(fd)
-            throw NSError(domain: "DemoDaemonServer", code: 3)
+            throw error
         }
         self.listenFD = fd
 
-        let acceptThread = Thread { [weak self] in self?.acceptLoop() }
+        let acceptThread = Thread { [weak self] in
+            defer { self?.acceptExited.signal() }
+            self?.acceptLoop()
+        }
         acceptThread.name = "pf-demo-daemon-accept"
         acceptThread.start()
     }
@@ -174,17 +183,50 @@ public final class DemoDaemonServer: @unchecked Sendable {
         stop()
     }
 
+    /// A socket setup failure carrying the failing syscall and its errno, so
+    /// a failed socket/bind/listen is diagnosable instead of an opaque code.
+    private static func socketSetupError(code: Int, step: String) -> NSError {
+        let errnoValue = Int32(errno)
+        return NSError(
+            domain: "DemoDaemonServer",
+            code: code,
+            userInfo: [
+                "step": step,
+                "errno": Int(errnoValue),
+                "strerror": String(cString: strerror(errnoValue)),
+            ]
+        )
+    }
+
+    /// Tear the server down. Every fd is closed exactly once by a single
+    /// owner, so a fd number can never be double-closed after a concurrently
+    /// running test reused it (the root cause of the flakes in #37).
     public func stop() {
-        let fdsToClose: [Int32] = lock.withLock {
-            if stopped { return [] }
+        let firstStop: Bool = lock.withLock {
+            if stopped { return false }
             stopped = true
+            return true
+        }
+        guard firstStop else { return }
+
+        // Adopt every client fd: their serve threads then reclaim nothing and
+        // close nothing (see `serveClient`); shutdown wakes their blocked reads.
+        let fdsToClose: [Int32] = lock.withLock {
             let fds = Array(clientFDs)
             clientFDs.removeAll()
             attachments.removeAll()
             return fds
         }
-        shutdown(listenFD, Int32(SHUT_RDWR))
-        close(listenFD)
+        // Wake the accept thread and wait until it can no longer call
+        // accept() on this fd; only then is closing the listening socket safe.
+        // A blocked accept() is not woken by shutdown() on macOS, so a
+        // throw-away connection does the waking. (On timeout the fd is left
+        // open rather than risk closing a number another socket already
+        // reused; the process exits soon anyway.)
+        wakeAcceptLoop()
+        if acceptExited.wait(timeout: .now() + 2) == .success {
+            close(listenFD)
+        }
         for fd in fdsToClose {
             shutdown(fd, Int32(SHUT_RDWR))
             close(fd)
@@ -256,7 +298,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
         }
     }
 
-    /// Force-close every connected client socket (simulates a daemon drop for reconnect tests).
+    /// Force-close every connected client socket (simulates a daemon drop for
+    /// reconnect tests). Adopts the fds under the lock, so the serve threads
+    /// close nothing and each fd is closed exactly once, here (#37).
     public func disconnectAllClients() {
         let fds: [Int32] = lock.withLock {
             let list = Array(clientFDs)
@@ -341,8 +385,32 @@ public final class DemoDaemonServer: @unchecked Sendable {
 
     // MARK: - Socket server
 
+    /// Connect a throw-away client so a blocked `accept()` returns and the
+    /// accept loop can observe `stopped` and exit (shutdown() alone does not
+    /// wake a blocked accept() on macOS).
+    private func wakeAcceptLoop() {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(socketPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for (i, b) in bytes.enumerated() { buf[i] = b }
+        }
+        _ = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        close(fd)
+    }
+
     private func acceptLoop() {
         while true {
+            // Never call accept() once stop() is tearing the socket down: the
+            // fd could already be closed and its number reused by another
+            // concurrently running test's socket (#37).
+            guard !lock.withLock({ stopped }) else { return }
             let clientFD = accept(listenFD, nil, nil)
             if clientFD < 0 {
                 if lock.withLock({ stopped }) { return }
@@ -370,13 +438,20 @@ public final class DemoDaemonServer: @unchecked Sendable {
 
     private func serveClient(fd: Int32) {
         defer {
-            lock.withLock {
-                clientFDs.remove(fd)
+            // Single-owner close: only the thread that reclaims the fd from
+            // `clientFDs` closes it. If stop()/disconnectAllClients() already
+            // adopted the fd, it closes it instead — a double close could hit
+            // a fd number another concurrently running test just reused (#37).
+            let stillMine: Bool = lock.withLock {
+                let mine = clientFDs.remove(fd) != nil
                 for key in Array(attachments.keys) {
                     attachments[key]?.remove(fd)
                 }
+                return mine
             }
-            close(fd)
+            if stillMine {
+                close(fd)
+            }
         }
 
         let hello: JSONValue = .object([
@@ -387,7 +462,8 @@ public final class DemoDaemonServer: @unchecked Sendable {
             ]),
             "serverCapabilities": .array([.string("chunked_snapshot")]),
         ])
-        guard let helloLine = encodeLine(hello), writeAll(fd: fd, text: helloLine) else { return }
+        guard let helloLine = encodeLine(hello) else { return }
+        writeAll(fd: fd, text: helloLine)
 
         var buffer = [UInt8]()
         var chunk = [UInt8](repeating: 0, count: 4096)
@@ -397,6 +473,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 buffer.removeSubrange(...nl)
                 handleLine(line, fd: fd)
             }
+            // Read only while this server still owns the fd, so a closed (and
+            // possibly reused) fd number is never read from (#37).
+            guard lock.withLock({ !stopped && clientFDs.contains(fd) }) else { return }
             let count = read(fd, &chunk, chunk.count)
             if count < 0 && errno == EINTR { continue }
             guard count > 0 else { break }
@@ -1215,20 +1294,28 @@ public final class DemoDaemonServer: @unchecked Sendable {
     @discardableResult
     private func writeAll(fd: Int32, text: String) -> Bool {
         let bytes = Array(text.utf8)
-        return bytes.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return true }
-            var offset = 0
-            while offset < raw.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
-                if n > 0 {
-                    offset += n
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    return false
+        // Write only while this server still owns the fd, and hold the lock
+        // across the write: a concurrent stop()/disconnectAllClients() then
+        // cannot adopt, close and have the fd number reused mid-write. All
+        // writes are small JSONL lines to a local socket, so the write never
+        // blocks meaningfully and the lock is not held long (#37).
+        return lock.withLock {
+            guard clientFDs.contains(fd) else { return false }
+            return bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return true }
+                var offset = 0
+                while offset < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                    if n > 0 {
+                        offset += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        return false
+                    }
                 }
+                return true
             }
-            return true
         }
     }
 }
