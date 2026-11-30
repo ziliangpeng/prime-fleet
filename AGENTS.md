@@ -42,7 +42,8 @@ Never commit with a work or company email address. Check with `git log --format=
 4. Each PR gets one independent, fresh-context reviewer. Only demonstrated problems block a merge
    (unmet acceptance criterion, bug with a reproducible path, missing tests, hygiene leak). Style
    preferences are non-blocking; record follow-ups as new Issues.
-5. The orchestrator merges after review passes and CI is green, then closes the Issue.
+5. Every PR must have green CI (`.github/workflows/ci.yml`: hygiene, commit identity, macOS build + tests).
+   The orchestrator merges only after review passes and CI is green, then closes the Issue.
 6. No drive-by changes outside the Issue scope.
 
 This is a prototype: favour simple, working code over completeness. It is expected to be rewritten.
