@@ -251,6 +251,9 @@ public struct RosterSnapshot: Equatable, Sendable {
 public enum RosterFailure: Equatable, Sendable, CustomStringConvertible {
     case fleetFileUnreadable(String)
     case daemonUnreachable(String)
+    /// The `prime-agent` CLI was not found (GUI PATH, #34); the reason says
+    /// how to fix it (`$PRIME_FLEET_CLI`).
+    case cliNotFound(String)
 
     public var description: String {
         switch self {
@@ -258,6 +261,8 @@ public enum RosterFailure: Equatable, Sendable, CustomStringConvertible {
             return "fleet.json is unreadable: \(reason)"
         case let .daemonUnreachable(reason):
             return "daemon unreachable: \(reason)"
+        case let .cliNotFound(reason):
+            return "prime-agent CLI not found: \(reason)"
         }
     }
 }
@@ -298,6 +303,13 @@ public final class RosterService: @unchecked Sendable {
         let sessions: [DaemonSessionInfo]
         do {
             sessions = try await lister.listSessions()
+        } catch let error as DaemonDiscovery.DiscoveryError {
+            // A missing CLI is a setup problem with its own fix, not a daemon
+            // hiccup; surface it as such so the sidebar can say what to do (#34).
+            if case DaemonDiscovery.DiscoveryError.cliNotFound = error {
+                return keepLastGood(.cliNotFound(String(describing: error)))
+            }
+            return keepLastGood(.daemonUnreachable(String(describing: error)))
         } catch {
             return keepLastGood(.daemonUnreachable(String(describing: error)))
         }

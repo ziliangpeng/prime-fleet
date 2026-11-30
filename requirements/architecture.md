@@ -15,7 +15,8 @@
 - Agent dir = `$PRIME_AGENT_CODING_AGENT_DIR`, else `~/.prime/agent`. Override for tests and demos:
   `$PRIME_FLEET_ROOT`.
 - Roster: `<agent dir>/fleet/fleet.json`. Transcript: `<agent dir>/sessions/<sessionId>.jsonl`.
-- CLI: `prime-agent` on `PATH`; override with `$PRIME_FLEET_CLI` (tests use a fake script).
+- CLI: `prime-agent` resolved against the process `PATH` plus `~/.local/bin`, `/opt/homebrew/bin` and
+  `/usr/local/bin` (a GUI launch inherits a minimal `PATH`); override with `$PRIME_FLEET_CLI` (tests use a fake script).
 - App state: `~/Library/Application Support/PrimeFleet/state.json` (via system API); override with
   `$PRIME_FLEET_STATE`.
 - No absolute or user-specific path is ever hard-coded.
