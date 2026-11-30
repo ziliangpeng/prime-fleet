@@ -1,0 +1,576 @@
+import Foundation
+
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
+
+/// A thin client of the Prime Agent daemon's public local socket, like the
+/// terminal UI's own client: connect, read `daemon_hello`, send command
+/// envelopes, match responses by id, and receive every other frame as an
+/// event. It adds no agent behaviour and never touches session files.
+public final class DaemonClient: @unchecked Sendable {
+    public enum ClientError: Error, CustomStringConvertible, Sendable {
+        case connectFailed(String)
+        case handshakeTimeout
+        case connectionClosed
+        case unknownProtocol(String)
+        case requestTimeout(String)
+        case daemonRefusal(String, String?)
+        case snapshotFailed(String)
+        case unexpectedResponse(String)
+
+        public var description: String {
+            switch self {
+            case let .connectFailed(socket):
+                return "failed to connect to the Prime Agent daemon socket \(socket)"
+            case .handshakeTimeout:
+                return "timed out waiting for the daemon handshake"
+            case .connectionClosed:
+                return "the daemon connection closed"
+            case let .unknownProtocol(name):
+                return "the daemon speaks an unknown protocol \(name)"
+            case let .requestTimeout(command):
+                return "timed out waiting for the daemon response to \(command)"
+            case let .daemonRefusal(command, error):
+                return "the daemon refused \(command)\(error.map { ": \($0)" } ?? "")"
+            case let .snapshotFailed(reason):
+                return "daemon snapshot failed: \(reason)"
+            case let .unexpectedResponse(reason):
+                return "unexpected daemon response: \(reason)"
+            }
+        }
+    }
+
+    private enum ReadError: Error {
+        case timeout
+        case closed
+    }
+
+    /// The full `daemon_hello` frame (schema id, app version, capabilities).
+    public private(set) var hello: JSONValue?
+    /// The negotiated protocol version (`min(client, server)`).
+    public private(set) var negotiatedProtocolVersion: UInt64 = daemonProtocolVersion
+    public let socketPath: String
+
+    private let clientId: String
+    private var nextRequestId = 0
+    private let queue = DispatchQueue(label: "fleet.daemon-client")
+    private var pending: [String: PendingSlot] = [:]
+    private var eventSink: ((DaemonEventFrame) -> Void)?
+    private var eventTaps: [UUID: (DaemonEventFrame) -> Void] = [:]
+    private var socketFD: Int32 = -1
+    private var closed = false
+    /// Persistent unread byte buffer owned exclusively by the single reader
+    /// path (`connect` before spawning the reader thread, then `readLoop`).
+    private var readBuffer: [UInt8] = []
+
+    /// Timeout budget for the hello handshake (a daemon loading a very large
+    /// session can take a while to greet).
+    public static let handshakeTimeout: TimeInterval = 15
+
+    /// Default per-request timeout, mirroring the official clients.
+    public static let requestTimeout: TimeInterval = 30
+
+    public init(
+        socketPath: String,
+        clientId: String = "prime-fleet"
+    ) {
+        self.socketPath = socketPath
+        self.clientId = clientId + ":" + UUID().uuidString
+    }
+
+    deinit {
+        disconnect()
+    }
+
+    /// Connect and complete the `daemon_hello` handshake. `onEvent` receives
+    /// every non-response frame while the client stays connected.
+    public func connect(
+        timeout: TimeInterval = DaemonClient.handshakeTimeout,
+        onEvent: ((DaemonEventFrame) -> Void)? = nil
+    ) throws {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw ClientError.connectFailed(socketPath)
+        }
+        #if canImport(Darwin)
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketPath.utf8)
+        guard pathBytes.count < MemoryLayout.size(ofValue: address.sun_path) else {
+            close(fd)
+            throw ClientError.connectFailed(socketPath)
+        }
+        withUnsafeMutableBytes(of: &address.sun_path) { buffer in
+            for (index, byte) in pathBytes.enumerated() {
+                buffer[index] = byte
+            }
+        }
+
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
+                Darwin.connect(fd, sockaddrPointer, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else {
+            close(fd)
+            throw ClientError.connectFailed(socketPath)
+        }
+
+        queue.sync {
+            closed = false
+            socketFD = fd
+            eventSink = onEvent
+        }
+        readBuffer.removeAll(keepingCapacity: true)
+
+        // The daemon greets immediately on connect; only after the hello may
+        // commands flow.
+        let helloFrame: String
+        do {
+            helloFrame = try readLine(timeout: timeout)
+        } catch ReadError.timeout {
+            disconnect()
+            throw ClientError.handshakeTimeout
+        } catch {
+            disconnect()
+            throw ClientError.connectionClosed
+        }
+        guard let line = DaemonLine.decode(line: helloFrame),
+            case let .hello(value) = line
+        else {
+            disconnect()
+            throw ClientError.handshakeTimeout
+        }
+        let name = value["protocol"]?["name"]?.stringValue ?? ""
+        guard name == daemonProtocolName else {
+            disconnect()
+            throw ClientError.unknownProtocol(name)
+        }
+        let serverVersion = value["protocol"]?["version"]?.intValue.flatMap { $0 > 0 ? UInt64($0) : nil }
+            ?? daemonProtocolVersion
+        let negotiated = min(daemonProtocolVersion, serverVersion)
+        queue.sync {
+            hello = value
+            negotiatedProtocolVersion = negotiated
+        }
+
+        // Reader thread: dispatch frames for the rest of the connection.
+        let thread = Thread { [weak self] in
+            self?.readLoop()
+        }
+        thread.name = "fleet-daemon-reader"
+        thread.start()
+    }
+
+    /// Register an additional event observer. Returns a token for `removeEventObserver`.
+    @discardableResult
+    public func addEventObserver(_ handler: @escaping (DaemonEventFrame) -> Void) -> UUID {
+        let token = UUID()
+        queue.sync {
+            eventTaps[token] = handler
+        }
+        return token
+    }
+
+    public func removeEventObserver(_ token: UUID) {
+        queue.sync {
+            _ = eventTaps.removeValue(forKey: token)
+        }
+    }
+
+    // MARK: - High-level commands
+
+    public func listSessions(
+        all: Bool? = nil,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> [JSONValue] {
+        let data = try await request(.list(all: all), timeout: timeout)
+        return data["sessions"]?.arrayValue ?? []
+    }
+
+    /// Attach to one live session and assemble its snapshot (whether streamed
+    /// in chunks or delivered inline).
+    public func attach(
+        activeSessionId: String,
+        capabilities: [String] = defaultAttachCapabilities,
+        resumeCursor: ResumeCursor? = nil,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> DaemonSnapshot {
+        let lock = NSLock()
+        var assembler = SnapshotAssembler(activeSessionId: activeSessionId)
+        var latestState: SnapshotAssembler.State = .waitingForStream
+
+        // Register BEFORE sending `attach` so streamed snapshot frames that
+        // arrive immediately after the response are never missed.
+        let token = addEventObserver { frame in
+            guard frame.type.hasPrefix("session_snapshot_") else { return }
+            lock.withLock {
+                latestState = assembler.applyEvent(frame)
+            }
+        }
+        defer { removeEventObserver(token) }
+
+        let data = try await request(
+            .attach(
+                activeSessionId: activeSessionId,
+                capabilities: capabilities,
+                resumeCursor: resumeCursor
+            ),
+            timeout: timeout
+        )
+        lock.withLock {
+            latestState = assembler.applyAttachResponse(data)
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            let state = lock.withLock { latestState }
+            switch state {
+            case let .completed(snapshot):
+                return snapshot
+            case let .failed(reason):
+                throw ClientError.snapshotFailed(reason)
+            case .waitingForStream:
+                if isClosed {
+                    throw ClientError.connectionClosed
+                }
+                if Date() >= deadline {
+                    throw ClientError.requestTimeout("attach_snapshot")
+                }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+    }
+
+    public func detach(
+        activeSessionId: String? = nil,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws {
+        _ = try await request(.detach(activeSessionId: activeSessionId), timeout: timeout)
+    }
+
+    /// Open a saved (offline) session file through the daemon, returning its
+    /// live `activeSessionId`.
+    public func openSavedSession(
+        sessionPath: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> String {
+        let data = try await request(.create(sessionPath: sessionPath, config: nil), timeout: timeout)
+        guard let activeId = (data["activeSessionId"] ?? data["id"])?.stringValue, !activeId.isEmpty else {
+            throw ClientError.unexpectedResponse("create(sessionPath) returned no activeSessionId")
+        }
+        return activeId
+    }
+
+    public func prompt(
+        activeSessionId: String,
+        message: String,
+        behavior: StreamingBehavior? = .followUp,
+        queueIfBusy: Bool? = true,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> JSONValue {
+        try await request(
+            .prompt(
+                activeSessionId: activeSessionId,
+                message: message,
+                behavior: behavior,
+                queueIfBusy: queueIfBusy
+            ),
+            timeout: timeout
+        )
+    }
+
+    public func followUp(
+        activeSessionId: String,
+        message: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> JSONValue {
+        try await request(.followUp(activeSessionId: activeSessionId, message: message), timeout: timeout)
+    }
+
+    public func steer(
+        activeSessionId: String,
+        message: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> JSONValue {
+        try await request(.steer(activeSessionId: activeSessionId, message: message), timeout: timeout)
+    }
+
+    public func kill(
+        activeSessionId: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws {
+        _ = try await request(.kill(activeSessionId: activeSessionId), timeout: timeout)
+    }
+
+    public func deleteSavedSession(
+        sessionPath: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws {
+        _ = try await request(.deleteSavedSession(sessionPath: sessionPath), timeout: timeout)
+    }
+
+    // MARK: - Low-level request/response
+
+    /// Send one command and wait for its response; a `success: false`
+    /// response surfaces as `ClientError.daemonRefusal`.
+    public func request(
+        _ command: DaemonCommand,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> JSONValue {
+        let response = try await rawRequest(command, timeout: timeout)
+        guard response.success else {
+            throw ClientError.daemonRefusal(response.command, response.error)
+        }
+        return response.data ?? .null
+    }
+
+    /// Send one command and wait for its response frame, whatever it says.
+    ///
+    /// The pending slot is registered before the frame is written (like the
+    /// official clients), so a response that races the write cannot be lost.
+    public func rawRequest(
+        _ command: DaemonCommand,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> DaemonResponse {
+        let id: String
+        let envelopeLine: String
+        do {
+            (id, envelopeLine) = try queue.sync { () -> (String, String) in
+                nextRequestId += 1
+                let envelope = CommandEnvelope(
+                    id: "daemon_\(nextRequestId)",
+                    clientId: clientId,
+                    protocolVersion: negotiatedProtocolVersion,
+                    command: command
+                )
+                let data = try JSONEncoder().encode(envelope.json)
+                return (envelope.id, String(decoding: data, as: UTF8.self))
+            }
+        } catch {
+            throw ClientError.connectionClosed
+        }
+        var frame = Data(envelopeLine.utf8)
+        frame.append(0x0A)
+
+        let slot = PendingSlot()
+        try queue.sync {
+            guard !closed, socketFD >= 0 else {
+                throw ClientError.connectionClosed
+            }
+            pending[id] = slot
+            if !writeAll(fd: socketFD, data: frame) {
+                _ = pending.removeValue(forKey: id)
+                throw ClientError.connectionClosed
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if let result = slot.take() {
+                switch result {
+                case let .success(response): return response
+                case let .failure(error): throw error
+                }
+            }
+            if Date() >= deadline {
+                let dropped: Bool = queue.sync {
+                    if pending[id] === slot {
+                        pending.removeValue(forKey: id)
+                        return true
+                    }
+                    return false
+                }
+                if dropped {
+                    throw ClientError.requestTimeout(command.type)
+                }
+                // The slot was resolved concurrently; loop once more.
+                continue
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    /// Close the socket. The daemon keeps running; attached sessions keep
+    /// running (closing a client detaches it, it does not stop the worker).
+    public func disconnect() {
+        queue.sync {
+            if closed { return }
+            closed = true
+            let fd = socketFD
+            socketFD = -1
+            if fd >= 0 {
+                shutdown(fd, Int32(SHUT_RDWR))
+                close(fd)
+            }
+            let waiting = pending
+            pending = [:]
+            eventSink = nil
+            eventTaps = [:]
+            for slot in waiting.values {
+                slot.resolve(.failure(ClientError.connectionClosed))
+            }
+        }
+    }
+
+    // MARK: - Reader
+
+    private func readLoop() {
+        while true {
+            let line: String
+            do {
+                line = try readLine(timeout: 5)
+            } catch ReadError.timeout {
+                if isClosed {
+                    failPendingOnClose()
+                    return
+                }
+                continue
+            } catch {
+                failPendingOnClose()
+                return
+            }
+            guard let decoded = DaemonLine.decode(line: line) else { continue }
+            switch decoded {
+            case .hello:
+                // A repeated hello is ignored; the first one was consumed at
+                // connect time.
+                break
+            case let .response(response):
+                let slot: PendingSlot? = queue.sync {
+                    pending.removeValue(forKey: response.id ?? "")
+                }
+                slot?.resolve(.success(response))
+            case let .event(frame):
+                let handlers: [(DaemonEventFrame) -> Void] = queue.sync {
+                    if closed { return [] }
+                    var list: [(DaemonEventFrame) -> Void] = Array(eventTaps.values)
+                    if let sink = eventSink { list.append(sink) }
+                    return list
+                }
+                for handler in handlers {
+                    handler(frame)
+                }
+            }
+        }
+    }
+
+    private var isClosed: Bool {
+        queue.sync { closed }
+    }
+
+    private func currentSocketFD() -> Int32 {
+        queue.sync { closed ? -1 : socketFD }
+    }
+
+    private func failPendingOnClose() {
+        let waiting: [String: PendingSlot] = queue.sync {
+            let waiting = pending
+            pending = [:]
+            return waiting
+        }
+        for slot in waiting.values {
+            slot.resolve(.failure(ClientError.connectionClosed))
+        }
+    }
+
+    /// Write all bytes of `data`, retrying short writes and `EINTR`.
+    private func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return true }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    /// Read one newline-terminated line with a deadline, preserving leftover
+    /// bytes in `readBuffer` across calls so coalesced frames are never lost.
+    private func readLine(timeout: TimeInterval) throws -> String {
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if let index = readBuffer.firstIndex(of: 0x0A) {
+                var lineEnd = index
+                if lineEnd > 0 && readBuffer[lineEnd - 1] == 0x0D {
+                    lineEnd -= 1
+                }
+                let line = String(decoding: readBuffer[..<lineEnd], as: UTF8.self)
+                readBuffer.removeSubrange(...index)
+                return line
+            }
+            let fd = currentSocketFD()
+            guard fd >= 0 else {
+                throw ReadError.closed
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
+                throw ReadError.timeout
+            }
+            // Slice poll to at most 0.5s so disconnect() wakes promptly.
+            let sliceMs = Int32(max(1, min(remaining, 0.5) * 1000))
+            var pollFD = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pollFD, 1, sliceMs)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw ReadError.closed
+            }
+            if ready == 0 {
+                continue
+            }
+            if pollFD.revents & Int16(POLLNVAL) != 0 {
+                throw ReadError.closed
+            }
+            if pollFD.revents & Int16(POLLHUP | POLLERR) != 0 && pollFD.revents & Int16(POLLIN) == 0 {
+                throw ReadError.closed
+            }
+            let chunkCount = chunk.count
+            let count = chunk.withUnsafeMutableBytes { pointer in
+                read(fd, pointer.baseAddress, chunkCount)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw ReadError.closed
+            }
+            guard count > 0 else {
+                throw ReadError.closed
+            }
+            readBuffer.append(contentsOf: chunk[..<count])
+        }
+    }
+}
+
+/// One in-flight request: the reader thread stores the outcome, the waiting
+/// task polls for it.
+final class PendingSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outcome: Result<DaemonResponse, Error>?
+
+    func resolve(_ result: Result<DaemonResponse, Error>) {
+        lock.lock()
+        if outcome == nil { outcome = result }
+        lock.unlock()
+    }
+
+    func take() -> Result<DaemonResponse, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return outcome
+    }
+}
