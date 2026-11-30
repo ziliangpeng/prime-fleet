@@ -6,6 +6,7 @@ import SwiftUI
 struct SidebarView: View {
     let viewModel: FleetViewModel
     @Environment(\.colorScheme) private var colorScheme
+    @State private var commandKeyMonitor = CommandKeyMonitor()
 
     private var selectionBinding: Binding<String?> {
         Binding(
@@ -40,7 +41,9 @@ struct SidebarView: View {
                                         bot: bot,
                                         isWorking: viewModel.isWorking(bot),
                                         isUnread: viewModel.isUnread(bot.name),
-                                        now: context.date
+                                        now: context.date,
+                                        shortcutNumber: commandKeyMonitor.isCommandHeld
+                                            ? viewModel.shortcutNumber(for: bot) : nil
                                     )
                                     .tag(bot.name)
                                     .listRowBackground(
@@ -68,7 +71,9 @@ struct SidebarView: View {
                                         bot: bot,
                                         isWorking: viewModel.isWorking(bot),
                                         isUnread: viewModel.isUnread(bot.name),
-                                        now: context.date
+                                        now: context.date,
+                                        shortcutNumber: commandKeyMonitor.isCommandHeld
+                                            ? viewModel.shortcutNumber(for: bot) : nil
                                     )
                                     .tag(bot.name)
                                     .contextMenu {
@@ -135,6 +140,9 @@ private struct SidebarRowView: View {
     let isWorking: Bool
     let isUnread: Bool
     let now: Date
+    /// The Cmd+1…9 shortcut number to badge the row with while Command is held,
+    /// or `nil` (not held, or beyond the ninth visible bot) (P4).
+    let shortcutNumber: Int?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -167,6 +175,19 @@ private struct SidebarRowView: View {
                     .fill(Color.accentColor)
                     .frame(width: 7, height: 7)
                     .accessibilityLabel("Unread")
+            }
+
+            if let shortcutNumber {
+                Text("\(shortcutNumber)")
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule().fill(Color.secondary.opacity(0.18))
+                    )
+                    .accessibilityLabel("Shortcut Command \(shortcutNumber)")
             }
         }
         .padding(.vertical, 2)

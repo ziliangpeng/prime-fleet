@@ -800,3 +800,74 @@ private struct NoopSessionSender: SessionSender {
     await vm2.refreshNow()
     #expect(vm2.pinnedBots.map(\.name) == ["bot-alpha"])
 }
+
+// MARK: - Cmd+1…9 shortcut numbers shown while Command is held (issue #22, P4)
+
+@Test @MainActor func shortcutNumbersMatchCmdPlusNTargets() async throws {
+    let dir = makeTempDir("pf-shortcut")
+    // 2 pinned + 9 recent bots = 11 visible rows; only the first 9 get numbers.
+    let names = (0..<9).map { "bot-recent-\($0)" }
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-pinned-1", "sessionId": "s-p1", "status": "active"},
+        {"name": "bot-pinned-2", "sessionId": "s-p2", "status": "active"},
+    """# + names.map { "{\"name\": \"\($0)\", \"sessionId\": \"s-\($0)\", \"status\": \"active\"}" }
+        .joined(separator: ",\n        "))
+
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(pinned: ["bot-pinned-2", "bot-pinned-1"]))
+
+    // Recent order: never messaged, equal activity timestamps, so the stable
+    // name tie-break gives bot-recent-0 … bot-recent-8.
+    let lister = FakeSessionLister(sessions: (["s-p1", "s-p2"] + names.map { "s-\($0)" })
+        .enumerated()
+        .map { _, sessionId in
+            // Same activity timestamp for all: order among equals is stable via name.
+            DaemonSessionInfo(
+                activeSessionId: sessionId,
+                sessionId: sessionId,
+                activity: "idle",
+                lastActivityAt: isoDate("2026-01-01T00:00:00Z")
+            )
+        })
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeSessionAttacher()
+    )
+    await vm.refreshNow()
+
+    // Visible order: Pinned first (user order), then Recent.
+    #expect(vm.pinnedBots.map(\.name) == ["bot-pinned-2", "bot-pinned-1"])
+    #expect(vm.recentBots.count == 9)
+    #expect(vm.sidebarBots.count == 11)
+
+    // Badge number equals the Cmd+N index: rows 1…9 numbered, 10 and 11 nil.
+    for (index, bot) in vm.sidebarBots.enumerated() {
+        #expect(vm.shortcutNumber(for: bot) == (index < 9 ? index + 1 : nil))
+        if index < 9 {
+            // The bot badged N is the bot Cmd+N selects.
+            #expect(vm.bot(atSidebarIndex: index)?.name == bot.name)
+        }
+    }
+    #expect(vm.shortcutNumber(for: vm.sidebarBots[8]) == 9)
+    #expect(vm.shortcutNumber(for: vm.sidebarBots[9]) == nil)
+    #expect(vm.shortcutNumber(for: vm.sidebarBots[10]) == nil)
+
+    // Unpinning shifts the numbers to the new visible order.
+    vm.unpin("bot-pinned-1")
+    #expect(vm.sidebarBots.first?.name == "bot-pinned-2")
+    for (index, bot) in vm.sidebarBots.enumerated() {
+        #expect(vm.shortcutNumber(for: bot) == (index < 9 ? index + 1 : nil))
+    }
+
+    // Unknown bot names never get a number.
+    let stranger = vm.sidebarBots[0]
+    #expect(vm.shortcutNumber(for: Bot(
+        name: "bot-stranger",
+        sessionId: stranger.sessionId,
+        activeSessionId: stranger.activeSessionId,
+        isOnline: stranger.isOnline,
+        isWorking: stranger.isWorking,
+        lastActivityAt: stranger.lastActivityAt
+    )) == nil)
+}
