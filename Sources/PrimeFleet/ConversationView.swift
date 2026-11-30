@@ -207,6 +207,10 @@ private struct ConversationHeaderView: View {
     }
 }
 
+/// Transcript list with follow-at-bottom behaviour (issue #35): new output
+/// auto-scrolls only while the user is at the bottom. Scrolled up to read
+/// history, the position stays, a "New messages" button appears, and following
+/// resumes on click, on send, or when another row/session is selected.
 private struct ConversationTranscriptList: View {
     let entryName: String
     let sessionId: String
@@ -215,7 +219,13 @@ private struct ConversationTranscriptList: View {
     let isWorking: Bool
     let isWaking: Bool
 
+    /// Pure follow/at-bottom state (see `ConversationFollowState`).
+    @State private var follow = ConversationFollowState()
+    @State private var viewportHeight: CGFloat = 0
+    @State private var anchorBottomY: CGFloat?
+
     private let bottomID = "conversation-bottom-anchor"
+    private let coordinateSpaceName = "conversation-transcript"
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -244,40 +254,132 @@ private struct ConversationTranscriptList: View {
                         )
                     }
 
+                    // Bottom anchor: scroll target and geometry probe for the
+                    // at-bottom measurement (issue #35).
                     Color.clear
                         .frame(height: 1)
                         .id(bottomID)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: TranscriptBottomAnchorPreferenceKey.self,
+                                    value: geo.frame(in: .named(coordinateSpaceName)).maxY
+                                )
+                            }
+                        )
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 16)
             }
+            .coordinateSpace(name: coordinateSpaceName)
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: TranscriptViewportHeightPreferenceKey.self,
+                        value: geo.size.height
+                    )
+                }
+            )
+            .overlay(alignment: .bottom) {
+                newMessagesButton(proxy: proxy)
+            }
+            .animation(.easeOut(duration: 0.2), value: follow.hasNewMessages)
             .onAppear {
+                follow.resumeFollowing()
                 proxy.scrollTo(bottomID, anchor: .bottom)
             }
             .onChange(of: sessionId) { _, _ in
+                // Selecting another bot/session jumps to the bottom as before.
+                follow.resumeFollowing()
                 proxy.scrollTo(bottomID, anchor: .bottom)
             }
-            .onChange(of: items.last?.id) { _, _ in
-                withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+            .onChange(of: items) { _, _ in
+                if follow.contentArrived() {
+                    scrollToBottom(proxy)
                 }
             }
-            .onChange(of: pendingMessages.last?.id) { _, _ in
-                withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+            .onChange(of: pendingMessages.count) { oldCount, newCount in
+                if newCount > oldCount {
+                    // The user just sent a message: jump to the bottom.
+                    follow.resumeFollowing()
+                    scrollToBottom(proxy)
                 }
             }
             .onChange(of: isWorking) { _, nowWorking in
-                if nowWorking {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+                if nowWorking, follow.contentArrived() {
+                    scrollToBottom(proxy)
                 }
             }
             .onChange(of: isWaking) { _, nowWaking in
-                if nowWaking {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+                if nowWaking, follow.contentArrived() {
+                    scrollToBottom(proxy)
                 }
             }
+            .onPreferenceChange(TranscriptBottomAnchorPreferenceKey.self) { bottomY in
+                anchorBottomY = bottomY
+                observeGeometry()
+            }
+            .onPreferenceChange(TranscriptViewportHeightPreferenceKey.self) { height in
+                viewportHeight = height
+                observeGeometry()
+            }
         }
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy) {
+        withAnimation(.easeOut(duration: 0.15)) {
+            proxy.scrollTo(bottomID, anchor: .bottom)
+        }
+    }
+
+    /// Feed the measured distance from the bottom of the visible area to the
+    /// bottom of the content into the follow state.
+    private func observeGeometry() {
+        guard viewportHeight > 0, let anchorBottomY else { return }
+        follow.observeBottomDistance(viewportHeight - anchorBottomY)
+    }
+
+    /// Small floating button shown when content arrived while the user was
+    /// scrolled up (issue #35); clicking it jumps to the bottom and resumes
+    /// following.
+    @ViewBuilder
+    private func newMessagesButton(proxy: ScrollViewProxy) -> some View {
+        if follow.hasNewMessages {
+            Button {
+                follow.resumeFollowing()
+                scrollToBottom(proxy)
+            } label: {
+                Label("New messages", systemImage: "arrow.down")
+                    .font(.callout)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(Color.primary.opacity(0.15))
+                    )
+                    .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, 12)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+/// Bottom edge of the transcript content in the scroll view's coordinate space;
+/// `nil` while the anchor is not measured (a lazy list keeps it offscreen).
+private struct TranscriptBottomAnchorPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat? = nil
+    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+        value = nextValue() ?? value
+    }
+}
+
+/// Height of the transcript scroll view's visible area.
+private struct TranscriptViewportHeightPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
