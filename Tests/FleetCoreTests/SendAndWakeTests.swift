@@ -2,10 +2,11 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// Unit tests and fake-Unix-socket integration tests for issue #7:
-// input IME/Return logic, send (idle / busy follow-up / busy steer),
-// pending bubble reconciliation, failure handling, offline wake,
-// per-bot drafts, send mode persistence, and Open in Terminal.
+// Unit tests and fake-Unix-socket integration tests for issues #7 and #43:
+// input IME/Return/Option-Return key logic (Enter = steer, Option+Enter =
+// follow-up), composer key cues, pending message mode tags, send (idle /
+// busy follow-up / busy steer), pending bubble reconciliation, failure
+// handling, offline wake, per-bot drafts, and Open in Terminal.
 // All daemon interactions go through fakes; no real daemon is ever contacted.
 
 private func makeTempDir(_ prefix: String = "pf-send") -> URL {
@@ -267,55 +268,185 @@ private func userMessageEventFrame(
 
 // MARK: - Composer IME / Return key logic
 
-@Test func composerReturnKeyRespectsShiftModifiersAndIMEComposition() {
-    // Plain Return sends.
+/// `ComposerKeyLogic.actionForReturnSelector` maps the real `doCommandBy:`
+/// selector names (macOS StandardKeyBinding.dict) plus the modifier state
+/// captured at `keyDown` to the composer action (#43).
+@Test func composerReturnSelectorsMapKeysToModesNewlinesAndIMESafety() {
+    // Return ("\r" → insertNewline:) sends as steer (#43).
     #expect(
-        ComposerKeyLogic.actionForReturn(
-            hasMarkedText: false,
-            hadMarkedTextOnKeyDown: false,
-            shiftPressed: false
-        ) == .send
-    )
-
-    // Shift+Return inserts a newline.
-    #expect(
-        ComposerKeyLogic.actionForReturn(
-            hasMarkedText: false,
-            hadMarkedTextOnKeyDown: false,
-            shiftPressed: true
-        ) == .insertNewline
-    )
-
-    // Option/Control/Command+Return inserts a newline.
-    #expect(
-        ComposerKeyLogic.actionForReturn(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
             hasMarkedText: false,
             hadMarkedTextOnKeyDown: false,
             shiftPressed: false,
-            otherModifiersPressed: true
+            optionPressed: false
+        ) == .send(.steer)
+    )
+
+    // Shift+Return still resolves to insertNewline: and inserts a newline.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: true,
+            optionPressed: false
         ) == .insertNewline
     )
 
-    // Return while an IME is composing never sends (both live marked text and keyDown marked text).
+    // Option+Return ("~\r") resolves to insertNewlineIgnoringFieldEditor:
+    // and sends as follow-up (#43) — the bug fixed after review: the old
+    // coordinator only handled insertNewline:, so Option+Return let AppKit
+    // insert a newline instead of sending.
     #expect(
-        ComposerKeyLogic.actionForReturn(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: true
+        ) == .send(.followUp)
+    )
+
+    // Shift+Option+Return also resolves to insertNewlineIgnoringFieldEditor:
+    // and inserts a newline.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: true,
+            optionPressed: true
+        ) == .insertNewline
+    )
+
+    // insertNewlineIgnoringFieldEditor: without Option is not a Return key
+    // (Control+O, "^o"): AppKit's own open-line meaning is kept, no send.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: false,
+            controlOrCommandPressed: true
+        ) == .insertNewline
+    )
+
+    // A custom binding that maps Option+Return to insertNewline: still sends
+    // as follow-up.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: true
+        ) == .send(.followUp)
+    )
+
+    // Control+Return ("^\r") resolves to insertLineBreak:: AppKit inserts a
+    // line break itself; no send.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertLineBreak:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: false
+        ) == .insertNewline
+    )
+
+    // Command+Return is unbound and arrives as noop:: it does nothing.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "noop:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: false
+        ) == .appkitDefault
+    )
+
+    // Selectors that are not Return commands are not our business.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "moveDown:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: false
+        ) == nil
+    )
+
+    // Live marked text: every Return command is swallowed — no send, and no
+    // newline landing in (or discarding) the composition.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
             hasMarkedText: true,
             hadMarkedTextOnKeyDown: true,
-            shiftPressed: false
+            shiftPressed: false,
+            optionPressed: false
         ) == .ignoreForIME
     )
     #expect(
-        ComposerKeyLogic.actionForReturn(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
+            hasMarkedText: true,
+            hadMarkedTextOnKeyDown: true,
+            shiftPressed: false,
+            optionPressed: true
+        ) == .ignoreForIME
+    )
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertLineBreak:",
+            hasMarkedText: true,
+            hadMarkedTextOnKeyDown: true,
+            shiftPressed: false,
+            optionPressed: false
+        ) == .ignoreForIME
+    )
+
+    // Marked text at keyDown that the IME committed before doCommandBy: the
+    // leftover Return sends nothing and inserts no newline.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
             hasMarkedText: false,
             hadMarkedTextOnKeyDown: true,
-            shiftPressed: false
+            shiftPressed: false,
+            optionPressed: false
+        ) == .ignoreForIME
+    )
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: true,
+            shiftPressed: false,
+            optionPressed: true
         ) == .ignoreForIME
     )
 }
 
-// MARK: - Send mode persistence & per-bot drafts
+@Test func composerHintNamesBothModesAndExplainsThemWhileBusy() {
+    #expect(ComposerHint.hint(isBusy: false) == "↩ steer · ⌥↩ follow-up")
+    #expect(
+        ComposerHint.hint(isBusy: true)
+            == "Busy — ↩ steer (next step) · ⌥↩ follow-up (after it finishes)"
+    )
+}
 
-@Test @MainActor func sendModePersistsAcrossRestartAndDraftsStayPerBot() async throws {
+@Test func sendModeLabelsAreTheShortTagWords() {
+    #expect(SendMode.steer.label == "steer")
+    #expect(SendMode.followUp.label == "follow-up")
+}
+
+// MARK: - Per-bot drafts
+
+@Test @MainActor func draftsStayPerBotAcrossSelections() async throws {
     let dir = makeTempDir("pf-mode-drafts")
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
@@ -339,10 +470,6 @@ private func userMessageEventFrame(
     )
     await vm1.refreshNow()
 
-    #expect(vm1.sendMode == .followUp)
-    vm1.setSendMode(.steer)
-    #expect(vm1.sendMode == .steer)
-
     // Per-bot drafts are kept when switching bots.
     vm1.select("bot-alpha")
     vm1.currentDraft = "Draft for alpha"
@@ -354,14 +481,25 @@ private func userMessageEventFrame(
     vm1.select("bot-beta")
     #expect(vm1.currentDraft == "Draft for beta")
 
-    // Restart preserves persisted sendMode (.steer).
+    // Sending the same draft under each mode sends exactly what was asked
+    // (#43); there is no persisted mode left to leak from one send to the next.
+    let sender = FakeSender()
     let vm2 = FleetViewModel(
         store: StateStore(url: storeURL),
         rosterService: RosterService(fleetFile: fleetFile, lister: lister),
         attacher: attacher,
-        sender: FakeSender()
+        sender: sender
     )
-    #expect(vm2.sendMode == .steer)
+    await vm2.refreshNow()
+    vm2.select("bot-alpha")
+    vm2.currentDraft = "Steady as she goes"
+    await vm2.sendMessage(mode: .steer)
+    vm2.currentDraft = "Whenever you are done"
+    await vm2.sendMessage(mode: .followUp)
+    #expect(sender.recordedSends() == [
+        FakeSender.SendCall(activeSessionId: "live-alpha", message: "Steady as she goes", mode: .steer),
+        FakeSender.SendCall(activeSessionId: "live-alpha", message: "Whenever you are done", mode: .followUp),
+    ])
 }
 
 // MARK: - Online send, pending bubble reconciliation, Recent reorder, failure rollback
@@ -426,9 +564,9 @@ private func userMessageEventFrame(
     await vm.sendMessage()
     #expect(sender.recordedSends().isEmpty)
 
-    // Send "Ping" (same text as an older message!) in followUp mode.
+    // Send "Ping" (same text as an older message!) as a follow-up.
     vm.currentDraft = "Ping"
-    await vm.sendMessage()
+    await vm.sendMessage(mode: .followUp)
 
     #expect(sender.recordedSends() == [
         FakeSender.SendCall(activeSessionId: "live-beta", message: "Ping", mode: .followUp),
@@ -441,20 +579,23 @@ private func userMessageEventFrame(
     #expect(StateStore(url: storeURL).load().lastSentAt["bot-beta"] == sendTime)
 
     // Pending bubble MUST still be present because the existing "Ping" was counted in baseline!
+    // Its mode tag names the mode this message was sent with (#43).
     #expect(vm.currentPendingMessages.count == 1)
     #expect(vm.currentPendingMessages.first?.text == "Ping")
     #expect(vm.currentPendingMessages.first?.mode == .followUp)
+    #expect(vm.currentPendingMessages.first?.mode.label == "follow-up")
 
     // Send a steer while still busy.
-    vm.setSendMode(.steer)
     vm.currentDraft = "Stop and answer"
-    await vm.sendMessage()
+    await vm.sendMessage(mode: .steer)
     #expect(sender.recordedSends().last == FakeSender.SendCall(
         activeSessionId: "live-beta",
         message: "Stop and answer",
         mode: .steer
     ))
     #expect(vm.currentPendingMessages.count == 2)
+    #expect(vm.currentPendingMessages.last?.mode == .steer)
+    #expect(vm.currentPendingMessages.last?.mode.label == "steer")
 
     // Once the daemon emits the live user message events, each pending bubble clears cleanly.
     let handle = try #require(attacher.latestHandle(for: "live-beta"))
@@ -534,7 +675,7 @@ private func userMessageEventFrame(
     // Simulate a brief wake delay so we can observe isWaking == true.
     sender.setOpenDelay(nanoseconds: 120_000_000)
     vm.currentDraft = "Wake up!"
-    let sendTask = Task { await vm.sendMessage() }
+    let sendTask = Task { await vm.sendMessage(mode: .followUp) }
 
     let sawWaking = await waitUntil(timeout: 2) { vm.isWaking("bot-gamma") }
     #expect(sawWaking)
@@ -664,7 +805,7 @@ private func userMessageEventFrame(
     #expect(alphaAttached)
 
     vm.currentDraft = "Hello idle alpha"
-    await vm.sendMessage()
+    await vm.sendMessage(mode: .followUp)
 
     let alphaArrived = await waitUntil {
         vm.conversation.items.contains { item in
@@ -686,13 +827,11 @@ private func userMessageEventFrame(
     let betaAttached = await waitUntil { vm.connectionState == .attached }
     #expect(betaAttached)
 
-    vm.setSendMode(.followUp)
     vm.currentDraft = "Queue after turn"
-    await vm.sendMessage()
+    await vm.sendMessage(mode: .followUp)
 
-    vm.setSendMode(.steer)
     vm.currentDraft = "Steer now"
-    await vm.sendMessage()
+    await vm.sendMessage(mode: .steer)
 
     let betaArrived = await waitUntil {
         let userTexts = vm.conversation.items.compactMap { item -> String? in
@@ -724,9 +863,8 @@ private func userMessageEventFrame(
     vm.select("bot-gamma")
     #expect(vm.connectionState == .offline)
 
-    vm.setSendMode(.followUp)
     vm.currentDraft = "Wake gamma over socket"
-    await vm.sendMessage()
+    await vm.sendMessage(mode: .followUp)
 
     let gammaArrived = await waitUntil {
         vm.connectionState == .attached

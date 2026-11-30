@@ -443,9 +443,8 @@ private func makeViewModel(
     vm.select("live-research")
     _ = await waitUntil { vm.connectionState == .attached }
 
-    vm.setSendMode(.followUp)
     vm.currentDraft = "Hello session"
-    await vm.sendMessage()
+    await vm.sendMessage(mode: .followUp)
 
     let sent = sender.recordedSends()
     #expect(sent.count == 1)

@@ -499,18 +499,7 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: true)
     }
 
-    // MARK: - Input, send mode, sending, waking, Open in Terminal (P6, P7)
-
-    /// Persisted send mode: `.followUp` (default) or `.steer` (P6, A6).
-    public var sendMode: SendMode {
-        state.sendMode
-    }
-
-    public func setSendMode(_ mode: SendMode) {
-        guard state.sendMode != mode else { return }
-        state.sendMode = mode
-        persistState()
-    }
+    // MARK: - Input, sending, waking, Open in Terminal (P6, P7)
 
     public func draft(for key: String) -> String {
         draftsByEntry[SidebarEntryID(visibleList, key)] ?? ""
@@ -586,19 +575,21 @@ public final class FleetViewModel {
         return !draft(for: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Submit the selected row's current draft through the daemon.
-    public func sendMessage() async {
+    /// Submit the selected row's current draft through the daemon (#43: the
+    /// Send button behaves like Return and sends as steer).
+    public func sendMessage(mode: SendMode = .steer) async {
         guard let key = selectedKey else { return }
-        await sendMessage(for: key)
+        await sendMessage(for: key, mode: mode)
     }
 
-    /// Submit the visible-list row `key`'s draft as a genuine user message (P6, A3).
-    /// Wakes an offline row automatically (`openSavedSession` — the daemon list
-    /// row's `sessionFile` for sessions, the transcript path for bots), attaches
-    /// so live events arrive immediately, sends using `state.sendMode`, records
-    /// `lastSentAt`, and updates Recent ordering. On failure, keeps the text in
-    /// the draft and sets an error line without changing `lastSentAt`.
-    public func sendMessage(for key: String) async {
+    /// Submit the visible-list row `key`'s draft as a genuine user message (P6, A3,
+    /// #43: the caller picks the mode per send — Return sends steer, Option+Return
+    /// follow-up). Wakes an offline row automatically (`openSavedSession` — the
+    /// daemon list row's `sessionFile` for sessions, the transcript path for
+    /// bots), attaches so live events arrive immediately, records `lastSentAt`,
+    /// and updates Recent ordering. On failure, keeps the text in the draft and
+    /// sets an error line without changing `lastSentAt`.
+    public func sendMessage(for key: String, mode: SendMode = .steer) async {
         let list = visibleList
         let id = SidebarEntryID(list, key)
         guard let entry = entriesByList[list]?[key] else { return }
@@ -608,7 +599,6 @@ public final class FleetViewModel {
         let messageText = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !messageText.isEmpty else { return }
 
-        let mode = state.sendMode
         sendErrorByEntry.removeValue(forKey: id)
         draftsByEntry.removeValue(forKey: id)
         sendingEntries.insert(id)
