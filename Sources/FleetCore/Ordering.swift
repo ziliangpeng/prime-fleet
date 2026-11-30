@@ -81,6 +81,28 @@ public struct SidebarListState: Equatable, Sendable {
     public mutating func recordSeen(_ key: String, at date: Date) {
         lastSeenAt[key] = date
     }
+
+    /// Moves one key's records to another key: when a provisional
+    /// just-created row merges into the real roster row under a different
+    /// key (#36). Same shape as `AppState.applyRenames`.
+    mutating func moveRecord(from oldKey: String, to newKey: String) {
+        if lastSentAt[oldKey] != nil, lastSentAt[newKey] == nil {
+            lastSentAt[newKey] = lastSentAt[oldKey]
+        }
+        lastSentAt[oldKey] = nil
+        if lastSeenAt[oldKey] != nil, lastSeenAt[newKey] == nil {
+            lastSeenAt[newKey] = lastSeenAt[oldKey]
+        }
+        lastSeenAt[oldKey] = nil
+        if let index = pinned.firstIndex(of: oldKey), !pinned.contains(newKey) {
+            pinned[index] = newKey
+        } else {
+            pinned.removeAll { $0 == oldKey }
+        }
+        if selected == oldKey {
+            selected = newKey
+        }
+    }
 }
 
 extension SidebarListState: Codable {

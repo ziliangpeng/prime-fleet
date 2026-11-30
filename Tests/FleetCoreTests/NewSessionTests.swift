@@ -9,6 +9,10 @@ import Testing
 // (refresh, select, attach, focus request, double-create guard, error path),
 // and an end-to-end run over the demo daemon. No real daemon is ever
 // contacted.
+//
+// Issue #36: the create response's ids drive selection and attachment even
+// while the roster lags — a provisional Sessions row stands in until the
+// roster lists the real one, with no duplicate rows and no second create.
 
 private func makeTempDir(_ prefix: String = "pf-new-session") -> URL {
     let url = FileManager.default.temporaryDirectory
@@ -127,9 +131,16 @@ private final class FakeCreator: SessionCreator, @unchecked Sendable {
     private var failure: Error?
     private var delayNanos: UInt64 = 0
     private var onCreated: (@Sendable (CreatedSession) -> Void)?
+    private var omitSessionId = false
 
     func setFailure(_ error: Error?) {
         lock.withLock { failure = error }
+    }
+
+    /// Simulate a create response without a durable session id, so the
+    /// provisional row must be keyed by the live id (#36).
+    func setOmitSessionId(_ value: Bool) {
+        lock.withLock { omitSessionId = value }
     }
 
     func setDelay(nanoseconds: UInt64, onCreated: (@Sendable (CreatedSession) -> Void)? = nil) {
@@ -144,14 +155,14 @@ private final class FakeCreator: SessionCreator, @unchecked Sendable {
     }
 
     func createSession(config: NewSessionConfig) async throws -> CreatedSession {
-        let (failure, delay, hook, number): (Error?, UInt64, (@Sendable (CreatedSession) -> Void)?, Int) = lock.withLock {
+        let (failure, delay, hook, number, noDurableId): (Error?, UInt64, (@Sendable (CreatedSession) -> Void)?, Int, Bool) = lock.withLock {
             calls.append(Call(cwd: config.cwd, provider: config.provider, model: config.model))
             counter += 1
-            return (self.failure, delayNanos, onCreated, counter)
+            return (self.failure, delayNanos, onCreated, counter, omitSessionId)
         }
         let created = CreatedSession(
             activeSessionId: "new-live-\(number)",
-            sessionId: "fake-session-new-\(number)"
+            sessionId: noDurableId ? nil : "fake-session-new-\(number)"
         )
         hook?(created)
         if delay > 0 {
@@ -421,6 +432,117 @@ private func makeViewModel(
     #expect(creator.recordedCalls().count == 1)
     #expect(!vm.isCreatingSession)
     #expect(vm.createSessionError == nil)
+}
+
+// MARK: - Roster lag after create (issue #36)
+
+@Test @MainActor func createSessionWithLaggingRosterUsesProvisionalRowAndMergesOnce() async throws {
+    let dir = makeTempDir()
+    let existingSession = listRow("research-live", durableId: "fake-session-research")
+    let baseSessions = [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true
+        ),
+        existingSession,
+    ]
+    // The roster lags: the daemon accepted the create, but its `list` omits
+    // the new session for a while (the fake lister is never updated by the
+    // create itself).
+    let lister = FakeLister(sessions: baseSessions)
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+
+    let ok = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
+    #expect(ok)
+
+    // Exactly one create; the sheet closes (no error, not creating anymore).
+    #expect(creator.recordedCalls().count == 1)
+    #expect(vm.createSessionError == nil)
+    #expect(!vm.isCreatingSession)
+
+    // Selected and attached through the provisional row, driven by the ids
+    // from the create response rather than the roster.
+    #expect(vm.selectedKey == "fake-session-new-1")
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+    #expect(attacher.recordedAttachedIds().last == "new-live-1")
+    // Exactly one attach for the new session (earlier ids are the rows the
+    // test selected before creating).
+    #expect(attacher.recordedAttachedIds().filter { $0.hasPrefix("new-live-") } == ["new-live-1"])
+    let row = vm.recentEntries.first { $0.key == "fake-session-new-1" }
+    #expect(row != nil)
+    #expect(row?.isOnline == true)
+    #expect(row?.activeSessionId == "new-live-1")
+    #expect(vm.inputFocusRequestID == 1)
+
+    // Further refreshes still omit the session: the provisional row survives
+    // (one row, still selected, still attached) instead of disappearing.
+    await vm.refreshNow()
+    #expect(vm.recentEntries.map(\.key).filter { $0 == "fake-session-new-1" }.count == 1)
+    #expect(vm.selectedKey == "fake-session-new-1")
+    #expect(vm.connectionState == .attached)
+
+    // Once the roster lists the real session it merges in place: exactly one
+    // row, the real row's data, same selection, still attached.
+    lister.setSessions(baseSessions + [
+        listRow("new-live-1", durableId: "fake-session-new-1", lifecycle: "draft"),
+    ])
+    await vm.refreshNow()
+    #expect(vm.recentEntries.map(\.key).filter { $0 == "fake-session-new-1" }.count == 1)
+    #expect(vm.selectedKey == "fake-session-new-1")
+    #expect(vm.selectedEntry?.activeSessionId == "new-live-1")
+    // The real row carries the daemon-listed session file; the provisional
+    // row had none.
+    #expect(vm.selectedEntry?.savedSessionPath != nil)
+    #expect(vm.connectionState == .attached)
+    // The merge re-attached nothing: still the one attach of the new session.
+    #expect(attacher.recordedAttachedIds().filter { $0.hasPrefix("new-live-") } == ["new-live-1"])
+}
+
+@Test @MainActor func createSessionWithoutSessionIdMigratesToRealRowKey() async throws {
+    let dir = makeTempDir()
+    let lister = FakeLister(sessions: [])
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+    // A create response with no durable session id: the provisional row is
+    // keyed by the live id.
+    creator.setOmitSessionId(true)
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+
+    let ok = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
+    #expect(ok)
+    #expect(vm.selectedKey == "new-live-1")
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+    #expect(attacher.recordedAttachedIds() == ["new-live-1"])
+    #expect(vm.recentEntries.map(\.key) == ["new-live-1"])
+
+    // The roster finally lists the session under its durable id.
+    lister.setSessions([listRow("new-live-1", durableId: "fake-session-new-1", lifecycle: "draft")])
+    await vm.refreshNow()
+
+    // One row keyed by the durable id — no duplicate — and the selection
+    // migrated to it; the session re-attaches through the same live id.
+    #expect(vm.recentEntries.map(\.key) == ["fake-session-new-1"])
+    #expect(vm.selectedKey == "fake-session-new-1")
+    let attachedAgain = await waitUntil { vm.connectionState == .attached }
+    #expect(attachedAgain)
+    #expect(attacher.recordedAttachedIds() == ["new-live-1", "new-live-1"])
+    #expect(attacher.recordedAttachedIds().filter { $0 != "new-live-1" }.isEmpty)
+
+    // And a second create still works from the clean state.
+    let again = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
+    #expect(again)
+    #expect(creator.recordedCalls().count == 2)
 }
 
 @Test @MainActor func createSessionFailureShowsErrorAndChangesNothing() async throws {

@@ -12,6 +12,10 @@
 /// Sessions sidebar): `createSession` sends the daemon `create` command,
 /// refreshes the roster so the session appears right away, selects and
 /// attaches to it, and asks the input bar to take focus.
+///
+/// Issue #36 makes that flow immune to roster lag: the create response's ids
+/// select and attach the new session immediately, and a provisional Sessions
+/// row stands in until the roster lists the real one.
 import Foundation
 import Observation
 
@@ -671,20 +675,18 @@ public final class FleetViewModel {
         }
     }
 
-    // MARK: - Creating a new session (issue #27, P9)
-
-    /// How many roster refreshes `createSession` tries before giving up on
-    /// finding the just-created row in the Sessions list.
-    private static let newSessionListAttempts = 8
-    /// Pause between those refresh attempts (list lag is normally zero).
-    private static let newSessionListRetryDelay: UInt64 = 250_000_000
+    // MARK: - Creating a new session (issue #27, P9; #36)
 
     /// Create a new root Prime Agent session through the daemon ("+" in the
-    /// Sessions sidebar, P9). On success the new session appears in Sessions
-    /// (immediate roster refresh), is selected and attached, and the input bar
-    /// is focused for the first message. Returns false on failure or while a
-    /// create is already in flight (the sheet then stays open and shows
-    /// `createSessionError`); nothing is created twice on a double-click.
+    /// Sessions sidebar, P9). On success the new session is selected and
+    /// attached right away using the ids the create response returned — even
+    /// when the roster has not listed it yet (#36): a provisional Sessions row
+    /// stands in until the next refresh merges the real row, so the sheet
+    /// closes after one create and a lagging roster can never tempt a second
+    /// Create click. The input bar is focused for the first message. Returns
+    /// false on failure or while a create is already in flight (the sheet then
+    /// stays open and shows `createSessionError`); nothing is created twice on
+    /// a double-click.
     @discardableResult
     public func createSession(cwd: String, modelSpec: String?) async -> Bool {
         guard !isCreatingSession else { return false }
@@ -709,21 +711,11 @@ public final class FleetViewModel {
         }
 
         // Refresh the roster right away so the new session shows up
-        // immediately; a few retries absorb daemon list lag.
-        var key: String?
-        for _ in 0..<Self.newSessionListAttempts {
-            await refreshNow()
-            if let found = sessionsEntryKey(matching: created) {
-                key = found
-                break
-            }
-            try? await Task.sleep(nanoseconds: Self.newSessionListRetryDelay)
-        }
-        guard let key else {
-            createSessionError =
-                "session \(created.activeSessionId) was created but did not appear in the session list"
-            return false
-        }
+        // immediately when the daemon lists it without lag. When the roster
+        // lags, the create response's ids are authoritative (#36): fall back
+        // to a provisional row instead of waiting or failing.
+        await refreshNow()
+        let key = sessionsEntryKey(matching: created) ?? registerProvisionalSession(created)
 
         setVisibleList(.sessions)
         select(key)
@@ -743,6 +735,119 @@ public final class FleetViewModel {
             return entry.key
         }
         return nil
+    }
+
+    /// Provisional Sessions rows for just-created sessions the roster does
+    /// not list yet (#36), keyed like a roster row would be (the durable
+    /// session id when the create response carries one). Cleared by
+    /// `reconcileProvisionalSessions` once the roster lists the real row.
+    private var provisionalSessions: [String: SidebarEntry] = [:]
+
+    /// Stand in a Sessions row for a just-created session the roster does not
+    /// list yet (#36) and return its key. The row is online with the live id
+    /// from the create response, so it can be selected and attached at once;
+    /// the roster's real row replaces it on a later refresh.
+    private func registerProvisionalSession(_ created: CreatedSession) -> String {
+        let key = created.sessionId ?? created.activeSessionId
+        let entry = SidebarEntry(
+            kind: .sessions,
+            key: key,
+            sessionId: created.sessionId ?? key,
+            activeSessionId: created.activeSessionId,
+            isOnline: true,
+            lastActivityAt: now(),
+            savedSessionPath: created.sessionFile
+        )
+        provisionalSessions[key] = entry
+        var entries = entriesByList[.sessions] ?? [:]
+        if entries[key] == nil {
+            entries[key] = entry
+            entriesByList[.sessions] = entries
+        }
+        recomputeSections(.sessions)
+        return key
+    }
+
+    /// Merge provisional Sessions rows into a fresh roster snapshot (#36):
+    /// a provisional whose real row has appeared is dropped — migrating the
+    /// row's records to the real key when it differs, so there is no
+    /// duplicate row and no selection jump — and a provisional the roster
+    /// still omits is kept until a later refresh lists it.
+    private func reconcileProvisionalSessions() {
+        guard !provisionalSessions.isEmpty else { return }
+        var entries = entriesByList[.sessions] ?? [:]
+        var stateChanged = false
+        for (provisionalKey, provisional) in provisionalSessions {
+            let realKey: String?
+            if entries[provisionalKey] != nil {
+                realKey = provisionalKey
+            } else {
+                realKey = entries.first {
+                    $0.value.activeSessionId == provisional.activeSessionId
+                }?.key
+            }
+            guard let realKey else {
+                entries[provisionalKey] = provisional
+                continue
+            }
+            if realKey != provisionalKey {
+                migrateSessionsRowState(from: provisionalKey, to: realKey)
+                stateChanged = true
+            }
+            provisionalSessions.removeValue(forKey: provisionalKey)
+        }
+        entriesByList[.sessions] = entries
+        if stateChanged {
+            persistState()
+        }
+    }
+
+    /// Move one Sessions row's selection and per-row records from a
+    /// provisional key to the real roster key (#36), mirroring the bot-rename
+    /// migration: persisted list state via `SidebarListState.moveRecord`,
+    /// plus the in-memory records.
+    private func migrateSessionsRowState(from oldKey: String, to newKey: String) {
+        let old = SidebarEntryID(.sessions, oldKey)
+        let new = SidebarEntryID(.sessions, newKey)
+        if selectedKeys[.sessions] == oldKey {
+            selectedKeys[.sessions] = newKey
+        }
+        var listState = state.listState(.sessions)
+        listState.moveRecord(from: oldKey, to: newKey)
+        state.updateList(.sessions, with: listState)
+        if unreadByList[.sessions]?.remove(oldKey) != nil {
+            unreadByList[.sessions]?.insert(newKey)
+        }
+        if let baseline = baselineActivityAt.removeValue(forKey: old),
+            baselineActivityAt[new] == nil
+        {
+            baselineActivityAt[new] = baseline
+        }
+        if let wasWorking = previousWorking.removeValue(forKey: old),
+            previousWorking[new] == nil
+        {
+            previousWorking[new] = wasWorking
+        }
+        if let draft = draftsByEntry.removeValue(forKey: old), draftsByEntry[new] == nil {
+            draftsByEntry[new] = draft
+        }
+        if let pending = pendingMessagesByEntry.removeValue(forKey: old),
+            pendingMessagesByEntry[new] == nil
+        {
+            pendingMessagesByEntry[new] = pending
+        }
+        if let sendErr = sendErrorByEntry.removeValue(forKey: old), sendErrorByEntry[new] == nil {
+            sendErrorByEntry[new] = sendErr
+        }
+        if wakingEntries.remove(old) != nil {
+            wakingEntries.insert(new)
+        }
+        if sendingEntries.remove(old) != nil {
+            sendingEntries.insert(new)
+        }
+        if let woken = recentlyWoken.removeValue(forKey: old), recentlyWoken[new] == nil {
+            recentlyWoken[new] = woken
+        }
     }
 
     // MARK: - Roster application
@@ -815,6 +920,9 @@ public final class FleetViewModel {
             previous: entriesByList[.sessions] ?? [:],
             next: Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.key, $0) })
         )
+        // Provisional rows of just-created sessions survive refreshes while
+        // the roster lags and merge away once the real row appears (#36).
+        reconcileProvisionalSessions()
         recomputeSections(.bots)
         recomputeSections(.sessions)
 
