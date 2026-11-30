@@ -193,6 +193,16 @@ public final class FleetViewModel {
         state.pinned.contains(name)
     }
 
+    /// The Cmd+N shortcut number for `bot` in the visible sidebar order (Pinned
+    /// first, then Recent): 1…9 for the first nine visible bots, `nil` beyond 9
+    /// or when the bot is not visible (P4).
+    public func shortcutNumber(for bot: Bot) -> Int? {
+        guard let index = sidebarBots.firstIndex(where: { $0.name == bot.name }),
+            index < 9
+        else { return nil }
+        return index + 1
+    }
+
     /// Whether the currently selected bot is pinned (P3, P4).
     public var isSelectedBotPinned: Bool {
         guard let bot = selectedBot else { return false }

@@ -31,5 +31,6 @@ are installed.
 
 - `Cmd+Shift+X` — Pin / Unpin the selected bot (also in the **Bot** menu).
 - `Cmd+1`…`Cmd+9` — Go to the N-th bot in the sidebar, Pinned first then Recent (also in the **Bot** menu).
+- Hold `Cmd` — the first 9 sidebar rows show their `Cmd+N` shortcut number.
 
 Package layout: `Sources/FleetCore` (logic, unit-tested), `Sources/PrimeFleet` (SwiftUI app).
