@@ -1,0 +1,18 @@
+#!/bin/bash
+# Fake `prime-agent` CLI for tests and demos. Never talks to a real daemon.
+# Supported: `list --json` (fixed session list), `status --json` (fixed socket path).
+case "$1 $2" in
+    "list --json")
+        cat <<'EOF'
+[{"sessionId": "fake-session-alpha", "activity": "idle", "lastActivityAt": "2026-01-01T00:02:00Z"},
+ {"sessionId": "fake-session-beta", "activity": "working", "lastActivityAt": "2026-01-02T00:01:00Z"}]
+EOF
+        ;;
+    "status --json")
+        echo '{"socketPath": "/tmp/fake-prime-agent.sock"}'
+        ;;
+    *)
+        echo "fake-cli: unsupported command: $*" >&2
+        exit 1
+        ;;
+esac

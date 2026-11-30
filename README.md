@@ -15,3 +15,9 @@ scripts/test.sh             # unit tests
 scripts/build.sh --install  # builds PrimeFleet.app and copies it to ~/Applications
 python3 scripts/check_hygiene.py
 ```
+
+`Fixtures/` holds fake data (fake roster, transcripts and a fake `prime-agent` CLI) used by tests
+and demos; it never contains real session data. `scripts/test.sh` adds the framework paths that
+Swift Testing needs when only Command Line Tools are installed.
+
+Package layout: `Sources/FleetCore` (logic, unit-tested), `Sources/PrimeFleet` (SwiftUI app).

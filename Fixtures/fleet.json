@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "bots": [
+    {
+      "name": "bot-alpha",
+      "sessionId": "fake-session-alpha",
+      "status": "active",
+      "created": "2026-01-01T00:00:00Z",
+      "origin": "demo",
+      "createdBy": "fixture",
+      "previousSessionIds": [
+        "fake-session-alpha-old"
+      ],
+      "born": "2026-01-01T00:00:00Z"
+    },
+    {
+      "name": "bot-beta",
+      "sessionId": "fake-session-beta",
+      "status": "active",
+      "created": "2026-01-02T00:00:00Z",
+      "origin": "demo",
+      "createdBy": "fixture",
+      "previousSessionIds": [],
+      "born": "2026-01-02T00:00:00Z"
+    },
+    {
+      "name": "bot-gamma",
+      "sessionId": "fake-session-gamma",
+      "status": "active",
+      "created": "2026-01-03T00:00:00Z",
+      "origin": "demo",
+      "createdBy": "fixture",
+      "previousSessionIds": [],
+      "previousNames": [
+        "bot-gamma-old"
+      ],
+      "born": "2026-01-03T00:00:00Z"
+    },
+    {
+      "name": "bot-retired",
+      "sessionId": "fake-session-retired",
+      "status": "retired",
+      "created": "2025-12-01T00:00:00Z",
+      "origin": "demo",
+      "createdBy": "fixture",
+      "previousSessionIds": [],
+      "born": "2025-12-01T00:00:00Z"
+    }
+  ]
+}
