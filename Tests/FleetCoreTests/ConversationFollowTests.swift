@@ -96,21 +96,100 @@ import Testing
     #expect(scrolls)
 }
 
-@Test func nilObservationKeepsState() {
-    var state = ConversationFollowState()
-    state.observeBottomDistance(600)
-    #expect(!state.isFollowing)
+@Test func bottomDistanceSignMatchesScrolledUpConvention() {
+    // Concrete geometry: a 600pt viewport, transcript content 500pt taller
+    // than it, the user scrolled up by 500pt. The anchor's maxY in the scroll
+    // view's coordinate space is 500pt past the viewport bottom edge.
+    #expect(ConversationFollowState.bottomDistance(anchorMaxY: 1100, viewportHeight: 600) == 500)
 
-    // The lazy list no longer renders the bottom anchor (scrolled far up);
-    // the missing reading must not change anything.
+    // At the bottom: the anchor sits exactly on the viewport bottom edge.
+    #expect(ConversationFollowState.bottomDistance(anchorMaxY: 600, viewportHeight: 600) == 0)
+
+    // Short content: the anchor ends above the viewport bottom edge.
+    #expect(ConversationFollowState.bottomDistance(anchorMaxY: 250, viewportHeight: 600) == -350)
+
+    // Fed through the state: scrolled up stops following, at-bottom and
+    // short-content keep following.
+    var scrolledUp = ConversationFollowState()
+    scrolledUp.observeBottomDistance(
+        ConversationFollowState.bottomDistance(anchorMaxY: 1100, viewportHeight: 600)
+    )
+    #expect(!scrolledUp.isFollowing)
+
+    var atBottom = ConversationFollowState()
+    atBottom.observeBottomDistance(
+        ConversationFollowState.bottomDistance(anchorMaxY: 596, viewportHeight: 600)
+    )
+    #expect(atBottom.isFollowing)
+
+    var short = ConversationFollowState()
+    short.observeBottomDistance(
+        ConversationFollowState.bottomDistance(anchorMaxY: 250, viewportHeight: 600)
+    )
+    #expect(short.isFollowing)
+    let scrolls = short.contentArrived()
+    #expect(scrolls)
+    short.observeBottomDistance(
+        ConversationFollowState.bottomDistance(anchorMaxY: 300, viewportHeight: 600)
+    )
+    #expect(short.isFollowing)
+    #expect(!short.isScrollSettling)
+}
+
+@Test func nilReadingAfterRealReadingStopsFollowing() {
+    // The lazy list no longer renders the bottom anchor: the user scrolled
+    // far up. A missing reading after a real one must not keep the view
+    // following.
+    var state = ConversationFollowState()
+    state.observeBottomDistance(0)
+    #expect(state.isFollowing)
+
     state.observeBottomDistance(nil)
     #expect(!state.isFollowing)
     #expect(!state.hasNewMessages)
 
-    var following = ConversationFollowState()
-    following.observeBottomDistance(0)
-    following.observeBottomDistance(nil)
-    #expect(following.isFollowing)
+    // New content while the anchor is unmeasured must not auto-scroll; the
+    // button appears instead.
+    let scrolls = state.contentArrived()
+    #expect(!scrolls)
+    #expect(state.hasNewMessages)
+
+    // Scrolling back (the anchor mounts again) resumes following.
+    state.observeBottomDistance(10)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+}
+
+@Test func nilReadingBeforeAnyRealReadingKeepsInitialState() {
+    // Initial layout: the lazy list has not rendered the bottom anchor yet.
+    // The missing reading must not stop the view from following.
+    var state = ConversationFollowState()
+    state.observeBottomDistance(nil)
+    #expect(state.isFollowing)
+    let scrolls = state.contentArrived()
+    #expect(scrolls)
+}
+
+@Test func nilReadingReleasesTheSettlingLatch() {
+    var state = ConversationFollowState()
+    state.observeBottomDistance(0)
+    let scrolls = state.contentArrived()
+    #expect(scrolls)
+    #expect(state.isScrollSettling)
+
+    // The anchor goes away while a programmatic scroll was in flight (the
+    // user scrolled far up). The settling latch must not stick: following
+    // stops and later readings are evaluated fresh.
+    state.observeBottomDistance(nil)
+    #expect(!state.isFollowing)
+    #expect(!state.isScrollSettling)
+
+    // A later large reading is a plain "scrolled up", not settling drift.
+    state.observeBottomDistance(800)
+    #expect(!state.isFollowing)
+    let nextBatch = state.contentArrived()
+    #expect(!nextBatch)
+    #expect(state.hasNewMessages)
 }
 
 @Test func transientReadingWhileAutoScrollSettlesDoesNotStopFollowing() {

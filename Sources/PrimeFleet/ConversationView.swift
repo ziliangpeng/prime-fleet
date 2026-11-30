@@ -286,12 +286,12 @@ private struct ConversationTranscriptList: View {
             .animation(.easeOut(duration: 0.2), value: follow.hasNewMessages)
             .onAppear {
                 follow.resumeFollowing()
-                proxy.scrollTo(bottomID, anchor: .bottom)
+                scrollToBottom(proxy)
             }
             .onChange(of: sessionId) { _, _ in
                 // Selecting another bot/session jumps to the bottom as before.
                 follow.resumeFollowing()
-                proxy.scrollTo(bottomID, anchor: .bottom)
+                scrollToBottom(proxy)
             }
             .onChange(of: items) { _, _ in
                 if follow.contentArrived() {
@@ -330,13 +330,36 @@ private struct ConversationTranscriptList: View {
         withAnimation(.easeOut(duration: 0.15)) {
             proxy.scrollTo(bottomID, anchor: .bottom)
         }
+        scheduleSettleReobservation()
+    }
+
+    /// Re-observe the geometry once a programmatic scroll has had time to
+    /// settle. The follow state clears its settling latch only from a geometry
+    /// reading; when the scroll is a no-op (content shorter than the viewport,
+    /// already at the bottom) no reading ever arrives and the latch would stick
+    /// set forever. Feeding the current stored readings again is idempotent:
+    /// an at-bottom reading clears the latch, a mid-flight reading just
+    /// updates the settling baseline.
+    private func scheduleSettleReobservation() {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            observeGeometry()
+        }
     }
 
     /// Feed the measured distance from the bottom of the visible area to the
-    /// bottom of the content into the follow state.
+    /// bottom of the content into the follow state. The sign convention lives
+    /// in `ConversationFollowState.bottomDistance` (positive = scrolled up);
+    /// a missing anchor reading (`nil`, the lazy list dropped the bottom anchor
+    /// while scrolled far up) is passed through so the follow state can stop
+    /// following on it.
     private func observeGeometry() {
-        guard viewportHeight > 0, let anchorBottomY else { return }
-        follow.observeBottomDistance(viewportHeight - anchorBottomY)
+        guard viewportHeight > 0 else { return }
+        follow.observeBottomDistance(
+            anchorBottomY.map {
+                ConversationFollowState.bottomDistance(anchorMaxY: $0, viewportHeight: viewportHeight)
+            }
+        )
     }
 
     /// Small floating button shown when content arrived while the user was

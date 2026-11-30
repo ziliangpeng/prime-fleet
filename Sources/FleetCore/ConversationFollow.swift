@@ -18,6 +18,20 @@ import CoreGraphics
 /// bottom of the visible area, positive means it extends below (scrolled up),
 /// negative means it ends above (content shorter than the viewport).
 public struct ConversationFollowState: Equatable, Sendable {
+    /// Distance from the bottom of the visible area to the bottom of the
+    /// transcript content, computed from the two geometry readings the view
+    /// collects: the bottom anchor's `maxY` in the scroll view's named
+    /// coordinate space, and the viewport height.
+    ///
+    /// In that coordinate space the anchor's `maxY` grows past the viewport
+    /// height when the user scrolls up (the content bottom sits below the
+    /// visible area), so the distance is `anchorMaxY - viewportHeight`:
+    /// positive while scrolled up, `0` at the bottom, negative when the content
+    /// is shorter than the viewport.
+    public static func bottomDistance(anchorMaxY: CGFloat, viewportHeight: CGFloat) -> CGFloat {
+        anchorMaxY - viewportHeight
+    }
+
     /// Distance from the bottom of the visible area that still counts as
     /// "at the bottom" (points).
     public let bottomThreshold: CGFloat
@@ -43,20 +57,38 @@ public struct ConversationFollowState: Equatable, Sendable {
     /// by every jump, so the first reading after a jump becomes the baseline).
     private var lastDistance: CGFloat?
 
+    /// True after at least one real geometry reading. Distinguishes "the anchor
+    /// is not mounted yet" (initial layout, before the lazy list renders the
+    /// bottom of the transcript) from "the anchor was measurable and then went
+    /// away" (the user scrolled far up in a lazy list).
+    private var hasMeasuredBottom = false
+
     public init(bottomThreshold: CGFloat = 32) {
         self.bottomThreshold = max(0, bottomThreshold)
         self.isFollowing = true
         self.hasNewMessages = false
         self.isScrollSettling = false
         self.lastDistance = nil
+        self.hasMeasuredBottom = false
     }
 
     /// Observe the current distance from the bottom of the visible area to the
     /// bottom of the transcript content. `nil` means the bottom anchor is not
     /// currently measurable (for example the user scrolled far away in a lazy
-    /// list); the state is kept.
+    /// list). Before any real reading (initial layout) a `nil` observation
+    /// changes nothing; after one it means the user is far from the bottom, so
+    /// following stops — a missing reading must never keep the view following —
+    /// and any in-flight settling latch is released. The new-messages flag is
+    /// left alone: only `contentArrived()` marks content as unseen.
     public mutating func observeBottomDistance(_ distance: CGFloat?) {
-        guard let distance else { return }
+        guard let distance else {
+            if hasMeasuredBottom {
+                isFollowing = false
+                isScrollSettling = false
+            }
+            return
+        }
+        hasMeasuredBottom = true
         if distance <= bottomThreshold {
             isFollowing = true
             hasNewMessages = false
