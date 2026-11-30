@@ -40,6 +40,14 @@ public struct DemoSession: Sendable {
 /// connections, chunked snapshots, live `session_event` broadcasts, and
 /// programmatic mutation for tests.
 public final class DemoDaemonServer: @unchecked Sendable {
+    public struct RecordedSend: Equatable, Sendable {
+        public let command: String
+        public let activeSessionId: String
+        public let message: String
+        public let streamingBehavior: String?
+        public let queueIfBusy: Bool?
+    }
+
     public let socketPath: String
 
     private let listenFD: Int32
@@ -47,10 +55,15 @@ public final class DemoDaemonServer: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
     private var sessions: [String: DemoSession] = [:]
+    private var savedSessions: [String: DemoSession] = [:]
     private var sequenceBySession: [String: UInt64] = [:]
     private var clientFDs: Set<Int32> = []
     private var attachments: [String: Set<Int32>] = [:]
     private var attachCursors: [ResumeCursor?] = []
+    private var sends: [RecordedSend] = []
+    private var creates: [String] = []
+    private var sendFailureMessage: String?
+    private var createFailureMessage: String?
 
     public init(
         sessions: [DemoSession] = DemoFixtures.defaultSessions(),
@@ -198,6 +211,28 @@ public final class DemoDaemonServer: @unchecked Sendable {
 
     public func recordedAttachCursors() -> [ResumeCursor?] {
         lock.withLock { attachCursors }
+    }
+
+    public func recordedSends() -> [RecordedSend] {
+        lock.withLock { sends }
+    }
+
+    public func recordedCreates() -> [String] {
+        lock.withLock { creates }
+    }
+
+    public func registerSavedSession(_ session: DemoSession) {
+        lock.withLock {
+            savedSessions[session.sessionId] = session
+        }
+    }
+
+    public func setSendFailure(_ message: String?) {
+        lock.withLock { sendFailureMessage = message }
+    }
+
+    public func setCreateFailure(_ message: String?) {
+        lock.withLock { createFailureMessage = message }
     }
 
     // MARK: - Socket server
@@ -408,6 +443,163 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 writeAll(fd: fd, text: encoded)
             }
 
+        case "create":
+            let sessionPath = cmd["sessionPath"]?.stringValue ?? ""
+            let createResult: (ok: String?, err: String?) = lock.withLock {
+                creates.append(sessionPath)
+                if let err = createFailureMessage {
+                    return (nil, err)
+                }
+                guard !sessionPath.isEmpty else {
+                    return (nil, "missing sessionPath")
+                }
+                let durableId = URL(fileURLWithPath: sessionPath)
+                    .deletingPathExtension()
+                    .lastPathComponent
+                if let existing = sessions.values.first(where: { $0.sessionId == durableId }) {
+                    return (existing.activeSessionId, nil)
+                }
+                let wokenId = "woken-\(durableId)"
+                var session: DemoSession
+                if let saved = savedSessions[durableId] {
+                    session = saved
+                    session.activeSessionId = wokenId
+                    session.activity = "idle"
+                    session.lastActivityAt = Date()
+                } else {
+                    session = DemoSession(
+                        activeSessionId: wokenId,
+                        sessionId: durableId,
+                        sessionName: durableId,
+                        activity: "idle",
+                        lastActivityAt: Date(),
+                        messages: [
+                            .object([
+                                "role": .string("user"),
+                                "content": .string("Initial saved prompt for \(durableId)."),
+                                "timestamp": .string(isoString(Date().addingTimeInterval(-3600))),
+                            ]),
+                            .object([
+                                "role": .string("assistant"),
+                                "content": .array([
+                                    .object([
+                                        "type": .string("text"),
+                                        "text": .string("Saved session \(durableId) restored."),
+                                    ]),
+                                ]),
+                                "timestamp": .string(isoString(Date().addingTimeInterval(-3540))),
+                            ]),
+                        ]
+                    )
+                }
+                sessions[wokenId] = session
+                sequenceBySession[wokenId] = UInt64(max(1, session.messages.count))
+                return (wokenId, nil)
+            }
+            let response: JSONValue
+            if let wokenId = createResult.ok {
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string("create"),
+                    "success": .bool(true),
+                    "data": .object([
+                        "activeSessionId": .string(wokenId),
+                    ]),
+                ])
+            } else {
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string("create"),
+                    "success": .bool(false),
+                    "error": .string(createResult.err ?? "create failed"),
+                ])
+            }
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
+        case "prompt", "follow_up", "steer":
+            let activeId = cmd["activeSessionId"]?.stringValue ?? ""
+            let messageText = cmd["message"]?.stringValue ?? ""
+            let behavior = cmd["streamingBehavior"]?.stringValue
+            let queueIfBusy = cmd["queueIfBusy"]?.boolValue
+            let nowDate = Date()
+            let userMessage: JSONValue = .object([
+                "role": .string("user"),
+                "content": .string(messageText),
+                "timestamp": .string(isoString(nowDate)),
+            ])
+
+            let outcome: (sessionName: String?, err: String?) = lock.withLock {
+                sends.append(
+                    RecordedSend(
+                        command: type,
+                        activeSessionId: activeId,
+                        message: messageText,
+                        streamingBehavior: behavior,
+                        queueIfBusy: queueIfBusy
+                    )
+                )
+                if let err = sendFailureMessage {
+                    return (nil, err)
+                }
+                guard var session = sessions[activeId] else {
+                    return (nil, "no such session: \(activeId)")
+                }
+                session.messages.append(userMessage)
+                session.lastActivityAt = nowDate
+                sessions[activeId] = session
+                return (session.sessionName, nil)
+            }
+
+            if let reason = outcome.err {
+                let err: JSONValue = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string(type),
+                    "success": .bool(false),
+                    "error": .string(reason),
+                ])
+                if let encoded = encodeLine(err) {
+                    writeAll(fd: fd, text: encoded)
+                }
+            } else if let sessionName = outcome.sessionName {
+                let response: JSONValue = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string(type),
+                    "success": .bool(true),
+                    "data": .object([:]),
+                ])
+                if let encoded = encodeLine(response) {
+                    writeAll(fd: fd, text: encoded)
+                }
+                pushEvent(
+                    activeSessionId: activeId,
+                    event: .object([
+                        "type": .string("message_start"),
+                        "message": userMessage,
+                    ])
+                )
+                pushEvent(
+                    activeSessionId: activeId,
+                    event: .object([
+                        "type": .string("message_end"),
+                        "message": userMessage,
+                    ])
+                )
+                if enablePeriodicDemoEvents {
+                    scheduleDemoReply(
+                        activeSessionId: activeId,
+                        sessionName: sessionName,
+                        replyingTo: messageText,
+                        behavior: behavior
+                    )
+                }
+            }
+
         default:
             let err: JSONValue = .object([
                 "type": .string("response"),
@@ -465,6 +657,58 @@ public final class DemoDaemonServer: @unchecked Sendable {
                     ])
                 )
             }
+        }
+    }
+
+    private func scheduleDemoReply(
+        activeSessionId: String,
+        sessionName: String,
+        replyingTo: String,
+        behavior: String?
+    ) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, !self.lock.withLock({ self.stopped }) else { return }
+            self.pushEvent(
+                activeSessionId: activeSessionId,
+                event: .object(["type": .string("agent_start")])
+            )
+            let modeNote = behavior.map { " (`\($0)`)" } ?? ""
+            let replyMessage: JSONValue = .object([
+                "role": .string("assistant"),
+                "content": .array([
+                    .object([
+                        "type": .string("text"),
+                        "text": .string("Demo reply from **\(sessionName)**\(modeNote): received \"\(replyingTo)\"."),
+                    ]),
+                ]),
+                "timestamp": .string(self.isoString(Date())),
+            ])
+            self.lock.withLock {
+                if var s = self.sessions[activeSessionId] {
+                    s.messages.append(replyMessage)
+                    s.activity = "idle"
+                    s.lastActivityAt = Date()
+                    self.sessions[activeSessionId] = s
+                }
+            }
+            self.pushEvent(
+                activeSessionId: activeSessionId,
+                event: .object([
+                    "type": .string("message_start"),
+                    "message": replyMessage,
+                ])
+            )
+            self.pushEvent(
+                activeSessionId: activeSessionId,
+                event: .object([
+                    "type": .string("message_end"),
+                    "message": replyMessage,
+                ])
+            )
+            self.pushEvent(
+                activeSessionId: activeSessionId,
+                event: .object(["type": .string("agent_end")])
+            )
         }
     }
 
@@ -821,10 +1065,18 @@ public final class DemoEnvironment: @unchecked Sendable {
             offlineLastActivity: offlineLastActivity
         )
         let attacher = DaemonSessionAttacher(cliPath: cliPath)
+        let sender = DaemonSessionSender(cliPath: cliPath)
+        let resolveSessionPath: @Sendable (String) -> String = { sessionId in
+            AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: dir).path
+        }
         return FleetViewModel(
             store: StateStore(url: stateURL),
             rosterService: rosterService,
             attacher: attacher,
+            sender: sender,
+            terminalLauncher: AppleScriptTerminalLauncher(),
+            sessionPath: resolveSessionPath,
+            cliPath: cliPath,
             isDemoMode: true,
             foregroundInterval: foregroundInterval,
             backgroundInterval: backgroundInterval,

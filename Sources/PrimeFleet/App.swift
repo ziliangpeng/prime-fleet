@@ -6,7 +6,8 @@ import SwiftUI
 /// foreground/background notification hooks.
 @MainActor
 final class AppRuntime {
-    let viewModel: FleetViewModel
+    let viewModel: FleetViewModel?
+    let startupError: String?
     private let demoEnvironment: DemoEnvironment?
     private var observers: [NSObjectProtocol] = []
 
@@ -24,17 +25,21 @@ final class AppRuntime {
                 )
                 self.demoEnvironment = demo
                 self.viewModel = demo.makeViewModel()
+                self.startupError = nil
             } catch {
+                // Never fall back to the real daemon when demo mode fails to start.
                 self.demoEnvironment = nil
-                self.viewModel = FleetViewModel.makeProduction(isDemoMode: true)
+                self.viewModel = nil
+                self.startupError = "Demo mode failed to start: \(error)"
             }
         } else {
             self.demoEnvironment = nil
             self.viewModel = FleetViewModel.makeProduction(isDemoMode: false)
+            self.startupError = nil
         }
 
+        guard let vm = self.viewModel else { return }
         let center = NotificationCenter.default
-        let vm = self.viewModel
         let demo = self.demoEnvironment
         observers.append(
             center.addObserver(
@@ -69,6 +74,7 @@ final class AppRuntime {
     }
 
     func start() {
+        guard let viewModel else { return }
         viewModel.setAppActive(NSApp?.isActive ?? true)
         viewModel.start()
     }
@@ -80,10 +86,19 @@ struct PrimeFleetApp: App {
 
     var body: some Scene {
         WindowGroup("Prime Fleet") {
-            MainWindowView(viewModel: runtime.viewModel)
-                .onAppear {
-                    runtime.start()
-                }
+            if let viewModel = runtime.viewModel {
+                MainWindowView(viewModel: viewModel)
+                    .onAppear {
+                        runtime.start()
+                    }
+            } else {
+                ContentUnavailableView(
+                    "Unable to start Prime Fleet",
+                    systemImage: "exclamationmark.triangle",
+                    description: Text(runtime.startupError ?? "Unknown startup error.")
+                )
+                .frame(minWidth: 520, minHeight: 320)
+            }
         }
         .defaultSize(width: 1020, height: 680)
     }

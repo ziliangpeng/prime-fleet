@@ -28,6 +28,12 @@ public final class FleetViewModel {
     public private(set) var conversation: ConversationModel = ConversationModel()
     public private(set) var connectionState: ConversationConnectionState = .none
     public private(set) var state: AppState
+    public private(set) var draftsByBot: [String: String] = [:]
+    public private(set) var pendingMessagesByBot: [String: [PendingMessage]] = [:]
+    public private(set) var sendErrorByBot: [String: String] = [:]
+    public private(set) var wakingBots: Set<String> = []
+    public private(set) var sendingBots: Set<String> = []
+    public private(set) var terminalError: String?
     public let isDemoMode: Bool
 
     // MARK: - Dependencies & internals
@@ -35,6 +41,10 @@ public final class FleetViewModel {
     private let store: StateStore
     private let rosterService: RosterService
     private let attacher: any SessionAttacher
+    private let sender: any SessionSender
+    private let terminalLauncher: any TerminalLaunching
+    private let sessionPath: @Sendable (String) -> String
+    private let cliPath: String
     private let now: @Sendable () -> Date
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
@@ -45,6 +55,14 @@ public final class FleetViewModel {
     private var botsByName: [String: Bot] = [:]
     private var baselineActivityAt: [String: Date] = [:]
     private var previousWorking: [String: Bool] = [:]
+
+    private struct RecentlyWoken {
+        let sessionId: String
+        let activeSessionId: String
+        let wokenAt: Date
+    }
+
+    private var recentlyWoken: [String: RecentlyWoken] = [:]
 
     private struct AttachTarget: Equatable {
         let botName: String
@@ -64,6 +82,12 @@ public final class FleetViewModel {
         store: StateStore,
         rosterService: RosterService,
         attacher: any SessionAttacher,
+        sender: any SessionSender = DaemonSessionSender(),
+        terminalLauncher: any TerminalLaunching = AppleScriptTerminalLauncher(),
+        sessionPath: @escaping @Sendable (String) -> String = {
+            AgentPaths.transcriptURL(sessionId: $0).path
+        },
+        cliPath: String = DaemonDiscovery.cliPath,
         isDemoMode: Bool = false,
         foregroundInterval: TimeInterval = RosterRefresher.foregroundInterval,
         backgroundInterval: TimeInterval = RosterRefresher.backgroundInterval,
@@ -73,6 +97,10 @@ public final class FleetViewModel {
         self.store = store
         self.rosterService = rosterService
         self.attacher = attacher
+        self.sender = sender
+        self.terminalLauncher = terminalLauncher
+        self.sessionPath = sessionPath
+        self.cliPath = cliPath
         self.isDemoMode = isDemoMode
         self.foregroundInterval = foregroundInterval
         self.backgroundInterval = backgroundInterval
@@ -82,7 +110,8 @@ public final class FleetViewModel {
     }
 
     /// Production factory wiring `FleetFile`, `DaemonSessionLister`, `DaemonSessionAttacher`,
-    /// transcript-mtime fallback for offline bots, and `StateStore`.
+    /// `DaemonSessionSender`, `AppleScriptTerminalLauncher`, transcript-mtime fallback for
+    /// offline bots, and `StateStore`.
     public static func makeProduction(
         agentDirectory: URL = AgentPaths.agentDirectory(),
         stateStore: StateStore = StateStore(),
@@ -103,10 +132,18 @@ public final class FleetViewModel {
             offlineLastActivity: offlineLastActivity
         )
         let attacher = DaemonSessionAttacher(cliPath: cliPath, socketPath: socketPath)
+        let sender = DaemonSessionSender(cliPath: cliPath, socketPath: socketPath)
+        let resolveSessionPath: @Sendable (String) -> String = { sessionId in
+            AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: agentDirectory).path
+        }
         return FleetViewModel(
             store: stateStore,
             rosterService: rosterService,
             attacher: attacher,
+            sender: sender,
+            terminalLauncher: AppleScriptTerminalLauncher(),
+            sessionPath: resolveSessionPath,
+            cliPath: cliPath,
             isDemoMode: isDemoMode
         )
     }
@@ -275,6 +312,219 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: true)
     }
 
+    // MARK: - Input, send mode, sending, waking, Open in Terminal (P6, P7)
+
+    /// Persisted send mode: `.followUp` (default) or `.steer` (P6, A6).
+    public var sendMode: SendMode {
+        state.sendMode
+    }
+
+    public func setSendMode(_ mode: SendMode) {
+        guard state.sendMode != mode else { return }
+        state.sendMode = mode
+        persistState()
+    }
+
+    public func draft(for botName: String) -> String {
+        draftsByBot[botName] ?? ""
+    }
+
+    public func setDraft(_ text: String, for botName: String) {
+        if text.isEmpty {
+            draftsByBot.removeValue(forKey: botName)
+        } else {
+            draftsByBot[botName] = text
+        }
+    }
+
+    public var currentDraft: String {
+        get {
+            guard let name = selectedBotName else { return "" }
+            return draft(for: name)
+        }
+        set {
+            guard let name = selectedBotName else { return }
+            setDraft(newValue, for: name)
+        }
+    }
+
+    public func pendingMessages(for botName: String) -> [PendingMessage] {
+        pendingMessagesByBot[botName] ?? []
+    }
+
+    public var currentPendingMessages: [PendingMessage] {
+        guard let name = selectedBotName else { return [] }
+        return pendingMessages(for: name)
+    }
+
+    public func sendError(for botName: String) -> String? {
+        sendErrorByBot[botName]
+    }
+
+    public var currentSendError: String? {
+        guard let name = selectedBotName else { return nil }
+        return sendError(for: name)
+    }
+
+    public func clearSendError(for botName: String) {
+        sendErrorByBot.removeValue(forKey: botName)
+    }
+
+    public func clearTerminalError() {
+        terminalError = nil
+    }
+
+    public func isWaking(_ botName: String) -> Bool {
+        wakingBots.contains(botName)
+    }
+
+    public func isSending(_ botName: String) -> Bool {
+        sendingBots.contains(botName)
+    }
+
+    public var isSelectedBotWaking: Bool {
+        guard let name = selectedBotName else { return false }
+        return isWaking(name)
+    }
+
+    public var isSelectedBotSending: Bool {
+        guard let name = selectedBotName else { return false }
+        return isSending(name)
+    }
+
+    public var canSendCurrentDraft: Bool {
+        guard let name = selectedBotName, botsByName[name] != nil else { return false }
+        guard !sendingBots.contains(name), !wakingBots.contains(name) else { return false }
+        return !draft(for: name).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Submit the selected bot's current draft through the daemon.
+    public func sendMessage() async {
+        guard let botName = selectedBotName else { return }
+        await sendMessage(for: botName)
+    }
+
+    /// Submit `botName`'s draft as a genuine user message (P6, A3).
+    /// Wakes an offline bot automatically (`openSavedSession`), attaches so live
+    /// events arrive immediately, sends using `state.sendMode`, records `lastSentAt`,
+    /// and updates Recent ordering. On failure, keeps the text in the draft and sets
+    /// an error line without changing `lastSentAt`.
+    public func sendMessage(for botName: String) async {
+        guard let bot = botsByName[botName] else { return }
+        guard !sendingBots.contains(botName), !wakingBots.contains(botName) else { return }
+
+        let originalDraft = draft(for: botName)
+        let messageText = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !messageText.isEmpty else { return }
+
+        let mode = state.sendMode
+        sendErrorByBot.removeValue(forKey: botName)
+        draftsByBot.removeValue(forKey: botName)
+        sendingBots.insert(botName)
+
+        let baseline = computePendingBaseline(for: botName, text: messageText)
+        let pending = PendingMessage(
+            text: messageText,
+            mode: mode,
+            sentAt: now(),
+            baselineMatchingCount: baseline
+        )
+        pendingMessagesByBot[botName, default: []].append(pending)
+
+        var didWake = false
+        do {
+            let activeSessionId: String
+            if bot.isOnline, let liveId = bot.activeSessionId {
+                activeSessionId = liveId
+            } else {
+                didWake = true
+                wakingBots.insert(botName)
+                let path = sessionPath(bot.sessionId)
+                let wokenId = try await sender.openSavedSession(sessionPath: path)
+                let wokenAt = now()
+                recentlyWoken[botName] = RecentlyWoken(
+                    sessionId: bot.sessionId,
+                    activeSessionId: wokenId,
+                    wokenAt: wokenAt
+                )
+                let updatedBot = Bot(
+                    name: bot.name,
+                    sessionId: bot.sessionId,
+                    activeSessionId: wokenId,
+                    isOnline: true,
+                    isWorking: false,
+                    lastActivityAt: bot.lastActivityAt ?? wokenAt
+                )
+                botsByName[botName] = updatedBot
+                recomputeSections()
+
+                // Attach before sending when viewing this bot so history loads first,
+                // giving an exact baseline for pending-bubble reconciliation and
+                // capturing the immediate live events of the reply.
+                if selectedBotName == botName {
+                    await attachForWake(
+                        botName: botName,
+                        sessionId: bot.sessionId,
+                        activeSessionId: wokenId
+                    )
+                    updatePendingBaseline(
+                        id: pending.id,
+                        botName: botName,
+                        text: messageText
+                    )
+                }
+                activeSessionId = wokenId
+            }
+
+            try await sender.send(
+                activeSessionId: activeSessionId,
+                message: messageText,
+                mode: mode
+            )
+
+            wakingBots.remove(botName)
+            sendingBots.remove(botName)
+
+            let sentAt = now()
+            state.recordSent(botName, at: sentAt)
+            markBotSeen(botName)
+            persistState()
+            recomputeSections()
+            reconcilePendingMessages(for: botName)
+
+            if didWake {
+                Task { [weak self] in
+                    await self?.refreshNow()
+                }
+            }
+        } catch {
+            wakingBots.remove(botName)
+            sendingBots.remove(botName)
+            removePendingMessage(id: pending.id, for: botName)
+            if draftsByBot[botName]?.isEmpty ?? true {
+                draftsByBot[botName] = originalDraft
+            }
+            sendErrorByBot[botName] = String(describing: error)
+        }
+    }
+
+    /// Build the configured (or default) terminal command for `botName` and open
+    /// it in Terminal.app (P4, P7).
+    public func openInTerminal(_ botName: String) async {
+        guard let bot = botsByName[botName] else { return }
+        terminalError = nil
+        let command = TerminalCommandBuilder.buildCommand(
+            for: bot,
+            template: state.terminalCommand,
+            cliPath: cliPath
+        )
+        do {
+            try await terminalLauncher.launch(command: command)
+        } catch {
+            terminalError = String(describing: error)
+        }
+    }
+
     // MARK: - Roster application
 
     func applyRosterSnapshot(_ snapshot: RosterSnapshot) {
@@ -306,10 +556,63 @@ public final class FleetViewModel {
                 {
                     previousWorking[rename.to] = wasWorking
                 }
+                if let draft = draftsByBot.removeValue(forKey: rename.from),
+                    draftsByBot[rename.to] == nil
+                {
+                    draftsByBot[rename.to] = draft
+                }
+                if let pending = pendingMessagesByBot.removeValue(forKey: rename.from),
+                    pendingMessagesByBot[rename.to] == nil
+                {
+                    pendingMessagesByBot[rename.to] = pending
+                }
+                if let sendErr = sendErrorByBot.removeValue(forKey: rename.from),
+                    sendErrorByBot[rename.to] == nil
+                {
+                    sendErrorByBot[rename.to] = sendErr
+                }
+                if wakingBots.remove(rename.from) != nil {
+                    wakingBots.insert(rename.to)
+                }
+                if sendingBots.remove(rename.from) != nil {
+                    sendingBots.insert(rename.to)
+                }
+                if let woken = recentlyWoken.removeValue(forKey: rename.from),
+                    recentlyWoken[rename.to] == nil
+                {
+                    recentlyWoken[rename.to] = woken
+                }
             }
         }
 
-        botsByName = Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.name, $0) })
+        let previousBots = botsByName
+        var nextBots = Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.name, $0) })
+        let currentTime = now()
+        for (name, bot) in nextBots {
+            if let old = previousBots[name], old.sessionId != bot.sessionId {
+                pendingMessagesByBot.removeValue(forKey: name)
+                recentlyWoken.removeValue(forKey: name)
+            }
+            if let woken = recentlyWoken[name] {
+                if bot.isOnline {
+                    recentlyWoken.removeValue(forKey: name)
+                } else if bot.sessionId == woken.sessionId
+                    && (wakingBots.contains(name) || currentTime.timeIntervalSince(woken.wokenAt) < 5.0)
+                {
+                    nextBots[name] = Bot(
+                        name: bot.name,
+                        sessionId: bot.sessionId,
+                        activeSessionId: woken.activeSessionId,
+                        isOnline: true,
+                        isWorking: bot.isWorking,
+                        lastActivityAt: bot.lastActivityAt ?? woken.wokenAt
+                    )
+                } else if !wakingBots.contains(name) {
+                    recentlyWoken.removeValue(forKey: name)
+                }
+            }
+        }
+        botsByName = nextBots
         recomputeSections()
 
         // Resolve selection: restore saved selection on initial load, or fall back to
@@ -473,6 +776,7 @@ public final class FleetViewModel {
                     self.conversation.load(snapshot: result.snapshot)
                 }
                 self.connectionState = .attached
+                self.reconcilePendingMessages(for: target.botName)
                 self.markBotSeen(target.botName)
                 result.handle.startDeliveringEvents()
             } catch {
@@ -520,8 +824,11 @@ public final class FleetViewModel {
         }
 
         let changed = conversation.apply(frame)
-        if changed && selectedBotName == target.botName {
-            markBotSeen(target.botName)
+        if changed {
+            reconcilePendingMessages(for: target.botName)
+            if selectedBotName == target.botName {
+                markBotSeen(target.botName)
+            }
         }
     }
 
@@ -558,6 +865,130 @@ public final class FleetViewModel {
         }
         if resetConversation {
             conversation = ConversationModel()
+        }
+    }
+
+    /// Attach synchronously during an offline wake before sending the user's message,
+    /// so saved history loads first and live events from the new turn arrive immediately.
+    private func attachForWake(botName: String, sessionId: String, activeSessionId: String) async {
+        let target = AttachTarget(
+            botName: botName,
+            sessionId: sessionId,
+            activeSessionId: activeSessionId
+        )
+        let isNewSession = loadedBotName != botName || loadedSessionId != sessionId
+        teardownAttachment(resetConversation: isNewSession)
+        loadedBotName = botName
+        loadedSessionId = sessionId
+        currentTarget = target
+        attachGeneration += 1
+        let generation = attachGeneration
+        connectionState = .attaching
+
+        do {
+            let result = try await attacher.attach(
+                activeSessionId: activeSessionId,
+                resumeCursor: nil,
+                onEvent: { [weak self] frame in
+                    Task { @MainActor [weak self] in
+                        self?.handleLiveEvent(frame, generation: generation, target: target)
+                    }
+                },
+                onDisconnect: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.handleUnexpectedDisconnect(generation: generation, target: target)
+                    }
+                }
+            )
+            guard attachGeneration == generation, currentTarget == target else {
+                await result.handle.detach()
+                return
+            }
+            activeHandle = result.handle
+            conversation.load(snapshot: result.snapshot)
+            connectionState = .attached
+            reconcilePendingMessages(for: botName)
+            markBotSeen(botName)
+            result.handle.startDeliveringEvents()
+        } catch {
+            // Do not abort the send if pre-send attach failed; the post-wake roster
+            // refresh or user retry will attach cleanly.
+            if attachGeneration == generation, currentTarget == target {
+                connectionState = .error(String(describing: error))
+            }
+        }
+    }
+
+    // MARK: - Pending message reconciliation
+
+    private func computePendingBaseline(for botName: String, text: String) -> Int {
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let transcriptMatches = (loadedBotName == botName)
+            ? matchingUserMessageCount(for: normalized)
+            : 0
+        let existingPendingMatches = (pendingMessagesByBot[botName] ?? []).filter {
+            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
+        }.count
+        return transcriptMatches + existingPendingMatches
+    }
+
+    private func updatePendingBaseline(id: UUID, botName: String, text: String) {
+        guard var list = pendingMessagesByBot[botName],
+            let idx = list.firstIndex(where: { $0.id == id })
+        else { return }
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let transcriptMatches = (loadedBotName == botName)
+            ? matchingUserMessageCount(for: normalized)
+            : 0
+        let earlierMatches = list[..<idx].filter {
+            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
+        }.count
+        let old = list[idx]
+        list[idx] = PendingMessage(
+            id: old.id,
+            text: old.text,
+            mode: old.mode,
+            sentAt: old.sentAt,
+            baselineMatchingCount: transcriptMatches + earlierMatches
+        )
+        pendingMessagesByBot[botName] = list
+    }
+
+    private func removePendingMessage(id: UUID, for botName: String) {
+        guard var list = pendingMessagesByBot[botName] else { return }
+        list.removeAll { $0.id == id }
+        if list.isEmpty {
+            pendingMessagesByBot.removeValue(forKey: botName)
+        } else {
+            pendingMessagesByBot[botName] = list
+        }
+    }
+
+    private func reconcilePendingMessages(for botName: String) {
+        guard loadedBotName == botName,
+            let existing = pendingMessagesByBot[botName],
+            !existing.isEmpty
+        else { return }
+        let remaining = existing.filter { pending in
+            let normalized = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return matchingUserMessageCount(for: normalized) <= pending.baselineMatchingCount
+        }
+        if remaining.isEmpty {
+            pendingMessagesByBot.removeValue(forKey: botName)
+        } else if remaining != existing {
+            pendingMessagesByBot[botName] = remaining
+        }
+    }
+
+    private func matchingUserMessageCount(for normalizedText: String) -> Int {
+        conversation.items.reduce(0) { count, item in
+            switch item {
+            case let .startPrompt(user), let .user(user):
+                let trimmed = user.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed == normalizedText ? count + 1 : count
+            default:
+                return count
+            }
         }
     }
 

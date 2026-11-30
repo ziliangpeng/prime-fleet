@@ -46,6 +46,9 @@ struct SidebarView: View {
                                         Button("Unpin") {
                                             viewModel.unpin(bot.name)
                                         }
+                                        Button("Open in Terminal") {
+                                            Task { await viewModel.openInTerminal(bot.name) }
+                                        }
                                     }
                                 }
                                 .onMove { source, destination in
@@ -67,6 +70,9 @@ struct SidebarView: View {
                                     .contextMenu {
                                         Button("Pin") {
                                             viewModel.pin(bot.name)
+                                        }
+                                        Button("Open in Terminal") {
+                                            Task { await viewModel.openInTerminal(bot.name) }
                                         }
                                     }
                                 }
