@@ -5,6 +5,7 @@ import SwiftUI
 /// sections, plus daemon error status at the bottom (requirements/product.md P2–P4).
 struct SidebarView: View {
     let viewModel: FleetViewModel
+    @Environment(\.colorScheme) private var colorScheme
 
     private var selectionBinding: Binding<String?> {
         Binding(
@@ -42,6 +43,9 @@ struct SidebarView: View {
                                         now: context.date
                                     )
                                     .tag(bot.name)
+                                    .listRowBackground(
+                                        pinnedRowBackground(isSelected: viewModel.selectedBotName == bot.name)
+                                    )
                                     .contextMenu {
                                         Button("Unpin") {
                                             viewModel.unpin(bot.name)
@@ -105,6 +109,17 @@ struct SidebarView: View {
                 .help(failure.description)
             }
         }
+    }
+
+    private var pinnedRowTint: Color {
+        Color.blue.opacity(colorScheme == .dark ? 0.18 : 0.12)
+    }
+
+    private func pinnedRowBackground(isSelected: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(isSelected ? Color.clear : pinnedRowTint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 1)
     }
 
     private func failureBannerTitle(_ failure: RosterFailure) -> String {
