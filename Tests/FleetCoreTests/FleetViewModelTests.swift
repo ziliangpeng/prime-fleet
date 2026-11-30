@@ -704,6 +704,39 @@ private struct NoopSessionSender: SessionSender {
     vm.stop()
 }
 
+@Test @MainActor func cliNotFoundSurfacesToViewModelInsteadOfEmptyLists() async throws {
+    // A GUI launch whose PATH lacks the CLI (#34): the roster keeps its last
+    // good rows and the view model reports the dedicated failure, so the
+    // sidebar shows the error banner instead of empty lists.
+    let dir = makeTempDir("pf-vm-cli-missing")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+    """#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-live-1", sessionId: "fake-session-alpha",
+                          activity: "idle", hasLiveWorker: true,
+                          lastActivityAt: isoDate("2026-01-02T00:00:00Z")),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeSessionAttacher()
+    )
+    await vm.refreshNow()
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha"])
+
+    lister.setFailure(DaemonDiscovery.DiscoveryError.cliNotFound("prime-agent"))
+    await vm.refreshNow()
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha"])
+    guard case let .cliNotFound(reason) = vm.rosterFailure else {
+        Issue.record("expected cliNotFound rosterFailure, got \(String(describing: vm.rosterFailure))")
+        return
+    }
+    #expect(reason.contains("prime-agent CLI not found"))
+
+    vm.stop()
+}
+
 // MARK: - End-to-end integration test with DemoEnvironment + real Unix-socket DaemonClient
 
 @Test @MainActor func demoEnvironmentWiresFullStackOverFakeUnixSocket() async throws {

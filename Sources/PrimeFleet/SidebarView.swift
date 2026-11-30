@@ -193,6 +193,7 @@ struct SidebarView: View {
         switch failure {
         case .daemonUnreachable: return "daemon unreachable"
         case .fleetFileUnreadable: return "fleet.json unreadable"
+        case .cliNotFound: return "prime-agent CLI not found — set PRIME_FLEET_CLI"
         }
     }
 }

@@ -1,0 +1,147 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// DaemonDiscovery's CLI resolution for GUI launches (#34): an app launched
+// from Finder or the Dock inherits PATH=/usr/bin:/bin:/usr/sbin:/sbin, which
+// never contains the CLI, so discovery must also find it in the fallback
+// install directories, hand the extended PATH to the child process, and fail
+// with a clear error instead of an empty roster. All CLIs here are fake bash
+// scripts in temp directories; no real CLI or daemon is ever contacted.
+
+private func makeTempHome() -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("pf-disc-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+/// Write a fake `prime-agent` into `<home>/.local/bin`. `statusLine` is the
+/// shell line it runs for any arguments, so tests can report a fixed socket
+/// path or the child process's `$PATH`.
+private func makeFakeCLI(home: URL, statusLine: String) throws -> URL {
+    let bin = home.appendingPathComponent(".local/bin", isDirectory: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    let cli = bin.appendingPathComponent("prime-agent")
+    let script = """
+    #!/bin/bash
+    \(statusLine)
+    """
+    try Data(script.utf8).write(to: cli)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+    return cli
+}
+
+/// The environment a Finder/Dock launch inherits (minimal GUI PATH).
+private func guiEnvironment(home: URL) -> [String: String] {
+    ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home.path]
+}
+
+@Test func discoveryFindsCLIInUsersLocalBinUnderGUIPath() throws {
+    let home = makeTempHome()
+    let socketPath = "/tmp/pf-disc-\(UUID().uuidString.prefix(8)).sock"
+    _ = try makeFakeCLI(home: home, statusLine: "echo '[{\"isDefault\": true, \"socketPath\": \"\(socketPath)\"}]'")
+
+    let found = try DaemonDiscovery.socketPath(
+        cliPath: "prime-agent",
+        homeDirectory: home,
+        environment: guiEnvironment(home: home)
+    )
+    #expect(found == socketPath)
+}
+
+@Test func discoveryFindsCLIOnTheProcessPath() throws {
+    let home = makeTempHome()
+    let bin = home.appendingPathComponent("custom-bin", isDirectory: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    let cli = bin.appendingPathComponent("prime-agent")
+    try Data("#!/bin/bash\necho '{\"socketPath\": \"/tmp/pf-disc-path.sock\"}'\n".utf8).write(to: cli)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+
+    let found = try DaemonDiscovery.socketPath(
+        cliPath: "prime-agent",
+        homeDirectory: home,
+        environment: ["PATH": "/usr/bin:\(bin.path)", "HOME": home.path]
+    )
+    #expect(found == "/tmp/pf-disc-path.sock")
+}
+
+@Test func explicitCLIPathIsRunVerbatimUnderGUIPath() throws {
+    // A `$PRIME_FLEET_CLI`-style absolute path works even though it is on no PATH.
+    let home = makeTempHome()
+    let cli = try makeFakeCLI(home: home, statusLine: "echo '{\"socketPath\": \"/tmp/pf-disc-explicit.sock\"}'")
+
+    let found = try DaemonDiscovery.socketPath(
+        cliPath: cli.path,
+        homeDirectory: home,
+        environment: guiEnvironment(home: home)
+    )
+    #expect(found == "/tmp/pf-disc-explicit.sock")
+}
+
+@Test func childProcessReceivesTheExtendedPath() throws {
+    // The fake CLI reports the PATH it was spawned with as its "socket path".
+    let home = makeTempHome()
+    _ = try makeFakeCLI(home: home, statusLine: #"echo '[{"isDefault": true, "socketPath": "'"$PATH"'"}]'"#)
+
+    let childPath = try DaemonDiscovery.socketPath(
+        cliPath: "prime-agent",
+        homeDirectory: home,
+        environment: guiEnvironment(home: home)
+    )
+    // Process PATH first, then the fallback directories.
+    #expect(childPath.hasPrefix("/usr/bin:/bin:/usr/sbin:/sbin:"))
+    #expect(childPath.contains(home.appendingPathComponent(".local/bin").path))
+    #expect(childPath.contains("/opt/homebrew/bin"))
+    #expect(childPath.contains("/usr/local/bin"))
+}
+
+@Test func searchDirectoriesAppendFallbacksAndDeduplicate() {
+    let home = URL(fileURLWithPath: "/tmp/pf-disc-fake-home")
+    let localBin = home.appendingPathComponent(".local/bin").path
+    let directories = DaemonDiscovery.searchDirectories(
+        homeDirectory: home,
+        environment: ["PATH": "/usr/bin:\(localBin)"]
+    )
+    #expect(directories == ["/usr/bin", localBin, "/opt/homebrew/bin", "/usr/local/bin"])
+}
+
+@Test func discoveryThrowsClearErrorWhenCLIMissingEverywhere() throws {
+    // Empty temp home + minimal GUI PATH: nothing executable anywhere.
+    let home = makeTempHome()
+    do {
+        _ = try DaemonDiscovery.statusReport(
+            cliPath: "prime-agent",
+            homeDirectory: home,
+            environment: guiEnvironment(home: home)
+        )
+        Issue.record("expected cliNotFound error")
+    } catch let error as DaemonDiscovery.DiscoveryError {
+        guard case let .cliNotFound(requested) = error else {
+            Issue.record("unexpected error: \(error)")
+            return
+        }
+        #expect(requested == "prime-agent")
+        #expect(String(describing: error).contains("prime-agent CLI not found"))
+        #expect(String(describing: error).contains("PRIME_FLEET_CLI"))
+    } catch {
+        Issue.record("unexpected error: \(error)")
+    }
+}
+
+@Test func nonExecutableCLIPathIsReportedAsNotFound() throws {
+    let home = makeTempHome()
+    let missing = home.appendingPathComponent("nowhere/prime-agent").path
+    #expect(DaemonDiscovery.resolveCLI(cliPath: missing, homeDirectory: home, environment: guiEnvironment(home: home)) == nil)
+    do {
+        _ = try DaemonDiscovery.statusReport(cliPath: missing, homeDirectory: home, environment: guiEnvironment(home: home))
+        Issue.record("expected cliNotFound error")
+    } catch let error as DaemonDiscovery.DiscoveryError {
+        guard case .cliNotFound = error else {
+            Issue.record("unexpected error: \(error)")
+            return
+        }
+    } catch {
+        Issue.record("unexpected error: \(error)")
+    }
+}

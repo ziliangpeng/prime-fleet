@@ -262,6 +262,41 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
     #expect(snapshot.bots == goodBots)
 }
 
+@Test func cliNotFoundSurfacesAsItsOwnFailureAndKeepsLastGoodBots() async throws {
+    // GUI PATH without the CLI (#34): the failure must say the CLI is missing
+    // (with the PRIME_FLEET_CLI fix), not "daemon unreachable", and the last
+    // good rows stay so the sidebar is never just empty.
+    let dir = tempDir()
+    let url = writeFleetFile(dir, fleetJSON(#"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+    """#))
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-live-1", sessionId: "fake-session-alpha",
+                          activity: "idle", hasLiveWorker: true,
+                          lastActivityAt: date("2026-01-02T00:00:00Z")),
+    ])
+    let service = RosterService(fleetFile: FleetFile(url: url), lister: lister)
+
+    var snapshot = await service.refresh()
+    let goodBots = snapshot.bots
+    #expect(snapshot.bots[0].isOnline)
+
+    lister.setError(DaemonDiscovery.DiscoveryError.cliNotFound("prime-agent"))
+    snapshot = await service.refresh()
+    guard case let .cliNotFound(reason) = snapshot.failure else {
+        Issue.record("expected cliNotFound failure, got \(String(describing: snapshot.failure))")
+        return
+    }
+    #expect(reason.contains("prime-agent CLI not found"))
+    #expect(reason.contains("PRIME_FLEET_CLI"))
+    #expect(snapshot.bots == goodBots)
+
+    // Recovery returns to a clean snapshot.
+    lister.setError(nil)
+    snapshot = await service.refresh()
+    #expect(snapshot.failure == nil)
+}
+
 @Test func corruptFleetFileKeepsLastGoodBotsAndSetsFailure() async throws {
     let dir = tempDir()
     let url = writeFleetFile(dir, fleetJSON(#"""

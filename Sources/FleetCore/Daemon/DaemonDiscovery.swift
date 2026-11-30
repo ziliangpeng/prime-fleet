@@ -6,14 +6,26 @@ import Foundation
 /// so it is always discovered at runtime, never hard-coded: Prime Fleet runs
 /// `prime-agent status --json` and reads `socketPath` from the report, the
 /// same source the official clients use.
+///
+/// The `prime-agent` CLI itself must also be found at runtime (#34): an app
+/// launched from Finder or the Dock inherits the GUI environment, whose PATH
+/// is only `/usr/bin:/bin:/usr/sbin:/sbin`, so relying on the process PATH
+/// alone fails. The CLI is resolved against an extended PATH that also covers
+/// the usual install locations, and the child process receives that extended
+/// PATH too.
 public enum DaemonDiscovery {
     public enum DiscoveryError: Error, CustomStringConvertible, Sendable {
+        /// The `prime-agent` CLI was not executable anywhere (extended PATH
+        /// plus the fallback install directories).
+        case cliNotFound(String)
         case cliFailed(String)
         case noDaemon
         case badReport(String)
 
         public var description: String {
             switch self {
+            case let .cliNotFound(requested):
+                return "prime-agent CLI not found (\(requested)) — set PRIME_FLEET_CLI to its absolute path"
             case let .cliFailed(output):
                 return "prime-agent status --json failed: \(output)"
             case .noDaemon:
@@ -25,15 +37,75 @@ public enum DaemonDiscovery {
     }
 
     /// The `prime-agent` executable to invoke. `$PRIME_FLEET_CLI` overrides
-    /// it for tests and demos; default `prime-agent` from `PATH`.
+    /// it for tests and demos; default the `prime-agent` name, which
+    /// `resolveCLI` maps to an absolute path at run time.
     public static var cliPath: String {
         ProcessInfo.processInfo.environment["PRIME_FLEET_CLI"] ?? "prime-agent"
     }
 
+    /// Install directories searched in addition to the process PATH: the
+    /// per-user `~/.local/bin` plus the two common Homebrew prefixes. Derived
+    /// from the home directory, never hard-coded per machine.
+    public static func fallbackDirectories(homeDirectory: URL) -> [String] {
+        [
+            homeDirectory.appendingPathComponent(".local/bin").path,
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+    }
+
+    /// The process PATH entries plus the fallback directories, in search
+    /// order, de-duplicated. Also the PATH handed to the CLI child process,
+    /// so the CLI (and anything it spawns) survives a GUI launch.
+    public static func searchDirectories(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String] {
+        let pathEntries = (environment["PATH"] ?? "")
+            .split(separator: ":")
+            .map(String.init)
+        var seen = Set<String>()
+        var directories: [String] = []
+        for directory in pathEntries + fallbackDirectories(homeDirectory: homeDirectory)
+        where seen.insert(directory).inserted {
+            directories.append(directory)
+        }
+        return directories
+    }
+
+    /// Resolve the CLI to an absolute executable path. A `cliPath` containing
+    /// a path separator (`$PRIME_FLEET_CLI` overrides, fake CLIs) is used
+    /// verbatim when it is executable; a bare name is searched in the
+    /// extended PATH. Nil when nothing executable is found.
+    public static func resolveCLI(
+        cliPath: String = DaemonDiscovery.cliPath,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        if cliPath.contains("/") {
+            return FileManager.default.isExecutableFile(atPath: cliPath) ? cliPath : nil
+        }
+        for directory in searchDirectories(homeDirectory: homeDirectory, environment: environment) {
+            let candidate = directory + "/" + cliPath
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
     /// Run `prime-agent status --json` and return the default daemon's socket
     /// path (the entry with `isDefault`, else the first entry).
-    public static func socketPath(cliPath: String = DaemonDiscovery.cliPath) throws -> String {
-        let report = try statusReport(cliPath: cliPath)
+    public static func socketPath(
+        cliPath: String = DaemonDiscovery.cliPath,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> String {
+        let report = try statusReport(
+            cliPath: cliPath,
+            homeDirectory: homeDirectory,
+            environment: environment
+        )
         guard let first = report.first else {
             throw DiscoveryError.noDaemon
         }
@@ -47,14 +119,30 @@ public enum DaemonDiscovery {
     }
 
     /// The parsed `status --json` report. Accepts either a JSON array (real CLI)
-    /// or a single JSON object (simple fake CLIs).
-    public static func statusReport(cliPath: String = DaemonDiscovery.cliPath) throws -> [JSONValue] {
+    /// or a single JSON object (simple fake CLIs). `homeDirectory` and
+    /// `environment` are injectable so tests can simulate a GUI launch
+    /// (minimal PATH, temp home) without touching the real CLI.
+    public static func statusReport(
+        cliPath: String = DaemonDiscovery.cliPath,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> [JSONValue] {
+        guard let executable = resolveCLI(
+            cliPath: cliPath,
+            homeDirectory: homeDirectory,
+            environment: environment
+        ) else {
+            throw DiscoveryError.cliNotFound(cliPath)
+        }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: cliPath == "prime-agent"
-            ? "/usr/bin/env" : cliPath)
-        process.arguments = cliPath == "prime-agent"
-            ? ["prime-agent", "status", "--json"] : ["status", "--json"]
-        process.environment = ProcessInfo.processInfo.environment
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["status", "--json"]
+        var childEnvironment = environment
+        childEnvironment["PATH"] = searchDirectories(
+            homeDirectory: homeDirectory,
+            environment: environment
+        ).joined(separator: ":")
+        process.environment = childEnvironment
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
