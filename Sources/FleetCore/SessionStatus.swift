@@ -1,0 +1,206 @@
+/// Runtime status decoded from a daemon `list` row (issue #32) and the
+/// one-line format shown under the input bar: model, thinking level, current
+/// activity detail, running subagents, cron, queued messages and usage
+/// (requirements/product.md P5; docs/daemon-protocol.md).
+///
+/// Every field is optional so older daemons whose `list` rows lack them keep
+/// working: a row with none of these fields decodes to `nil` and the status
+/// line simply stays hidden.
+import Foundation
+
+/// The status fields of one daemon `list` row, as reported by the roster
+/// refresh (no extra requests; issue #32).
+public struct SessionStatus: Equatable, Sendable {
+    /// `model.name`, falling back to `model.id`.
+    public let modelName: String?
+    /// `thinkingLevel` ("off", "low", "medium", "high").
+    public let thinkingLevel: String?
+    public let isStreaming: Bool
+    public let isRunningTools: Bool
+    public let isBashRunning: Bool
+    public let isCompacting: Bool
+    public let isQuotaParked: Bool
+    public let hasRunningSubagents: Bool
+    public let hasRegisteredCronJob: Bool
+    /// `sessionActions.queuedCount` plus the counts of its `steering` and
+    /// `followUps` arrays.
+    public let queuedCount: Int
+    public let steeringCount: Int
+    public let followUpCount: Int
+    /// `usage.inputTokens` / `outputTokens` / `cost`.
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let cost: Double
+
+    public init(
+        modelName: String? = nil,
+        thinkingLevel: String? = nil,
+        isStreaming: Bool = false,
+        isRunningTools: Bool = false,
+        isBashRunning: Bool = false,
+        isCompacting: Bool = false,
+        isQuotaParked: Bool = false,
+        hasRunningSubagents: Bool = false,
+        hasRegisteredCronJob: Bool = false,
+        queuedCount: Int = 0,
+        steeringCount: Int = 0,
+        followUpCount: Int = 0,
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cost: Double = 0
+    ) {
+        self.modelName = modelName
+        self.thinkingLevel = thinkingLevel
+        self.isStreaming = isStreaming
+        self.isRunningTools = isRunningTools
+        self.isBashRunning = isBashRunning
+        self.isCompacting = isCompacting
+        self.isQuotaParked = isQuotaParked
+        self.hasRunningSubagents = hasRunningSubagents
+        self.hasRegisteredCronJob = hasRegisteredCronJob
+        self.queuedCount = queuedCount
+        self.steeringCount = steeringCount
+        self.followUpCount = followUpCount
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cost = cost
+    }
+
+    /// Decode the status fields of one `list` row. Returns `nil` when the row
+    /// carries none of them (older daemon, or a shape that never has them).
+    public init?(value: JSONValue) {
+        let modelName = value["model"]?["name"]?.stringValue ?? value["model"]?["id"]?.stringValue
+        let thinkingLevel = value["thinkingLevel"]?.stringValue
+        let isStreaming = value["isStreaming"]?.boolValue ?? false
+        let isRunningTools = value["isRunningTools"]?.boolValue ?? false
+        let isBashRunning = value["isBashRunning"]?.boolValue ?? false
+        let isCompacting = value["isCompacting"]?.boolValue ?? false
+        let isQuotaParked = value["isQuotaParked"]?.boolValue ?? false
+        let hasRunningSubagents = value["hasRunningSubagents"]?.boolValue ?? false
+        let hasRegisteredCronJob = value["hasRegisteredCronJob"]?.boolValue ?? false
+        let queuedCount = value["sessionActions"]?["queuedCount"]?.intValue ?? 0
+        let steeringCount = value["sessionActions"]?["steering"]?.arrayValue?.count ?? 0
+        let followUpCount = value["sessionActions"]?["followUps"]?.arrayValue?.count ?? 0
+        let inputTokens = value["usage"]?["inputTokens"]?.intValue ?? 0
+        let outputTokens = value["usage"]?["outputTokens"]?.intValue ?? 0
+        let cost = value["usage"]?["cost"]?.doubleValue ?? 0
+
+        // Absent fields decode to their defaults; a row that has none of them
+        // at all is not a status (nothing to show).
+        let hasAny = modelName != nil
+            || thinkingLevel != nil
+            || value["isStreaming"] != nil
+            || value["isRunningTools"] != nil
+            || value["isBashRunning"] != nil
+            || value["isCompacting"] != nil
+            || value["isQuotaParked"] != nil
+            || value["hasRunningSubagents"] != nil
+            || value["hasRegisteredCronJob"] != nil
+            || value["sessionActions"] != nil
+            || value["usage"] != nil
+        guard hasAny else { return nil }
+
+        self.init(
+            modelName: modelName,
+            thinkingLevel: thinkingLevel,
+            isStreaming: isStreaming,
+            isRunningTools: isRunningTools,
+            isBashRunning: isBashRunning,
+            isCompacting: isCompacting,
+            isQuotaParked: isQuotaParked,
+            hasRunningSubagents: hasRunningSubagents,
+            hasRegisteredCronJob: hasRegisteredCronJob,
+            queuedCount: Int(queuedCount),
+            steeringCount: steeringCount,
+            followUpCount: followUpCount,
+            inputTokens: Int(inputTokens),
+            outputTokens: Int(outputTokens),
+            cost: cost
+        )
+    }
+}
+
+/// The one-line status format under the input bar (issue #32), e.g.
+/// `opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued ·
+/// 257k in / 2.4k out · $0.29`. Items that are false or empty are left out;
+/// an offline entry shows only what is known (the model), or nothing.
+public enum StatusLineFormat {
+    public static func line(_ status: SessionStatus, isOnline: Bool) -> String {
+        var items: [String] = []
+        if let modelName = status.modelName, !modelName.isEmpty {
+            items.append(modelName)
+        }
+        guard isOnline else {
+            return items.joined(separator: " · ")
+        }
+        if let thinking = status.thinkingLevel, !thinking.isEmpty {
+            items.append("thinking \(thinking)")
+        }
+        if let activity = activityDetail(status) {
+            items.append(activity)
+        }
+        if status.hasRunningSubagents {
+            items.append("⑂ subagents")
+        }
+        if status.hasRegisteredCronJob {
+            items.append("⏱ cron")
+        }
+        if status.queuedCount > 0 {
+            items.append("\(status.queuedCount) queued")
+        }
+        if status.steeringCount > 0 {
+            items.append("\(status.steeringCount) steering")
+        }
+        if status.followUpCount > 0 {
+            items.append(status.followUpCount == 1 ? "1 follow-up" : "\(status.followUpCount) follow-ups")
+        }
+        if status.inputTokens > 0 || status.outputTokens > 0 {
+            var parts: [String] = []
+            if status.inputTokens > 0 {
+                parts.append("\(tokenCount(status.inputTokens)) in")
+            }
+            if status.outputTokens > 0 {
+                parts.append("\(tokenCount(status.outputTokens)) out")
+            }
+            items.append(parts.joined(separator: " / "))
+        }
+        if status.cost > 0 {
+            items.append(cost(status.cost))
+        }
+        return items.joined(separator: " · ")
+    }
+
+    /// The single most specific current activity (issue #32 objective:
+    /// "current activity detail"): the rare, important states win over the
+    /// generic ones, and the more specific tool flag wins over the general.
+    static func activityDetail(_ status: SessionStatus) -> String? {
+        if status.isCompacting { return "compacting" }
+        if status.isQuotaParked { return "quota parked" }
+        if status.isBashRunning { return "running bash" }
+        if status.isRunningTools { return "running tools" }
+        if status.isStreaming { return "streaming" }
+        return nil
+    }
+
+    /// Compact token count: `858`, `2.4k`, `257k`, `4.5M`, `12M`.
+    static func tokenCount(_ tokens: Int) -> String {
+        if tokens < 1_000 {
+            return "\(tokens)"
+        }
+        if tokens < 10_000 {
+            return String(format: "%.1fk", Double(tokens) / 1_000)
+        }
+        if tokens < 1_000_000 {
+            return "\(Int((Double(tokens) / 1_000).rounded()))k"
+        }
+        if tokens < 10_000_000 {
+            return String(format: "%.1fM", Double(tokens) / 1_000_000)
+        }
+        return "\(Int((Double(tokens) / 1_000_000).rounded()))M"
+    }
+
+    /// Cost with two decimals (`$0.29`); a zero cost is omitted by the caller.
+    static func cost(_ value: Double) -> String {
+        String(format: "$%.2f", value)
+    }
+}

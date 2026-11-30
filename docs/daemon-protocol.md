@@ -54,7 +54,13 @@ A command travels as an envelope:
     subagents), `firstMessage`, `lastActivityAt`, and `modified` (offline rows
     have no `lastActivityAt` but always a `modified`). A `workerState` value is
     present only while a live worker serves the session, so a client treats it
-    as the online signal when listing with `all`.
+    as the online signal when listing with `all`. Rows also carry runtime
+    status fields (all optional — decode them as optional so older daemons
+    keep working): `model` (`id`, `name`), `thinkingLevel`
+    (`off`/`low`/`medium`/`high`), `isStreaming`, `isRunningTools`,
+    `isBashRunning`, `isCompacting`, `isQuotaParked`, `hasRunningSubagents`,
+    `hasRegisteredCronJob`, `sessionActions` (`queuedCount` plus `steering` /
+    `followUps` arrays), and `usage` (`inputTokens`, `outputTokens`, `cost`).
   - `create` with `sessionPath` — opens a saved (offline) session through the
     daemon; this is exactly how the terminal UI resumes a saved session. The
     response's `data.activeSessionId` is the live id to attach to.

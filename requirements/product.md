@@ -78,6 +78,14 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Failed or aborted assistant turns show a short red line with the error.
 - New output appears live, as in the terminal UI (streamed from daemon events); a `working` indicator
   shows at the bottom while the bot is busy.
+- A read-only status line under the input bar shows what the selected bot or session is running:
+  model (`model.name`, falling back to `model.id`), thinking level, current activity detail
+  (compacting, quota parked, running bash, running tools, streaming — the most specific one),
+  running subagents, registered cron, queued messages (plus steering / follow-up counts) and usage
+  (`257k in / 2.4k out · $0.29`; token counts in k/M, cost with two decimals). Items that are false
+  or empty are left out; an offline entry shows only what is known (the model) or nothing. The data
+  comes from the daemon `list` row the roster refresh already fetched (no extra requests) and updates
+  with the refresh cadence (P2). The fields are optional, so older daemons keep working.
 
 ## P6. Input — CONFIRMED
 
