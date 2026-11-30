@@ -64,6 +64,10 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
     /// daemon list row's `sessionFile` for sessions. Bots derive the path
     /// from the agent directory instead (this stays `nil` for them).
     public let savedSessionPath: String?
+    /// Runtime status from the daemon `list` row (model, thinking level,
+    /// activity detail, subagents, cron, queued messages, usage), shown in
+    /// the status line under the input bar (#32); nil when unknown.
+    public let status: SessionStatus?
 
     public init(
         kind: SidebarListKind,
@@ -75,7 +79,8 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
         isOnline: Bool = false,
         isWorking: Bool = false,
         lastActivityAt: Date? = nil,
-        savedSessionPath: String? = nil
+        savedSessionPath: String? = nil,
+        status: SessionStatus? = nil
     ) {
         self.kind = kind
         self.key = key
@@ -87,6 +92,7 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
         self.isWorking = isWorking
         self.lastActivityAt = lastActivityAt
         self.savedSessionPath = savedSessionPath
+        self.status = status
     }
 
     public var id: String { key }
@@ -111,7 +117,8 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
             isOnline: isOnline,
             isWorking: isWorking,
             lastActivityAt: lastActivityAt,
-            savedSessionPath: savedSessionPath
+            savedSessionPath: savedSessionPath,
+            status: status
         )
     }
 }

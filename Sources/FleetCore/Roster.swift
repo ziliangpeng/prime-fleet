@@ -25,6 +25,10 @@ public struct DaemonSessionInfo: Equatable, Sendable {
     /// (`workerState` present). With `list all` the roster includes saved
     /// (passivated) sessions too, so presence alone no longer means online.
     public let hasLiveWorker: Bool
+    /// Runtime status fields of the row (model, thinking level, activity
+    /// detail, subagents, cron, queued messages, usage) shown in the status
+    /// line under the input bar (#32); nil when the row has none of them.
+    public let status: SessionStatus?
 
     public init(
         activeSessionId: String,
@@ -37,7 +41,8 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         lastActivityAt: Date? = nil,
         rlmDepth: Int = 0,
         firstMessage: String? = nil,
-        sessionFile: String? = nil
+        sessionFile: String? = nil,
+        status: SessionStatus? = nil
     ) {
         self.activeSessionId = activeSessionId
         self.sessionId = sessionId
@@ -50,6 +55,7 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         self.firstMessage = firstMessage
         self.sessionFile = sessionFile
         self.hasLiveWorker = hasLiveWorker
+        self.status = status
     }
 
     /// Parse one `list` entry; nil for entries without any session id.
@@ -73,7 +79,8 @@ public struct DaemonSessionInfo: Equatable, Sendable {
             lastActivityAt: activityAt ?? modifiedAt,
             rlmDepth: Int(depth),
             firstMessage: value["firstMessage"]?.stringValue,
-            sessionFile: value["sessionFile"]?.stringValue
+            sessionFile: value["sessionFile"]?.stringValue,
+            status: SessionStatus(value: value)
         )
     }
 }
@@ -165,7 +172,8 @@ public func mergeRoster(
             isWorking: online && session?.activity == "working",
             lastActivityAt: online
                 ? session?.lastActivityAt
-                : (session?.lastActivityAt ?? offlineLastActivity(entry.sessionId))
+                : (session?.lastActivityAt ?? offlineLastActivity(entry.sessionId)),
+            status: session?.status
         )
     }
     let renames = entries.flatMap { entry in
@@ -206,7 +214,8 @@ public func mergeSessions(
                 isOnline: session.hasLiveWorker,
                 isWorking: session.hasLiveWorker && session.activity == "working",
                 lastActivityAt: session.lastActivityAt,
-                savedSessionPath: session.sessionFile
+                savedSessionPath: session.sessionFile,
+                status: session.status
             )
         )
     }

@@ -27,6 +27,10 @@ public struct DemoSession: Sendable {
     public var sessionFile: String
     public var firstMessage: String?
     public var messages: [JSONValue]
+    /// Runtime status fields echoed into the fake `list` row (issue #32):
+    /// model, thinking level, activity detail flags, subagents, cron, queued
+    /// messages and usage, so the status line is visible in demo mode.
+    public var status: SessionStatus?
 
     public init(
         activeSessionId: String,
@@ -39,7 +43,8 @@ public struct DemoSession: Sendable {
         lastActivityAt: Date = Date(),
         sessionFile: String? = nil,
         firstMessage: String? = nil,
-        messages: [JSONValue] = []
+        messages: [JSONValue] = [],
+        status: SessionStatus? = nil
     ) {
         self.activeSessionId = activeSessionId
         self.sessionId = sessionId ?? activeSessionId
@@ -52,6 +57,7 @@ public struct DemoSession: Sendable {
         self.sessionFile = sessionFile ?? "/tmp/pf-demo-sessions/\(self.sessionId).jsonl"
         self.firstMessage = firstMessage ?? DemoSession.firstUserMessage(in: messages)
         self.messages = messages
+        self.status = status
     }
 
     /// The session's first user message, as the daemon reports it in `firstMessage`.
@@ -373,6 +379,38 @@ public final class DemoDaemonServer: @unchecked Sendable {
                     if session.online {
                         row["workerState"] = .string("running")
                         row["runtimeKind"] = .string(session.rlmDepth == 0 ? "top-level" : "subagent")
+                    }
+                    if let status = session.status {
+                        if let modelName = status.modelName {
+                            row["model"] = .object([
+                                "id": .string(modelName),
+                                "name": .string(modelName),
+                            ])
+                        }
+                        if let thinkingLevel = status.thinkingLevel {
+                            row["thinkingLevel"] = .string(thinkingLevel)
+                        }
+                        row["isStreaming"] = .bool(status.isStreaming)
+                        row["isRunningTools"] = .bool(status.isRunningTools)
+                        row["isBashRunning"] = .bool(status.isBashRunning)
+                        row["isCompacting"] = .bool(status.isCompacting)
+                        row["isQuotaParked"] = .bool(status.isQuotaParked)
+                        row["hasRunningSubagents"] = .bool(status.hasRunningSubagents)
+                        row["hasRegisteredCronJob"] = .bool(status.hasRegisteredCronJob)
+                        row["sessionActions"] = .object([
+                            "queuedCount": .int(Int64(status.queuedCount)),
+                            "steering": .array(
+                                (0..<status.steeringCount).map { .string("demo-steer-\($0)") }
+                            ),
+                            "followUps": .array(
+                                (0..<status.followUpCount).map { .string("demo-follow-up-\($0)") }
+                            ),
+                        ])
+                        row["usage"] = .object([
+                            "inputTokens": .int(Int64(status.inputTokens)),
+                            "outputTokens": .int(Int64(status.outputTokens)),
+                            "cost": .double(status.cost),
+                        ])
                     }
                     return .object(row)
                 }
@@ -1099,14 +1137,34 @@ public enum DemoFixtures {
                 sessionName: "bot-alpha",
                 activity: "idle",
                 lastActivityAt: t8,
-                messages: alphaMessages
+                messages: alphaMessages,
+                status: SessionStatus(
+                    modelName: "opus-5.5",
+                    thinkingLevel: "off",
+                    hasRunningSubagents: true,
+                    inputTokens: 257_000,
+                    outputTokens: 2_400,
+                    cost: 0.29
+                )
             ),
             DemoSession(
                 activeSessionId: "fake-session-beta",
                 sessionName: "bot-beta",
                 activity: "working",
                 lastActivityAt: now.addingTimeInterval(-30),
-                messages: betaMessages
+                messages: betaMessages,
+                status: SessionStatus(
+                    modelName: "glm-5.3",
+                    thinkingLevel: "high",
+                    isStreaming: true,
+                    isBashRunning: true,
+                    hasRegisteredCronJob: true,
+                    queuedCount: 2,
+                    steeringCount: 1,
+                    inputTokens: 12_400,
+                    outputTokens: 858,
+                    cost: 1.5758
+                )
             ),
             // bot-gamma is an active bot whose worker is not live: a saved
             // row with history, woken through `create` on demand.
@@ -1142,7 +1200,14 @@ public enum DemoFixtures {
                 sessionName: "research-notes",
                 activity: "idle",
                 lastActivityAt: now.addingTimeInterval(-240),
-                messages: researchMessages
+                messages: researchMessages,
+                status: SessionStatus(
+                    modelName: "gemini-4-neon",
+                    thinkingLevel: "low",
+                    inputTokens: 4_511_168,
+                    outputTokens: 12_245,
+                    cost: 6.1483
+                )
             ),
             DemoSession(
                 activeSessionId: "fake-session-unnamed",

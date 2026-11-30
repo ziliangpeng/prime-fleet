@@ -135,6 +135,8 @@ struct InputBarView: View {
                 .controlSize(.small)
                 .disabled(!canSend)
             }
+
+            StatusLineView(status: entry.status, isOnline: entry.isOnline)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -154,6 +156,31 @@ struct InputBarView: View {
         let targetKey = entry.key
         Task {
             await viewModel.sendMessage(for: targetKey)
+        }
+    }
+}
+
+/// The read-only status line under the input bar (issue #32, product.md P5):
+/// model, thinking level, current activity detail, running subagents, cron,
+/// queued messages and usage of the selected entry, from the daemon `list`
+/// row the roster refresh already fetched. Hidden when there is nothing to
+/// show; offline entries show only what is known (the model).
+struct StatusLineView: View {
+    let status: SessionStatus?
+    let isOnline: Bool
+
+    var body: some View {
+        if let status {
+            let line = StatusLineFormat.line(status, isOnline: isOnline)
+            if !line.isEmpty {
+                Text(line)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(line)
+            }
         }
     }
 }
