@@ -27,4 +27,8 @@ swift run PrimeFleet --fixtures     # or PRIME_FLEET_DEMO=1
 `scripts/test.sh` adds the framework paths that Swift Testing needs when only Command Line Tools
 are installed.
 
+## Shortcuts
+
+- `Cmd+Shift+X` — Pin / Unpin the selected bot (also in the **Bot** menu).
+
 Package layout: `Sources/FleetCore` (logic, unit-tested), `Sources/PrimeFleet` (SwiftUI app).

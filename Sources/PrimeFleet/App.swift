@@ -101,5 +101,30 @@ struct PrimeFleetApp: App {
             }
         }
         .defaultSize(width: 1020, height: 680)
+        .commands {
+            BotCommands(viewModel: runtime.viewModel)
+        }
+    }
+}
+
+private struct BotCommands: Commands {
+    let viewModel: FleetViewModel?
+
+    var body: some Commands {
+        CommandMenu("Bot") {
+            BotMenuItems(viewModel: viewModel)
+        }
+    }
+}
+
+private struct BotMenuItems: View {
+    let viewModel: FleetViewModel?
+
+    var body: some View {
+        Button(viewModel?.isSelectedBotPinned == true ? "Unpin" : "Pin") {
+            viewModel?.togglePinSelectedBot()
+        }
+        .keyboardShortcut("x", modifiers: [.command, .shift])
+        .disabled(viewModel?.selectedBot == nil)
     }
 }
