@@ -1,14 +1,16 @@
 // swift-tools-version:6.0
 import PackageDescription
 
-// Two targets (requirements/architecture.md A1): FleetCore holds the logic and is unit-tested,
-// PrimeFleet is the SwiftUI app. No third-party dependencies.
+// Two app targets (requirements/architecture.md A1): FleetCore holds the logic and is unit-tested,
+// PrimeFleet is the SwiftUI app. fleet-daemon-probe is the issue #1 protocol spike CLI.
+// No third-party dependencies.
 let package = Package(
     name: "PrimeFleet",
     platforms: [.macOS(.v14)],
     targets: [
         .target(name: "FleetCore"),
         .executableTarget(name: "PrimeFleet", dependencies: ["FleetCore"]),
+        .executableTarget(name: "fleet-daemon-probe", dependencies: ["FleetCore"]),
         .testTarget(name: "FleetCoreTests", dependencies: ["FleetCore"]),
     ]
 )

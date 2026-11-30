@@ -1,0 +1,249 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// Envelope and frame encode/decode with fake data, mirroring the wire shapes
+// of the installed daemon (protocol v7).
+
+@Test func promptEnvelopeEncodesTheWireShape() throws {
+    let envelope = CommandEnvelope(
+        id: "daemon_1",
+        clientId: "fleet-daemon-probe:test",
+        command: .prompt(
+            activeSessionId: "bot-alpha",
+            message: "Hello from a fake bot.",
+            behavior: .followUp,
+            queueIfBusy: true
+        )
+    )
+    let decoded = try JSONValue.fromString(String(decoding: JSONEncoder().encode(envelope.json), as: UTF8.self))
+    #expect(decoded["type"]?.stringValue == "command")
+    #expect(decoded["id"]?.stringValue == "daemon_1")
+    #expect(decoded["protocol"]?["name"]?.stringValue == "prime-agent.daemon")
+    #expect(decoded["protocol"]?["version"]?.intValue == 7)
+    #expect(decoded["clientId"]?.stringValue == "fleet-daemon-probe:test")
+    #expect(decoded["command"]?["type"]?.stringValue == "prompt")
+    #expect(decoded["command"]?["activeSessionId"]?.stringValue == "bot-alpha")
+    #expect(decoded["command"]?["message"]?.stringValue == "Hello from a fake bot.")
+    #expect(decoded["command"]?["streamingBehavior"]?.stringValue == "followUp")
+    #expect(decoded["command"]?["queueIfBusy"]?.boolValue == true)
+}
+
+@Test func commandVariantsUseTheDaemonTypeTags() {
+    #expect(DaemonCommand.list(all: true).json["type"]?.stringValue == "list")
+    #expect(DaemonCommand.list(all: true).json["all"]?.boolValue == true)
+    #expect(
+        DaemonCommand.steer(activeSessionId: "bot-alpha", message: "m").json["type"]?
+            .stringValue == "steer"
+    )
+    #expect(
+        DaemonCommand.followUp(activeSessionId: "bot-alpha", message: "m").json["type"]?
+            .stringValue == "follow_up"
+    )
+    #expect(
+        DaemonCommand.kill(activeSessionId: "bot-alpha").json["type"]?.stringValue == "kill"
+    )
+    #expect(
+        DaemonCommand.deleteSavedSession(sessionPath: "/tmp/fake.jsonl").json["type"]?
+            .stringValue == "delete_saved_session"
+    )
+    #expect(
+        DaemonCommand.deleteSavedSession(sessionPath: "/tmp/fake.jsonl").json["sessionPath"]?
+            .stringValue == "/tmp/fake.jsonl"
+    )
+    #expect(
+        DaemonCommand.create(sessionPath: "/tmp/fake.jsonl", config: nil).json["sessionPath"]?
+            .stringValue == "/tmp/fake.jsonl"
+    )
+    #expect(
+        DaemonCommand.create(sessionPath: nil, config: nil).json["sessionPath"] == nil
+    )
+}
+
+@Test func attachCarriesCapabilitiesAndResumeCursor() throws {
+    let command = DaemonCommand.attach(
+        activeSessionId: "bot-alpha",
+        capabilities: ["attach_snapshot", "event_sequence", "chunked_snapshot"],
+        resumeCursor: ResumeCursor(generation: "g1", sequence: 42)
+    )
+    let json = command.json
+    #expect(json["type"]?.stringValue == "attach")
+    #expect(json["activeSessionId"]?.stringValue == "bot-alpha")
+    #expect(
+        json["capabilities"]?.arrayValue?.compactMap { capability in capability.stringValue }
+            == ["attach_snapshot", "event_sequence", "chunked_snapshot"]
+    )
+    #expect(json["resumeCursor"]?["generation"]?.stringValue == "g1")
+    #expect(json["resumeCursor"]?["sequence"]?.intValue == 42)
+    #expect(json["resumeCursor"]?["eventSequence"] == nil)
+}
+
+@Test func resumeCursorEncodesLegacyShapeOnlyWhenModernPairAbsent() throws {
+    let legacy = ResumeCursor(eventSequence: 5)
+    let data = try JSONEncoder().encode(legacy)
+    let decoded = try JSONValue.fromString(String(decoding: data, as: UTF8.self))
+    #expect(decoded["eventSequence"]?.intValue == 5)
+    #expect(decoded["sequence"] == nil)
+
+    let roundTrip = try JSONDecoder().decode(ResumeCursor.self, from: data)
+    #expect(roundTrip == legacy)
+}
+
+@Test func decodesResponseFrame() throws {
+    let line = #"{"type":"response","id":"daemon_1","command":"prompt","success":true,"data":{"queued":true}}"#
+    guard case let .response(response) = DaemonLine.decode(line: line) else {
+        Issue.record("expected a response frame")
+        return
+    }
+    #expect(response.id == "daemon_1")
+    #expect(response.command == "prompt")
+    #expect(response.success)
+    #expect(response.data?["queued"]?.boolValue == true)
+    #expect(response.error == nil)
+}
+
+@Test func decodesRefusalResponse() throws {
+    let line = #"{"type":"response","id":"daemon_2","command":"kill","success":false,"error":"no such session"}"#
+    guard case let .response(response) = DaemonLine.decode(line: line) else {
+        Issue.record("expected a response frame")
+        return
+    }
+    #expect(!response.success)
+    #expect(response.error == "no such session")
+}
+
+@Test func decodesHelloFrame() throws {
+    let line = #"{"type":"daemon_hello","socketPath":"/tmp/fake-daemon.sock","protocol":{"name":"prime-agent.daemon","version":7},"serverCapabilities":["chunked_snapshot"]}"#
+    guard case let .hello(hello) = DaemonLine.decode(line: line) else {
+        Issue.record("expected a hello frame")
+        return
+    }
+    #expect(hello["socketPath"]?.stringValue == "/tmp/fake-daemon.sock")
+    #expect(hello["protocol"]?["version"]?.intValue == 7)
+    #expect(hello["serverCapabilities"]?.arrayValue?.first?.stringValue == "chunked_snapshot")
+}
+
+@Test func decodesSnapshotAndSessionEventFrames() throws {
+    let begin = #"{"type":"session_snapshot_begin","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-5","snapshot":{"state":{"status":"idle"}},"messageCount":2,"targetChunkBytes":524288,"purpose":"attach"}"#
+    guard case let .event(beginFrame) = DaemonLine.decode(line: begin) else {
+        Issue.record("expected an event frame")
+        return
+    }
+    #expect(beginFrame.type == "session_snapshot_begin")
+    #expect(beginFrame.activeSessionId == "bot-alpha")
+    #expect(beginFrame.snapshotId == "bot-alpha-g1-5")
+    #expect(beginFrame.value["messageCount"]?.intValue == 2)
+
+    let chunk = #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-5","index":0,"messages":[{"role":"user","content":"Hello from a fake bot.","timestamp":1},{"role":"assistant","content":[{"type":"text","text":"OK"}],"timestamp":2}]}"#
+    guard case let .event(chunkFrame) = DaemonLine.decode(line: chunk) else {
+        Issue.record("expected an event frame")
+        return
+    }
+    let roles = chunkFrame.value["messages"]?.arrayValue?.compactMap { message in message["role"]?.stringValue }
+    #expect(roles == ["user", "assistant"])
+
+    let event = #"{"type":"session_event","activeSessionId":"bot-alpha","event":{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"OK"}]}},"meta":{"id":"e1","sequence":7,"cursor":{"generation":"g1","sequence":7}}}"#
+    guard case let .event(eventFrame) = DaemonLine.decode(line: event) else {
+        Issue.record("expected an event frame")
+        return
+    }
+    #expect(eventFrame.type == "session_event")
+    #expect(eventFrame.sessionEventType == "message_update")
+    #expect(eventFrame.eventSequence == 7)
+    #expect(eventFrame.eventGeneration == "g1")
+}
+
+@Test func ignoresUnknownAndUnparsableLines() {
+    #expect(DaemonLine.decode(line: #"{"type":"future_frame","payload":1}"#) != nil)
+    #expect(DaemonLine.decode(line: "not json at all") == nil)
+    #expect(DaemonLine.decode(line: "") == nil)
+}
+
+
+@Test func snapshotAssemblerReassemblesChunkedSnapshot() throws {
+    var assembler = SnapshotAssembler(activeSessionId: "bot-alpha")
+
+    let attachData = try JSONValue.fromString(#"""
+    {
+      "activeSessionId": "bot-alpha",
+      "snapshot": {"state": {"sessionFile": "/tmp/fake-bot-alpha.jsonl"}, "messages": []},
+      "snapshotStream": {"id": "bot-alpha-g1-10", "messageCount": 3, "targetChunkBytes": 524288},
+      "lastEventSequence": 10,
+      "lastEventCursor": {"generation": "g1", "sequence": 10}
+    }
+    """#)
+
+    #expect(assembler.applyAttachResponse(attachData) == .waitingForStream)
+
+    // Feed chunks out of order to verify sorting by index, plus an unrelated snapshotId.
+    guard case let .event(begin) = DaemonLine.decode(
+        line: #"{"type":"session_snapshot_begin","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-10","snapshot":{"state":{"sessionFile":"/tmp/fake-bot-alpha.jsonl"}}}"#
+    ),
+        case let .event(chunk1) = DaemonLine.decode(
+            line: #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-10","index":1,"messages":[{"role":"assistant","content":[{"type":"text","text":"OK"}]}]}"#
+        ),
+        case let .event(unrelated) = DaemonLine.decode(
+            line: #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"other-id","index":0,"messages":[{"role":"user","content":"ignore me"}]}"#
+        ),
+        case let .event(chunk0) = DaemonLine.decode(
+            line: #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-10","index":0,"messages":[{"role":"user","content":"Hello from a fake bot."}]}"#
+        ),
+        case let .event(end) = DaemonLine.decode(
+            line: #"{"type":"session_snapshot_end","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-10","chunkCount":2,"lastEventSequence":10,"lastEventCursor":{"generation":"g1","sequence":10}}"#
+        )
+    else {
+        Issue.record("failed to decode fixture frames")
+        return
+    }
+
+    #expect(assembler.applyEvent(begin) == .waitingForStream)
+    #expect(assembler.applyEvent(chunk1) == .waitingForStream)
+    #expect(assembler.applyEvent(unrelated) == .waitingForStream)
+    #expect(assembler.applyEvent(chunk0) == .waitingForStream)
+
+    guard case let .completed(snapshot) = assembler.applyEvent(end) else {
+        Issue.record("expected completed snapshot")
+        return
+    }
+    #expect(snapshot.activeSessionId == "bot-alpha")
+    #expect(snapshot.sessionFile == "/tmp/fake-bot-alpha.jsonl")
+    #expect(snapshot.chunkCount == 2)
+    #expect(snapshot.messages.count == 2)
+    #expect(snapshot.messages[0]["role"]?.stringValue == "user")
+    #expect(snapshot.messages[1]["role"]?.stringValue == "assistant")
+    #expect(snapshot.resumeCursor == ResumeCursor(activeSessionId: "bot-alpha", generation: "g1", sequence: 10))
+}
+
+@Test func snapshotAssemblerHandlesInlineAndFailedSnapshots() throws {
+    var inline = SnapshotAssembler(activeSessionId: "bot-beta")
+    let inlineData = try JSONValue.fromString(#"""
+    {
+      "activeSessionId": "bot-beta",
+      "snapshot": {
+        "state": {"sessionFile": "/tmp/fake-bot-beta.jsonl"},
+        "messages": [{"role": "user", "content": "Hello"}]
+      },
+      "lastEventSequence": 3
+    }
+    """#)
+    guard case let .completed(snapshot) = inline.applyAttachResponse(inlineData) else {
+        Issue.record("expected inline snapshot to complete immediately")
+        return
+    }
+    #expect(snapshot.messages.count == 1)
+    #expect(snapshot.chunkCount == 0)
+    #expect(snapshot.resumeCursor == ResumeCursor(activeSessionId: "bot-beta", eventSequence: 3))
+
+    var failing = SnapshotAssembler(activeSessionId: "bot-beta")
+    let streamData = try JSONValue.fromString(#"""
+    {"activeSessionId": "bot-beta", "snapshotStream": {"id": "bot-beta-g1-1"}}
+    """#)
+    _ = failing.applyAttachResponse(streamData)
+    guard case let .event(failFrame) = DaemonLine.decode(
+        line: #"{"type":"session_snapshot_failed","activeSessionId":"bot-beta","snapshotId":"bot-beta-g1-1","error":"worker gone"}"#
+    ) else {
+        Issue.record("failed to decode failure frame")
+        return
+    }
+    #expect(failing.applyEvent(failFrame) == .failed("worker gone"))
+}
