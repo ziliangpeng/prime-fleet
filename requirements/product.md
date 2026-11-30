@@ -37,6 +37,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Right side: a spinner and `working` while the bot is running a turn; otherwise the relative time of last
   activity (`2m`, `1h`, `3d`).
 - Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
+- Pinned rows have a subtle light blue rounded background (light and dark mode) so Pinned stands out from
+  Recent; the selection highlight takes precedence when a pinned row is selected. Recent rows have no row tint.
 - Context menu: Pin / Unpin, Open in Terminal.
 - Shortcut: `Cmd+Shift+X` (and Bot → Pin / Unpin) toggles pin/unpin of the selected bot.
 
