@@ -1,10 +1,16 @@
 /// Observable view model wiring RosterService/RosterRefresher, sidebar ordering +
 /// StateStore persistence, and live DaemonClient attach + ConversationModel
 /// (requirements/product.md P1–P5; architecture.md A2–A7).
+///
+/// Issue #24 generalizes the sidebar to two lists — Bots (keyed by bot name)
+/// and Sessions (keyed by session id) — that share ordering, pins, unread,
+/// shortcuts, sending and waking. Only the visible list drives the
+/// conversation pane, the input bar and the shortcuts; each list keeps its
+/// own selection and records.
 import Foundation
 import Observation
 
-/// Connection lifecycle of the conversation pane for the currently selected bot.
+/// Connection lifecycle of the conversation pane for the currently selected row.
 public enum ConversationConnectionState: Equatable, Sendable {
     case none
     case offline
@@ -19,20 +25,18 @@ public enum ConversationConnectionState: Equatable, Sendable {
 public final class FleetViewModel {
     // MARK: - Observable UI state
 
-    public private(set) var pinnedBots: [Bot] = []
-    public private(set) var recentBots: [Bot] = []
-    public private(set) var selectedBotName: String?
+    /// Which sidebar list is visible; persisted in `state.sidebarList` (#24).
+    public private(set) var visibleList: SidebarListKind
     public private(set) var rosterFailure: RosterFailure?
     public private(set) var hasLoadedRoster: Bool = false
-    public private(set) var unreadBots: Set<String> = []
     public private(set) var conversation: ConversationModel = ConversationModel()
     public private(set) var connectionState: ConversationConnectionState = .none
     public private(set) var state: AppState
-    public private(set) var draftsByBot: [String: String] = [:]
-    public private(set) var pendingMessagesByBot: [String: [PendingMessage]] = [:]
-    public private(set) var sendErrorByBot: [String: String] = [:]
-    public private(set) var wakingBots: Set<String> = []
-    public private(set) var sendingBots: Set<String> = []
+    public private(set) var draftsByEntry: [SidebarEntryID: String] = [:]
+    public private(set) var pendingMessagesByEntry: [SidebarEntryID: [PendingMessage]] = [:]
+    public private(set) var sendErrorByEntry: [SidebarEntryID: String] = [:]
+    public private(set) var wakingEntries: Set<SidebarEntryID> = []
+    public private(set) var sendingEntries: Set<SidebarEntryID> = []
     public private(set) var terminalError: String?
     public let isDemoMode: Bool
 
@@ -52,9 +56,12 @@ public final class FleetViewModel {
     private let activityFlag = ActiveFlag(isActive: true)
 
     private var refresher: RosterRefresher?
-    private var botsByName: [String: Bot] = [:]
-    private var baselineActivityAt: [String: Date] = [:]
-    private var previousWorking: [String: Bool] = [:]
+    private var entriesByList: [SidebarListKind: [String: SidebarEntry]] = [:]
+    private var sectionsByList: [SidebarListKind: SidebarSections] = [:]
+    private var selectedKeys: [SidebarListKind: String] = [:]
+    private var unreadByList: [SidebarListKind: Set<String>] = [:]
+    private var baselineActivityAt: [SidebarEntryID: Date] = [:]
+    private var previousWorking: [SidebarEntryID: Bool] = [:]
 
     private struct RecentlyWoken {
         let sessionId: String
@@ -62,16 +69,17 @@ public final class FleetViewModel {
         let wokenAt: Date
     }
 
-    private var recentlyWoken: [String: RecentlyWoken] = [:]
+    private var recentlyWoken: [SidebarEntryID: RecentlyWoken] = [:]
 
     private struct AttachTarget: Equatable {
-        let botName: String
+        let list: SidebarListKind
+        let key: String
         let sessionId: String
         let activeSessionId: String
     }
 
     private var currentTarget: AttachTarget?
-    private var loadedBotName: String?
+    private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
     private var attachTask: Task<Void, Never>?
@@ -106,7 +114,9 @@ public final class FleetViewModel {
         self.backgroundInterval = backgroundInterval
         self.reconnectDelay = reconnectDelay
         self.now = now
-        self.state = store.load()
+        let loaded = store.load()
+        self.state = loaded
+        self.visibleList = loaded.sidebarList
     }
 
     /// Production factory wiring `FleetFile`, `DaemonSessionLister`, `DaemonSessionAttacher`,
@@ -150,67 +160,86 @@ public final class FleetViewModel {
 
     // MARK: - Computed helpers
 
-    public var selectedBot: Bot? {
-        guard let selectedBotName else { return nil }
-        return botsByName[selectedBotName]
+    /// Pinned rows of the visible list in top-to-bottom order (P3, P4).
+    public var pinnedEntries: [SidebarEntry] {
+        sectionsByList[visibleList]?.pinned ?? []
     }
 
-    /// Visible sidebar bots in top-to-bottom order: Pinned first, then Recent (P3, P4).
-    public var sidebarBots: [Bot] {
-        pinnedBots + recentBots
+    /// Recent rows of the visible list (P3, P4).
+    public var recentEntries: [SidebarEntry] {
+        sectionsByList[visibleList]?.recent ?? []
     }
 
-    /// Returns the bot at the 0-based top-to-bottom sidebar index (Pinned first,
-    /// then Recent), or `nil` when `index` is out of range (P3, P4).
-    public func bot(atSidebarIndex index: Int) -> Bot? {
+    /// All visible sidebar rows in top-to-bottom order: Pinned first, then Recent (P3, P4).
+    public var visibleEntries: [SidebarEntry] {
+        pinnedEntries + recentEntries
+    }
+
+    /// The visible list's selected row key (P3, P4).
+    public var selectedKey: String? {
+        selectedKeys[visibleList]
+    }
+
+    /// The visible list's selected row (P1, P4).
+    public var selectedEntry: SidebarEntry? {
+        guard let key = selectedKey else { return nil }
+        return entriesByList[visibleList]?[key]
+    }
+
+    /// Returns the visible row at the 0-based top-to-bottom sidebar index (Pinned
+    /// first, then Recent), or `nil` when `index` is out of range (P3, P4).
+    public func entry(atSidebarIndex index: Int) -> SidebarEntry? {
         guard index >= 0 else { return nil }
-        if index < pinnedBots.count {
-            return pinnedBots[index]
+        if index < pinnedEntries.count {
+            return pinnedEntries[index]
         }
-        let recentIndex = index - pinnedBots.count
-        guard recentIndex < recentBots.count else { return nil }
-        return recentBots[recentIndex]
+        let recentIndex = index - pinnedEntries.count
+        guard recentIndex < recentEntries.count else { return nil }
+        return recentEntries[recentIndex]
     }
 
-    /// Whether the currently selected bot is actively working (prefers live attached
+    /// Whether the selected row is actively working (prefers live attached
     /// conversation events over the 3 s roster poll when attached).
-    public var isSelectedBotWorking: Bool {
-        guard let bot = selectedBot else { return false }
-        return isWorking(bot)
+    public var isSelectedEntryWorking: Bool {
+        guard let entry = selectedEntry else { return false }
+        return isWorking(entry)
     }
 
-    public func isWorking(_ bot: Bot) -> Bool {
-        if bot.name == selectedBotName,
+    public func isWorking(_ entry: SidebarEntry) -> Bool {
+        if entry.kind == visibleList, entry.key == selectedKey,
             connectionState == .attached,
-            currentTarget?.botName == bot.name
+            currentTarget?.list == entry.kind, currentTarget?.key == entry.key
         {
             return conversation.isWorking
         }
-        return bot.isWorking
+        return entry.isWorking
     }
 
-    public func isPinned(_ name: String) -> Bool {
-        state.pinned.contains(name)
+    /// Whether `key` is pinned in the visible list (P3, P4).
+    public func isPinned(_ key: String) -> Bool {
+        state.listState(visibleList).pinned.contains(key)
     }
 
-    /// The Cmd+N shortcut number for `bot` in the visible sidebar order (Pinned
-    /// first, then Recent): 1…9 for the first nine visible bots, `nil` beyond 9
-    /// or when the bot is not visible (P4).
-    public func shortcutNumber(for bot: Bot) -> Int? {
-        guard let index = sidebarBots.firstIndex(where: { $0.name == bot.name }),
+    /// The Cmd+N shortcut number for `entry` in the visible list's order (Pinned
+    /// first, then Recent): 1…9 for the first nine visible rows, `nil` beyond 9
+    /// or when the row is not visible (P4). Acts only on the visible list (#24).
+    public func shortcutNumber(for entry: SidebarEntry) -> Int? {
+        guard entry.kind == visibleList,
+            let index = visibleEntries.firstIndex(where: { $0.key == entry.key }),
             index < 9
         else { return nil }
         return index + 1
     }
 
-    /// Whether the currently selected bot is pinned (P3, P4).
-    public var isSelectedBotPinned: Bool {
-        guard let bot = selectedBot else { return false }
-        return isPinned(bot.name)
+    /// Whether the visible list's selected row is pinned (P3, P4).
+    public var isSelectedEntryPinned: Bool {
+        guard let entry = selectedEntry else { return false }
+        return isPinned(entry.key)
     }
 
-    public func isUnread(_ name: String) -> Bool {
-        unreadBots.contains(name)
+    /// Whether the visible-list row `key` has unread output (P4).
+    public func isUnread(_ key: String) -> Bool {
+        unreadByList[visibleList]?.contains(key) ?? false
     }
 
     /// Effective refresh interval given current foreground/background state.
@@ -267,70 +296,91 @@ public final class FleetViewModel {
         }
     }
 
-    // MARK: - User actions
+    // MARK: - User actions: lists and selection
 
-    /// Select a bot in the sidebar. Clears unread state without changing Recent order (P3, P4).
-    public func selectBot(_ name: String?) {
-        guard name != selectedBotName else { return }
-        if let previous = selectedBotName, botsByName[previous] != nil {
-            markBotSeen(previous)
-        }
-        selectedBotName = name
-        if state.selected != name {
-            state.selected = name
+    /// Switch the sidebar between Bots and Sessions (#24). Persists the choice,
+    /// keeps each list's own selection, and re-points the conversation pane at
+    /// the newly visible list's selection.
+    public func setVisibleList(_ list: SidebarListKind) {
+        guard list != visibleList else { return }
+        visibleList = list
+        if state.sidebarList != list {
+            state.sidebarList = list
             persistState()
         }
-        if let name {
-            markBotSeen(name)
+        // The conversation pane now shows the newly visible list's selection,
+        // so that row counts as viewed (P4): clear its unread state.
+        if let key = selectedKeys[list] {
+            markEntrySeen(SidebarEntryID(list, key))
         }
         syncAttachmentForSelection(forceReconnect: false)
     }
 
-    /// Select the bot at the 0-based top-to-bottom sidebar index (Pinned first,
-    /// then Recent). Out-of-range indices are a no-op. Delegates to `selectBot(_:)`
-    /// so attaching, clearing unread, persisting selection, and preserving Recent
-    /// order match clicking the row (P3, P4).
-    public func selectBot(atSidebarIndex index: Int) {
-        guard let bot = bot(atSidebarIndex: index) else { return }
-        selectBot(bot.name)
+    /// Ctrl+Tab: switch the sidebar between Bots and Sessions (#24, P4).
+    public func toggleVisibleList() {
+        setVisibleList(visibleList == .bots ? .sessions : .bots)
     }
 
-    /// Pin a bot (appends to the end of Pinned and persists; P3).
-    public func pin(_ name: String) {
-        let before = state
-        state.pin(name)
-        guard state != before else { return }
-        persistState()
-        recomputeSections()
+    /// Select a row in the visible list. Clears unread state without changing
+    /// Recent order (P3, P4).
+    public func select(_ key: String?) {
+        let list = visibleList
+        guard key != selectedKeys[list] else { return }
+        if let previous = selectedKeys[list], entriesByList[list]?[previous] != nil {
+            markEntrySeen(SidebarEntryID(list, previous))
+        }
+        selectedKeys[list] = key
+        var listState = state.listState(list)
+        if listState.selected != key {
+            listState.selected = key
+            state.updateList(list, with: listState)
+            persistState()
+        }
+        if let key {
+            markEntrySeen(SidebarEntryID(list, key))
+        }
+        syncAttachmentForSelection(forceReconnect: false)
     }
 
-    /// Unpin a bot (moves back to Recent by automatic order and persists; P3).
-    public func unpin(_ name: String) {
-        let before = state
-        state.unpin(name)
-        guard state != before else { return }
-        persistState()
-        recomputeSections()
+    /// Select the visible row at the 0-based top-to-bottom sidebar index (Pinned
+    /// first, then Recent). Out-of-range indices are a no-op. Delegates to
+    /// `select(_:)` so attaching, clearing unread, persisting selection, and
+    /// preserving Recent order match clicking the row (P3, P4).
+    public func select(atSidebarIndex index: Int) {
+        guard let entry = entry(atSidebarIndex: index) else { return }
+        select(entry.key)
     }
 
-    /// Toggle pin/unpin for `name`, delegating to `pin(_:)` / `unpin(_:)` (P3, P4).
-    public func togglePin(_ name: String) {
-        if isPinned(name) {
-            unpin(name)
+    /// Pin a row of the visible list (appends to the end of Pinned and persists; P3).
+    public func pin(_ key: String) {
+        mutateVisibleListState { $0.pin(key) }
+    }
+
+    /// Unpin a row of the visible list (moves back to Recent by automatic order and persists; P3).
+    public func unpin(_ key: String) {
+        mutateVisibleListState { $0.unpin(key) }
+    }
+
+    /// Toggle pin/unpin for `key` in the visible list (P3, P4).
+    public func togglePin(_ key: String) {
+        if isPinned(key) {
+            unpin(key)
         } else {
-            pin(name)
+            pin(key)
         }
     }
 
-    /// Toggle pin/unpin for the currently selected bot; no-op when no bot is selected (P3, P4).
-    public func togglePinSelectedBot() {
-        guard let bot = selectedBot else { return }
-        togglePin(bot.name)
+    /// Toggle pin/unpin for the visible list's selected row; no-op when nothing is selected (P3, P4).
+    public func togglePinSelected() {
+        guard let entry = selectedEntry else { return }
+        togglePin(entry.key)
     }
 
-    /// Drag-reorder within the visible Pinned section, preserving any retired names in `state.pinned` (P3, A6).
+    /// Drag-reorder within the visible Pinned section, preserving any retired
+    /// keys in the list's pinned records (P3, A6).
     public func movePinned(fromOffsets source: IndexSet, toOffset destination: Int) {
-        var visible = pinnedBots.map(\.name)
+        let list = visibleList
+        var visible = pinnedEntries.map(\.key)
         guard !visible.isEmpty, !source.isEmpty else { return }
         let sortedSource = source.sorted().filter { visible.indices.contains($0) }
         guard !sortedSource.isEmpty else { return }
@@ -346,25 +396,38 @@ public final class FleetViewModel {
         let clamped = min(max(adjustedDestination, 0), visible.count)
         visible.insert(contentsOf: moving, at: clamped)
 
+        var listState = state.listState(list)
         let visibleSet = Set(visible)
         var nextVisible = visible.makeIterator()
         var updatedPinned: [String] = []
-        updatedPinned.reserveCapacity(state.pinned.count)
-        for name in state.pinned {
-            if visibleSet.contains(name), let replacement = nextVisible.next() {
+        updatedPinned.reserveCapacity(listState.pinned.count)
+        for key in listState.pinned {
+            if visibleSet.contains(key), let replacement = nextVisible.next() {
                 updatedPinned.append(replacement)
             } else {
-                updatedPinned.append(name)
+                updatedPinned.append(key)
             }
         }
 
-        guard updatedPinned != state.pinned else { return }
-        state.pinned = updatedPinned
+        guard updatedPinned != listState.pinned else { return }
+        listState.pinned = updatedPinned
+        state.updateList(list, with: listState)
         persistState()
-        recomputeSections()
+        recomputeSections(list)
     }
 
-    /// Retry attaching to the currently selected online bot.
+    private func mutateVisibleListState(_ mutate: (inout SidebarListState) -> Void) {
+        let list = visibleList
+        var listState = state.listState(list)
+        let before = listState
+        mutate(&listState)
+        guard listState != before else { return }
+        state.updateList(list, with: listState)
+        persistState()
+        recomputeSections(list)
+    }
+
+    /// Retry attaching to the selected online row.
     public func retryAttach() {
         syncAttachmentForSelection(forceReconnect: true)
     }
@@ -382,151 +445,153 @@ public final class FleetViewModel {
         persistState()
     }
 
-    public func draft(for botName: String) -> String {
-        draftsByBot[botName] ?? ""
+    public func draft(for key: String) -> String {
+        draftsByEntry[SidebarEntryID(visibleList, key)] ?? ""
     }
 
-    public func setDraft(_ text: String, for botName: String) {
+    public func setDraft(_ text: String, for key: String) {
+        let id = SidebarEntryID(visibleList, key)
         if text.isEmpty {
-            draftsByBot.removeValue(forKey: botName)
+            draftsByEntry.removeValue(forKey: id)
         } else {
-            draftsByBot[botName] = text
+            draftsByEntry[id] = text
         }
     }
 
     public var currentDraft: String {
         get {
-            guard let name = selectedBotName else { return "" }
-            return draft(for: name)
+            guard let key = selectedKey else { return "" }
+            return draft(for: key)
         }
         set {
-            guard let name = selectedBotName else { return }
-            setDraft(newValue, for: name)
+            guard let key = selectedKey else { return }
+            setDraft(newValue, for: key)
         }
     }
 
-    public func pendingMessages(for botName: String) -> [PendingMessage] {
-        pendingMessagesByBot[botName] ?? []
+    public func pendingMessages(for key: String) -> [PendingMessage] {
+        pendingMessagesByEntry[SidebarEntryID(visibleList, key)] ?? []
     }
 
     public var currentPendingMessages: [PendingMessage] {
-        guard let name = selectedBotName else { return [] }
-        return pendingMessages(for: name)
+        guard let key = selectedKey else { return [] }
+        return pendingMessages(for: key)
     }
 
-    public func sendError(for botName: String) -> String? {
-        sendErrorByBot[botName]
+    public func sendError(for key: String) -> String? {
+        sendErrorByEntry[SidebarEntryID(visibleList, key)]
     }
 
     public var currentSendError: String? {
-        guard let name = selectedBotName else { return nil }
-        return sendError(for: name)
+        guard let key = selectedKey else { return nil }
+        return sendError(for: key)
     }
 
-    public func clearSendError(for botName: String) {
-        sendErrorByBot.removeValue(forKey: botName)
+    public func clearSendError(for key: String) {
+        sendErrorByEntry.removeValue(forKey: SidebarEntryID(visibleList, key))
     }
 
     public func clearTerminalError() {
         terminalError = nil
     }
 
-    public func isWaking(_ botName: String) -> Bool {
-        wakingBots.contains(botName)
+    public func isWaking(_ key: String) -> Bool {
+        wakingEntries.contains(SidebarEntryID(visibleList, key))
     }
 
-    public func isSending(_ botName: String) -> Bool {
-        sendingBots.contains(botName)
+    public func isSending(_ key: String) -> Bool {
+        sendingEntries.contains(SidebarEntryID(visibleList, key))
     }
 
-    public var isSelectedBotWaking: Bool {
-        guard let name = selectedBotName else { return false }
-        return isWaking(name)
+    public var isSelectedEntryWaking: Bool {
+        guard let key = selectedKey else { return false }
+        return isWaking(key)
     }
 
-    public var isSelectedBotSending: Bool {
-        guard let name = selectedBotName else { return false }
-        return isSending(name)
+    public var isSelectedEntrySending: Bool {
+        guard let key = selectedKey else { return false }
+        return isSending(key)
     }
 
     public var canSendCurrentDraft: Bool {
-        guard let name = selectedBotName, botsByName[name] != nil else { return false }
-        guard !sendingBots.contains(name), !wakingBots.contains(name) else { return false }
-        return !draft(for: name).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard let key = selectedKey, entriesByList[visibleList]?[key] != nil else { return false }
+        guard !isSending(key), !isWaking(key) else { return false }
+        return !draft(for: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Submit the selected bot's current draft through the daemon.
+    /// Submit the selected row's current draft through the daemon.
     public func sendMessage() async {
-        guard let botName = selectedBotName else { return }
-        await sendMessage(for: botName)
+        guard let key = selectedKey else { return }
+        await sendMessage(for: key)
     }
 
-    /// Submit `botName`'s draft as a genuine user message (P6, A3).
-    /// Wakes an offline bot automatically (`openSavedSession`), attaches so live
-    /// events arrive immediately, sends using `state.sendMode`, records `lastSentAt`,
-    /// and updates Recent ordering. On failure, keeps the text in the draft and sets
-    /// an error line without changing `lastSentAt`.
-    public func sendMessage(for botName: String) async {
-        guard let bot = botsByName[botName] else { return }
-        guard !sendingBots.contains(botName), !wakingBots.contains(botName) else { return }
+    /// Submit the visible-list row `key`'s draft as a genuine user message (P6, A3).
+    /// Wakes an offline row automatically (`openSavedSession` — the daemon list
+    /// row's `sessionFile` for sessions, the transcript path for bots), attaches
+    /// so live events arrive immediately, sends using `state.sendMode`, records
+    /// `lastSentAt`, and updates Recent ordering. On failure, keeps the text in
+    /// the draft and sets an error line without changing `lastSentAt`.
+    public func sendMessage(for key: String) async {
+        let list = visibleList
+        let id = SidebarEntryID(list, key)
+        guard let entry = entriesByList[list]?[key] else { return }
+        guard !sendingEntries.contains(id), !wakingEntries.contains(id) else { return }
 
-        let originalDraft = draft(for: botName)
+        let originalDraft = draft(for: key)
         let messageText = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !messageText.isEmpty else { return }
 
         let mode = state.sendMode
-        sendErrorByBot.removeValue(forKey: botName)
-        draftsByBot.removeValue(forKey: botName)
-        sendingBots.insert(botName)
+        sendErrorByEntry.removeValue(forKey: id)
+        draftsByEntry.removeValue(forKey: id)
+        sendingEntries.insert(id)
 
-        let baseline = computePendingBaseline(for: botName, text: messageText)
+        let baseline = computePendingBaseline(for: id, text: messageText)
         let pending = PendingMessage(
             text: messageText,
             mode: mode,
             sentAt: now(),
             baselineMatchingCount: baseline
         )
-        pendingMessagesByBot[botName, default: []].append(pending)
+        pendingMessagesByEntry[id, default: []].append(pending)
 
         var didWake = false
         do {
             let activeSessionId: String
-            if bot.isOnline, let liveId = bot.activeSessionId {
+            if entry.isOnline, let liveId = entry.activeSessionId {
                 activeSessionId = liveId
             } else {
                 didWake = true
-                wakingBots.insert(botName)
-                let path = sessionPath(bot.sessionId)
+                wakingEntries.insert(id)
+                let path = entry.savedSessionPath ?? sessionPath(entry.sessionId)
                 let wokenId = try await sender.openSavedSession(sessionPath: path)
                 let wokenAt = now()
-                recentlyWoken[botName] = RecentlyWoken(
-                    sessionId: bot.sessionId,
+                recentlyWoken[id] = RecentlyWoken(
+                    sessionId: entry.sessionId,
                     activeSessionId: wokenId,
                     wokenAt: wokenAt
                 )
-                let updatedBot = Bot(
-                    name: bot.name,
-                    sessionId: bot.sessionId,
+                entriesByList[list]?[key] = entry.withLiveState(
                     activeSessionId: wokenId,
                     isOnline: true,
                     isWorking: false,
-                    lastActivityAt: bot.lastActivityAt ?? wokenAt
+                    lastActivityAt: entry.lastActivityAt ?? wokenAt
                 )
-                botsByName[botName] = updatedBot
-                recomputeSections()
+                recomputeSections(list)
 
-                // Attach before sending when viewing this bot so history loads first,
+                // Attach before sending when viewing this row so history loads first,
                 // giving an exact baseline for pending-bubble reconciliation and
                 // capturing the immediate live events of the reply.
-                if selectedBotName == botName {
+                if selectedKeys[list] == key {
                     await attachForWake(
-                        botName: botName,
-                        sessionId: bot.sessionId,
+                        list: list,
+                        key: key,
+                        sessionId: entry.sessionId,
                         activeSessionId: wokenId
                     )
                     updatePendingBaseline(
                         id: pending.id,
-                        botName: botName,
+                        for: id,
                         text: messageText
                     )
                 }
@@ -539,15 +604,17 @@ public final class FleetViewModel {
                 mode: mode
             )
 
-            wakingBots.remove(botName)
-            sendingBots.remove(botName)
+            wakingEntries.remove(id)
+            sendingEntries.remove(id)
 
             let sentAt = now()
-            state.recordSent(botName, at: sentAt)
-            markBotSeen(botName)
+            var listState = state.listState(list)
+            listState.recordSent(key, at: sentAt)
+            state.updateList(list, with: listState)
+            markEntrySeen(id)
             persistState()
-            recomputeSections()
-            reconcilePendingMessages(for: botName)
+            recomputeSections(list)
+            reconcilePendingMessages(for: id)
 
             if didWake {
                 Task { [weak self] in
@@ -555,23 +622,23 @@ public final class FleetViewModel {
                 }
             }
         } catch {
-            wakingBots.remove(botName)
-            sendingBots.remove(botName)
-            removePendingMessage(id: pending.id, for: botName)
-            if draftsByBot[botName]?.isEmpty ?? true {
-                draftsByBot[botName] = originalDraft
+            wakingEntries.remove(id)
+            sendingEntries.remove(id)
+            removePendingMessage(id: pending.id, for: id)
+            if draftsByEntry[id]?.isEmpty ?? true {
+                draftsByEntry[id] = originalDraft
             }
-            sendErrorByBot[botName] = String(describing: error)
+            sendErrorByEntry[id] = String(describing: error)
         }
     }
 
-    /// Build the configured (or default) terminal command for `botName` and open
-    /// it in Terminal.app (P4, P7).
-    public func openInTerminal(_ botName: String) async {
-        guard let bot = botsByName[botName] else { return }
+    /// Build the configured (or default) terminal command for the visible-list
+    /// row `key` and open it in Terminal.app (P4, P7).
+    public func openInTerminal(_ key: String) async {
+        guard let entry = entriesByList[visibleList]?[key] else { return }
         terminalError = nil
         let command = TerminalCommandBuilder.buildCommand(
-            for: bot,
+            for: entry,
             template: state.terminalCommand,
             cliPath: cliPath
         )
@@ -597,143 +664,77 @@ public final class FleetViewModel {
                 stateChanged = true
             }
             for rename in snapshot.renames {
-                if selectedBotName == rename.from {
-                    selectedBotName = rename.to
+                if selectedKeys[.bots] == rename.from {
+                    selectedKeys[.bots] = rename.to
                 }
-                if unreadBots.remove(rename.from) != nil {
-                    unreadBots.insert(rename.to)
+                if unreadByList[.bots]?.remove(rename.from) != nil {
+                    unreadByList[.bots]?.insert(rename.to)
                 }
-                if let baseline = baselineActivityAt.removeValue(forKey: rename.from),
-                    baselineActivityAt[rename.to] == nil
+                if let baseline = baselineActivityAt.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
+                    baselineActivityAt[SidebarEntryID(.bots, rename.to)] == nil
                 {
-                    baselineActivityAt[rename.to] = baseline
+                    baselineActivityAt[SidebarEntryID(.bots, rename.to)] = baseline
                 }
-                if let wasWorking = previousWorking.removeValue(forKey: rename.from),
-                    previousWorking[rename.to] == nil
+                if let wasWorking = previousWorking.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
+                    previousWorking[SidebarEntryID(.bots, rename.to)] == nil
                 {
-                    previousWorking[rename.to] = wasWorking
+                    previousWorking[SidebarEntryID(.bots, rename.to)] = wasWorking
                 }
-                if let draft = draftsByBot.removeValue(forKey: rename.from),
-                    draftsByBot[rename.to] == nil
+                if let draft = draftsByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
+                    draftsByEntry[SidebarEntryID(.bots, rename.to)] == nil
                 {
-                    draftsByBot[rename.to] = draft
+                    draftsByEntry[SidebarEntryID(.bots, rename.to)] = draft
                 }
-                if let pending = pendingMessagesByBot.removeValue(forKey: rename.from),
-                    pendingMessagesByBot[rename.to] == nil
+                if let pending = pendingMessagesByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
+                    pendingMessagesByEntry[SidebarEntryID(.bots, rename.to)] == nil
                 {
-                    pendingMessagesByBot[rename.to] = pending
+                    pendingMessagesByEntry[SidebarEntryID(.bots, rename.to)] = pending
                 }
-                if let sendErr = sendErrorByBot.removeValue(forKey: rename.from),
-                    sendErrorByBot[rename.to] == nil
+                if let sendErr = sendErrorByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
+                    sendErrorByEntry[SidebarEntryID(.bots, rename.to)] == nil
                 {
-                    sendErrorByBot[rename.to] = sendErr
+                    sendErrorByEntry[SidebarEntryID(.bots, rename.to)] = sendErr
                 }
-                if wakingBots.remove(rename.from) != nil {
-                    wakingBots.insert(rename.to)
+                if wakingEntries.remove(SidebarEntryID(.bots, rename.from)) != nil {
+                    wakingEntries.insert(SidebarEntryID(.bots, rename.to))
                 }
-                if sendingBots.remove(rename.from) != nil {
-                    sendingBots.insert(rename.to)
+                if sendingEntries.remove(SidebarEntryID(.bots, rename.from)) != nil {
+                    sendingEntries.insert(SidebarEntryID(.bots, rename.to))
                 }
-                if let woken = recentlyWoken.removeValue(forKey: rename.from),
-                    recentlyWoken[rename.to] == nil
+                if let woken = recentlyWoken.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
+                    recentlyWoken[SidebarEntryID(.bots, rename.to)] == nil
                 {
-                    recentlyWoken[rename.to] = woken
+                    recentlyWoken[SidebarEntryID(.bots, rename.to)] = woken
                 }
             }
         }
 
-        let previousBots = botsByName
-        var nextBots = Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.name, $0) })
-        let currentTime = now()
-        for (name, bot) in nextBots {
-            if let old = previousBots[name], old.sessionId != bot.sessionId {
-                pendingMessagesByBot.removeValue(forKey: name)
-                recentlyWoken.removeValue(forKey: name)
-            }
-            if let woken = recentlyWoken[name] {
-                if bot.isOnline {
-                    recentlyWoken.removeValue(forKey: name)
-                } else if bot.sessionId == woken.sessionId
-                    && (wakingBots.contains(name) || currentTime.timeIntervalSince(woken.wokenAt) < 5.0)
-                {
-                    nextBots[name] = Bot(
-                        name: bot.name,
-                        sessionId: bot.sessionId,
-                        activeSessionId: woken.activeSessionId,
-                        isOnline: true,
-                        isWorking: bot.isWorking,
-                        lastActivityAt: bot.lastActivityAt ?? woken.wokenAt
-                    )
-                } else if !wakingBots.contains(name) {
-                    recentlyWoken.removeValue(forKey: name)
-                }
-            }
-        }
-        botsByName = nextBots
-        recomputeSections()
+        entriesByList[.bots] = applyingWakeOverlay(
+            list: .bots,
+            previous: entriesByList[.bots] ?? [:],
+            next: Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.key, $0) })
+        )
+        entriesByList[.sessions] = applyingWakeOverlay(
+            list: .sessions,
+            previous: entriesByList[.sessions] ?? [:],
+            next: Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.key, $0) })
+        )
+        recomputeSections(.bots)
+        recomputeSections(.sessions)
 
-        // Resolve selection: restore saved selection on initial load, or fall back to
-        // the first ordered bot if the selected bot retired (P2).
-        let orderedFirst = pinnedBots.first?.name ?? recentBots.first?.name
-        if selectedBotName == nil {
-            if let saved = state.selected, botsByName[saved] != nil {
-                selectedBotName = saved
-            } else if let first = orderedFirst {
-                selectedBotName = first
-                if state.selected != first {
-                    state.selected = first
-                    stateChanged = true
-                }
-            }
-        } else if let current = selectedBotName, botsByName[current] == nil {
-            selectedBotName = orderedFirst
-            if state.selected != orderedFirst {
-                state.selected = orderedFirst
+        // Resolve each list's selection: restore the saved selection on initial
+        // load, or fall back to the first ordered row when the selected row is
+        // gone (P2, #24). Each list keeps its own selection.
+        for list in SidebarListKind.allCases {
+            if resolveSelection(list) {
                 stateChanged = true
             }
         }
 
-        // Update unread indicators across all active bots.
-        let activeNames = Set(snapshot.bots.map(\.name))
-        unreadBots = unreadBots.intersection(activeNames)
-
-        for bot in snapshot.bots {
-            let wasWorking = previousWorking[bot.name] ?? false
-            previousWorking[bot.name] = bot.isWorking
-
-            if bot.name == selectedBotName {
-                unreadBots.remove(bot.name)
-                baselineActivityAt.removeValue(forKey: bot.name)
-                let seenCandidate = latestTimestamp(
-                    now(),
-                    bot.lastActivityAt,
-                    loadedBotName == bot.name ? conversation.lastAssistantReplyAt : nil
-                )
-                if state.lastSeenAt[bot.name] == nil || state.lastSeenAt[bot.name]! < seenCandidate {
-                    state.recordSeen(bot.name, at: seenCandidate)
-                    stateChanged = true
-                }
-                continue
-            }
-
-            if let seenAt = state.lastSeenAt[bot.name] {
-                if let activity = bot.lastActivityAt, activity > seenAt {
-                    unreadBots.insert(bot.name)
-                } else if wasWorking && !bot.isWorking {
-                    unreadBots.insert(bot.name)
-                }
-            } else {
-                if let baseline = baselineActivityAt[bot.name] {
-                    if let activity = bot.lastActivityAt, activity > baseline {
-                        unreadBots.insert(bot.name)
-                    } else if wasWorking && !bot.isWorking {
-                        unreadBots.insert(bot.name)
-                    }
-                } else if let activity = bot.lastActivityAt {
-                    baselineActivityAt[bot.name] = activity
-                } else if wasWorking && !bot.isWorking {
-                    unreadBots.insert(bot.name)
-                }
+        // Update unread indicators across both lists.
+        for list in SidebarListKind.allCases {
+            if updateUnread(list) {
+                stateChanged = true
             }
         }
 
@@ -744,29 +745,158 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: false)
     }
 
+    /// Overlays a just-woken row's live state until the next roster refresh
+    /// confirms it, and drops per-row runtime state when a rebirth changed the
+    /// session id (P2).
+    private func applyingWakeOverlay(
+        list: SidebarListKind,
+        previous: [String: SidebarEntry],
+        next: [String: SidebarEntry]
+    ) -> [String: SidebarEntry] {
+        var result = next
+        let currentTime = now()
+        for (key, entry) in result {
+            let id = SidebarEntryID(list, key)
+            if let old = previous[key], old.sessionId != entry.sessionId {
+                pendingMessagesByEntry.removeValue(forKey: id)
+                recentlyWoken.removeValue(forKey: id)
+            }
+            if let woken = recentlyWoken[id] {
+                if entry.isOnline {
+                    recentlyWoken.removeValue(forKey: id)
+                } else if entry.sessionId == woken.sessionId
+                    && (wakingEntries.contains(id) || currentTime.timeIntervalSince(woken.wokenAt) < 5.0)
+                {
+                    result[key] = entry.withLiveState(
+                        activeSessionId: woken.activeSessionId,
+                        isOnline: true,
+                        isWorking: entry.isWorking,
+                        lastActivityAt: entry.lastActivityAt ?? woken.wokenAt
+                    )
+                } else if !wakingEntries.contains(id) {
+                    recentlyWoken.removeValue(forKey: id)
+                }
+            }
+        }
+        return result
+    }
+
+    /// Restores or repairs one list's selection. Returns true when persisted
+    /// state changed.
+    private func resolveSelection(_ list: SidebarListKind) -> Bool {
+        let entries = entriesByList[list] ?? [:]
+        let sections = sectionsByList[list] ?? .empty
+        let orderedFirst = sections.pinned.first?.key ?? sections.recent.first?.key
+        var listState = state.listState(list)
+        var changed = false
+
+        if selectedKeys[list] == nil {
+            if let saved = listState.selected, entries[saved] != nil {
+                selectedKeys[list] = saved
+            } else if let first = orderedFirst {
+                selectedKeys[list] = first
+                if listState.selected != first {
+                    listState.selected = first
+                    changed = true
+                }
+            }
+        } else if let current = selectedKeys[list], entries[current] == nil {
+            selectedKeys[list] = orderedFirst
+            if listState.selected != orderedFirst {
+                listState.selected = orderedFirst
+                changed = true
+            }
+        }
+
+        if changed {
+            state.updateList(list, with: listState)
+        }
+        return changed
+    }
+
+    /// Updates the unread dots of one list. Returns true when persisted state changed.
+    private func updateUnread(_ list: SidebarListKind) -> Bool {
+        let entries = Array((entriesByList[list] ?? [:]).values)
+        let activeKeys = Set(entries.map(\.key))
+        unreadByList[list] = (unreadByList[list] ?? []).intersection(activeKeys)
+
+        var listState = state.listState(list)
+        var changed = false
+        // Only the visible list's selected row counts as "viewed"; rows in the
+        // other list keep collecting unread state while hidden (#24).
+        let viewedKey = (list == visibleList) ? selectedKeys[list] : nil
+
+        for entry in entries {
+            let id = SidebarEntryID(list, entry.key)
+            let wasWorking = previousWorking[id] ?? false
+            previousWorking[id] = entry.isWorking
+
+            if entry.key == viewedKey {
+                unreadByList[list]?.remove(entry.key)
+                baselineActivityAt.removeValue(forKey: id)
+                let seenCandidate = latestTimestamp(
+                    now(),
+                    entry.lastActivityAt,
+                    (loadedTarget == id) ? conversation.lastAssistantReplyAt : nil
+                )
+                if listState.lastSeenAt[entry.key] == nil || listState.lastSeenAt[entry.key]! < seenCandidate {
+                    listState.recordSeen(entry.key, at: seenCandidate)
+                    changed = true
+                }
+                continue
+            }
+
+            if let seenAt = listState.lastSeenAt[entry.key] {
+                if let activity = entry.lastActivityAt, activity > seenAt {
+                    unreadByList[list]?.insert(entry.key)
+                } else if wasWorking && !entry.isWorking {
+                    unreadByList[list]?.insert(entry.key)
+                }
+            } else {
+                if let baseline = baselineActivityAt[id] {
+                    if let activity = entry.lastActivityAt, activity > baseline {
+                        unreadByList[list]?.insert(entry.key)
+                    } else if wasWorking && !entry.isWorking {
+                        unreadByList[list]?.insert(entry.key)
+                    }
+                } else if let activity = entry.lastActivityAt {
+                    baselineActivityAt[id] = activity
+                } else if wasWorking && !entry.isWorking {
+                    unreadByList[list]?.insert(entry.key)
+                }
+            }
+        }
+
+        if changed {
+            state.updateList(list, with: listState)
+        }
+        return changed
+    }
+
     // MARK: - Attachment & streaming
 
     private func syncAttachmentForSelection(forceReconnect: Bool) {
-        guard let bot = selectedBot else {
+        guard let entry = selectedEntry else {
             teardownAttachment(resetConversation: true)
-            loadedBotName = nil
+            loadedTarget = nil
             loadedSessionId = nil
             connectionState = .none
             return
         }
 
-        guard let activeSessionId = bot.activeSessionId, bot.isOnline else {
-            let sameLoadedSession = loadedBotName == bot.name && loadedSessionId == bot.sessionId
+        guard let activeSessionId = entry.activeSessionId, entry.isOnline else {
+            let sameLoadedSession = loadedTarget == entry.listID && loadedSessionId == entry.sessionId
             teardownAttachment(resetConversation: !sameLoadedSession)
-            loadedBotName = bot.name
-            loadedSessionId = bot.sessionId
+            loadedTarget = entry.listID
+            loadedSessionId = entry.sessionId
             connectionState = .offline
             return
         }
 
         let target = AttachTarget(
-            botName: bot.name,
-            sessionId: bot.sessionId,
+            list: entry.kind,
+            key: entry.key,
+            sessionId: entry.sessionId,
             activeSessionId: activeSessionId
         )
 
@@ -779,10 +909,10 @@ public final class FleetViewModel {
             }
         }
 
-        let isNewSession = loadedBotName != bot.name || loadedSessionId != bot.sessionId
+        let isNewSession = loadedTarget != entry.listID || loadedSessionId != entry.sessionId
         teardownAttachment(resetConversation: isNewSession)
-        loadedBotName = bot.name
-        loadedSessionId = bot.sessionId
+        loadedTarget = entry.listID
+        loadedSessionId = entry.sessionId
         currentTarget = target
 
         beginAttach(target: target, isReconnect: false)
@@ -833,8 +963,8 @@ public final class FleetViewModel {
                     self.conversation.load(snapshot: result.snapshot)
                 }
                 self.connectionState = .attached
-                self.reconcilePendingMessages(for: target.botName)
-                self.markBotSeen(target.botName)
+                self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
+                self.markEntrySeen(SidebarEntryID(target.list, target.key))
                 result.handle.startDeliveringEvents()
             } catch {
                 guard let self, self.attachGeneration == generation, !Task.isCancelled else {
@@ -882,9 +1012,10 @@ public final class FleetViewModel {
 
         let changed = conversation.apply(frame)
         if changed {
-            reconcilePendingMessages(for: target.botName)
-            if selectedBotName == target.botName {
-                markBotSeen(target.botName)
+            let id = SidebarEntryID(target.list, target.key)
+            reconcilePendingMessages(for: id)
+            if selectedKeys[target.list] == target.key {
+                markEntrySeen(id)
             }
         }
     }
@@ -927,15 +1058,22 @@ public final class FleetViewModel {
 
     /// Attach synchronously during an offline wake before sending the user's message,
     /// so saved history loads first and live events from the new turn arrive immediately.
-    private func attachForWake(botName: String, sessionId: String, activeSessionId: String) async {
+    private func attachForWake(
+        list: SidebarListKind,
+        key: String,
+        sessionId: String,
+        activeSessionId: String
+    ) async {
+        let id = SidebarEntryID(list, key)
         let target = AttachTarget(
-            botName: botName,
+            list: list,
+            key: key,
             sessionId: sessionId,
             activeSessionId: activeSessionId
         )
-        let isNewSession = loadedBotName != botName || loadedSessionId != sessionId
+        let isNewSession = loadedTarget != id || loadedSessionId != sessionId
         teardownAttachment(resetConversation: isNewSession)
-        loadedBotName = botName
+        loadedTarget = id
         loadedSessionId = sessionId
         currentTarget = target
         attachGeneration += 1
@@ -964,8 +1102,8 @@ public final class FleetViewModel {
             activeHandle = result.handle
             conversation.load(snapshot: result.snapshot)
             connectionState = .attached
-            reconcilePendingMessages(for: botName)
-            markBotSeen(botName)
+            reconcilePendingMessages(for: id)
+            markEntrySeen(id)
             result.handle.startDeliveringEvents()
         } catch {
             // Do not abort the send if pre-send attach failed; the post-wake roster
@@ -978,23 +1116,23 @@ public final class FleetViewModel {
 
     // MARK: - Pending message reconciliation
 
-    private func computePendingBaseline(for botName: String, text: String) -> Int {
+    private func computePendingBaseline(for id: SidebarEntryID, text: String) -> Int {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let transcriptMatches = (loadedBotName == botName)
+        let transcriptMatches = (loadedTarget == id)
             ? matchingUserMessageCount(for: normalized)
             : 0
-        let existingPendingMatches = (pendingMessagesByBot[botName] ?? []).filter {
+        let existingPendingMatches = (pendingMessagesByEntry[id] ?? []).filter {
             $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
         }.count
         return transcriptMatches + existingPendingMatches
     }
 
-    private func updatePendingBaseline(id: UUID, botName: String, text: String) {
-        guard var list = pendingMessagesByBot[botName],
+    private func updatePendingBaseline(id: UUID, for entryID: SidebarEntryID, text: String) {
+        guard var list = pendingMessagesByEntry[entryID],
             let idx = list.firstIndex(where: { $0.id == id })
         else { return }
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let transcriptMatches = (loadedBotName == botName)
+        let transcriptMatches = (loadedTarget == entryID)
             ? matchingUserMessageCount(for: normalized)
             : 0
         let earlierMatches = list[..<idx].filter {
@@ -1008,22 +1146,22 @@ public final class FleetViewModel {
             sentAt: old.sentAt,
             baselineMatchingCount: transcriptMatches + earlierMatches
         )
-        pendingMessagesByBot[botName] = list
+        pendingMessagesByEntry[entryID] = list
     }
 
-    private func removePendingMessage(id: UUID, for botName: String) {
-        guard var list = pendingMessagesByBot[botName] else { return }
+    private func removePendingMessage(id: UUID, for entryID: SidebarEntryID) {
+        guard var list = pendingMessagesByEntry[entryID] else { return }
         list.removeAll { $0.id == id }
         if list.isEmpty {
-            pendingMessagesByBot.removeValue(forKey: botName)
+            pendingMessagesByEntry.removeValue(forKey: entryID)
         } else {
-            pendingMessagesByBot[botName] = list
+            pendingMessagesByEntry[entryID] = list
         }
     }
 
-    private func reconcilePendingMessages(for botName: String) {
-        guard loadedBotName == botName,
-            let existing = pendingMessagesByBot[botName],
+    private func reconcilePendingMessages(for id: SidebarEntryID) {
+        guard loadedTarget == id,
+            let existing = pendingMessagesByEntry[id],
             !existing.isEmpty
         else { return }
         let remaining = existing.filter { pending in
@@ -1031,9 +1169,9 @@ public final class FleetViewModel {
             return matchingUserMessageCount(for: normalized) <= pending.baselineMatchingCount
         }
         if remaining.isEmpty {
-            pendingMessagesByBot.removeValue(forKey: botName)
+            pendingMessagesByEntry.removeValue(forKey: id)
         } else if remaining != existing {
-            pendingMessagesByBot[botName] = remaining
+            pendingMessagesByEntry[id] = remaining
         }
     }
 
@@ -1051,25 +1189,25 @@ public final class FleetViewModel {
 
     // MARK: - Helpers
 
-    private func recomputeSections() {
-        let sidebarBots = botsByName.values.map(\.sidebarBot)
-        let sections = orderSidebar(sidebarBots, state: state)
-        pinnedBots = sections.pinned.compactMap { botsByName[$0.name] }
-        recentBots = sections.recent.compactMap { botsByName[$0.name] }
+    private func recomputeSections(_ list: SidebarListKind) {
+        let entries = Array((entriesByList[list] ?? [:]).values)
+        sectionsByList[list] = orderSidebar(entries, state: state.listState(list))
     }
 
-    private func markBotSeen(_ name: String) {
-        unreadBots.remove(name)
-        baselineActivityAt.removeValue(forKey: name)
+    private func markEntrySeen(_ id: SidebarEntryID) {
+        unreadByList[id.list]?.remove(id.key)
+        baselineActivityAt.removeValue(forKey: id)
         let candidate = latestTimestamp(
             now(),
-            botsByName[name]?.lastActivityAt,
-            loadedBotName == name ? conversation.lastAssistantReplyAt : nil
+            entriesByList[id.list]?[id.key]?.lastActivityAt,
+            (loadedTarget == id) ? conversation.lastAssistantReplyAt : nil
         )
-        if let existing = state.lastSeenAt[name], existing >= candidate {
+        var listState = state.listState(id.list)
+        if let existing = listState.lastSeenAt[id.key], existing >= candidate {
             return
         }
-        state.recordSeen(name, at: candidate)
+        listState.recordSeen(id.key, at: candidate)
+        state.updateList(id.list, with: listState)
         persistState()
     }
 

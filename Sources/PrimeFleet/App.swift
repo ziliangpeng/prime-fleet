@@ -10,6 +10,7 @@ final class AppRuntime {
     let startupError: String?
     private let demoEnvironment: DemoEnvironment?
     private var observers: [NSObjectProtocol] = []
+    private var listToggleMonitor: ListToggleKeyMonitor?
 
     init() {
         let args = ProcessInfo.processInfo.arguments
@@ -39,6 +40,11 @@ final class AppRuntime {
         }
 
         guard let vm = self.viewModel else { return }
+        // Ctrl+Tab toggles the sidebar list (issue #24); installed here so it
+        // works no matter which view has focus, the composer included.
+        self.listToggleMonitor = ListToggleKeyMonitor {
+            vm.toggleVisibleList()
+        }
         let center = NotificationCenter.default
         let demo = self.demoEnvironment
         observers.append(
@@ -68,6 +74,7 @@ final class AppRuntime {
                 Task { @MainActor in
                     vm.stop()
                     demo?.stop()
+                    self.listToggleMonitor?.stop()
                 }
             }
         )
@@ -102,22 +109,22 @@ struct PrimeFleetApp: App {
         }
         .defaultSize(width: 1020, height: 680)
         .commands {
-            BotCommands(viewModel: runtime.viewModel)
+            SidebarCommands(viewModel: runtime.viewModel)
         }
     }
 }
 
-private struct BotCommands: Commands {
+private struct SidebarCommands: Commands {
     let viewModel: FleetViewModel?
 
     var body: some Commands {
-        CommandMenu("Bot") {
-            BotMenuItems(viewModel: viewModel)
+        CommandMenu("Sidebar") {
+            SidebarMenuItems(viewModel: viewModel)
         }
     }
 }
 
-private struct BotMenuItems: View {
+private struct SidebarMenuItems: View {
     private static let sidebarSlots: [(position: Int, key: KeyEquivalent)] = [
         (1, "1"), (2, "2"), (3, "3"),
         (4, "4"), (5, "5"), (6, "6"),
@@ -126,21 +133,25 @@ private struct BotMenuItems: View {
 
     let viewModel: FleetViewModel?
 
+    private var rowNoun: String {
+        (viewModel?.visibleList ?? .bots).rowNoun
+    }
+
     var body: some View {
-        Button(viewModel?.isSelectedBotPinned == true ? "Unpin" : "Pin") {
-            viewModel?.togglePinSelectedBot()
+        Button(viewModel?.isSelectedEntryPinned == true ? "Unpin" : "Pin") {
+            viewModel?.togglePinSelected()
         }
         .keyboardShortcut("x", modifiers: [.command, .shift])
-        .disabled(viewModel?.selectedBot == nil)
+        .disabled(viewModel?.selectedEntry == nil)
 
         Divider()
 
         ForEach(Self.sidebarSlots, id: \.position) { slot in
-            Button("Go to Bot \(slot.position)") {
-                viewModel?.selectBot(atSidebarIndex: slot.position - 1)
+            Button("Go to \(rowNoun) \(slot.position)") {
+                viewModel?.select(atSidebarIndex: slot.position - 1)
             }
             .keyboardShortcut(slot.key, modifiers: .command)
-            .disabled(viewModel?.bot(atSidebarIndex: slot.position - 1) == nil)
+            .disabled(viewModel?.entry(atSidebarIndex: slot.position - 1) == nil)
         }
     }
 }

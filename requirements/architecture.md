@@ -39,7 +39,11 @@ its own and never reads or writes session files behind the daemon's back.
 
 - Bots = active entries of `fleet.json` (FleetOS layer; the daemon does not know about bots).
 - Online / working / last activity come from the daemon's session list (same data as
-  `prime-agent list --json`); a bot is online when its `sessionId` is live.
+  `prime-agent list --all --json`, so saved and draft sessions are included); a row is online
+  when the daemon reports a live worker for it (`workerState` present).
+- The Sessions sidebar list (P4) = root sessions (`rlmDepth` 0) from that same list, excluding
+  active `fleet.json` entries and archived sessions; drafts and live/saved sessions are shown,
+  subagents are never shown.
 - On daemon errors keep the last good roster and show `daemon unreachable`.
 
 ## A5. Protocol spike — OPEN until issue #1 is done
@@ -61,8 +65,15 @@ attached to the same session. Rendering rules for event types follow product P5.
   "lastSentAt": { "bot-alpha": "2026-01-01T00:00:00Z" },
   "lastSeenAt": { "bot-beta": "2026-01-01T00:00:00Z" },
   "selected": "bot-alpha", "sendMode": "followUp",
-  "terminalCommand": null, "wakePrompt": null }
+  "terminalCommand": null, "wakePrompt": null,
+  "sessions": { "pinned": ["session-42"], "lastSentAt": {}, "lastSeenAt": {}, "selected": "session-42" },
+  "sidebarList": "bots" }
 ```
+
+The flat `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields are the Bots list (keyed by bot
+name); the `sessions` object holds the same records for the Sessions list (keyed by session id),
+and `sidebarList` remembers which list is visible. New fields are optional with defaults, so
+state files written before the Sessions list existed keep working.
 
 Records of retired bots are kept. If a roster entry lists `previousNames`, records under an old name move
 to the new name.

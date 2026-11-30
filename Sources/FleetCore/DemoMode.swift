@@ -9,29 +9,59 @@ import Darwin
 import Glibc
 #endif
 
-/// One fake live session served by `DemoDaemonServer`.
+/// One fake session served by `DemoDaemonServer` (A7: strictly fake data).
+/// Mirrors the fields of a daemon `list` row the app reads: root sessions and
+/// subagents, live/saved/draft lifecycles, named and unnamed sessions (#24).
 public struct DemoSession: Sendable {
     public var activeSessionId: String
     public var sessionId: String
-    public var sessionName: String
+    public var sessionName: String?
     public var activity: String
+    /// "live" or "draft" ("archived" rows are excluded by the app anyway).
+    public var lifecycle: String
+    /// 0 for root sessions, 1+ for subagents.
+    public var rlmDepth: Int
+    /// True while a fake worker is live (the daemon's `workerState`).
+    public var online: Bool
     public var lastActivityAt: Date
+    public var sessionFile: String
+    public var firstMessage: String?
     public var messages: [JSONValue]
 
     public init(
         activeSessionId: String,
         sessionId: String? = nil,
-        sessionName: String,
+        sessionName: String? = nil,
         activity: String = "idle",
+        lifecycle: String = "live",
+        rlmDepth: Int = 0,
+        online: Bool = true,
         lastActivityAt: Date = Date(),
+        sessionFile: String? = nil,
+        firstMessage: String? = nil,
         messages: [JSONValue] = []
     ) {
         self.activeSessionId = activeSessionId
         self.sessionId = sessionId ?? activeSessionId
         self.sessionName = sessionName
         self.activity = activity
+        self.lifecycle = lifecycle
+        self.rlmDepth = rlmDepth
+        self.online = online
         self.lastActivityAt = lastActivityAt
+        self.sessionFile = sessionFile ?? "/tmp/pf-demo-sessions/\(self.sessionId).jsonl"
+        self.firstMessage = firstMessage ?? DemoSession.firstUserMessage(in: messages)
         self.messages = messages
+    }
+
+    /// The session's first user message, as the daemon reports it in `firstMessage`.
+    public static func firstUserMessage(in messages: [JSONValue]) -> String? {
+        for message in messages where message["role"]?.stringValue == "user" {
+            if let text = message["content"]?.stringValue {
+                return text
+            }
+        }
+        return nil
     }
 }
 
@@ -77,6 +107,11 @@ public final class DemoDaemonServer: @unchecked Sendable {
         for session in sessions {
             self.sessions[session.activeSessionId] = session
             self.sequenceBySession[session.activeSessionId] = UInt64(max(1, session.messages.count))
+            // Offline rows behave like saved sessions: waking them (`create`
+            // with their sessionFile) restores their history.
+            if !session.online {
+                self.savedSessions[session.sessionId] = session
+            }
         }
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -310,17 +345,28 @@ public final class DemoDaemonServer: @unchecked Sendable {
 
         switch type {
         case "list":
+            // Rows mirror `prime-agent list --all --json`: root sessions and
+            // subagents, drafts included, `workerState` only while a worker
+            // is live (#24).
             let rows: [JSONValue] = lock.withLock {
                 sessions.values.map { session in
-                    .object([
+                    var row: [String: JSONValue] = [
                         "activeSessionId": .string(session.activeSessionId),
                         "sessionId": .string(session.sessionId),
                         "sessionName": .string(session.sessionName),
-                        "lifecycle": .string("live"),
+                        "lifecycle": .string(session.lifecycle),
                         "activity": .string(session.activity),
                         "attachedClients": .int(Int64(attachments[session.activeSessionId]?.count ?? 0)),
                         "lastActivityAt": .string(isoString(session.lastActivityAt)),
-                    ])
+                        "rlmDepth": .int(Int64(session.rlmDepth)),
+                        "firstMessage": .string(session.firstMessage),
+                        "sessionFile": .string(session.sessionFile),
+                    ]
+                    if session.online {
+                        row["workerState"] = .string("running")
+                        row["runtimeKind"] = .string(session.rlmDepth == 0 ? "top-level" : "subagent")
+                    }
+                    return .object(row)
                 }
             }
             let response: JSONValue = .object([
@@ -456,16 +502,24 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 let durableId = URL(fileURLWithPath: sessionPath)
                     .deletingPathExtension()
                     .lastPathComponent
-                if let existing = sessions.values.first(where: { $0.sessionId == durableId }) {
+                // A live worker already serves this session: reuse it.
+                if let existing = sessions.values.first(where: { $0.sessionId == durableId && $0.online }) {
                     return (existing.activeSessionId, nil)
+                }
+                // Waking a saved (offline) session makes it live: drop the
+                // offline row so the list reports one live session.
+                for (activeId, session) in sessions where session.sessionId == durableId && !session.online {
+                    sessions.removeValue(forKey: activeId)
+                    attachments.removeValue(forKey: activeId)
                 }
                 let wokenId = "woken-\(durableId)"
                 var session: DemoSession
-                if let saved = savedSessions[durableId] {
+                if var saved = savedSessions[durableId] {
+                    saved.activeSessionId = wokenId
+                    saved.online = true
+                    saved.activity = "idle"
+                    saved.lastActivityAt = Date()
                     session = saved
-                    session.activeSessionId = wokenId
-                    session.activity = "idle"
-                    session.lastActivityAt = Date()
                 } else {
                     session = DemoSession(
                         activeSessionId: wokenId,
@@ -662,7 +716,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
 
     private func scheduleDemoReply(
         activeSessionId: String,
-        sessionName: String,
+        sessionName: String?,
         replyingTo: String,
         behavior: String?
     ) {
@@ -673,12 +727,13 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 event: .object(["type": .string("agent_start")])
             )
             let modeNote = behavior.map { " (`\($0)`)" } ?? ""
+            let replyName = sessionName ?? activeSessionId
             let replyMessage: JSONValue = .object([
                 "role": .string("assistant"),
                 "content": .array([
                     .object([
                         "type": .string("text"),
-                        "text": .string("Demo reply from **\(sessionName)**\(modeNote): received \"\(replyingTo)\"."),
+                        "text": .string("Demo reply from **\(replyName)**\(modeNote): received \"\(replyingTo)\"."),
                     ]),
                 ]),
                 "timestamp": .string(self.isoString(Date())),
@@ -945,7 +1000,34 @@ public enum DemoFixtures {
             ]),
         ]
 
+        let researchMessages: [JSONValue] = [
+            .object([
+                "role": .string("user"),
+                "content": .string("Collect fake release notes for the demo."),
+                "timestamp": .string(iso(t1)),
+            ]),
+            .object([
+                "role": .string("assistant"),
+                "content": .array([
+                    .object([
+                        "type": .string("text"),
+                        "text": .string("Three fake highlights collected. Nothing real here."),
+                    ]),
+                ]),
+                "timestamp": .string(iso(t2)),
+            ]),
+        ]
+
+        let unnamedMessages: [JSONValue] = [
+            .object([
+                "role": .string("user"),
+                "content": .string("Summarize the quarterly fake metrics report and list open questions."),
+                "timestamp": .string(iso(t1)),
+            ]),
+        ]
+
         return [
+            // Active fleet bots (excluded from the Sessions list by fleet.json).
             DemoSession(
                 activeSessionId: "fake-session-alpha",
                 sessionName: "bot-alpha",
@@ -959,6 +1041,72 @@ public enum DemoFixtures {
                 activity: "working",
                 lastActivityAt: now.addingTimeInterval(-30),
                 messages: betaMessages
+            ),
+            // bot-gamma is an active bot whose worker is not live: a saved
+            // row with history, woken through `create` on demand.
+            DemoSession(
+                activeSessionId: "fake-session-gamma",
+                sessionName: "bot-gamma",
+                activity: "idle",
+                online: false,
+                lastActivityAt: now.addingTimeInterval(-3 * 86_400),
+                messages: [
+                    .object([
+                        "role": .string("user"),
+                        "content": .string("You are fake demo bot-gamma, currently saved."),
+                        "timestamp": .string(iso(t1)),
+                    ]),
+                    .object([
+                        "role": .string("assistant"),
+                        "content": .array([
+                            .object([
+                                "type": .string("text"),
+                                "text": .string("Saved fake session ready to wake."),
+                            ]),
+                        ]),
+                        "timestamp": .string(iso(t2)),
+                    ]),
+                ]
+            ),
+            // Non-bot root sessions for the Sessions list (#24): a named
+            // online session, an unnamed online session (first message shown
+            // as its name), an offline saved session, and a draft.
+            DemoSession(
+                activeSessionId: "fake-session-research",
+                sessionName: "research-notes",
+                activity: "idle",
+                lastActivityAt: now.addingTimeInterval(-240),
+                messages: researchMessages
+            ),
+            DemoSession(
+                activeSessionId: "fake-session-unnamed",
+                activity: "idle",
+                lastActivityAt: now.addingTimeInterval(-900),
+                messages: unnamedMessages
+            ),
+            DemoSession(
+                activeSessionId: "fake-session-saved-notes",
+                sessionName: "notes-review",
+                activity: "idle",
+                online: false,
+                lastActivityAt: now.addingTimeInterval(-2 * 86_400),
+                messages: researchMessages
+            ),
+            DemoSession(
+                activeSessionId: "fake-session-draft-plan",
+                activity: "idle",
+                lifecycle: "draft",
+                online: false,
+                lastActivityAt: now.addingTimeInterval(-86_400),
+                messages: unnamedMessages
+            ),
+            // A subagent: never shown in either list.
+            DemoSession(
+                activeSessionId: "fake-session-sub-worker",
+                sessionName: "worker",
+                activity: "working",
+                rlmDepth: 1,
+                lastActivityAt: now.addingTimeInterval(-15)
             ),
         ]
     }

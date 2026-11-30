@@ -1,48 +1,11 @@
-/// The roster (issue #3): active `fleet.json` entries merged with the daemon's
-/// session list, plus the periodic refresh driver (requirements P2, P4; A2, A4).
+/// The roster (issue #3, extended by #24): active `fleet.json` entries and
+/// non-bot root sessions, both merged from the daemon's session list, plus
+/// the periodic refresh driver (requirements P2, P4; A2, A4).
 import Foundation
 
-/// One bot as the sidebar knows it: identity from `fleet.json`, liveness from
-/// the daemon. A bot's identity is its name; a rebirth (same name, new
-/// `sessionId`) keeps its row (P2).
-public struct Bot: Equatable, Sendable {
-    public let name: String
-    /// The durable session id from `fleet.json`; changes on rebirth.
-    public let sessionId: String
-    /// The daemon's live session id while online; what `attach` needs.
-    public let activeSessionId: String?
-    /// True when the daemon lists a live session for this bot (A4). A
-    /// passivated session is simply absent from the list, so `lifecycle` is
-    /// not consulted.
-    public let isOnline: Bool
-    /// True while the bot is running a turn (`activity == "working"`).
-    public let isWorking: Bool
-    public let lastActivityAt: Date?
-
-    public init(
-        name: String,
-        sessionId: String,
-        activeSessionId: String? = nil,
-        isOnline: Bool,
-        isWorking: Bool = false,
-        lastActivityAt: Date? = nil
-    ) {
-        self.name = name
-        self.sessionId = sessionId
-        self.activeSessionId = activeSessionId
-        self.isOnline = isOnline
-        self.isWorking = isWorking
-        self.lastActivityAt = lastActivityAt
-    }
-
-    /// The per-bot facts the sidebar ordering needs (issue #5's model).
-    public var sidebarBot: SidebarBot {
-        SidebarBot(name: name, lastActivityAt: lastActivityAt)
-    }
-}
-
 /// One session of the daemon's `list` roster, same data as
-/// `prime-agent list --json` (A4). Only the fields the roster merge needs.
+/// `prime-agent list --all --json` (A4, #24). Only the fields the roster
+/// merges need.
 public struct DaemonSessionInfo: Equatable, Sendable {
     public let activeSessionId: String
     /// The durable session id; absent from some list shapes.
@@ -52,6 +15,16 @@ public struct DaemonSessionInfo: Equatable, Sendable {
     public let lifecycle: String?
     public let attachedClients: Int
     public let lastActivityAt: Date?
+    /// 0 for root sessions, 1+ for subagents; subagents are never listed (#24).
+    public let rlmDepth: Int
+    /// The session's first user message; display-name source when unnamed (#24).
+    public let firstMessage: String?
+    /// The saved session file path, used to wake the session offline (#24).
+    public let sessionFile: String?
+    /// True while the daemon reports a live worker for this session
+    /// (`workerState` present). With `list all` the roster includes saved
+    /// (passivated) sessions too, so presence alone no longer means online.
+    public let hasLiveWorker: Bool
 
     public init(
         activeSessionId: String,
@@ -60,7 +33,11 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         activity: String? = nil,
         lifecycle: String? = nil,
         attachedClients: Int = 0,
-        lastActivityAt: Date? = nil
+        hasLiveWorker: Bool = false,
+        lastActivityAt: Date? = nil,
+        rlmDepth: Int = 0,
+        firstMessage: String? = nil,
+        sessionFile: String? = nil
     ) {
         self.activeSessionId = activeSessionId
         self.sessionId = sessionId
@@ -69,6 +46,10 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         self.lifecycle = lifecycle
         self.attachedClients = attachedClients
         self.lastActivityAt = lastActivityAt
+        self.rlmDepth = rlmDepth
+        self.firstMessage = firstMessage
+        self.sessionFile = sessionFile
+        self.hasLiveWorker = hasLiveWorker
     }
 
     /// Parse one `list` entry; nil for entries without any session id.
@@ -76,14 +57,23 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         let active = value["activeSessionId"]?.stringValue
         let durable = value["sessionId"]?.stringValue
         guard let id = active ?? durable, !id.isEmpty else { return nil }
+        let activityAt = value["lastActivityAt"]?.stringValue.flatMap(RosterDates.parse)
+        let modifiedAt = value["modified"]?.stringValue.flatMap(RosterDates.parse)
+        let clients = value["attachedClients"]?.intValue ?? 0
+        let depth = value["rlmDepth"]?.intValue ?? 0
+        let hasWorker = value["workerState"]?.stringValue != nil
         self.init(
             activeSessionId: id,
             sessionId: durable,
             name: value["sessionName"]?.stringValue,
             activity: value["activity"]?.stringValue,
             lifecycle: value["lifecycle"]?.stringValue,
-            attachedClients: value["attachedClients"]?.intValue.map(Int.init) ?? 0,
-            lastActivityAt: value["lastActivityAt"]?.stringValue.flatMap(RosterDates.parse)
+            attachedClients: Int(clients),
+            hasLiveWorker: hasWorker,
+            lastActivityAt: activityAt ?? modifiedAt,
+            rlmDepth: Int(depth),
+            firstMessage: value["firstMessage"]?.stringValue,
+            sessionFile: value["sessionFile"]?.stringValue
         )
     }
 }
@@ -133,19 +123,24 @@ public struct DaemonSessionLister: SessionLister {
         let client = DaemonClient(socketPath: path, clientId: "prime-fleet-roster")
         try client.connect(timeout: DaemonClient.handshakeTimeout)
         defer { client.disconnect() }
-        return try await client.listSessions(timeout: listTimeout)
+        // `all` so saved and draft sessions are included too: the Sessions
+        // sidebar list needs them (#24). Online-ness is derived per row from
+        // `workerState`, not from list presence.
+        return try await client.listSessions(all: true, timeout: listTimeout)
             .compactMap(DaemonSessionInfo.init(value:))
     }
 }
 
-/// Pure merge (A4): active fleet entries × daemon session list → bots.
-/// `offlineLastActivity` supplies the last-activity time for offline bots
-/// (their transcript file's modification time in production).
+/// Pure merge (A4): active fleet entries × daemon session list → bot rows.
+/// A bot is online when the daemon reports a live worker for its session (the
+/// list includes saved sessions too). `offlineLastActivity` supplies the
+/// last-activity time for offline bots (their transcript file's modification
+/// time in production) when the daemon row carries none.
 public func mergeRoster(
     entries: [FleetEntry],
     sessions: [DaemonSessionInfo],
     offlineLastActivity: (String) -> Date? = { _ in nil }
-) -> (bots: [Bot], renames: [Rename]) {
+) -> (bots: [SidebarEntry], renames: [Rename]) {
     // Index every session under both of its ids so a bot's `fleet.json`
     // session id finds it whichever shape the lister reported.
     var bySessionId: [String: DaemonSessionInfo] = [:]
@@ -158,18 +153,19 @@ public func mergeRoster(
         }
     }
 
-    let bots = entries.filter(\.isActive).map { entry -> Bot in
+    let bots = entries.filter(\.isActive).map { entry -> SidebarEntry in
         let session = bySessionId[entry.sessionId]
-        let online = session != nil
-        return Bot(
-            name: entry.name,
+        let online = session?.hasLiveWorker == true
+        return SidebarEntry(
+            kind: .bots,
+            key: entry.name,
             sessionId: entry.sessionId,
             activeSessionId: online ? session?.activeSessionId : nil,
             isOnline: online,
             isWorking: online && session?.activity == "working",
             lastActivityAt: online
                 ? session?.lastActivityAt
-                : offlineLastActivity(entry.sessionId)
+                : (session?.lastActivityAt ?? offlineLastActivity(entry.sessionId))
         )
     }
     let renames = entries.flatMap { entry in
@@ -178,17 +174,65 @@ public func mergeRoster(
     return (bots, renames)
 }
 
+/// Pure merge (issue #24): daemon session list → the Sessions sidebar list.
+/// Shown: root sessions (`rlmDepth` 0) that are not archived (drafts, live and
+/// saved sessions) and do not belong to an active fleet entry. Subagents are
+/// never shown. Previous sessions of a reborn bot are ordinary saved sessions
+/// and remain visible. Keyed by session id.
+public func mergeSessions(
+    sessions: [DaemonSessionInfo],
+    excludingBotSessionIds: Set<String>
+) -> [SidebarEntry] {
+    var seenKeys = Set<String>()
+    var entries: [SidebarEntry] = []
+    for session in sessions {
+        guard session.rlmDepth == 0 else { continue }
+        guard session.lifecycle != "archived" else { continue }
+        let key = session.sessionId ?? session.activeSessionId
+        guard !excludingBotSessionIds.contains(key),
+            !excludingBotSessionIds.contains(session.activeSessionId)
+        else { continue }
+        guard seenKeys.insert(key).inserted else { continue }
+        let name = session.name
+        let derived = (name == nil) ? SessionDisplayName.from(firstMessage: session.firstMessage) : nil
+        entries.append(
+            SidebarEntry(
+                kind: .sessions,
+                key: key,
+                displayName: name ?? derived ?? key,
+                isDisplayNameDerived: name == nil && derived != nil,
+                sessionId: key,
+                activeSessionId: session.hasLiveWorker ? session.activeSessionId : nil,
+                isOnline: session.hasLiveWorker,
+                isWorking: session.hasLiveWorker && session.activity == "working",
+                lastActivityAt: session.lastActivityAt,
+                savedSessionPath: session.sessionFile
+            )
+        )
+    }
+    return entries
+}
+
 /// What one refresh produced, and what went wrong if anything did.
 public struct RosterSnapshot: Equatable, Sendable {
-    public let bots: [Bot]
+    public let bots: [SidebarEntry]
+    /// Non-bot root sessions for the Sessions sidebar list (#24).
+    public let sessions: [SidebarEntry]
     /// Renames the current roster implies (A6); the caller migrates its
     /// state records with `AppState.applyRenames`.
     public let renames: [Rename]
     public let fetchedAt: Date
     public let failure: RosterFailure?
 
-    public init(bots: [Bot], renames: [Rename], fetchedAt: Date, failure: RosterFailure? = nil) {
+    public init(
+        bots: [SidebarEntry],
+        sessions: [SidebarEntry] = [],
+        renames: [Rename],
+        fetchedAt: Date,
+        failure: RosterFailure? = nil
+    ) {
         self.bots = bots
+        self.sessions = sessions
         self.renames = renames
         self.fetchedAt = fetchedAt
         self.failure = failure
@@ -209,9 +253,10 @@ public enum RosterFailure: Equatable, Sendable, CustomStringConvertible {
     }
 }
 
-/// Merges `fleet.json` with the daemon session list on demand. On any error
-/// the last good bots and renames are kept and the failure is reported (A4),
-/// so the sidebar never goes blank because the daemon hiccuped.
+/// Merges `fleet.json` with the daemon session list on demand, producing both
+/// sidebar lists (bots and non-bot sessions, #24). On any error the last good
+/// rows and renames are kept and the failure is reported (A4), so the sidebar
+/// never goes blank because the daemon hiccuped.
 public final class RosterService: @unchecked Sendable {
     public let fleetFile: FleetFile
     public let lister: any SessionLister
@@ -220,7 +265,8 @@ public final class RosterService: @unchecked Sendable {
     public let offlineLastActivity: @Sendable (String) -> Date?
 
     private let lock = NSLock()
-    private var lastGoodBots: [Bot] = []
+    private var lastGoodBots: [SidebarEntry] = []
+    private var lastGoodSessions: [SidebarEntry] = []
     private var lastGoodRenames: [Rename] = []
 
     public init(
@@ -247,16 +293,32 @@ public final class RosterService: @unchecked Sendable {
             return keepLastGood(.daemonUnreachable(String(describing: error)))
         }
         let merged = mergeRoster(entries: entries, sessions: sessions, offlineLastActivity: offlineLastActivity)
+        let botSessionIds = Set(entries.filter(\.isActive).map(\.sessionId))
+        let sessionEntries = mergeSessions(sessions: sessions, excludingBotSessionIds: botSessionIds)
         lock.withLock {
             lastGoodBots = merged.bots
+            lastGoodSessions = sessionEntries
             lastGoodRenames = merged.renames
         }
-        return RosterSnapshot(bots: merged.bots, renames: merged.renames, fetchedAt: Date())
+        return RosterSnapshot(
+            bots: merged.bots,
+            sessions: sessionEntries,
+            renames: merged.renames,
+            fetchedAt: Date()
+        )
     }
 
     private func keepLastGood(_ failure: RosterFailure) -> RosterSnapshot {
-        let (bots, renames) = lock.withLock { (lastGoodBots, lastGoodRenames) }
-        return RosterSnapshot(bots: bots, renames: renames, fetchedAt: Date(), failure: failure)
+        let (bots, sessions, renames) = lock.withLock {
+            (lastGoodBots, lastGoodSessions, lastGoodRenames)
+        }
+        return RosterSnapshot(
+            bots: bots,
+            sessions: sessions,
+            renames: renames,
+            fetchedAt: Date(),
+            failure: failure
+        )
     }
 }
 

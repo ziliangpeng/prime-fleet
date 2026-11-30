@@ -323,8 +323,8 @@ private func userMessageEventFrame(
     """#)
     let storeURL = dir.appendingPathComponent("state.json")
     let lister = FakeLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle"),
-        DaemonSessionInfo(activeSessionId: "live-beta", sessionId: "fake-session-beta", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "live-beta", sessionId: "fake-session-beta", activity: "idle", hasLiveWorker: true),
     ])
     let attacher = FakeAttacher(snapshots: [
         "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
@@ -344,14 +344,14 @@ private func userMessageEventFrame(
     #expect(vm1.sendMode == .steer)
 
     // Per-bot drafts are kept when switching bots.
-    vm1.selectBot("bot-alpha")
+    vm1.select("bot-alpha")
     vm1.currentDraft = "Draft for alpha"
-    vm1.selectBot("bot-beta")
+    vm1.select("bot-beta")
     #expect(vm1.currentDraft == "")
     vm1.currentDraft = "Draft for beta"
-    vm1.selectBot("bot-alpha")
+    vm1.select("bot-alpha")
     #expect(vm1.currentDraft == "Draft for alpha")
-    vm1.selectBot("bot-beta")
+    vm1.select("bot-beta")
     #expect(vm1.currentDraft == "Draft for beta")
 
     // Restart preserves persisted sendMode (.steer).
@@ -378,12 +378,14 @@ private func userMessageEventFrame(
             activeSessionId: "live-alpha",
             sessionId: "fake-session-alpha",
             activity: "idle",
+                hasLiveWorker: true,
             lastActivityAt: isoDate("2026-01-02T00:00:00Z")
         ),
         DaemonSessionInfo(
             activeSessionId: "live-beta",
             sessionId: "fake-session-beta",
             activity: "working",
+                hasLiveWorker: true,
             lastActivityAt: isoDate("2026-01-01T00:00:00Z")
         ),
     ])
@@ -412,10 +414,10 @@ private func userMessageEventFrame(
     await vm.refreshNow()
 
     // Initially bot-alpha is above bot-beta by lastActivityAt.
-    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-beta"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta"])
 
     // Select busy bot-beta, wait for attach.
-    vm.selectBot("bot-beta")
+    vm.select("bot-beta")
     let attached = await waitUntil { vm.connectionState == .attached }
     #expect(attached)
 
@@ -434,7 +436,7 @@ private func userMessageEventFrame(
     #expect(vm.currentDraft == "")
     #expect(vm.currentSendError == nil)
     // bot-beta jumped to top of Recent and persisted lastSentAt.
-    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
     #expect(vm.state.lastSentAt["bot-beta"] == sendTime)
     #expect(StateStore(url: storeURL).load().lastSentAt["bot-beta"] == sendTime)
 
@@ -467,7 +469,7 @@ private func userMessageEventFrame(
 
     // On failure: draft stays in input, error line is shown, pending bubble removed, lastSentAt unchanged.
     sender.setSendError(DaemonClient.ClientError.daemonRefusal("prompt", "quota exceeded"))
-    vm.selectBot("bot-alpha")
+    vm.select("bot-alpha")
     let alphaAttached = await waitUntil { vm.connectionState == .attached }
     #expect(alphaAttached)
     vm.currentDraft = "Will fail"
@@ -477,7 +479,7 @@ private func userMessageEventFrame(
     #expect(vm.currentSendError?.contains("quota exceeded") == true)
     #expect(vm.currentPendingMessages.isEmpty)
     #expect(vm.state.lastSentAt["bot-alpha"] == nil)
-    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
 }
 
 // MARK: - Offline wake flow and failure
@@ -493,6 +495,7 @@ private func userMessageEventFrame(
             activeSessionId: "live-alpha",
             sessionId: "fake-session-alpha",
             activity: "idle",
+                hasLiveWorker: true,
             lastActivityAt: isoDate("2026-01-02T00:00:00Z")
         ),
     ])
@@ -524,8 +527,8 @@ private func userMessageEventFrame(
     )
     await vm.refreshNow()
 
-    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-gamma"])
-    vm.selectBot("bot-gamma")
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-gamma"])
+    vm.select("bot-gamma")
     #expect(vm.connectionState == .offline)
 
     // Simulate a brief wake delay so we can observe isWaking == true.
@@ -538,8 +541,8 @@ private func userMessageEventFrame(
 
     // Update fake lister so the post-wake refresh sees bot-gamma online.
     lister.setSessions([
-        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle"),
-        DaemonSessionInfo(activeSessionId: "woken-gamma-9", sessionId: "fake-session-gamma", activity: "working"),
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "woken-gamma-9", sessionId: "fake-session-gamma", activity: "working", hasLiveWorker: true),
     ])
 
     await sendTask.value
@@ -554,7 +557,7 @@ private func userMessageEventFrame(
     // Saved history loaded on wake.
     #expect(vm.conversation.items.count == 2)
     // Moved to top of Recent.
-    #expect(vm.recentBots.map(\.name) == ["bot-gamma", "bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-gamma", "bot-alpha"])
     #expect(vm.state.lastSentAt["bot-gamma"] == wakeTime)
     #expect(vm.currentDraft == "")
 }
@@ -597,7 +600,7 @@ private func userMessageEventFrame(
     let storeURL = dir.appendingPathComponent("state.json")
     let store = StateStore(url: storeURL)
     let lister = FakeLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "live-alpha-1", sessionId: "fake-session-alpha", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "live-alpha-1", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true),
     ])
     let launcher = FakeTerminalLauncher()
 
@@ -656,7 +659,7 @@ private func userMessageEventFrame(
     await vm.refreshNow()
 
     // 1. Online idle send to bot-alpha (follow-up).
-    vm.selectBot("bot-alpha")
+    vm.select("bot-alpha")
     let alphaAttached = await waitUntil { vm.connectionState == .attached }
     #expect(alphaAttached)
 
@@ -679,7 +682,7 @@ private func userMessageEventFrame(
     ))
 
     // 2. Online busy bot-beta: follow-up and steer.
-    vm.selectBot("bot-beta")
+    vm.select("bot-beta")
     let betaAttached = await waitUntil { vm.connectionState == .attached }
     #expect(betaAttached)
 
@@ -718,7 +721,7 @@ private func userMessageEventFrame(
     )))
 
     // 3. Offline bot-gamma wakes via create(sessionPath:), attaches, receives message, moves to top of Recent.
-    vm.selectBot("bot-gamma")
+    vm.select("bot-gamma")
     #expect(vm.connectionState == .offline)
 
     vm.setSendMode(.followUp)
@@ -736,7 +739,7 @@ private func userMessageEventFrame(
     #expect(gammaArrived)
     #expect(env.server.recordedCreates().count == 1)
     #expect(env.server.recordedCreates().first?.hasSuffix("fake-session-gamma.jsonl") == true)
-    #expect(vm.recentBots.first?.name == "bot-gamma")
+    #expect(vm.recentEntries.first?.key == "bot-gamma")
 
     // 4. Daemon refusal keeps draft in input and surfaces error line.
     env.server.setSendFailure("simulated refusal")

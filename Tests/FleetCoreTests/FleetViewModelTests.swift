@@ -199,8 +199,8 @@ private func fakeSnapshot(
     try store.save(initialState)
 
     let lister = FakeSessionLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", lastActivityAt: isoDate("2026-01-01T00:00:00Z")),
-        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "working", lastActivityAt: isoDate("2026-01-02T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true, lastActivityAt: isoDate("2026-01-01T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "working", hasLiveWorker: true, lastActivityAt: isoDate("2026-01-02T00:00:00Z")),
     ])
     let attacher = FakeSessionAttacher(snapshots: [
         "fake-session-alpha": fakeSnapshot(sessionId: "fake-session-alpha"),
@@ -215,24 +215,24 @@ private func fakeSnapshot(
     await vm.refreshNow()
 
     // Pinned respects user order and hides retired bots; Recent has bot-beta.
-    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma", "bot-alpha"])
-    #expect(vm.recentBots.map(\.name) == ["bot-beta"])
-    #expect(vm.selectedBotName == "bot-alpha")
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-gamma", "bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta"])
+    #expect(vm.selectedKey == "bot-alpha")
 
     // Pin bot-beta -> appends to end of Pinned.
     vm.pin("bot-beta")
-    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma", "bot-alpha", "bot-beta"])
-    #expect(vm.recentBots.isEmpty)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-gamma", "bot-alpha", "bot-beta"])
+    #expect(vm.recentEntries.isEmpty)
 
     // Drag bot-beta (index 2) to top (offset 0) while preserving retired record in state.pinned.
     vm.movePinned(fromOffsets: IndexSet(integer: 2), toOffset: 0)
-    #expect(vm.pinnedBots.map(\.name) == ["bot-beta", "bot-gamma", "bot-alpha"])
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-beta", "bot-gamma", "bot-alpha"])
     #expect(vm.state.pinned.contains("bot-retired"))
 
     // Unpin bot-gamma -> moves to Recent.
     vm.unpin("bot-gamma")
-    #expect(vm.pinnedBots.map(\.name) == ["bot-beta", "bot-alpha"])
-    #expect(vm.recentBots.map(\.name) == ["bot-gamma"])
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-gamma"])
 
     vm.stop()
 
@@ -243,9 +243,9 @@ private func fakeSnapshot(
         attacher: attacher
     )
     await restarted.refreshNow()
-    #expect(restarted.pinnedBots.map(\.name) == ["bot-beta", "bot-alpha"])
-    #expect(restarted.recentBots.map(\.name) == ["bot-gamma"])
-    #expect(restarted.selectedBotName == "bot-alpha")
+    #expect(restarted.pinnedEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(restarted.recentEntries.map(\.key) == ["bot-gamma"])
+    #expect(restarted.selectedKey == "bot-alpha")
     restarted.stop()
 }
 
@@ -270,9 +270,9 @@ private func fakeSnapshot(
     ))
 
     let lister = FakeSessionLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", lastActivityAt: t3),
-        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "idle", lastActivityAt: t2),
-        DaemonSessionInfo(activeSessionId: "fake-session-gamma", sessionId: "fake-session-gamma", activity: "idle", lastActivityAt: t1),
+        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true, lastActivityAt: t3),
+        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "idle", hasLiveWorker: true, lastActivityAt: t2),
+        DaemonSessionInfo(activeSessionId: "fake-session-gamma", sessionId: "fake-session-gamma", activity: "idle", hasLiveWorker: true, lastActivityAt: t1),
     ])
     let attacher = FakeSessionAttacher(snapshots: [
         "fake-session-alpha": fakeSnapshot(sessionId: "fake-session-alpha"),
@@ -287,55 +287,55 @@ private func fakeSnapshot(
     )
 
     // Before roster loads (no selected bot), toggle is a no-op.
-    #expect(vm.selectedBot == nil)
-    #expect(!vm.isSelectedBotPinned)
-    vm.togglePinSelectedBot()
+    #expect(vm.selectedEntry == nil)
+    #expect(!vm.isSelectedEntryPinned)
+    vm.togglePinSelected()
     #expect(vm.state.pinned == ["bot-alpha"])
 
     await vm.refreshNow()
-    #expect(vm.selectedBotName == "bot-beta")
-    #expect(!vm.isSelectedBotPinned)
-    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha"])
-    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-gamma"])
+    #expect(vm.selectedKey == "bot-beta")
+    #expect(!vm.isSelectedEntryPinned)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-gamma"])
 
     // Toggle on unpinned selected bot -> appends to end of Pinned and persists.
-    vm.togglePinSelectedBot()
-    #expect(vm.isSelectedBotPinned)
-    #expect(vm.selectedBotName == "bot-beta")
-    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha", "bot-beta"])
-    #expect(vm.recentBots.map(\.name) == ["bot-gamma"])
+    vm.togglePinSelected()
+    #expect(vm.isSelectedEntryPinned)
+    #expect(vm.selectedKey == "bot-beta")
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha", "bot-beta"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-gamma"])
     #expect(StateStore(url: storeURL).load().pinned == ["bot-alpha", "bot-beta"])
 
     // Toggle again on pinned selected bot -> returns to Recent by automatic order (lastSentAt) and persists.
-    vm.togglePinSelectedBot()
-    #expect(!vm.isSelectedBotPinned)
-    #expect(vm.selectedBotName == "bot-beta")
-    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha"])
-    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-gamma"])
+    vm.togglePinSelected()
+    #expect(!vm.isSelectedEntryPinned)
+    #expect(vm.selectedKey == "bot-beta")
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-gamma"])
     #expect(StateStore(url: storeURL).load().pinned == ["bot-alpha"])
 
     // Toggle on an already-pinned bot (bot-alpha, never messaged) -> moves to end of Recent after messaged bots.
-    vm.selectBot("bot-alpha")
-    #expect(vm.isSelectedBotPinned)
-    vm.togglePinSelectedBot()
-    #expect(!vm.isSelectedBotPinned)
-    #expect(vm.pinnedBots.isEmpty)
-    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-gamma", "bot-alpha"])
+    vm.select("bot-alpha")
+    #expect(vm.isSelectedEntryPinned)
+    vm.togglePinSelected()
+    #expect(!vm.isSelectedEntryPinned)
+    #expect(vm.pinnedEntries.isEmpty)
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-gamma", "bot-alpha"])
     #expect(StateStore(url: storeURL).load().pinned.isEmpty)
 
     // Clear selection -> toggle is a no-op and state stays persisted.
-    vm.selectBot(nil)
-    #expect(vm.selectedBot == nil)
-    #expect(!vm.isSelectedBotPinned)
-    vm.togglePinSelectedBot()
-    #expect(vm.pinnedBots.isEmpty)
+    vm.select(nil)
+    #expect(vm.selectedEntry == nil)
+    #expect(!vm.isSelectedEntryPinned)
+    vm.togglePinSelected()
+    #expect(vm.pinnedEntries.isEmpty)
     #expect(StateStore(url: storeURL).load().pinned.isEmpty)
 
     // Direct togglePin(_:) pins and unpins the named bot.
     vm.togglePin("bot-gamma")
-    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma"])
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-gamma"])
     vm.togglePin("bot-gamma")
-    #expect(vm.pinnedBots.isEmpty)
+    #expect(vm.pinnedEntries.isEmpty)
 
     vm.stop()
 }
@@ -370,9 +370,9 @@ private struct NoopSessionSender: SessionSender {
     ))
 
     let lister = FakeSessionLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", lastActivityAt: t2),
-        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "idle", lastActivityAt: t3),
-        DaemonSessionInfo(activeSessionId: "fake-session-gamma", sessionId: "fake-session-gamma", activity: "idle", lastActivityAt: t1),
+        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true, lastActivityAt: t2),
+        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "idle", hasLiveWorker: true, lastActivityAt: t3),
+        DaemonSessionInfo(activeSessionId: "fake-session-gamma", sessionId: "fake-session-gamma", activity: "idle", hasLiveWorker: true, lastActivityAt: t1),
         // bot-delta is offline (not in live daemon list).
     ])
     let attacher = FakeSessionAttacher(snapshots: [
@@ -390,34 +390,34 @@ private struct NoopSessionSender: SessionSender {
     )
 
     // Before roster loads: sidebar is empty and any index is a no-op.
-    #expect(vm.sidebarBots.isEmpty)
-    #expect(vm.bot(atSidebarIndex: 0) == nil)
-    #expect(vm.bot(atSidebarIndex: -1) == nil)
-    vm.selectBot(atSidebarIndex: 0)
-    #expect(vm.selectedBotName == nil)
+    #expect(vm.visibleEntries.isEmpty)
+    #expect(vm.entry(atSidebarIndex: 0) == nil)
+    #expect(vm.entry(atSidebarIndex: -1) == nil)
+    vm.select(atSidebarIndex: 0)
+    #expect(vm.selectedKey == nil)
 
     await vm.refreshNow()
 
     // Visible order: Pinned [bot-gamma, bot-alpha] (retired skipped), then Recent [bot-beta, bot-delta].
-    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma", "bot-alpha"])
-    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-delta"])
-    #expect(vm.sidebarBots.map(\.name) == ["bot-gamma", "bot-alpha", "bot-beta", "bot-delta"])
-    #expect(vm.bot(atSidebarIndex: 0)?.name == "bot-gamma")
-    #expect(vm.bot(atSidebarIndex: 1)?.name == "bot-alpha")
-    #expect(vm.bot(atSidebarIndex: 2)?.name == "bot-beta")
-    #expect(vm.bot(atSidebarIndex: 3)?.name == "bot-delta")
-    #expect(vm.bot(atSidebarIndex: -1) == nil)
-    #expect(vm.bot(atSidebarIndex: 4) == nil)
-    #expect(vm.bot(atSidebarIndex: 8) == nil)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-gamma", "bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-delta"])
+    #expect(vm.visibleEntries.map(\.key) == ["bot-gamma", "bot-alpha", "bot-beta", "bot-delta"])
+    #expect(vm.entry(atSidebarIndex: 0)?.key == "bot-gamma")
+    #expect(vm.entry(atSidebarIndex: 1)?.key == "bot-alpha")
+    #expect(vm.entry(atSidebarIndex: 2)?.key == "bot-beta")
+    #expect(vm.entry(atSidebarIndex: 3)?.key == "bot-delta")
+    #expect(vm.entry(atSidebarIndex: -1) == nil)
+    #expect(vm.entry(atSidebarIndex: 4) == nil)
+    #expect(vm.entry(atSidebarIndex: 8) == nil)
 
     // bot-beta had newer activity (t3 > lastSeenAt t1) while unselected -> unread.
     #expect(vm.isUnread("bot-beta"))
 
     // Cmd+3 (index 2) -> selects 1st Recent bot (bot-beta), attaches, clears unread, persists, does not reorder Recent.
-    vm.selectBot(atSidebarIndex: 2)
-    #expect(vm.selectedBotName == "bot-beta")
+    vm.select(atSidebarIndex: 2)
+    #expect(vm.selectedKey == "bot-beta")
     #expect(!vm.isUnread("bot-beta"))
-    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-delta"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-delta"])
     #expect(StateStore(url: storeURL).load().selected == "bot-beta")
     let attachedBeta = await waitUntil {
         vm.connectionState == .attached && vm.conversation.activeSessionId == "fake-session-beta"
@@ -425,47 +425,47 @@ private struct NoopSessionSender: SessionSender {
     #expect(attachedBeta)
 
     // Cmd+4 (index 3) -> selects offline bot-delta.
-    vm.selectBot(atSidebarIndex: 3)
-    #expect(vm.selectedBotName == "bot-delta")
+    vm.select(atSidebarIndex: 3)
+    #expect(vm.selectedKey == "bot-delta")
     #expect(vm.connectionState == .offline)
 
     // Out-of-range indices (negative and beyond list length) are no-ops.
-    vm.selectBot(atSidebarIndex: -1)
-    vm.selectBot(atSidebarIndex: 4)
-    vm.selectBot(atSidebarIndex: 8)
-    #expect(vm.selectedBotName == "bot-delta")
+    vm.select(atSidebarIndex: -1)
+    vm.select(atSidebarIndex: 4)
+    vm.select(atSidebarIndex: 8)
+    #expect(vm.selectedKey == "bot-delta")
 
     // Reorder Pinned (drag bot-alpha before bot-gamma) -> index 0/1 follow the new order.
     vm.movePinned(fromOffsets: IndexSet(integer: 1), toOffset: 0)
-    #expect(vm.sidebarBots.map(\.name) == ["bot-alpha", "bot-gamma", "bot-beta", "bot-delta"])
-    vm.selectBot(atSidebarIndex: 0)
-    #expect(vm.selectedBotName == "bot-alpha")
+    #expect(vm.visibleEntries.map(\.key) == ["bot-alpha", "bot-gamma", "bot-beta", "bot-delta"])
+    vm.select(atSidebarIndex: 0)
+    #expect(vm.selectedKey == "bot-alpha")
     let attachedAlpha = await waitUntil {
         vm.connectionState == .attached && vm.conversation.activeSessionId == "fake-session-alpha"
     }
     #expect(attachedAlpha)
-    vm.selectBot(atSidebarIndex: 1)
-    #expect(vm.selectedBotName == "bot-gamma")
+    vm.select(atSidebarIndex: 1)
+    #expect(vm.selectedKey == "bot-gamma")
 
     // Pin bot-delta and unpin bot-alpha -> Pinned [bot-gamma, bot-delta], Recent [bot-beta, bot-alpha].
     vm.pin("bot-delta")
     vm.unpin("bot-alpha")
-    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma", "bot-delta"])
-    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-alpha"])
-    vm.selectBot(atSidebarIndex: 1)
-    #expect(vm.selectedBotName == "bot-delta")
-    vm.selectBot(atSidebarIndex: 3)
-    #expect(vm.selectedBotName == "bot-alpha")
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-gamma", "bot-delta"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    vm.select(atSidebarIndex: 1)
+    #expect(vm.selectedKey == "bot-delta")
+    vm.select(atSidebarIndex: 3)
+    #expect(vm.selectedKey == "bot-alpha")
 
     // Send a message to bot-alpha (currently last in Recent) -> moves to top of Recent (index 2).
     vm.setDraft("Hello from test", for: "bot-alpha")
     await vm.sendMessage(for: "bot-alpha")
-    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-beta"])
-    #expect(vm.sidebarBots.map(\.name) == ["bot-gamma", "bot-delta", "bot-alpha", "bot-beta"])
-    vm.selectBot(atSidebarIndex: 3)
-    #expect(vm.selectedBotName == "bot-beta")
-    vm.selectBot(atSidebarIndex: 2)
-    #expect(vm.selectedBotName == "bot-alpha")
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta"])
+    #expect(vm.visibleEntries.map(\.key) == ["bot-gamma", "bot-delta", "bot-alpha", "bot-beta"])
+    vm.select(atSidebarIndex: 3)
+    #expect(vm.selectedKey == "bot-beta")
+    vm.select(atSidebarIndex: 2)
+    #expect(vm.selectedKey == "bot-alpha")
 
     vm.stop()
 }
@@ -483,8 +483,8 @@ private struct NoopSessionSender: SessionSender {
     try store.save(AppState(pinned: ["bot-alpha", "bot-old-name"], selected: "bot-alpha"))
 
     let lister = FakeSessionLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "fake-alpha-1", sessionId: "fake-alpha-1", activity: "idle"),
-        DaemonSessionInfo(activeSessionId: "fake-old-1", sessionId: "fake-old-1", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "fake-alpha-1", sessionId: "fake-alpha-1", activity: "idle", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "fake-old-1", sessionId: "fake-old-1", activity: "idle", hasLiveWorker: true),
     ])
     let attacher = FakeSessionAttacher(snapshots: [
         "fake-alpha-1": fakeSnapshot(
@@ -515,17 +515,17 @@ private struct NoopSessionSender: SessionSender {
         {"name": "bot-delta", "sessionId": "fake-delta-1", "status": "active"}
     """#)
     lister.setSessions([
-        DaemonSessionInfo(activeSessionId: "fake-alpha-2", sessionId: "fake-alpha-2", activity: "idle"),
-        DaemonSessionInfo(activeSessionId: "fake-old-1", sessionId: "fake-old-1", activity: "idle"),
-        DaemonSessionInfo(activeSessionId: "fake-delta-1", sessionId: "fake-delta-1", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "fake-alpha-2", sessionId: "fake-alpha-2", activity: "idle", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "fake-old-1", sessionId: "fake-old-1", activity: "idle", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "fake-delta-1", sessionId: "fake-delta-1", activity: "idle", hasLiveWorker: true),
     ])
 
     await vm.refreshNow()
     let reattached = await waitUntil { vm.conversation.activeSessionId == "fake-alpha-2" }
     #expect(reattached)
     // bot-alpha kept its pin and first position; bot-old-name migrated to bot-renamed; bot-delta appeared in Recent.
-    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha", "bot-renamed"])
-    #expect(vm.recentBots.map(\.name) == ["bot-delta"])
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha", "bot-renamed"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-delta"])
     if case let .assistant(reply) = vm.conversation.items.first {
         #expect(reply.text == "Reborn life")
     } else {
@@ -539,9 +539,9 @@ private struct NoopSessionSender: SessionSender {
         {"name": "bot-delta", "sessionId": "fake-delta-1", "status": "active"}
     """#)
     await vm.refreshNow()
-    #expect(vm.pinnedBots.map(\.name) == ["bot-renamed"])
-    #expect(vm.recentBots.map(\.name) == ["bot-delta"])
-    #expect(vm.selectedBotName == "bot-renamed")
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-renamed"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-delta"])
+    #expect(vm.selectedKey == "bot-renamed")
     vm.stop()
 }
 
@@ -566,8 +566,8 @@ private struct NoopSessionSender: SessionSender {
     ))
 
     let lister = FakeSessionLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "fake-alpha", sessionId: "fake-alpha", activity: "idle", lastActivityAt: t2),
-        DaemonSessionInfo(activeSessionId: "fake-beta", sessionId: "fake-beta", activity: "idle", lastActivityAt: t3),
+        DaemonSessionInfo(activeSessionId: "fake-alpha", sessionId: "fake-alpha", activity: "idle", hasLiveWorker: true, lastActivityAt: t2),
+        DaemonSessionInfo(activeSessionId: "fake-beta", sessionId: "fake-beta", activity: "idle", hasLiveWorker: true, lastActivityAt: t3),
     ])
     let attacher = FakeSessionAttacher(snapshots: [
         "fake-alpha": fakeSnapshot(sessionId: "fake-alpha"),
@@ -585,12 +585,12 @@ private struct NoopSessionSender: SessionSender {
     // bot-beta had activity (t3) newer than lastSeenAt (t1) while unselected -> unread.
     #expect(vm.isUnread("bot-beta"))
     #expect(!vm.isUnread("bot-alpha"))
-    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-beta"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta"])
 
     // Selecting bot-beta clears its unread dot and does NOT reorder Recent (P3, P4).
-    vm.selectBot("bot-beta")
+    vm.select("bot-beta")
     #expect(!vm.isUnread("bot-beta"))
-    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-beta"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta"])
     vm.stop()
 }
 
@@ -624,13 +624,13 @@ private struct NoopSessionSender: SessionSender {
     await vm.refreshNow()
 
     // Offline bot does not trigger attach.
-    #expect(vm.selectedBotName == "bot-alpha")
+    #expect(vm.selectedKey == "bot-alpha")
     #expect(vm.connectionState == .offline)
     #expect(attacher.calls().isEmpty)
 
     // Bot comes online -> automatically attaches.
     lister.setSessions([
-        DaemonSessionInfo(activeSessionId: "fake-alpha", sessionId: "fake-alpha", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "fake-alpha", sessionId: "fake-alpha", activity: "idle", hasLiveWorker: true),
     ])
     await vm.refreshNow()
     let attached = await waitUntil { vm.connectionState == .attached }
@@ -661,7 +661,7 @@ private struct NoopSessionSender: SessionSender {
             ])
         )
     )
-    let streamed = await waitUntil { vm.conversation.items.count == 3 && vm.isSelectedBotWorking }
+    let streamed = await waitUntil { vm.conversation.items.count == 3 && vm.isSelectedEntryWorking }
     #expect(streamed)
 
     // Simulate unexpected disconnect -> reconnects with resumeCursor (g1, seq 6).
@@ -688,7 +688,7 @@ private struct NoopSessionSender: SessionSender {
     // Daemon becomes unreachable on roster refresh -> keeps last good bots and reports failure.
     lister.setFailure(DaemonClient.ClientError.connectFailed("/tmp/missing.sock"))
     await vm.refreshNow()
-    #expect(vm.recentBots.map(\.name) == ["bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha"])
     if case .daemonUnreachable = vm.rosterFailure {
         // expected
     } else {
@@ -723,13 +723,13 @@ private struct NoopSessionSender: SessionSender {
 
     // Active bots from DemoFixtures: bot-alpha (online), bot-beta (online working), bot-gamma (offline);
     // bot-retired is filtered out.
-    let allNames = Set((vm.pinnedBots + vm.recentBots).map(\.name))
+    let allNames = Set((vm.pinnedEntries + vm.recentEntries).map(\.key))
     #expect(allNames == Set(["bot-alpha", "bot-beta", "bot-gamma"]))
     #expect(!allNames.contains("bot-retired"))
     #expect(vm.rosterFailure == nil)
 
     // Select bot-alpha -> attaches over real Unix socket and loads rich fixture transcript.
-    vm.selectBot("bot-alpha")
+    vm.select("bot-alpha")
     let attachedAlpha = await waitUntil {
         vm.connectionState == .attached && vm.conversation.activeSessionId == "fake-session-alpha"
     }
@@ -760,7 +760,7 @@ private struct NoopSessionSender: SessionSender {
 
     // Pin bot-alpha, verify state.json persists across a fresh ViewModel instance.
     vm.pin("bot-alpha")
-    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha"])
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha"])
 
     // Disconnect client sockets -> FleetViewModel reconnects with resumeCursor over Unix socket.
     demo.server.disconnectAllClients()
@@ -771,7 +771,7 @@ private struct NoopSessionSender: SessionSender {
     #expect(reconnectedWithCursor)
 
     // Select offline bot-gamma -> switches cleanly to .offline.
-    vm.selectBot("bot-gamma")
+    vm.select("bot-gamma")
     #expect(vm.connectionState == .offline)
     #expect(vm.conversation.items.isEmpty)
 
@@ -789,16 +789,16 @@ private struct NoopSessionSender: SessionSender {
     """#
     try Data(updatedFleet.utf8).write(to: dir.appendingPathComponent("fleet/fleet.json"))
     await vm.refreshNow()
-    let namesAfter = Set((vm.pinnedBots + vm.recentBots).map(\.name))
+    let namesAfter = Set((vm.pinnedEntries + vm.recentEntries).map(\.key))
     #expect(namesAfter == Set(["bot-alpha", "bot-beta", "bot-delta"]))
-    #expect(vm.selectedBotName == "bot-alpha") // fell back to first pinned bot after bot-gamma retired
+    #expect(vm.selectedKey == "bot-alpha") // fell back to first pinned bot after bot-gamma retired
 
     // Restart ViewModel against the same DemoEnvironment -> pin persists.
     vm.stop()
     let vm2 = demo.makeViewModel()
     defer { vm2.stop() }
     await vm2.refreshNow()
-    #expect(vm2.pinnedBots.map(\.name) == ["bot-alpha"])
+    #expect(vm2.pinnedEntries.map(\.key) == ["bot-alpha"])
 }
 
 // MARK: - Cmd+1…9 shortcut numbers shown while Command is held (issue #22, P4)
@@ -826,6 +826,7 @@ private struct NoopSessionSender: SessionSender {
                 activeSessionId: sessionId,
                 sessionId: sessionId,
                 activity: "idle",
+                hasLiveWorker: true,
                 lastActivityAt: isoDate("2026-01-01T00:00:00Z")
             )
         })
@@ -837,33 +838,34 @@ private struct NoopSessionSender: SessionSender {
     await vm.refreshNow()
 
     // Visible order: Pinned first (user order), then Recent.
-    #expect(vm.pinnedBots.map(\.name) == ["bot-pinned-2", "bot-pinned-1"])
-    #expect(vm.recentBots.count == 9)
-    #expect(vm.sidebarBots.count == 11)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-pinned-2", "bot-pinned-1"])
+    #expect(vm.recentEntries.count == 9)
+    #expect(vm.visibleEntries.count == 11)
 
     // Badge number equals the Cmd+N index: rows 1…9 numbered, 10 and 11 nil.
-    for (index, bot) in vm.sidebarBots.enumerated() {
+    for (index, bot) in vm.visibleEntries.enumerated() {
         #expect(vm.shortcutNumber(for: bot) == (index < 9 ? index + 1 : nil))
         if index < 9 {
             // The bot badged N is the bot Cmd+N selects.
-            #expect(vm.bot(atSidebarIndex: index)?.name == bot.name)
+            #expect(vm.entry(atSidebarIndex: index)?.key == bot.key)
         }
     }
-    #expect(vm.shortcutNumber(for: vm.sidebarBots[8]) == 9)
-    #expect(vm.shortcutNumber(for: vm.sidebarBots[9]) == nil)
-    #expect(vm.shortcutNumber(for: vm.sidebarBots[10]) == nil)
+    #expect(vm.shortcutNumber(for: vm.visibleEntries[8]) == 9)
+    #expect(vm.shortcutNumber(for: vm.visibleEntries[9]) == nil)
+    #expect(vm.shortcutNumber(for: vm.visibleEntries[10]) == nil)
 
     // Unpinning shifts the numbers to the new visible order.
     vm.unpin("bot-pinned-1")
-    #expect(vm.sidebarBots.first?.name == "bot-pinned-2")
-    for (index, bot) in vm.sidebarBots.enumerated() {
+    #expect(vm.visibleEntries.first?.key == "bot-pinned-2")
+    for (index, bot) in vm.visibleEntries.enumerated() {
         #expect(vm.shortcutNumber(for: bot) == (index < 9 ? index + 1 : nil))
     }
 
-    // Unknown bot names never get a number.
-    let stranger = vm.sidebarBots[0]
-    #expect(vm.shortcutNumber(for: Bot(
-        name: "bot-stranger",
+    // Unknown keys never get a number.
+    let stranger = vm.visibleEntries[0]
+    #expect(vm.shortcutNumber(for: SidebarEntry(
+        kind: .bots,
+        key: "bot-stranger",
         sessionId: stranger.sessionId,
         activeSessionId: stranger.activeSessionId,
         isOnline: stranger.isOnline,
