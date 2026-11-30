@@ -101,7 +101,23 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 Aborting a turn; showing bot state files, question counts, costs, models, subagents or
 heartbeats; notifications or Dock badges; bot lifecycle actions (create, rebirth, retire, rename);
-archived sessions or creating new sessions from the app (the Sessions list shows drafts and
-live/saved sessions only); history of previous sessions of a reborn bot; images and attachments;
+archived sessions (the Sessions list shows drafts and live/saved sessions only); history of
+previous sessions of a reborn bot; images and attachments;
 search; settings UI (settings are edited in the state file); menu bar icon; login item;
 Developer ID signing.
+
+## P9. New session — CONFIRMED (issue #27)
+
+- A small "+" button in the sidebar header, next to the Bots | Sessions control, shown only while
+  the Sessions list is visible; also a Sidebar menu item "New Session" with `Cmd+N`.
+- It opens a small sheet with the working directory (default: the home directory; text field plus
+  a folder picker) and an optional model as `provider/model` (empty means the daemon/CLI default).
+  Create / Cancel.
+- Create sends the daemon `create` command without a sessionPath (docs/daemon-protocol.md); on
+  success the new session appears in the Sessions list at once (immediate roster refresh), is
+  selected and attached, and the input bar is focused. The first message is typed by the user as
+  usual (P6).
+- Errors (daemon unreachable, create rejected, malformed model) show inline in the sheet, which
+  stays open; a create already in flight disables Create, so a double-click never creates two
+  sessions.
+- The new session is a normal non-bot session; it is not added to `fleet.json`.

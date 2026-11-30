@@ -1,0 +1,503 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// Issue #27: creating a new root Prime Agent session through the daemon — the
+// "+" button in the Sessions sidebar. Covers the config parse/wire shape, the
+// DaemonSessionCreator command over a fake Unix-socket daemon (no
+// sessionPath, config carries cwd/provider/model), the view-model flow
+// (refresh, select, attach, focus request, double-create guard, error path),
+// and an end-to-end run over the demo daemon. No real daemon is ever
+// contacted.
+
+private func makeTempDir(_ prefix: String = "pf-new-session") -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let payload = "{\"version\": 1, \"bots\": [\(botsJSON)]}"
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private func waitUntil(
+    timeout: TimeInterval = 5,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return await condition()
+}
+
+// MARK: - In-memory fakes
+
+private final class FakeLister: SessionLister, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [DaemonSessionInfo]
+
+    init(sessions: [DaemonSessionInfo] = []) {
+        self.sessions = sessions
+    }
+
+    func setSessions(_ sessions: [DaemonSessionInfo]) {
+        lock.withLock { self.sessions = sessions }
+    }
+
+    func listSessions() async throws -> [DaemonSessionInfo] {
+        lock.withLock { sessions }
+    }
+}
+
+private final class FakeHandle: AttachedSessionHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private let onEvent: @Sendable (DaemonEventFrame) -> Void
+    private var started = false
+    private(set) var detached = false
+
+    init(onEvent: @escaping @Sendable (DaemonEventFrame) -> Void) {
+        self.onEvent = onEvent
+    }
+
+    func startDeliveringEvents() {
+        lock.withLock { started = true }
+    }
+
+    func detach() async {
+        lock.withLock { detached = true }
+    }
+}
+
+private final class FakeAttacher: SessionAttacher, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshots: [String: DaemonSnapshot]
+    private var attachedIds: [String] = []
+
+    init(snapshots: [String: DaemonSnapshot] = [:]) {
+        self.snapshots = snapshots
+    }
+
+    func recordedAttachedIds() -> [String] {
+        lock.withLock { attachedIds }
+    }
+
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let snapshot: DaemonSnapshot? = lock.withLock {
+            attachedIds.append(activeSessionId)
+            return snapshots[activeSessionId]
+        }
+        guard let snapshot else {
+            throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
+        }
+        return AttachResult(snapshot: snapshot, handle: FakeHandle(onEvent: onEvent))
+    }
+}
+
+private final class FakeSender: SessionSender, @unchecked Sendable {
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {}
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        "woken-fake"
+    }
+}
+
+private final class FakeCreator: SessionCreator, @unchecked Sendable {
+    struct Call: Equatable, Sendable {
+        let cwd: String
+        let provider: String?
+        let model: String?
+    }
+
+    private let lock = NSLock()
+    private var calls: [Call] = []
+    private var counter = 0
+    private var failure: Error?
+    private var delayNanos: UInt64 = 0
+    private var onCreated: (@Sendable (CreatedSession) -> Void)?
+
+    func setFailure(_ error: Error?) {
+        lock.withLock { failure = error }
+    }
+
+    func setDelay(nanoseconds: UInt64, onCreated: (@Sendable (CreatedSession) -> Void)? = nil) {
+        lock.withLock {
+            delayNanos = nanoseconds
+            self.onCreated = onCreated
+        }
+    }
+
+    func recordedCalls() -> [Call] {
+        lock.withLock { calls }
+    }
+
+    func createSession(config: NewSessionConfig) async throws -> CreatedSession {
+        let (failure, delay, hook, number): (Error?, UInt64, (@Sendable (CreatedSession) -> Void)?, Int) = lock.withLock {
+            calls.append(Call(cwd: config.cwd, provider: config.provider, model: config.model))
+            counter += 1
+            return (self.failure, delayNanos, onCreated, counter)
+        }
+        let created = CreatedSession(
+            activeSessionId: "new-live-\(number)",
+            sessionId: "fake-session-new-\(number)"
+        )
+        hook?(created)
+        if delay > 0 {
+            try? await Task.sleep(nanoseconds: delay)
+        }
+        if let failure { throw failure }
+        return created
+    }
+}
+
+private func fakeSnapshot(sessionId: String, messages: [JSONValue] = []) -> DaemonSnapshot {
+    DaemonSnapshot(
+        activeSessionId: sessionId,
+        sessionFile: "/tmp/\(sessionId).jsonl",
+        snapshot: .object([
+            "state": .object([
+                "status": .string("idle"),
+                "isStreaming": .bool(false),
+            ]),
+        ]),
+        messages: messages,
+        lastEventSequence: 1,
+        lastEventGeneration: "g1",
+        chunkCount: 1
+    )
+}
+
+private func listRow(
+    _ id: String,
+    durableId: String? = nil,
+    lifecycle: String = "live",
+    online: Bool = true
+) -> DaemonSessionInfo {
+    DaemonSessionInfo(
+        activeSessionId: id,
+        sessionId: durableId ?? id,
+        activity: "idle",
+        lifecycle: lifecycle,
+        hasLiveWorker: online,
+        lastActivityAt: Date(),
+        rlmDepth: 0,
+        sessionFile: "/tmp/pf-fake-sessions/\(durableId ?? id).jsonl"
+    )
+}
+
+// MARK: - NewSessionConfig parse and wire shape
+
+@Test func newSessionConfigParsesCwdAndModelSpec() throws {
+    // Model spec splits into provider/model; cwd is trimmed.
+    let config = try NewSessionConfig(cwd: "  /tmp/some-work  ", modelSpec: " acme/model-x ")
+    #expect(config.cwd == "/tmp/some-work")
+    #expect(config.provider == "acme")
+    #expect(config.model == "model-x")
+
+    // The daemon create `config` object: cwd, interactive execution mode,
+    // provider/model only when given.
+    #expect(config.wireValue == .object([
+        "cwd": .string("/tmp/some-work"),
+        "executionMode": .string("interactive"),
+        "provider": .string("acme"),
+        "model": .string("model-x"),
+    ]))
+
+    // Empty model means the daemon/CLI default.
+    let defaultModel = try NewSessionConfig(cwd: "/tmp/work", modelSpec: "  ")
+    #expect(defaultModel.provider == nil)
+    #expect(defaultModel.model == nil)
+    #expect(defaultModel.wireValue == .object([
+        "cwd": .string("/tmp/work"),
+        "executionMode": .string("interactive"),
+    ]))
+
+    // A model id containing slashes keeps everything after the first slash.
+    let slashed = try NewSessionConfig(cwd: "/tmp/work", modelSpec: "acme/anthropic.claude-opus-5-5")
+    #expect(slashed.provider == "acme")
+    #expect(slashed.model == "anthropic.claude-opus-5-5")
+
+    // Malformed inputs are rejected before the daemon is contacted.
+    #expect(throws: NewSessionConfigError.missingWorkingDirectory) {
+        _ = try NewSessionConfig(cwd: "   ", modelSpec: nil)
+    }
+    #expect(throws: NewSessionConfigError.invalidModelSpec("model-x")) {
+        _ = try NewSessionConfig(cwd: "/tmp/work", modelSpec: "model-x")
+    }
+    #expect(throws: NewSessionConfigError.invalidModelSpec("acme/")) {
+        _ = try NewSessionConfig(cwd: "/tmp/work", modelSpec: "acme/")
+    }
+}
+
+@Test func createCommandOmitsSessionPathAndCarriesConfig() throws {
+    let config = try NewSessionConfig(cwd: "/tmp/work", modelSpec: "acme/model-x")
+    let command = DaemonCommand.create(sessionPath: nil, config: config.wireValue)
+    #expect(command.type == "create")
+    let json = command.json
+    #expect(json["sessionPath"] == nil)
+    #expect(json["config"] == config.wireValue)
+}
+
+@Test func createdSessionParsesDaemonResponseData() {
+    let created = CreatedSession(data: .object([
+        "activeSessionId": .string("live-1"),
+        "sessionId": .string("durable-1"),
+        "sessionFile": .string("/tmp/pf-fake-sessions/durable-1.jsonl"),
+    ]))
+    #expect(created?.activeSessionId == "live-1")
+    #expect(created?.sessionId == "durable-1")
+    #expect(created?.sessionFile == "/tmp/pf-fake-sessions/durable-1.jsonl")
+
+    // Legacy/alternate id field, no extras.
+    #expect(CreatedSession(data: .object(["id": .string("live-2")]))?.activeSessionId == "live-2")
+    // No id at all is a protocol error the creator reports.
+    #expect(CreatedSession(data: .object([:])) == nil)
+}
+
+// MARK: - DaemonSessionCreator over the fake Unix-socket daemon
+
+@Test func daemonSessionCreatorSendsCreateWithoutSessionPath() async throws {
+    let server = try DemoDaemonServer(enablePeriodicDemoEvents: false)
+    defer { server.stop() }
+
+    let creator = DaemonSessionCreator(socketPath: server.socketPath)
+    let config = try NewSessionConfig(cwd: "/tmp/pf-demo-work", modelSpec: "acme/model-x")
+    let created = try await creator.createSession(config: config)
+
+    #expect(created.activeSessionId == "new-session-1")
+    #expect(created.sessionId == "fake-session-new-1")
+
+    // The daemon saw a create with no sessionPath and the chosen cwd/model.
+    #expect(server.recordedNewSessionConfigs() == [config.wireValue])
+    // A new session is not a wake: no sessionPath was recorded.
+    #expect(server.recordedCreates().isEmpty)
+
+    // The new session appears in the daemon's list as an online root session.
+    let lister = DaemonSessionLister(socketPath: server.socketPath)
+    let rows = try await lister.listSessions()
+    let row = rows.first { $0.activeSessionId == "new-session-1" }
+    #expect(row?.sessionId == "fake-session-new-1")
+    #expect(row?.hasLiveWorker == true)
+    #expect(row?.lifecycle == "draft")
+
+    // A second create starts another session.
+    let second = try await creator.createSession(config: config)
+    #expect(second.activeSessionId == "new-session-2")
+    #expect(second.sessionId == "fake-session-new-2")
+
+    // A daemon refusal propagates as an error, nothing is created.
+    server.setCreateFailure("simulated create refusal")
+    do {
+        _ = try await creator.createSession(config: config)
+        Issue.record("expected create to fail")
+    } catch let DaemonClient.ClientError.daemonRefusal(command, reason) {
+        #expect(command == "create")
+        #expect(reason == "simulated create refusal")
+    }
+    #expect(server.recordedNewSessionConfigs().count == 3)
+}
+
+// MARK: - FleetViewModel create flow (in-memory fakes)
+
+@MainActor
+private func makeViewModel(
+    dir: URL,
+    lister: FakeLister,
+    attacher: FakeAttacher,
+    creator: FakeCreator
+) -> FleetViewModel {
+    FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(
+            fleetFile: writeFleetJSON(dir, botsJSON: #"""
+                {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+                """#),
+            lister: lister
+        ),
+        attacher: attacher,
+        sender: FakeSender(),
+        creator: creator
+    )
+}
+
+@Test @MainActor func createSessionSelectsAndAttachesTheNewSession() async throws {
+    let dir = makeTempDir()
+    let existingSession = listRow("research-live", durableId: "fake-session-research")
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true
+        ),
+        existingSession,
+    ])
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+
+    // When the daemon accepts the create, the roster starts listing the new
+    // session (as the real daemon does immediately).
+    creator.setDelay(nanoseconds: 0) { created in
+        lister.setSessions([
+            DaemonSessionInfo(
+                activeSessionId: "live-alpha",
+                sessionId: "fake-session-alpha",
+                activity: "idle",
+                hasLiveWorker: true
+            ),
+            existingSession,
+            listRow(created.activeSessionId, durableId: created.sessionId, lifecycle: "draft"),
+        ])
+    }
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+    #expect(vm.visibleList == .bots)
+
+    let ok = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: "acme/model-x")
+    #expect(ok)
+
+    // The creator got the chosen cwd and model.
+    #expect(creator.recordedCalls() == [
+        FakeCreator.Call(cwd: "/tmp/pf-demo-work", provider: "acme", model: "model-x"),
+    ])
+
+    // The app switched to Sessions, selected the new session and attached.
+    #expect(vm.visibleList == .sessions)
+    #expect(vm.selectedKey == "fake-session-new-1")
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+    #expect(attacher.recordedAttachedIds().contains("new-live-1"))
+    #expect(vm.selectedEntry?.isOnline == true)
+
+    // The input bar is asked to take focus.
+    #expect(vm.inputFocusRequestID == 1)
+
+    // Nothing lingers: not creating, no error.
+    #expect(!vm.isCreatingSession)
+    #expect(vm.createSessionError == nil)
+
+    // The sheet state is clean for the next create.
+    let again = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
+    #expect(again)
+    #expect(vm.selectedKey == "fake-session-new-2")
+    #expect(creator.recordedCalls().count == 2)
+}
+
+@Test @MainActor func createSessionIgnoresDoubleSubmitAndCreatesOnce() async throws {
+    let dir = makeTempDir()
+    let lister = FakeLister(sessions: [])
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+    creator.setDelay(nanoseconds: 150_000_000) { created in
+        lister.setSessions([
+            listRow(created.activeSessionId, durableId: created.sessionId, lifecycle: "draft"),
+        ])
+    }
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+
+    // A slow first create; a second submit while it is in flight is ignored.
+    let first = Task { await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil) }
+    let sawCreating = await waitUntil { vm.isCreatingSession }
+    #expect(sawCreating)
+    let second = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
+    #expect(second == false)
+
+    #expect(await first.value == true)
+    #expect(creator.recordedCalls().count == 1)
+    #expect(!vm.isCreatingSession)
+    #expect(vm.createSessionError == nil)
+}
+
+@Test @MainActor func createSessionFailureShowsErrorAndChangesNothing() async throws {
+    let dir = makeTempDir()
+    let lister = FakeLister(sessions: [
+        listRow("research-live", durableId: "fake-session-research"),
+    ])
+    let attacher = FakeAttacher()
+    let creator = FakeCreator()
+    creator.setFailure(DaemonClient.ClientError.daemonRefusal("create", "cwd does not exist"))
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("fake-session-research")
+
+    let ok = await vm.createSession(cwd: "/tmp/does-not-exist", modelSpec: nil)
+    #expect(ok == false)
+    #expect(vm.createSessionError?.contains("cwd does not exist") == true)
+    #expect(!vm.isCreatingSession)
+    // Selection and list did not change; nothing new was attached.
+    #expect(vm.visibleList == .sessions)
+    #expect(vm.selectedKey == "fake-session-research")
+    #expect(!attacher.recordedAttachedIds().contains { $0.hasPrefix("new-live-") })
+    #expect(vm.inputFocusRequestID == 0)
+
+    // A malformed model spec fails the same way, before the daemon is asked
+    // again (only the first, refused create reached the creator).
+    creator.setFailure(nil)
+    let badModel = await vm.createSession(cwd: "/tmp/work", modelSpec: "just-a-model")
+    #expect(badModel == false)
+    #expect(vm.createSessionError?.contains("provider/id") == true)
+    #expect(creator.recordedCalls().count == 1)
+}
+
+// MARK: - End-to-end over the demo daemon (fake Unix socket)
+
+@Test @MainActor func endToEndCreateNewSessionOverFakeSocket() async throws {
+    let dir = makeTempDir("pf-e2e-new-session")
+    let env = try DemoEnvironment(
+        agentDirectory: dir,
+        resetFleetFile: true,
+        enablePeriodicDemoEvents: false
+    )
+    defer { env.stop() }
+
+    let vm = env.makeViewModel(foregroundInterval: 60, backgroundInterval: 60)
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    let sessionsBefore = vm.recentEntries.map(\.key)
+
+    let ok = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: "acme/model-x")
+    #expect(ok)
+
+    // The daemon saw one create, without a sessionPath, with the chosen cwd/model.
+    let config = try NewSessionConfig(cwd: "/tmp/pf-demo-work", modelSpec: "acme/model-x")
+    #expect(env.server.recordedNewSessionConfigs() == [config.wireValue])
+    #expect(env.server.recordedCreates().isEmpty)
+
+    // The new session is selected, attached (empty transcript, fresh session) and focused.
+    #expect(vm.visibleList == .sessions)
+    #expect(vm.selectedKey == "fake-session-new-1")
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+    #expect(vm.conversation.items.isEmpty)
+    #expect(vm.inputFocusRequestID == 1)
+
+    // It appears in the Sessions list; existing rows are untouched.
+    let keys = vm.recentEntries.map(\.key)
+    #expect(keys.contains("fake-session-new-1"))
+    #expect(sessionsBefore.allSatisfy { keys.contains($0) })
+
+    // Not a bot: the roster (fleet.json) knows nothing about it.
+    let fleetJSON = try String(
+        contentsOf: dir.appendingPathComponent("fleet/fleet.json"), encoding: .utf8
+    )
+    #expect(!fleetJSON.contains("fake-session-new-1"))
+
+    vm.stop()
+}

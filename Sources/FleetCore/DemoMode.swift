@@ -92,6 +92,8 @@ public final class DemoDaemonServer: @unchecked Sendable {
     private var attachCursors: [ResumeCursor?] = []
     private var sends: [RecordedSend] = []
     private var creates: [String] = []
+    private var newSessionCreates: [JSONValue] = []
+    private var createdSessionCount = 0
     private var sendFailureMessage: String?
     private var createFailureMessage: String?
 
@@ -254,6 +256,12 @@ public final class DemoDaemonServer: @unchecked Sendable {
 
     public func recordedCreates() -> [String] {
         lock.withLock { creates }
+    }
+
+    /// The `config` objects of `create` commands without `sessionPath`
+    /// (new sessions, issue #27), in order.
+    public func recordedNewSessionConfigs() -> [JSONValue] {
+        lock.withLock { newSessionCreates }
     }
 
     public func registerSavedSession(_ session: DemoSession) {
@@ -491,13 +499,71 @@ public final class DemoDaemonServer: @unchecked Sendable {
 
         case "create":
             let sessionPath = cmd["sessionPath"]?.stringValue ?? ""
+
+            // A create without sessionPath starts a NEW session (issue #27):
+            // config carries cwd and an optional provider/model; the response
+            // hands back the live id to attach to.
+            if sessionPath.isEmpty {
+                let config = cmd["config"]
+                let result: (session: DemoSession?, err: String?) = lock.withLock {
+                    newSessionCreates.append(config ?? .null)
+                    if let err = createFailureMessage {
+                        return (nil, err)
+                    }
+                    guard let config,
+                        let cwd = config["cwd"]?.stringValue,
+                        !cwd.isEmpty
+                    else {
+                        return (nil, "missing config.cwd")
+                    }
+                    createdSessionCount += 1
+                    let durableId = "fake-session-new-\(createdSessionCount)"
+                    let activeId = "new-session-\(createdSessionCount)"
+                    let session = DemoSession(
+                        activeSessionId: activeId,
+                        sessionId: durableId,
+                        activity: "idle",
+                        lifecycle: "draft",
+                        online: true,
+                        lastActivityAt: Date(),
+                        messages: []
+                    )
+                    sessions[activeId] = session
+                    sequenceBySession[activeId] = 1
+                    return (session, nil)
+                }
+                let response: JSONValue
+                if let session = result.session {
+                    response = .object([
+                        "type": .string("response"),
+                        "id": .string(id),
+                        "command": .string("create"),
+                        "success": .bool(true),
+                        "data": .object([
+                            "activeSessionId": .string(session.activeSessionId),
+                            "sessionId": .string(session.sessionId),
+                        ]),
+                    ])
+                } else {
+                    response = .object([
+                        "type": .string("response"),
+                        "id": .string(id),
+                        "command": .string("create"),
+                        "success": .bool(false),
+                        "error": .string(result.err ?? "create failed"),
+                    ])
+                }
+                if let encoded = encodeLine(response) {
+                    writeAll(fd: fd, text: encoded)
+                }
+                return
+            }
+
+            // A create with sessionPath wakes a saved (offline) session.
             let createResult: (ok: String?, err: String?) = lock.withLock {
                 creates.append(sessionPath)
                 if let err = createFailureMessage {
                     return (nil, err)
-                }
-                guard !sessionPath.isEmpty else {
-                    return (nil, "missing sessionPath")
                 }
                 let durableId = URL(fileURLWithPath: sessionPath)
                     .deletingPathExtension()
@@ -1214,6 +1280,7 @@ public final class DemoEnvironment: @unchecked Sendable {
         )
         let attacher = DaemonSessionAttacher(cliPath: cliPath)
         let sender = DaemonSessionSender(cliPath: cliPath)
+        let creator = DaemonSessionCreator(cliPath: cliPath)
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: dir).path
         }
@@ -1222,6 +1289,7 @@ public final class DemoEnvironment: @unchecked Sendable {
             rosterService: rosterService,
             attacher: attacher,
             sender: sender,
+            creator: creator,
             terminalLauncher: AppleScriptTerminalLauncher(),
             sessionPath: resolveSessionPath,
             cliPath: cliPath,

@@ -44,9 +44,19 @@ does not need to re-render the icon.
 - `Cmd+Shift+X` — Pin / Unpin the selected row (also in the **Sidebar** menu).
 - `Cmd+1`…`Cmd+9` — Go to the N-th row of the visible list, Pinned first then Recent (also in the
   **Sidebar** menu).
+- `Cmd+N` — New Session (also the "+" button in the sidebar header while Sessions is visible, and
+  the **Sidebar** menu).
 - Hold `Cmd` — the first 9 visible rows show their `Cmd+N` shortcut number.
 
 The Bots / Sessions choice, each list's pins, order and selection, and per-row send times are
 persisted in `state.json` (bots keyed by name, sessions keyed by session id).
+
+## Creating a session
+
+While the Sessions list is visible, the "+" button in the sidebar header (or the Sidebar menu's
+"New Session", `Cmd+N`) starts a new root Prime Agent session through the daemon — like running
+`prime-agent` in a terminal. Pick a working directory (default: your home directory) and an
+optional `provider/model`; the new session appears in the list, is selected and attached, and the
+input bar is ready for its first message. It is a normal non-bot session (never a fleet bot).
 
 Package layout: `Sources/FleetCore` (logic, unit-tested), `Sources/PrimeFleet` (SwiftUI app).

@@ -7,6 +7,11 @@
 /// shortcuts, sending and waking. Only the visible list drives the
 /// conversation pane, the input bar and the shortcuts; each list keeps its
 /// own selection and records.
+///
+/// Issue #27 adds creating a new root session through the daemon ("+" in the
+/// Sessions sidebar): `createSession` sends the daemon `create` command,
+/// refreshes the roster so the session appears right away, selects and
+/// attaches to it, and asks the input bar to take focus.
 import Foundation
 import Observation
 
@@ -40,12 +45,25 @@ public final class FleetViewModel {
     public private(set) var terminalError: String?
     public let isDemoMode: Bool
 
+    // MARK: - New-session sheet state (issue #27)
+
+    /// True while a `create` command is in flight; Create is disabled and a
+    /// second submit is ignored, so a double-click never creates two sessions.
+    public private(set) var isCreatingSession: Bool = false
+    /// Error of the last failed create attempt; shown inline in the sheet,
+    /// which stays open so the user can retry (P9).
+    public private(set) var createSessionError: String?
+    /// Incremented after a successful create so the input bar focuses itself
+    /// for the new session's first message (P9).
+    public private(set) var inputFocusRequestID: UInt64 = 0
+
     // MARK: - Dependencies & internals
 
     private let store: StateStore
     private let rosterService: RosterService
     private let attacher: any SessionAttacher
     private let sender: any SessionSender
+    private let creator: any SessionCreator
     private let terminalLauncher: any TerminalLaunching
     private let sessionPath: @Sendable (String) -> String
     private let cliPath: String
@@ -91,6 +109,7 @@ public final class FleetViewModel {
         rosterService: RosterService,
         attacher: any SessionAttacher,
         sender: any SessionSender = DaemonSessionSender(),
+        creator: any SessionCreator = DaemonSessionCreator(),
         terminalLauncher: any TerminalLaunching = AppleScriptTerminalLauncher(),
         sessionPath: @escaping @Sendable (String) -> String = {
             AgentPaths.transcriptURL(sessionId: $0).path
@@ -106,6 +125,7 @@ public final class FleetViewModel {
         self.rosterService = rosterService
         self.attacher = attacher
         self.sender = sender
+        self.creator = creator
         self.terminalLauncher = terminalLauncher
         self.sessionPath = sessionPath
         self.cliPath = cliPath
@@ -143,6 +163,7 @@ public final class FleetViewModel {
         )
         let attacher = DaemonSessionAttacher(cliPath: cliPath, socketPath: socketPath)
         let sender = DaemonSessionSender(cliPath: cliPath, socketPath: socketPath)
+        let creator = DaemonSessionCreator(cliPath: cliPath, socketPath: socketPath)
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: agentDirectory).path
         }
@@ -151,6 +172,7 @@ public final class FleetViewModel {
             rosterService: rosterService,
             attacher: attacher,
             sender: sender,
+            creator: creator,
             terminalLauncher: AppleScriptTerminalLauncher(),
             sessionPath: resolveSessionPath,
             cliPath: cliPath,
@@ -647,6 +669,80 @@ public final class FleetViewModel {
         } catch {
             terminalError = String(describing: error)
         }
+    }
+
+    // MARK: - Creating a new session (issue #27, P9)
+
+    /// How many roster refreshes `createSession` tries before giving up on
+    /// finding the just-created row in the Sessions list.
+    private static let newSessionListAttempts = 8
+    /// Pause between those refresh attempts (list lag is normally zero).
+    private static let newSessionListRetryDelay: UInt64 = 250_000_000
+
+    /// Create a new root Prime Agent session through the daemon ("+" in the
+    /// Sessions sidebar, P9). On success the new session appears in Sessions
+    /// (immediate roster refresh), is selected and attached, and the input bar
+    /// is focused for the first message. Returns false on failure or while a
+    /// create is already in flight (the sheet then stays open and shows
+    /// `createSessionError`); nothing is created twice on a double-click.
+    @discardableResult
+    public func createSession(cwd: String, modelSpec: String?) async -> Bool {
+        guard !isCreatingSession else { return false }
+        isCreatingSession = true
+        createSessionError = nil
+        defer { isCreatingSession = false }
+
+        let config: NewSessionConfig
+        do {
+            config = try NewSessionConfig(cwd: cwd, modelSpec: modelSpec)
+        } catch {
+            createSessionError = String(describing: error)
+            return false
+        }
+
+        let created: CreatedSession
+        do {
+            created = try await creator.createSession(config: config)
+        } catch {
+            createSessionError = String(describing: error)
+            return false
+        }
+
+        // Refresh the roster right away so the new session shows up
+        // immediately; a few retries absorb daemon list lag.
+        var key: String?
+        for _ in 0..<Self.newSessionListAttempts {
+            await refreshNow()
+            if let found = sessionsEntryKey(matching: created) {
+                key = found
+                break
+            }
+            try? await Task.sleep(nanoseconds: Self.newSessionListRetryDelay)
+        }
+        guard let key else {
+            createSessionError =
+                "session \(created.activeSessionId) was created but did not appear in the session list"
+            return false
+        }
+
+        setVisibleList(.sessions)
+        select(key)
+        inputFocusRequestID &+= 1
+        return true
+    }
+
+    /// The Sessions-list row key of a just-created session: the durable
+    /// session id when the daemon reported it, else whichever row carries the
+    /// live `activeSessionId`.
+    private func sessionsEntryKey(matching created: CreatedSession) -> String? {
+        let entries = entriesByList[.sessions] ?? [:]
+        if let sessionId = created.sessionId, entries[sessionId] != nil {
+            return sessionId
+        }
+        if let entry = entries.values.first(where: { $0.activeSessionId == created.activeSessionId }) {
+            return entry.key
+        }
+        return nil
     }
 
     // MARK: - Roster application
