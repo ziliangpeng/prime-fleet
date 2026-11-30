@@ -5,34 +5,36 @@ import Foundation
 /// Builds the shell command executed when the user chooses "Open in Terminal".
 ///
 /// Supports a user-configured template from `state.json` (`terminalCommand`) with
-/// `{name}`, `{sessionId}`, and `{activeSessionId}` placeholders. When no template
-/// is configured, the public default uses `prime-agent attach {activeSessionId}`
-/// for online bots and `prime-agent -r {sessionId}` for offline bots.
+/// `{name}`, `{sessionId}`, and `{activeSessionId}` placeholders (`{name}` is the
+/// bot name, or the session's display name for the Sessions list, #24). When no
+/// template is configured, the public default uses `prime-agent attach
+/// {activeSessionId}` for online rows and `prime-agent -r {sessionId}` for
+/// offline rows.
 public enum TerminalCommandBuilder {
     public static func buildCommand(
-        for bot: Bot,
+        for entry: SidebarEntry,
         template: String?,
         cliPath: String = "prime-agent"
     ) -> String {
         let trimmedTemplate = template?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let custom = trimmedTemplate, !custom.isEmpty {
-            return expand(template: custom, bot: bot)
+            return expand(template: custom, entry: entry)
         }
 
         let cli = shellQuote(cliPath.isEmpty ? "prime-agent" : cliPath)
-        if let activeId = bot.activeSessionId, !activeId.isEmpty {
+        if let activeId = entry.activeSessionId, !activeId.isEmpty {
             return "\(cli) attach \(shellQuote(activeId))"
         }
-        return "\(cli) -r \(shellQuote(bot.sessionId))"
+        return "\(cli) -r \(shellQuote(entry.sessionId))"
     }
 
     /// Single-pass placeholder substitution so values that happen to contain
     /// another placeholder token are never expanded twice.
-    public static func expand(template: String, bot: Bot) -> String {
+    public static func expand(template: String, entry: SidebarEntry) -> String {
         let replacements: [String: String] = [
-            "{name}": shellQuote(bot.name),
-            "{sessionId}": shellQuote(bot.sessionId),
-            "{activeSessionId}": bot.activeSessionId.map(shellQuote) ?? "",
+            "{name}": shellQuote(entry.displayName),
+            "{sessionId}": shellQuote(entry.sessionId),
+            "{activeSessionId}": entry.activeSessionId.map(shellQuote) ?? "",
         ]
 
         var output = ""

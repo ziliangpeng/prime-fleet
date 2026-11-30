@@ -96,7 +96,7 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
         FleetEntry(name: "bot-retired", sessionId: "fake-session-retired", status: "retired"),
     ]
     let (bots, _) = mergeRoster(entries: entries, sessions: [])
-    #expect(bots.map(\.name) == ["bot-alpha"])
+    #expect(bots.map(\.key) == ["bot-alpha"])
 }
 
 @Test func mergeMarksOnlineWorkingAndOfflineBots() {
@@ -109,12 +109,14 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
             activeSessionId: "fake-live-1",
             sessionId: "fake-session-alpha",
             activity: "working",
+            hasLiveWorker: true,
             lastActivityAt: date("2026-01-02T03:04:05.678Z")
         ),
         DaemonSessionInfo(
             activeSessionId: "fake-live-2",
             sessionId: "fake-session-beta",
             activity: "idle",
+            hasLiveWorker: true,
             lastActivityAt: date("2026-01-02T03:04:05Z")
         ),
     ]
@@ -153,7 +155,13 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
 @Test func mergeMatchesSessionListedByActiveSessionIdOnly() {
     // Some list shapes (the fake CLI fixture) carry only one id.
     let entries = [FleetEntry(name: "bot-alpha", sessionId: "fake-session-alpha", status: "active")]
-    let sessions = [DaemonSessionInfo(activeSessionId: "fake-session-alpha", activity: "idle")]
+    let sessions = [
+        DaemonSessionInfo(
+            activeSessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true
+        )
+    ]
     let (bots, _) = mergeRoster(entries: entries, sessions: sessions)
     #expect(bots[0].isOnline)
     #expect(bots[0].activeSessionId == "fake-session-alpha")
@@ -181,7 +189,8 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
     """#))
     let lister = FakeLister(sessions: [
         DaemonSessionInfo(activeSessionId: "fake-live-1", sessionId: "fake-session-alpha",
-                          activity: "working", lastActivityAt: date("2026-01-02T00:00:00Z")),
+                          activity: "working", hasLiveWorker: true,
+                          lastActivityAt: date("2026-01-02T00:00:00Z")),
     ])
     let service = RosterService(fleetFile: FleetFile(url: url), lister: lister)
 
@@ -202,7 +211,7 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
     let service = RosterService(fleetFile: FleetFile(url: url), lister: lister)
 
     var snapshot = await service.refresh()
-    #expect(snapshot.bots.map(\.name) == ["bot-alpha"])
+    #expect(snapshot.bots.map(\.key) == ["bot-alpha"])
     #expect(snapshot.bots[0].sessionId == "fake-session-alpha-old")
     #expect(!snapshot.bots[0].isOnline)
 
@@ -214,11 +223,12 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
     """#))
     lister.setSessions([
         DaemonSessionInfo(activeSessionId: "fake-live-1", sessionId: "fake-session-alpha",
-                          activity: "idle", lastActivityAt: date("2026-01-02T00:00:00Z")),
+                          activity: "idle", hasLiveWorker: true,
+                          lastActivityAt: date("2026-01-02T00:00:00Z")),
     ])
 
     snapshot = await service.refresh()
-    #expect(snapshot.bots.map(\.name) == ["bot-alpha"])
+    #expect(snapshot.bots.map(\.key) == ["bot-alpha"])
     #expect(snapshot.bots[0].sessionId == "fake-session-alpha")
     #expect(snapshot.bots[0].isOnline)
     #expect(snapshot.bots[0].activeSessionId == "fake-live-1")
@@ -231,7 +241,8 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
     """#))
     let lister = FakeLister(sessions: [
         DaemonSessionInfo(activeSessionId: "fake-live-1", sessionId: "fake-session-alpha",
-                          activity: "idle", lastActivityAt: date("2026-01-02T00:00:00Z")),
+                          activity: "idle", hasLiveWorker: true,
+                          lastActivityAt: date("2026-01-02T00:00:00Z")),
     ])
     let service = RosterService(fleetFile: FleetFile(url: url), lister: lister)
 
@@ -293,4 +304,124 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
     )
     let snapshot = await service.refresh()
     #expect(snapshot.bots[0].lastActivityAt == mtime)
+}
+
+// MARK: - Sessions list merge (issue #24)
+
+private func row(
+    _ id: String,
+    name: String? = nil,
+    lifecycle: String = "live",
+    depth: Int = 0,
+    online: Bool = true,
+    activity: String = "idle",
+    firstMessage: String? = nil,
+    sessionFile: String? = nil,
+    lastActivityAt: Date? = nil
+) -> DaemonSessionInfo {
+    DaemonSessionInfo(
+        activeSessionId: id,
+        sessionId: id,
+        name: name,
+        activity: activity,
+        lifecycle: lifecycle,
+        hasLiveWorker: online,
+        lastActivityAt: lastActivityAt,
+        rlmDepth: depth,
+        firstMessage: firstMessage,
+        sessionFile: sessionFile ?? "/tmp/pf-demo-sessions/\(id).jsonl"
+    )
+}
+
+@Test func sessionsListMembershipAndDisplayNames() {
+    let sessions = [
+        row("fake-live-1", name: "research-notes", online: true, activity: "working",
+            lastActivityAt: date("2026-01-02T00:00:00Z")),
+        row("fake-session-alpha", name: "bot-alpha"),
+        row("fake-sub-worker", name: "worker", depth: 1),
+        row("fake-old-notes", lifecycle: "archived"),
+        row("fake-draft-plan", lifecycle: "draft", online: false),
+        row("fake-saved-notes", name: "notes-review", online: false),
+        row("fake-unnamed", online: false, firstMessage: "Summarize the quarterly fake metrics report."),
+    ]
+    let entries = mergeSessions(sessions: sessions, excludingBotSessionIds: ["fake-session-alpha"])
+
+    #expect(entries.map(\.key) == ["fake-live-1", "fake-draft-plan", "fake-saved-notes", "fake-unnamed"])
+
+    let live = entries[0]
+    #expect(live.isOnline)
+    #expect(live.isWorking)
+    #expect(live.activeSessionId == "fake-live-1")
+    #expect(live.displayName == "research-notes")
+    #expect(!live.isDisplayNameDerived)
+    #expect(live.savedSessionPath == "/tmp/pf-demo-sessions/fake-live-1.jsonl")
+
+    let draft = entries[1]
+    #expect(!draft.isOnline)
+    #expect(draft.activeSessionId == nil)
+    #expect(draft.displayName == "fake-draft-plan")
+    #expect(!draft.isDisplayNameDerived)
+
+    let saved = entries[2]
+    #expect(!saved.isOnline)
+    #expect(saved.displayName == "notes-review")
+
+    let unnamed = entries[3]
+    #expect(unnamed.displayName == "Summarize the quarterly fake metrics report.")
+    #expect(unnamed.isDisplayNameDerived)
+}
+
+@Test func onlineBotExcludedFromSessionsByActiveSessionIdMatch() {
+    // A bot's online row may be matched by either id shape.
+    let sessions = [
+        DaemonSessionInfo(
+            activeSessionId: "fake-live-gamma",
+            sessionId: "fake-session-gamma",
+            activity: "idle",
+            hasLiveWorker: true
+        ),
+    ]
+    let entries = mergeSessions(sessions: sessions, excludingBotSessionIds: ["fake-session-gamma"])
+    #expect(entries.isEmpty)
+}
+
+@Test func sessionDisplayNamesAreSingleLineAndTruncated() {
+    #expect(SessionDisplayName.from(firstMessage: nil) == nil)
+    #expect(SessionDisplayName.from(firstMessage: "   \n  ") == nil)
+    #expect(SessionDisplayName.from(firstMessage: "Hello from a fake bot.") == "Hello from a fake bot.")
+    // Only the first line, with collapsed whitespace.
+    #expect(
+        SessionDisplayName.from(firstMessage: "First line\n  second    line") == "First line"
+    )
+    // Long messages are truncated with an ellipsis.
+    let long = String(repeating: "a", count: 60)
+    #expect(SessionDisplayName.from(firstMessage: long) == String(repeating: "a", count: 48) + "…")
+}
+
+@Test func serviceMergesBothListsAndExcludesBotsFromSessions() async throws {
+    let dir = tempDir()
+    let url = writeFleetFile(dir, fleetJSON(#"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+    """#))
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-live-1", sessionId: "fake-session-alpha",
+                          activity: "idle", hasLiveWorker: true,
+                          lastActivityAt: date("2026-01-02T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "fake-session-research", sessionId: "fake-session-research",
+                          name: "research-notes", activity: "idle", hasLiveWorker: true,
+                          lastActivityAt: date("2026-01-01T00:00:00Z")),
+    ])
+    let service = RosterService(fleetFile: FleetFile(url: url), lister: lister)
+
+    let snapshot = await service.refresh()
+    #expect(snapshot.bots.map(\.key) == ["bot-alpha"])
+    #expect(snapshot.bots[0].isOnline)
+    #expect(snapshot.sessions.map(\.key) == ["fake-session-research"])
+    #expect(snapshot.sessions[0].displayName == "research-notes")
+
+    // Daemon errors keep the last good sessions list too.
+    lister.setError(DaemonClient.ClientError.connectFailed("/tmp/fake-prime-agent.sock"))
+    let failed = await service.refresh()
+    #expect(failed.failure != nil)
+    #expect(failed.sessions == snapshot.sessions)
 }

@@ -23,6 +23,13 @@ private func fullState() -> AppState {
     state.sendMode = .steer
     state.terminalCommand = "open -a Terminal {name}"
     state.wakePrompt = "Wake up."
+    state.sessionsList = SidebarListState(
+        pinned: ["fake-session-notes"],
+        lastSentAt: ["fake-session-notes": date("2026-02-03T00:00:00Z")],
+        lastSeenAt: ["fake-session-notes": date("2026-02-04T00:00:00Z")],
+        selected: "fake-session-notes"
+    )
+    state.sidebarList = .sessions
     return state
 }
 
@@ -70,6 +77,23 @@ private func fullState() -> AppState {
     try store.save(fullState())
     #expect(try String(contentsOf: store.url, encoding: .utf8).contains("\"pinned\""))
     #expect(store.load() == fullState())
+}
+
+@Test func legacyStateFileWithoutSessionsFieldsKeepsWorking() throws {
+    // A state.json written before issue #24 has no "sessions" or "sidebarList"
+    // keys; it must load with defaults instead of failing.
+    let store = StateStore(url: temporaryStateURL())
+    let legacy = #"{"version": 1, "pinned": ["bot-alpha"], "selected": "bot-alpha", "sendMode": "steer"}"#
+    try FileManager.default.createDirectory(
+        at: store.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try legacy.data(using: .utf8)!.write(to: store.url)
+
+    let loaded = store.load()
+    #expect(loaded.pinned == ["bot-alpha"])
+    #expect(loaded.selected == "bot-alpha")
+    #expect(loaded.sendMode == .steer)
+    #expect(loaded.sessionsList == SidebarListState())
+    #expect(loaded.sidebarList == .bots)
 }
 
 @Test func recordsOfRetiredBotsAreKeptAcrossSaveAndLoad() throws {

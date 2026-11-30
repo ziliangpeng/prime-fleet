@@ -1,19 +1,27 @@
 import FleetCore
 import SwiftUI
 
-/// Left sidebar: Pinned (user-ordered via drag) and Recent (automatically ordered)
-/// sections, plus daemon error status at the bottom (requirements/product.md P2–P4).
+/// Left sidebar: the Bots / Sessions segmented control (issue #24), then the
+/// visible list's Pinned (user-ordered via drag) and Recent (automatically
+/// ordered) sections, plus daemon error status at the bottom (product.md P2–P4).
 struct SidebarView: View {
     let viewModel: FleetViewModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var commandKeyMonitor = CommandKeyMonitor()
 
+    private var listBinding: Binding<SidebarListKind> {
+        Binding(
+            get: { viewModel.visibleList },
+            set: { viewModel.setVisibleList($0) }
+        )
+    }
+
     private var selectionBinding: Binding<String?> {
         Binding(
-            get: { viewModel.selectedBotName },
+            get: { viewModel.selectedKey },
             set: { newValue in
-                if newValue != viewModel.selectedBotName {
-                    viewModel.selectBot(newValue)
+                if newValue != viewModel.selectedKey {
+                    viewModel.select(newValue)
                 }
             }
         )
@@ -21,40 +29,48 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            Picker("Sidebar list", selection: listBinding) {
+                Text("Bots").tag(SidebarListKind.bots)
+                Text("Sessions").tag(SidebarListKind.sessions)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .labelsHidden()
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+            .help("Ctrl+Tab switches between Bots and Sessions")
+
             if viewModel.hasLoadedRoster
-                && viewModel.pinnedBots.isEmpty
-                && viewModel.recentBots.isEmpty
+                && viewModel.pinnedEntries.isEmpty
+                && viewModel.recentEntries.isEmpty
             {
-                ContentUnavailableView(
-                    "No active bots",
-                    systemImage: "tray",
-                    description: Text("Active entries from fleet.json appear here automatically.")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyState
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
                     List(selection: selectionBinding) {
-                        if !viewModel.pinnedBots.isEmpty {
+                        if !viewModel.pinnedEntries.isEmpty {
                             Section("Pinned") {
-                                ForEach(viewModel.pinnedBots, id: \.name) { bot in
+                                ForEach(viewModel.pinnedEntries, id: \.key) { entry in
                                     SidebarRowView(
-                                        bot: bot,
-                                        isWorking: viewModel.isWorking(bot),
-                                        isUnread: viewModel.isUnread(bot.name),
+                                        entry: entry,
+                                        isWorking: viewModel.isWorking(entry),
+                                        isUnread: viewModel.isUnread(entry.key),
                                         now: context.date,
                                         shortcutNumber: commandKeyMonitor.isCommandHeld
-                                            ? viewModel.shortcutNumber(for: bot) : nil
+                                            ? viewModel.shortcutNumber(for: entry) : nil
                                     )
-                                    .tag(bot.name)
+                                    .tag(entry.key)
                                     .listRowBackground(
-                                        pinnedRowBackground(isSelected: viewModel.selectedBotName == bot.name)
+                                        pinnedRowBackground(isSelected: viewModel.selectedKey == entry.key)
                                     )
                                     .contextMenu {
                                         Button("Unpin") {
-                                            viewModel.unpin(bot.name)
+                                            viewModel.unpin(entry.key)
                                         }
                                         Button("Open in Terminal") {
-                                            Task { await viewModel.openInTerminal(bot.name) }
+                                            Task { await viewModel.openInTerminal(entry.key) }
                                         }
                                     }
                                 }
@@ -64,24 +80,24 @@ struct SidebarView: View {
                             }
                         }
 
-                        if !viewModel.recentBots.isEmpty {
+                        if !viewModel.recentEntries.isEmpty {
                             Section("Recent") {
-                                ForEach(viewModel.recentBots, id: \.name) { bot in
+                                ForEach(viewModel.recentEntries, id: \.key) { entry in
                                     SidebarRowView(
-                                        bot: bot,
-                                        isWorking: viewModel.isWorking(bot),
-                                        isUnread: viewModel.isUnread(bot.name),
+                                        entry: entry,
+                                        isWorking: viewModel.isWorking(entry),
+                                        isUnread: viewModel.isUnread(entry.key),
                                         now: context.date,
                                         shortcutNumber: commandKeyMonitor.isCommandHeld
-                                            ? viewModel.shortcutNumber(for: bot) : nil
+                                            ? viewModel.shortcutNumber(for: entry) : nil
                                     )
-                                    .tag(bot.name)
+                                    .tag(entry.key)
                                     .contextMenu {
                                         Button("Pin") {
-                                            viewModel.pin(bot.name)
+                                            viewModel.pin(entry.key)
                                         }
                                         Button("Open in Terminal") {
-                                            Task { await viewModel.openInTerminal(bot.name) }
+                                            Task { await viewModel.openInTerminal(entry.key) }
                                         }
                                     }
                                 }
@@ -116,6 +132,24 @@ struct SidebarView: View {
         }
     }
 
+    @ViewBuilder
+    private var emptyState: some View {
+        switch viewModel.visibleList {
+        case .bots:
+            ContentUnavailableView(
+                "No active bots",
+                systemImage: "tray",
+                description: Text("Active entries from fleet.json appear here automatically.")
+            )
+        case .sessions:
+            ContentUnavailableView(
+                "No other sessions",
+                systemImage: "tray",
+                description: Text("Root Prime Agent sessions that are not bots appear here.")
+            )
+        }
+    }
+
     private var pinnedRowTint: Color {
         Color.blue.opacity(colorScheme == .dark ? 0.18 : 0.12)
     }
@@ -136,21 +170,22 @@ struct SidebarView: View {
 }
 
 private struct SidebarRowView: View {
-    let bot: Bot
+    let entry: SidebarEntry
     let isWorking: Bool
     let isUnread: Bool
     let now: Date
     /// The Cmd+1…9 shortcut number to badge the row with while Command is held,
-    /// or `nil` (not held, or beyond the ninth visible bot) (P4).
+    /// or `nil` (not held, or beyond the ninth visible row) (P4).
     let shortcutNumber: Int?
 
     var body: some View {
         HStack(spacing: 8) {
-            StatusDotView(isOnline: bot.isOnline)
+            StatusDotView(isOnline: entry.isOnline)
 
-            Text(bot.name)
+            Text(entry.displayName)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .italic(entry.isDisplayNameDerived)
                 .fontWeight(isUnread ? .semibold : .regular)
 
             Spacer(minLength: 4)
@@ -163,7 +198,7 @@ private struct SidebarRowView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            } else if let lastActivity = bot.lastActivityAt {
+            } else if let lastActivity = entry.lastActivityAt {
                 Text(RelativeTime.format(lastActivity, relativeTo: now))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -191,7 +226,7 @@ private struct SidebarRowView: View {
             }
         }
         .padding(.vertical, 2)
-        .opacity(bot.isOnline ? 1.0 : 0.5)
+        .opacity(entry.isOnline ? 1.0 : 0.5)
     }
 }
 

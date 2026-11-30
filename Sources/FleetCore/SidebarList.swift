@@ -1,0 +1,152 @@
+/// The two sidebar lists (issue #24): FleetOS bots and non-bot root sessions,
+/// and the shared row model both lists use.
+import Foundation
+
+/// Which list the sidebar shows (product.md P4). Persisted in `state.json`.
+public enum SidebarListKind: String, Codable, Sendable, CaseIterable {
+    /// Active FleetOS bots from `fleet.json`, keyed by bot name.
+    case bots
+    /// Other root Prime Agent sessions from the daemon list, keyed by session id.
+    case sessions
+
+    public var title: String {
+        switch self {
+        case .bots: return "Bots"
+        case .sessions: return "Sessions"
+        }
+    }
+
+    /// Noun used in menu items and shortcut labels ("Go to Bot 2" / "Go to Session 2").
+    public var rowNoun: String {
+        switch self {
+        case .bots: return "Bot"
+        case .sessions: return "Session"
+        }
+    }
+}
+
+/// Identity of one sidebar row: its list plus its key within that list
+/// (bot name for Bots, session id for Sessions). Bot names and session ids
+/// never mix, so per-row runtime state (drafts, pending messages, unread
+/// baselines) is keyed by this pair.
+public struct SidebarEntryID: Hashable, Sendable {
+    public let list: SidebarListKind
+    public let key: String
+
+    public init(_ list: SidebarListKind, _ key: String) {
+        self.list = list
+        self.key = key
+    }
+}
+
+/// One sidebar row, shared by both lists (issue #24): bots and non-bot
+/// sessions get the same ordering, pins, unread dot, working indicator,
+/// context menu, shortcuts, sending and waking. Only identity and display
+/// name differ.
+public struct SidebarEntry: Equatable, Identifiable, Sendable {
+    public let kind: SidebarListKind
+    /// Identity within the list: the bot's name, or the session's id (P2, #24).
+    public let key: String
+    /// What the row shows: bot/session name, or the first characters of the
+    /// session's first message when it has no name (rendered in italics, P4).
+    public let displayName: String
+    /// True when `displayName` was derived from the first message (P4).
+    public let isDisplayNameDerived: Bool
+    /// The durable session id; changes on bot rebirth.
+    public let sessionId: String
+    /// The daemon's live session id while online; what `attach` needs.
+    public let activeSessionId: String?
+    public let isOnline: Bool
+    /// True while the session is running a turn (`activity == "working"`).
+    public let isWorking: Bool
+    public let lastActivityAt: Date?
+    /// Saved-session file path used when waking this entry offline: the
+    /// daemon list row's `sessionFile` for sessions. Bots derive the path
+    /// from the agent directory instead (this stays `nil` for them).
+    public let savedSessionPath: String?
+
+    public init(
+        kind: SidebarListKind,
+        key: String,
+        displayName: String? = nil,
+        isDisplayNameDerived: Bool = false,
+        sessionId: String? = nil,
+        activeSessionId: String? = nil,
+        isOnline: Bool = false,
+        isWorking: Bool = false,
+        lastActivityAt: Date? = nil,
+        savedSessionPath: String? = nil
+    ) {
+        self.kind = kind
+        self.key = key
+        self.displayName = displayName ?? key
+        self.isDisplayNameDerived = isDisplayNameDerived
+        self.sessionId = sessionId ?? key
+        self.activeSessionId = activeSessionId
+        self.isOnline = isOnline
+        self.isWorking = isWorking
+        self.lastActivityAt = lastActivityAt
+        self.savedSessionPath = savedSessionPath
+    }
+
+    public var id: String { key }
+
+    public var listID: SidebarEntryID { SidebarEntryID(kind, key) }
+
+    /// A copy with new liveness, as reported right after waking the entry
+    /// offline through the daemon.
+    public func withLiveState(
+        activeSessionId: String?,
+        isOnline: Bool,
+        isWorking: Bool,
+        lastActivityAt: Date?
+    ) -> SidebarEntry {
+        SidebarEntry(
+            kind: kind,
+            key: key,
+            displayName: displayName,
+            isDisplayNameDerived: isDisplayNameDerived,
+            sessionId: sessionId,
+            activeSessionId: activeSessionId,
+            isOnline: isOnline,
+            isWorking: isWorking,
+            lastActivityAt: lastActivityAt,
+            savedSessionPath: savedSessionPath
+        )
+    }
+}
+
+/// Display name for an unnamed session (issue #24): the first characters of
+/// its first message, as a single line, truncated (product.md P4).
+public enum SessionDisplayName {
+    public static let maxLength = 48
+
+    public static func from(firstMessage: String?) -> String? {
+        guard let firstMessage else { return nil }
+        let firstLine = firstMessage.split(
+            separator: "\n",
+            maxSplits: 1,
+            omittingEmptySubsequences: false
+        ).first.map(String.init) ?? firstMessage
+        let collapsed = firstLine.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        if collapsed.count <= maxLength { return collapsed }
+        return String(collapsed.prefix(maxLength)) + "…"
+    }
+}
+
+/// Pure decision logic for the Ctrl+Tab sidebar-list toggle (issue #24, P4):
+/// plain Control-Tab switches Bots ⇄ Sessions; any other modifier
+/// combination is left to AppKit's normal behavior.
+public enum SidebarToggleKeyLogic {
+    public static func shouldToggle(
+        charactersIgnoringModifiers: String?,
+        controlPressed: Bool,
+        optionPressed: Bool,
+        commandPressed: Bool,
+        shiftPressed: Bool
+    ) -> Bool {
+        guard charactersIgnoringModifiers == "\t" else { return false }
+        return controlPressed && !optionPressed && !commandPressed && !shiftPressed
+    }
+}

@@ -11,8 +11,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 ## P2. Which bots are shown — CONFIRMED
 
-- Exactly the entries of the fleet roster (`~/.prime/agent/fleet/fleet.json`) whose `status` is `active`.
-  Ordinary sessions and retired bots are not shown.
+- The Bots list shows exactly the entries of the fleet roster
+  (`~/.prime/agent/fleet/fleet.json`) whose `status` is `active`.
+  Ordinary sessions and retired bots are not shown (ordinary sessions have their own list; P4).
 - The roster is re-read regularly (PROPOSED: every 3 s while the app is frontmost, every 15 s otherwise).
   New bots appear, retired bots disappear, without restarting the app.
 - A bot's identity is its **name**. When a bot is reborn (same name, new `sessionId`) it keeps its row,
@@ -30,8 +31,19 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   so the list does not jump around.
 - Pins, order and send times persist across app restarts, keyed by bot name.
 
-## P4. Sidebar row — CONFIRMED (v1 scope)
+## P4. Sidebar — CONFIRMED (v1 scope)
 
+- A compact segmented control at the top of the sidebar switches between two lists: **Bots**
+  (active FleetOS bots, keyed by bot name) and **Sessions** (all other root Prime Agent sessions,
+  keyed by session id). The choice is persisted in `state.json`; switching keeps each list's own
+  selection, pins, manual pinned order and send times (the P3 rules apply to both lists).
+- The Sessions list shows root sessions (`rlmDepth` 0) from the daemon session list that are not
+  active `fleet.json` entries and are not archived; drafts and live/saved sessions are shown,
+  subagents are never shown. A session's display name is its `sessionName`; an unnamed session
+  shows the first characters of its first message (single line, truncated) in italics.
+- Ctrl+Tab toggles between Bots and Sessions, also while the input bar has focus (the composer
+  inserts no tab and keyboard focus does not move). Cmd+1…9, the Command-held number badges and
+  Cmd+Shift+X act only on the visible list.
 - Status dot: online (green), offline (hollow grey; the whole row greyed out).
 - Bot name.
 - Right side: a spinner and `working` while the bot is running a turn; otherwise the relative time of last
@@ -40,9 +52,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Pinned rows have a subtle light blue rounded background (light and dark mode) so Pinned stands out from
   Recent; the selection highlight takes precedence when a pinned row is selected. Recent rows have no row tint.
 - Context menu: Pin / Unpin, Open in Terminal.
-- Shortcut: `Cmd+Shift+X` (and Bot → Pin / Unpin) toggles pin/unpin of the selected bot.
-- Shortcuts: `Cmd+1`…`Cmd+9` (and Bot → Go to Bot 1…9) select the N-th visible bot in the sidebar
-  (Pinned first, then Recent); numbers beyond the list length do nothing.
+- Shortcut: `Cmd+Shift+X` (and Sidebar → Pin / Unpin) toggles pin/unpin of the selected row.
+- Shortcuts: `Cmd+1`…`Cmd+9` (and Sidebar → Go to Bot/Session 1…9) select the N-th visible row in
+  the sidebar (Pinned first, then Recent); numbers beyond the list length do nothing.
 - While the Command key is held, each of the first 9 visible rows shows its shortcut number
   (a small trailing number capsule); releasing Command or the app losing focus hides them.
 
@@ -84,5 +96,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 Aborting a turn; showing bot state files, question counts, costs, models, subagents or
 heartbeats; notifications or Dock badges; bot lifecycle actions (create, rebirth, retire, rename);
-non-bot sessions; history of previous sessions of a reborn bot; images and attachments; search; settings
-UI (settings are edited in the state file); menu bar icon; login item; Developer ID signing.
+archived sessions or creating new sessions from the app (the Sessions list shows drafts and
+live/saved sessions only); history of previous sessions of a reborn bot; images and attachments;
+search; settings UI (settings are edited in the state file); menu bar icon; login item;
+Developer ID signing.

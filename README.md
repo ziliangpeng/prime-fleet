@@ -1,8 +1,10 @@
 # Prime Fleet
 
-A native macOS chat app for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) sessions that
-are registered as FleetOS bots: one sidebar tab per bot, a chat pane with the bot's full output and an
-input box. Pinned bots stay on top in your order; the rest are sorted by recent use.
+A native macOS chat app for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) sessions.
+The sidebar has two lists: **Bots** (sessions registered as FleetOS bots in `fleet.json`) and
+**Sessions** (all other root Prime Agent sessions). The right pane is the chat: the full output of
+the selected bot or session and an input box. Pinned rows stay on top in your order; the rest are
+sorted by recent use.
 
 Status: early prototype. See `requirements/` for what it does and `AGENTS.md` for how work is done.
 
@@ -18,7 +20,7 @@ python3 scripts/check_hygiene.py
 
 `Fixtures/` holds fake data (fake roster, transcripts and a fake `prime-agent` CLI) used by tests
 and demos; it never contains real session data. Run the app against an in-process fake daemon
-without touching real bots via:
+(including a few fake non-bot sessions for the Sessions list) without touching real bots via:
 
 ```
 swift run PrimeFleet --fixtures     # or PRIME_FLEET_DEMO=1
@@ -29,8 +31,14 @@ are installed.
 
 ## Shortcuts
 
-- `Cmd+Shift+X` — Pin / Unpin the selected bot (also in the **Bot** menu).
-- `Cmd+1`…`Cmd+9` — Go to the N-th bot in the sidebar, Pinned first then Recent (also in the **Bot** menu).
-- Hold `Cmd` — the first 9 sidebar rows show their `Cmd+N` shortcut number.
+- `Ctrl+Tab` — toggle the sidebar between **Bots** and **Sessions** (works while typing in the
+  input bar; no tab is inserted and focus does not move).
+- `Cmd+Shift+X` — Pin / Unpin the selected row (also in the **Sidebar** menu).
+- `Cmd+1`…`Cmd+9` — Go to the N-th row of the visible list, Pinned first then Recent (also in the
+  **Sidebar** menu).
+- Hold `Cmd` — the first 9 visible rows show their `Cmd+N` shortcut number.
+
+The Bots / Sessions choice, each list's pins, order and selection, and per-row send times are
+persisted in `state.json` (bots keyed by name, sessions keyed by session id).
 
 Package layout: `Sources/FleetCore` (logic, unit-tested), `Sources/PrimeFleet` (SwiftUI app).

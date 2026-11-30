@@ -1,22 +1,23 @@
 import FleetCore
 import SwiftUI
 
-/// Right pane: live conversation view and multi-line input bar for the selected bot
+/// Right pane: live conversation view and multi-line input bar for the selected
+/// sidebar row (bot or session; product.md P1, P5, P6, P7).
 /// (requirements/product.md P1, P5, P6, P7).
 struct ConversationView: View {
     let viewModel: FleetViewModel
 
     var body: some View {
-        if let bot = viewModel.selectedBot {
+        if let entry = viewModel.selectedEntry {
             VStack(spacing: 0) {
                 ConversationHeaderView(
-                    bot: bot,
-                    isWorking: viewModel.isSelectedBotWorking,
-                    isWaking: viewModel.isWaking(bot.name),
+                    entry: entry,
+                    isWorking: viewModel.isSelectedEntryWorking,
+                    isWaking: viewModel.isWaking(entry.key),
                     connectionState: viewModel.connectionState,
                     isDemoMode: viewModel.isDemoMode,
                     onOpenInTerminal: {
-                        Task { await viewModel.openInTerminal(bot.name) }
+                        Task { await viewModel.openInTerminal(entry.key) }
                     }
                 )
                 Divider()
@@ -43,28 +44,28 @@ struct ConversationView: View {
                     .background(Color.red.opacity(0.08))
                     Divider()
                 }
-                contentBody(for: bot)
+                contentBody(for: entry)
                 Divider()
-                InputBarView(viewModel: viewModel, bot: bot)
+                InputBarView(viewModel: viewModel, entry: entry)
             }
         } else {
-            ContentUnavailableView("No bot selected", systemImage: "message")
+            ContentUnavailableView("Nothing selected", systemImage: "message")
         }
     }
 
     @ViewBuilder
-    private func contentBody(for bot: Bot) -> some View {
+    private func contentBody(for entry: SidebarEntry) -> some View {
         let items = viewModel.conversation.items
-        let pending = viewModel.pendingMessages(for: bot.name)
-        let isWaking = viewModel.isWaking(bot.name)
+        let pending = viewModel.pendingMessages(for: entry.key)
+        let isWaking = viewModel.isWaking(entry.key)
 
         switch viewModel.connectionState {
         case .none:
-            ContentUnavailableView("No bot selected", systemImage: "message")
+            ContentUnavailableView("Nothing selected", systemImage: "message")
 
         case .offline where items.isEmpty && pending.isEmpty && !isWaking:
             ContentUnavailableView(
-                "\(bot.name) is offline",
+                "\(entry.displayName) is offline",
                 systemImage: "moon.zzz",
                 description: Text("No live session in the daemon. Send a message to wake it automatically.")
             )
@@ -73,7 +74,7 @@ struct ConversationView: View {
         case .attaching where items.isEmpty && pending.isEmpty && !isWaking:
             VStack(spacing: 10) {
                 ProgressView()
-                Text("Attaching to \(bot.name)…")
+                Text("Attaching to \(entry.displayName)…")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -95,11 +96,11 @@ struct ConversationView: View {
             VStack(spacing: 0) {
                 statusBanner
                 ConversationTranscriptList(
-                    botName: bot.name,
-                    sessionId: bot.sessionId,
+                    entryName: entry.displayName,
+                    sessionId: entry.sessionId,
                     items: items,
                     pendingMessages: pending,
-                    isWorking: viewModel.isSelectedBotWorking,
+                    isWorking: viewModel.isSelectedEntryWorking,
                     isWaking: isWaking
                 )
             }
@@ -151,7 +152,7 @@ struct ConversationView: View {
 }
 
 private struct ConversationHeaderView: View {
-    let bot: Bot
+    let entry: SidebarEntry
     let isWorking: Bool
     let isWaking: Bool
     let connectionState: ConversationConnectionState
@@ -160,10 +161,11 @@ private struct ConversationHeaderView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            StatusDotView(isOnline: bot.isOnline)
+            StatusDotView(isOnline: entry.isOnline)
             VStack(alignment: .leading, spacing: 1) {
-                Text(bot.name)
+                Text(entry.displayName)
                     .font(.headline)
+                    .italic(entry.isDisplayNameDerived)
                 Text(statusLabel)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -191,7 +193,7 @@ private struct ConversationHeaderView: View {
         if isWaking {
             return "waking…"
         }
-        if !bot.isOnline {
+        if !entry.isOnline {
             return "offline"
         }
         switch connectionState {
@@ -206,7 +208,7 @@ private struct ConversationHeaderView: View {
 }
 
 private struct ConversationTranscriptList: View {
-    let botName: String
+    let entryName: String
     let sessionId: String
     let items: [ConversationItem]
     let pendingMessages: [PendingMessage]

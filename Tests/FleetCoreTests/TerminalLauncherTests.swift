@@ -6,18 +6,8 @@ import Testing
 // requirements/architecture.md A6).
 
 @Test func defaultCommandUsesAttachWhenOnlineAndResumeWhenOffline() {
-    let onlineBot = Bot(
-        name: "bot-alpha",
-        sessionId: "fake-session-alpha",
-        activeSessionId: "live-alpha-42",
-        isOnline: true
-    )
-    let offlineBot = Bot(
-        name: "bot-gamma",
-        sessionId: "fake-session-gamma",
-        activeSessionId: nil,
-        isOnline: false
-    )
+    let onlineBot = SidebarEntry(kind: .bots, key: "bot-alpha", sessionId: "fake-session-alpha", activeSessionId: "live-alpha-42", isOnline: true)
+    let offlineBot = SidebarEntry(kind: .bots, key: "bot-gamma", sessionId: "fake-session-gamma", activeSessionId: nil, isOnline: false)
 
     #expect(
         TerminalCommandBuilder.buildCommand(for: onlineBot, template: nil)
@@ -30,12 +20,7 @@ import Testing
 }
 
 @Test func blankTemplateFallsBackToDefault() {
-    let onlineBot = Bot(
-        name: "bot-alpha",
-        sessionId: "fake-session-alpha",
-        activeSessionId: "live-alpha-1",
-        isOnline: true
-    )
+    let onlineBot = SidebarEntry(kind: .bots, key: "bot-alpha", sessionId: "fake-session-alpha", activeSessionId: "live-alpha-1", isOnline: true)
     #expect(
         TerminalCommandBuilder.buildCommand(for: onlineBot, template: "   \n  ")
             == "prime-agent attach live-alpha-1"
@@ -43,24 +28,14 @@ import Testing
 }
 
 @Test func customTemplateSubstitutesAllPlaceholders() {
-    let onlineBot = Bot(
-        name: "bot-alpha",
-        sessionId: "fake-session-alpha",
-        activeSessionId: "live-alpha-7",
-        isOnline: true
-    )
+    let onlineBot = SidebarEntry(kind: .bots, key: "bot-alpha", sessionId: "fake-session-alpha", activeSessionId: "live-alpha-7", isOnline: true)
     let cmd = TerminalCommandBuilder.buildCommand(
         for: onlineBot,
         template: "my-tool --name {name} --durable {sessionId} --live {activeSessionId}"
     )
     #expect(cmd == "my-tool --name bot-alpha --durable fake-session-alpha --live live-alpha-7")
 
-    let offlineBot = Bot(
-        name: "bot-gamma",
-        sessionId: "fake-session-gamma",
-        activeSessionId: nil,
-        isOnline: false
-    )
+    let offlineBot = SidebarEntry(kind: .bots, key: "bot-gamma", sessionId: "fake-session-gamma", activeSessionId: nil, isOnline: false)
     let offlineCmd = TerminalCommandBuilder.buildCommand(
         for: offlineBot,
         template: "my-tool --name {name} --durable {sessionId} --live '{activeSessionId}'"
@@ -69,8 +44,9 @@ import Testing
 }
 
 @Test func shellQuotingProtectsSpacesAndMetacharactersWithoutDoubleExpansion() {
-    let trickyBot = Bot(
-        name: "bot '{sessionId}' $(evil)",
+    let trickyBot = SidebarEntry(
+        kind: .bots,
+        key: "bot '{sessionId}' $(evil)",
         sessionId: "session;rm -rf /",
         activeSessionId: "live id with spaces",
         isOnline: true
@@ -85,16 +61,44 @@ import Testing
 }
 
 @Test func defaultCommandRespectsCustomCliPath() {
-    let onlineBot = Bot(
-        name: "bot-alpha",
-        sessionId: "fake-session-alpha",
-        activeSessionId: "live-alpha-1",
-        isOnline: true
-    )
+    let onlineBot = SidebarEntry(kind: .bots, key: "bot-alpha", sessionId: "fake-session-alpha", activeSessionId: "live-alpha-1", isOnline: true)
     let cmd = TerminalCommandBuilder.buildCommand(
         for: onlineBot,
         template: nil,
         cliPath: "/tmp/my bin/prime-agent"
     )
     #expect(cmd == "'/tmp/my bin/prime-agent' attach live-alpha-1")
+}
+
+@Test func sessionsUseTheirDisplayNameForTheNamePlaceholder() {
+    let namedSession = SidebarEntry(
+        kind: .sessions,
+        key: "fake-session-research",
+        displayName: "research-notes",
+        sessionId: "fake-session-research",
+        activeSessionId: "live-research-1",
+        isOnline: true,
+        savedSessionPath: "/tmp/pf-demo-sessions/fake-session-research.jsonl"
+    )
+    #expect(
+        TerminalCommandBuilder.buildCommand(for: namedSession, template: nil)
+            == "prime-agent attach live-research-1"
+    )
+    #expect(
+        TerminalCommandBuilder.buildCommand(
+            for: namedSession,
+            template: "my-tool {name} {sessionId} {activeSessionId}"
+        ) == "my-tool research-notes fake-session-research live-research-1"
+    )
+
+    let offlineSession = SidebarEntry(
+        kind: .sessions,
+        key: "fake-session-saved-notes",
+        displayName: "notes-review",
+        sessionId: "fake-session-saved_notes"
+    )
+    #expect(
+        TerminalCommandBuilder.buildCommand(for: offlineSession, template: nil)
+            == "prime-agent -r fake-session-saved_notes"
+    )
 }

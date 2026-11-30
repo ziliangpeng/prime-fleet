@@ -6,18 +6,19 @@ import SwiftUI
 /// - Multi-line composer: Return sends, Shift+Return inserts a newline, Return
 ///   while an input method (e.g. Chinese IME) is composing never sends.
 /// - Send mode toggle: Follow-up (default) or Steer, persisted in `state.json`.
-/// - Shows `waking…` while waking an offline bot and a red error line on failure.
+/// - Shows `waking…` while waking an offline row (bot or session) and a red
+///   error line on failure.
 struct InputBarView: View {
     let viewModel: FleetViewModel
-    let bot: Bot
+    let entry: SidebarEntry
 
     @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
     @State private var isComposing: Bool = false
 
     private var draftBinding: Binding<String> {
         Binding(
-            get: { viewModel.draft(for: bot.name) },
-            set: { viewModel.setDraft($0, for: bot.name) }
+            get: { viewModel.draft(for: entry.key) },
+            set: { viewModel.setDraft($0, for: entry.key) }
         )
     }
 
@@ -29,21 +30,21 @@ struct InputBarView: View {
     }
 
     private var isWaking: Bool {
-        viewModel.isWaking(bot.name)
+        viewModel.isWaking(entry.key)
     }
 
     private var isSending: Bool {
-        viewModel.isSending(bot.name)
+        viewModel.isSending(entry.key)
     }
 
     private var sendError: String? {
-        viewModel.sendError(for: bot.name)
+        viewModel.sendError(for: entry.key)
     }
 
     private var canSend: Bool {
         !isWaking
             && !isSending
-            && !viewModel.draft(for: bot.name).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !viewModel.draft(for: entry.key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -57,7 +58,7 @@ struct InputBarView: View {
                         .textSelection(.enabled)
                     Spacer(minLength: 8)
                     Button {
-                        viewModel.clearSendError(for: bot.name)
+                        viewModel.clearSendError(for: entry.key)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption2)
@@ -79,7 +80,7 @@ struct InputBarView: View {
             }
 
             ZStack(alignment: .topLeading) {
-                if viewModel.draft(for: bot.name).isEmpty && !isComposing {
+                if viewModel.draft(for: entry.key).isEmpty && !isComposing {
                     Text(placeholderText)
                         .font(.body)
                         .foregroundStyle(.tertiary)
@@ -114,8 +115,8 @@ struct InputBarView: View {
                 .frame(maxWidth: 180)
                 .help(
                     viewModel.sendMode == .followUp
-                        ? "Follow-up: queues behind the running turn when the bot is busy"
-                        : "Steer: delivers into the running turn when the bot is busy"
+                        ? "Follow-up: queues behind the running turn when it is busy"
+                        : "Steer: delivers into the running turn when it is busy"
                 )
 
                 Text("Return to send · Shift+Return for newline")
@@ -140,17 +141,18 @@ struct InputBarView: View {
     }
 
     private var placeholderText: String {
-        if bot.isOnline {
-            return "Message \(bot.name)…"
+        let noun = entry.kind.rowNoun.lowercased()
+        if entry.isOnline {
+            return "Message \(entry.displayName)…"
         }
-        return "Message \(bot.name) (wakes offline bot)…"
+        return "Message \(entry.displayName) (wakes offline \(noun))…"
     }
 
     private func submit() {
         guard canSend else { return }
-        let targetName = bot.name
+        let targetKey = entry.key
         Task {
-            await viewModel.sendMessage(for: targetName)
+            await viewModel.sendMessage(for: targetKey)
         }
     }
 }

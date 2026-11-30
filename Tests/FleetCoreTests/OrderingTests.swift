@@ -8,36 +8,40 @@ private func date(_ s: String) -> Date {
     ISO8601DateFormatter().date(from: s)!
 }
 
-private func names(_ bots: [SidebarBot]) -> [String] {
-    bots.map(\.name)
+private func names(_ entries: [SidebarEntry]) -> [String] {
+    entries.map(\.key)
+}
+
+private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
+    SidebarEntry(kind: .bots, key: key, lastActivityAt: lastActivityAt)
 }
 
 @Test func pinnedFollowUserOrderNotInputOrder() {
     let bots = [
-        SidebarBot(name: "bot-alpha", lastActivityAt: date("2026-01-01T00:02:00Z")),
-        SidebarBot(name: "bot-beta", lastActivityAt: date("2026-01-02T00:01:00Z")),
-        SidebarBot(name: "bot-gamma", lastActivityAt: date("2026-01-03T00:00:00Z")),
+        bot("bot-alpha", date("2026-01-01T00:02:00Z")),
+        bot("bot-beta", date("2026-01-02T00:01:00Z")),
+        bot("bot-gamma", date("2026-01-03T00:00:00Z")),
     ]
     var state = AppState()
     state.pinned = ["bot-gamma", "bot-alpha"]
-    let sections = orderSidebar(bots, state: state)
+    let sections = orderSidebar(bots, state: state.listState(.bots))
     #expect(names(sections.pinned) == ["bot-gamma", "bot-alpha"])
 }
 
 @Test func pinnedNameWithoutActiveBotIsNotShown() {
-    let bots = [SidebarBot(name: "bot-alpha", lastActivityAt: nil)]
+    let bots = [bot("bot-alpha", nil)]
     var state = AppState()
     state.pinned = ["bot-retired", "bot-alpha"]
-    let sections = orderSidebar(bots, state: state)
+    let sections = orderSidebar(bots, state: state.listState(.bots))
     #expect(names(sections.pinned) == ["bot-alpha"])
     #expect(sections.recent.isEmpty)
 }
 
 @Test func recentSortsMessagedBotsByLastSentAtNewestFirst() {
     let bots = [
-        SidebarBot(name: "bot-alpha", lastActivityAt: date("2026-01-01T00:00:00Z")),
-        SidebarBot(name: "bot-beta", lastActivityAt: date("2026-01-02T00:00:00Z")),
-        SidebarBot(name: "bot-gamma", lastActivityAt: date("2026-01-03T00:00:00Z")),
+        bot("bot-alpha", date("2026-01-01T00:00:00Z")),
+        bot("bot-beta", date("2026-01-02T00:00:00Z")),
+        bot("bot-gamma", date("2026-01-03T00:00:00Z")),
     ]
     var state = AppState()
     state.lastSentAt = [
@@ -45,40 +49,40 @@ private func names(_ bots: [SidebarBot]) -> [String] {
         "bot-beta": date("2026-02-01T00:00:00Z"),
         "bot-gamma": date("2026-02-02T00:00:00Z"),
     ]
-    let sections = orderSidebar(bots, state: state)
+    let sections = orderSidebar(bots, state: state.listState(.bots))
     #expect(names(sections.recent) == ["bot-alpha", "bot-gamma", "bot-beta"])
 }
 
 @Test func neverMessagedBotsFollowMessagedOnesAndSortByLastActivity() {
     let bots = [
-        SidebarBot(name: "bot-alpha", lastActivityAt: date("2026-01-05T00:00:00Z")),
-        SidebarBot(name: "bot-beta", lastActivityAt: date("2026-01-07T00:00:00Z")),
-        SidebarBot(name: "bot-gamma", lastActivityAt: date("2026-01-06T00:00:00Z")),
-        SidebarBot(name: "bot-delta", lastActivityAt: nil),
+        bot("bot-alpha", date("2026-01-05T00:00:00Z")),
+        bot("bot-beta", date("2026-01-07T00:00:00Z")),
+        bot("bot-gamma", date("2026-01-06T00:00:00Z")),
+        bot("bot-delta", nil),
     ]
     var state = AppState()
     state.lastSentAt = ["bot-gamma": date("2026-02-01T00:00:00Z")]
-    let sections = orderSidebar(bots, state: state)
+    let sections = orderSidebar(bots, state: state.listState(.bots))
     #expect(names(sections.recent) == ["bot-gamma", "bot-beta", "bot-alpha", "bot-delta"])
 }
 
 @Test func sendingChangesOrderSelectingOrSeenDoesNot() {
     let bots = [
-        SidebarBot(name: "bot-alpha", lastActivityAt: date("2026-01-05T00:00:00Z")),
-        SidebarBot(name: "bot-beta", lastActivityAt: date("2026-01-04T00:00:00Z")),
+        bot("bot-alpha", date("2026-01-05T00:00:00Z")),
+        bot("bot-beta", date("2026-01-04T00:00:00Z")),
     ]
     var before = AppState()
     before.lastSentAt = ["bot-alpha": date("2026-02-01T00:00:00Z")]
-    let baseline = orderSidebar(bots, state: before)
+    let baseline = orderSidebar(bots, state: before.listState(.bots))
 
     var after = before
     after.recordSeen("bot-beta", at: date("2026-03-01T00:00:00Z"))
     after.selected = "bot-beta"
-    let untouched = orderSidebar(bots.reversed(), state: after)
+    let untouched = orderSidebar(bots.reversed(), state: after.listState(.bots))
     #expect(untouched == baseline)
 
     after.recordSent("bot-beta", at: date("2026-03-02T00:00:00Z"))
-    let moved = orderSidebar(bots, state: after)
+    let moved = orderSidebar(bots, state: after.listState(.bots))
     #expect(names(moved.recent) == ["bot-beta", "bot-alpha"])
 }
 
@@ -92,16 +96,16 @@ private func names(_ bots: [SidebarBot]) -> [String] {
 
 @Test func unpinDropsToRecentByAutomaticRules() {
     let bots = [
-        SidebarBot(name: "bot-alpha", lastActivityAt: date("2026-01-05T00:00:00Z")),
-        SidebarBot(name: "bot-beta", lastActivityAt: date("2026-01-04T00:00:00Z")),
+        bot("bot-alpha", date("2026-01-05T00:00:00Z")),
+        bot("bot-beta", date("2026-01-04T00:00:00Z")),
     ]
     var state = AppState()
     state.pinned = ["bot-alpha"]
     state.lastSentAt = ["bot-beta": date("2026-02-01T00:00:00Z")]
-    #expect(names(orderSidebar(bots, state: state).pinned) == ["bot-alpha"])
+    #expect(names(orderSidebar(bots, state: state.listState(.bots)).pinned) == ["bot-alpha"])
 
     state.unpin("bot-alpha")
-    let sections = orderSidebar(bots, state: state)
+    let sections = orderSidebar(bots, state: state.listState(.bots))
     #expect(sections.pinned.isEmpty)
     #expect(names(sections.recent) == ["bot-beta", "bot-alpha"])
 }
@@ -141,4 +145,42 @@ private func names(_ bots: [SidebarBot]) -> [String] {
     ]
     conflicting.applyRenames([Rename(from: "bot-old", to: "bot-new")])
     #expect(conflicting.lastSentAt == ["bot-new": date("2026-02-01T00:00:00Z")])
+}
+
+// MARK: - Sessions list (issue #24)
+
+@Test func sessionsListOrdersIndependentlyOfTheBotsList() {
+    let sessions = [
+        bot("fake-session-alpha", date("2026-01-05T00:00:00Z")),
+        bot("fake-session-beta", date("2026-01-04T00:00:00Z")),
+    ]
+    var sessionState = SidebarListState()
+    sessionState.pinned = ["fake-session-beta"]
+    sessionState.lastSentAt = ["fake-session-alpha": date("2026-02-01T00:00:00Z")]
+
+    var state = AppState()
+    state.pinned = ["bot-gamma"]
+    state.lastSentAt = ["bot-gamma": date("2026-02-02T00:00:00Z")]
+    state.updateList(.sessions, with: sessionState)
+
+    // The Sessions list reads only its own records…
+    let sections = orderSidebar(sessions, state: state.listState(.sessions))
+    #expect(names(sections.pinned) == ["fake-session-beta"])
+    #expect(names(sections.recent) == ["fake-session-alpha"])
+
+    // …and the Bots list is unaffected by session records and vice versa.
+    let bots = [bot("bot-gamma", nil)]
+    #expect(names(orderSidebar(bots, state: state.listState(.bots)).pinned) == ["bot-gamma"])
+
+    var botsState = state.listState(.bots)
+    botsState.pin("bot-new")
+    state.updateList(.bots, with: botsState)
+    #expect(state.listState(.sessions).pinned == ["fake-session-beta"])
+    #expect(state.pinned == ["bot-gamma", "bot-new"])
+
+    var sessionsState2 = state.listState(.sessions)
+    sessionsState2.pin("fake-session-gamma")
+    state.updateList(.sessions, with: sessionsState2)
+    #expect(state.pinned == ["bot-gamma", "bot-new"])
+    #expect(state.sessionsList.pinned == ["fake-session-beta", "fake-session-gamma"])
 }
