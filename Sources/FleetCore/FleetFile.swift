@@ -1,0 +1,93 @@
+/// The FleetOS roster file `<agent dir>/fleet/fleet.json` (architecture.md A2, A4).
+import Foundation
+
+/// One `bots` entry of `fleet.json`. Fields beyond identity and status are
+/// ignored; the file is owned by the fleet layer, not by Prime Fleet.
+public struct FleetEntry: Equatable, Sendable {
+    public let name: String
+    public let sessionId: String
+    public let status: String
+    public let previousNames: [String]
+    public let previousSessionIds: [String]
+
+    public init(
+        name: String,
+        sessionId: String,
+        status: String,
+        previousNames: [String] = [],
+        previousSessionIds: [String] = []
+    ) {
+        self.name = name
+        self.sessionId = sessionId
+        self.status = status
+        self.previousNames = previousNames
+        self.previousSessionIds = previousSessionIds
+    }
+
+    /// P2: only `active` entries are shown.
+    public var isActive: Bool { status == "active" }
+}
+
+public enum FleetFileError: Error, CustomStringConvertible, Sendable {
+    /// The file exists but is not the expected JSON shape.
+    case unreadable(String)
+
+    public var description: String {
+        switch self {
+        case let .unreadable(reason):
+            return "fleet.json is unreadable: \(reason)"
+        }
+    }
+}
+
+/// Reads `fleet.json`. The file is re-read on every roster refresh (P2);
+/// this loader is therefore cheap and stateless.
+public struct FleetFile: Sendable {
+    public let url: URL
+
+    public init(url: URL) {
+        self.url = url
+    }
+
+    /// Default location: `<agent dir>/fleet/fleet.json`.
+    public init(agentDirectory: URL = AgentPaths.agentDirectory()) {
+        self.init(
+            url: agentDirectory
+                .appendingPathComponent("fleet", isDirectory: true)
+                .appendingPathComponent("fleet.json")
+        )
+    }
+
+    /// The parsed entries, in file order. A missing file is an empty fleet
+    /// (no bots configured); a corrupt file throws `FleetFileError.unreadable`
+    /// so the caller can keep its last good roster (A4).
+    public func load() throws -> [FleetEntry] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            return []
+        }
+        let value: JSONValue
+        do {
+            value = try JSONDecoder().decode(JSONValue.self, from: data)
+        } catch {
+            throw FleetFileError.unreadable("not valid JSON")
+        }
+        guard let bots = value["bots"]?.arrayValue else {
+            throw FleetFileError.unreadable("no \"bots\" array")
+        }
+        return bots.compactMap { bot in
+            guard let name = bot["name"]?.stringValue, !name.isEmpty,
+                let sessionId = bot["sessionId"]?.stringValue, !sessionId.isEmpty
+            else { return nil }
+            return FleetEntry(
+                name: name,
+                sessionId: sessionId,
+                status: bot["status"]?.stringValue ?? "",
+                previousNames: bot["previousNames"]?.arrayValue?.compactMap { $0.stringValue } ?? [],
+                previousSessionIds: bot["previousSessionIds"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+            )
+        }
+    }
+}

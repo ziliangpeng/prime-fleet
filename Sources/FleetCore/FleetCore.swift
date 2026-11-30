@@ -1,4 +1,4 @@
-/// Placeholder module. Real logic (roster, transcript, ordering, persistence) lands with issues #3-#5.
+/// Placeholder module. Real logic (transcript model) lands with issue #4.
 public enum FleetCoreInfo {
     public static let appName = "PrimeFleet"
 }
