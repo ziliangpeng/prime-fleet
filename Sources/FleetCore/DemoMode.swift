@@ -1,0 +1,838 @@
+/// In-process fake Unix-socket daemon and demo workspace for `--fixtures` /
+/// `PRIME_FLEET_DEMO=1` and end-to-end integration tests (architecture.md A7).
+/// Uses strictly fake data — never touches real bots or real session files.
+import Foundation
+
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+/// One fake live session served by `DemoDaemonServer`.
+public struct DemoSession: Sendable {
+    public var activeSessionId: String
+    public var sessionId: String
+    public var sessionName: String
+    public var activity: String
+    public var lastActivityAt: Date
+    public var messages: [JSONValue]
+
+    public init(
+        activeSessionId: String,
+        sessionId: String? = nil,
+        sessionName: String,
+        activity: String = "idle",
+        lastActivityAt: Date = Date(),
+        messages: [JSONValue] = []
+    ) {
+        self.activeSessionId = activeSessionId
+        self.sessionId = sessionId ?? activeSessionId
+        self.sessionName = sessionName
+        self.activity = activity
+        self.lastActivityAt = lastActivityAt
+        self.messages = messages
+    }
+}
+
+/// Multi-client fake daemon speaking `prime-agent.daemon` v7 JSONL on a local
+/// Unix domain socket. Supports concurrent `list` polls and persistent `attach`
+/// connections, chunked snapshots, live `session_event` broadcasts, and
+/// programmatic mutation for tests.
+public final class DemoDaemonServer: @unchecked Sendable {
+    public let socketPath: String
+
+    private let listenFD: Int32
+    private let enablePeriodicDemoEvents: Bool
+    private let lock = NSLock()
+    private var stopped = false
+    private var sessions: [String: DemoSession] = [:]
+    private var sequenceBySession: [String: UInt64] = [:]
+    private var clientFDs: Set<Int32> = []
+    private var attachments: [String: Set<Int32>] = [:]
+    private var attachCursors: [ResumeCursor?] = []
+
+    public init(
+        sessions: [DemoSession] = DemoFixtures.defaultSessions(),
+        enablePeriodicDemoEvents: Bool = false
+    ) throws {
+        let shortId = UUID().uuidString.prefix(8)
+        self.socketPath = "/tmp/pf-demo-\(shortId).sock"
+        self.enablePeriodicDemoEvents = enablePeriodicDemoEvents
+        unlink(socketPath)
+
+        for session in sessions {
+            self.sessions[session.activeSessionId] = session
+            self.sequenceBySession[session.activeSessionId] = UInt64(max(1, session.messages.count))
+        }
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "DemoDaemonServer", code: 1)
+        }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(socketPath.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+            close(fd)
+            throw NSError(domain: "DemoDaemonServer", code: 2)
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            for (i, b) in bytes.enumerated() { buf[i] = b }
+        }
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 16) == 0 else {
+            close(fd)
+            throw NSError(domain: "DemoDaemonServer", code: 3)
+        }
+        self.listenFD = fd
+
+        let acceptThread = Thread { [weak self] in self?.acceptLoop() }
+        acceptThread.name = "pf-demo-daemon-accept"
+        acceptThread.start()
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func stop() {
+        let fdsToClose: [Int32] = lock.withLock {
+            if stopped { return [] }
+            stopped = true
+            let fds = Array(clientFDs)
+            clientFDs.removeAll()
+            attachments.removeAll()
+            return fds
+        }
+        shutdown(listenFD, Int32(SHUT_RDWR))
+        close(listenFD)
+        for fd in fdsToClose {
+            shutdown(fd, Int32(SHUT_RDWR))
+            close(fd)
+        }
+        unlink(socketPath)
+    }
+
+    // MARK: - Test & demo mutators
+
+    public func setSessions(_ newSessions: [DemoSession]) {
+        lock.withLock {
+            sessions.removeAll()
+            for session in newSessions {
+                sessions[session.activeSessionId] = session
+                if sequenceBySession[session.activeSessionId] == nil {
+                    sequenceBySession[session.activeSessionId] = UInt64(max(1, session.messages.count))
+                }
+            }
+        }
+    }
+
+    public func upsertSession(_ session: DemoSession) {
+        lock.withLock {
+            sessions[session.activeSessionId] = session
+            if sequenceBySession[session.activeSessionId] == nil {
+                sequenceBySession[session.activeSessionId] = UInt64(max(1, session.messages.count))
+            }
+        }
+    }
+
+    public func removeSession(activeSessionId: String) {
+        lock.withLock {
+            sessions.removeValue(forKey: activeSessionId)
+            attachments.removeValue(forKey: activeSessionId)
+        }
+    }
+
+    /// Broadcast a `session_event` to every client currently attached to `activeSessionId`.
+    public func pushEvent(activeSessionId: String, event: JSONValue) {
+        let (targets, seq): ([Int32], UInt64) = lock.withLock {
+            let nextSeq = (sequenceBySession[activeSessionId] ?? 0) + 1
+            sequenceBySession[activeSessionId] = nextSeq
+            if var s = sessions[activeSessionId] {
+                s.lastActivityAt = Date()
+                if event["type"]?.stringValue == "agent_end" {
+                    s.activity = "idle"
+                } else if event["type"]?.stringValue == "agent_start" {
+                    s.activity = "working"
+                }
+                sessions[activeSessionId] = s
+            }
+            return (Array(attachments[activeSessionId] ?? []), nextSeq)
+        }
+        let frame: JSONValue = .object([
+            "type": .string("session_event"),
+            "activeSessionId": .string(activeSessionId),
+            "event": event,
+            "meta": .object([
+                "sequence": .int(Int64(seq)),
+                "cursor": .object([
+                    "generation": .string("demo-g1"),
+                    "sequence": .int(Int64(seq)),
+                ]),
+            ]),
+        ])
+        guard let line = encodeLine(frame) else { return }
+        for fd in targets {
+            writeAll(fd: fd, text: line)
+        }
+    }
+
+    /// Force-close every connected client socket (simulates a daemon drop for reconnect tests).
+    public func disconnectAllClients() {
+        let fds: [Int32] = lock.withLock {
+            let list = Array(clientFDs)
+            clientFDs.removeAll()
+            attachments.removeAll()
+            return list
+        }
+        for fd in fds {
+            shutdown(fd, Int32(SHUT_RDWR))
+            close(fd)
+        }
+    }
+
+    public func recordedAttachCursors() -> [ResumeCursor?] {
+        lock.withLock { attachCursors }
+    }
+
+    // MARK: - Socket server
+
+    private func acceptLoop() {
+        while true {
+            let clientFD = accept(listenFD, nil, nil)
+            if clientFD < 0 {
+                if lock.withLock({ stopped }) { return }
+                if errno == EINTR { continue }
+                return
+            }
+            #if canImport(Darwin)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            #endif
+            let shouldServe: Bool = lock.withLock {
+                if stopped { return false }
+                clientFDs.insert(clientFD)
+                return true
+            }
+            if !shouldServe {
+                close(clientFD)
+                return
+            }
+            let thread = Thread { [weak self] in self?.serveClient(fd: clientFD) }
+            thread.name = "pf-demo-daemon-client"
+            thread.start()
+        }
+    }
+
+    private func serveClient(fd: Int32) {
+        defer {
+            lock.withLock {
+                clientFDs.remove(fd)
+                for key in Array(attachments.keys) {
+                    attachments[key]?.remove(fd)
+                }
+            }
+            close(fd)
+        }
+
+        let hello: JSONValue = .object([
+            "type": .string("daemon_hello"),
+            "protocol": .object([
+                "name": .string(daemonProtocolName),
+                "version": .int(Int64(daemonProtocolVersion)),
+            ]),
+            "serverCapabilities": .array([.string("chunked_snapshot")]),
+        ])
+        guard let helloLine = encodeLine(hello), writeAll(fd: fd, text: helloLine) else { return }
+
+        var buffer = [UInt8]()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let line = String(decoding: buffer[..<nl], as: UTF8.self)
+                buffer.removeSubrange(...nl)
+                handleLine(line, fd: fd)
+            }
+            let count = read(fd, &chunk, chunk.count)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { break }
+            buffer.append(contentsOf: chunk[..<count])
+        }
+    }
+
+    private func handleLine(_ line: String, fd: Int32) {
+        guard let data = line.data(using: .utf8),
+            let envelope = try? JSONDecoder().decode(JSONValue.self, from: data),
+            let id = envelope["id"]?.stringValue,
+            let cmd = envelope["command"],
+            let type = cmd["type"]?.stringValue
+        else { return }
+
+        switch type {
+        case "list":
+            let rows: [JSONValue] = lock.withLock {
+                sessions.values.map { session in
+                    .object([
+                        "activeSessionId": .string(session.activeSessionId),
+                        "sessionId": .string(session.sessionId),
+                        "sessionName": .string(session.sessionName),
+                        "lifecycle": .string("live"),
+                        "activity": .string(session.activity),
+                        "attachedClients": .int(Int64(attachments[session.activeSessionId]?.count ?? 0)),
+                        "lastActivityAt": .string(isoString(session.lastActivityAt)),
+                    ])
+                }
+            }
+            let response: JSONValue = .object([
+                "type": .string("response"),
+                "id": .string(id),
+                "command": .string("list"),
+                "success": .bool(true),
+                "data": .object(["sessions": .array(rows)]),
+            ])
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
+        case "attach":
+            let activeId = cmd["activeSessionId"]?.stringValue ?? ""
+            let resumeCursor = decodeResumeCursor(cmd["resumeCursor"])
+            let lookup: (DemoSession, UInt64)? = lock.withLock {
+                attachCursors.append(resumeCursor)
+                guard let session = sessions[activeId] else { return nil }
+                attachments[activeId, default: []].insert(fd)
+                let seq = sequenceBySession[activeId] ?? UInt64(max(1, session.messages.count))
+                return (session, seq)
+            }
+            guard let (session, lastSeq) = lookup else {
+                let err: JSONValue = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string("attach"),
+                    "success": .bool(false),
+                    "error": .string("no such session: \(activeId)"),
+                ])
+                if let encoded = encodeLine(err) { writeAll(fd: fd, text: encoded) }
+                return
+            }
+
+            let snapshotId = "\(activeId)-demo-g1-\(lastSeq)"
+            let header: JSONValue = .object([
+                "state": .object([
+                    "status": .string(session.activity),
+                    "isStreaming": .bool(session.activity == "working"),
+                    "sessionFile": .string("/tmp/\(session.sessionId).jsonl"),
+                ]),
+                "summary": .object([
+                    "activity": .string(session.activity),
+                ]),
+            ])
+            let frames: [JSONValue] = [
+                .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string("attach"),
+                    "success": .bool(true),
+                    "data": .object([
+                        "activeSessionId": .string(activeId),
+                        "snapshot": header,
+                        "snapshotStream": .object([
+                            "id": .string(snapshotId),
+                            "messageCount": .int(Int64(session.messages.count)),
+                            "targetChunkBytes": .int(524_288),
+                        ]),
+                        "lastEventSequence": .int(Int64(lastSeq)),
+                        "lastEventCursor": .object([
+                            "generation": .string("demo-g1"),
+                            "sequence": .int(Int64(lastSeq)),
+                        ]),
+                    ]),
+                ]),
+                .object([
+                    "type": .string("session_snapshot_begin"),
+                    "activeSessionId": .string(activeId),
+                    "snapshotId": .string(snapshotId),
+                    "snapshot": header,
+                    "messageCount": .int(Int64(session.messages.count)),
+                ]),
+                .object([
+                    "type": .string("session_snapshot_chunk"),
+                    "activeSessionId": .string(activeId),
+                    "snapshotId": .string(snapshotId),
+                    "index": .int(0),
+                    "messages": .array(session.messages),
+                ]),
+                .object([
+                    "type": .string("session_snapshot_end"),
+                    "activeSessionId": .string(activeId),
+                    "snapshotId": .string(snapshotId),
+                    "chunkCount": .int(1),
+                    "lastEventSequence": .int(Int64(lastSeq)),
+                    "lastEventCursor": .object([
+                        "generation": .string("demo-g1"),
+                        "sequence": .int(Int64(lastSeq)),
+                    ]),
+                ]),
+            ]
+            let combined = frames.compactMap(encodeLine).joined()
+            writeAll(fd: fd, text: combined)
+
+            if enablePeriodicDemoEvents && session.activity == "working" {
+                scheduleDemoLiveStream(activeSessionId: activeId)
+            }
+
+        case "detach":
+            let activeId = cmd["activeSessionId"]?.stringValue
+            lock.withLock {
+                if let activeId {
+                    attachments[activeId]?.remove(fd)
+                } else {
+                    for key in Array(attachments.keys) {
+                        attachments[key]?.remove(fd)
+                    }
+                }
+            }
+            let response: JSONValue = .object([
+                "type": .string("response"),
+                "id": .string(id),
+                "command": .string("detach"),
+                "success": .bool(true),
+                "data": .object([:]),
+            ])
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
+        default:
+            let err: JSONValue = .object([
+                "type": .string("response"),
+                "id": .string(id),
+                "command": .string(type),
+                "success": .bool(false),
+                "error": .string("unsupported demo command: \(type)"),
+            ])
+            if let encoded = encodeLine(err) {
+                writeAll(fd: fd, text: encoded)
+            }
+        }
+    }
+
+    private func scheduleDemoLiveStream(activeSessionId: String) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, !self.lock.withLock({ self.stopped }) else { return }
+            self.pushEvent(
+                activeSessionId: activeSessionId,
+                event: .object([
+                    "type": .string("tool_execution_start"),
+                    "toolCallId": .string("demo-live-call-1"),
+                    "toolName": .string("bash"),
+                    "args": .object(["command": .string("echo checking-demo-build")]),
+                    "timestamp": .string(self.isoString(Date())),
+                ])
+            )
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, !self.lock.withLock({ self.stopped }) else { return }
+                self.pushEvent(
+                    activeSessionId: activeSessionId,
+                    event: .object([
+                        "type": .string("tool_execution_end"),
+                        "toolCallId": .string("demo-live-call-1"),
+                        "toolName": .string("bash"),
+                        "result": .string("checking-demo-build\nall checks green"),
+                        "isError": .bool(false),
+                        "timestamp": .string(self.isoString(Date())),
+                    ])
+                )
+                self.pushEvent(
+                    activeSessionId: activeSessionId,
+                    event: .object([
+                        "type": .string("message_update"),
+                        "message": .object([
+                            "role": .string("assistant"),
+                            "content": .array([
+                                .object([
+                                    "type": .string("text"),
+                                    "text": .string("Live update from **bot-beta**: demo check finished cleanly."),
+                                ]),
+                            ]),
+                            "timestamp": .string(self.isoString(Date())),
+                        ]),
+                    ])
+                )
+            }
+        }
+    }
+
+    private func decodeResumeCursor(_ value: JSONValue?) -> ResumeCursor? {
+        guard let value, !value.isNull else { return nil }
+        return ResumeCursor(
+            activeSessionId: value["activeSessionId"]?.stringValue,
+            generation: value["generation"]?.stringValue,
+            sequence: value["sequence"]?.intValue.map(UInt64.init),
+            eventSequence: value["eventSequence"]?.intValue.map(UInt64.init)
+        )
+    }
+
+    private func isoString(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
+    private func encodeLine(_ value: JSONValue) -> String? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return String(decoding: data, as: UTF8.self) + "\n"
+    }
+
+    @discardableResult
+    private func writeAll(fd: Int32, text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        return bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+}
+
+/// Fake demo fixtures for `--fixtures` mode and tests.
+public enum DemoFixtures {
+    public static let defaultFleetJSON = #"""
+    {
+      "version": 1,
+      "bots": [
+        {
+          "name": "bot-alpha",
+          "sessionId": "fake-session-alpha",
+          "status": "active",
+          "previousSessionIds": ["fake-session-alpha-old"]
+        },
+        {
+          "name": "bot-beta",
+          "sessionId": "fake-session-beta",
+          "status": "active",
+          "previousSessionIds": []
+        },
+        {
+          "name": "bot-gamma",
+          "sessionId": "fake-session-gamma",
+          "status": "active",
+          "previousNames": ["bot-gamma-old"],
+          "previousSessionIds": []
+        },
+        {
+          "name": "bot-retired",
+          "sessionId": "fake-session-retired",
+          "status": "retired",
+          "previousSessionIds": []
+        }
+      ]
+    }
+    """#
+
+    public static func defaultSessions(now: Date = Date()) -> [DemoSession] {
+        let t1 = now.addingTimeInterval(-3600)
+        let t2 = now.addingTimeInterval(-3540)
+        let t3 = now.addingTimeInterval(-600)
+        let t4 = now.addingTimeInterval(-590)
+        let t5 = now.addingTimeInterval(-585)
+        let t6 = now.addingTimeInterval(-580)
+        let t7 = now.addingTimeInterval(-300)
+        let t8 = now.addingTimeInterval(-120)
+
+        let iso = { (d: Date) -> String in
+            ISO8601DateFormatter().string(from: d)
+        }
+
+        let alphaMarkdown = """
+        # Demo Overview
+
+        Hello from **bot-alpha**! This fixture exercises all *Markdown* elements, `inline code`, and [example links](https://example.com).
+
+        - Pinned bots stay at the top in your order
+        - Recent bots sort by last send, then last activity
+
+        1. Select a row to attach via the daemon socket
+        2. Expand collapsed tool groups with one click
+
+        ```swift
+        let greeting = "Hello from a fake bot."
+        print(greeting)
+        ```
+
+        | Bot | Status | Notes |
+        | :--- | :---: | ---: |
+        | bot-alpha | online | idle |
+        | bot-beta | online | working |
+        | bot-gamma | offline | saved |
+        """
+
+        let alphaMessages: [JSONValue] = [
+            .object([
+                "role": .string("user"),
+                "content": .string("You are fake demo bot-alpha. Summarize mock metrics on request."),
+                "timestamp": .string(iso(t1)),
+            ]),
+            .object([
+                "role": .string("assistant"),
+                "content": .array([
+                    .object([
+                        "type": .string("text"),
+                        "text": .string(alphaMarkdown),
+                    ]),
+                ]),
+                "timestamp": .string(iso(t2)),
+            ]),
+            .object([
+                "role": .string("user"),
+                "content": .string("Run a quick synthetic check and summarize."),
+                "timestamp": .string(iso(t3)),
+            ]),
+            .object([
+                "role": .string("assistant"),
+                "content": .array([
+                    .object([
+                        "type": .string("thinking"),
+                        "thinking": .string("Checking fake counters before replying."),
+                    ]),
+                    .object([
+                        "type": .string("toolCall"),
+                        "id": .string("demo-call-1"),
+                        "name": .string("bash"),
+                        "arguments": .object(["command": .string("echo fake-check-ok")]),
+                    ]),
+                    .object([
+                        "type": .string("toolCall"),
+                        "id": .string("demo-call-2"),
+                        "name": .string("python_repl"),
+                        "arguments": .object(["code": .string("print(2 + 2)")]),
+                    ]),
+                ]),
+                "timestamp": .string(iso(t4)),
+            ]),
+            .object([
+                "role": .string("toolResult"),
+                "toolCallId": .string("demo-call-1"),
+                "toolName": .string("bash"),
+                "content": .string("fake-check-ok"),
+                "isError": .bool(false),
+                "timestamp": .string(iso(t5)),
+            ]),
+            .object([
+                "role": .string("toolResult"),
+                "toolCallId": .string("demo-call-2"),
+                "toolName": .string("python_repl"),
+                "content": .string("4"),
+                "isError": .bool(false),
+                "timestamp": .string(iso(t5)),
+            ]),
+            .object([
+                "role": .string("custom"),
+                "customType": .string("subagent_result"),
+                "display": .bool(true),
+                "content": .string("Fake worker finished synthetic audit."),
+                "timestamp": .string(iso(t6)),
+            ]),
+            .object([
+                "role": .string("assistant"),
+                "content": .array([
+                    .object([
+                        "type": .string("text"),
+                        "text": .string("All synthetic checks passed (`4` returned)."),
+                    ]),
+                ]),
+                "timestamp": .string(iso(t6)),
+            ]),
+            .object([
+                "role": .string("compactionSummary"),
+                "tokensBefore": .int(157_000),
+                "summary": .string("Earlier demo messages compacted."),
+                "timestamp": .string(iso(t7)),
+            ]),
+            .object([
+                "role": .string("user"),
+                "content": .string("Any errors after compaction?"),
+                "timestamp": .string(iso(t8)),
+            ]),
+            .object([
+                "role": .string("assistant"),
+                "content": .array([
+                    .object([
+                        "type": .string("text"),
+                        "text": .string("History before compaction is still visible above. Below is a simulated error line:"),
+                    ]),
+                ]),
+                "stopReason": .string("error"),
+                "errorMessage": .string("Simulated provider timeout (fixture)"),
+                "timestamp": .string(iso(t8)),
+            ]),
+        ]
+
+        let betaMessages: [JSONValue] = [
+            .object([
+                "role": .string("user"),
+                "content": .string("You are fake demo bot-beta."),
+                "timestamp": .string(iso(t1)),
+            ]),
+            .object([
+                "role": .string("assistant"),
+                "content": .array([
+                    .object([
+                        "type": .string("text"),
+                        "text": .string("Working on a simulated task now…"),
+                    ]),
+                ]),
+                "timestamp": .string(iso(t8)),
+            ]),
+        ]
+
+        return [
+            DemoSession(
+                activeSessionId: "fake-session-alpha",
+                sessionName: "bot-alpha",
+                activity: "idle",
+                lastActivityAt: t8,
+                messages: alphaMessages
+            ),
+            DemoSession(
+                activeSessionId: "fake-session-beta",
+                sessionName: "bot-beta",
+                activity: "working",
+                lastActivityAt: now.addingTimeInterval(-30),
+                messages: betaMessages
+            ),
+        ]
+    }
+}
+
+/// Self-contained demo workspace (`--fixtures` / `PRIME_FLEET_DEMO=1`):
+/// starts `DemoDaemonServer`, prepares a fake `fleet.json` + fake CLI script
+/// pointing at the fake daemon socket, and keeps state in a demo `state.json`.
+public final class DemoEnvironment: @unchecked Sendable {
+    public let agentDirectory: URL
+    public let stateURL: URL
+    public let cliPath: String
+    public let server: DemoDaemonServer
+
+    public init(
+        agentDirectory: URL? = nil,
+        stateURL: URL? = nil,
+        sessions: [DemoSession] = DemoFixtures.defaultSessions(),
+        resetFleetFile: Bool = false,
+        enablePeriodicDemoEvents: Bool = true
+    ) throws {
+        let env = ProcessInfo.processInfo.environment
+        let root: URL
+        if let agentDirectory {
+            root = agentDirectory
+        } else if let envRoot = env["PRIME_FLEET_ROOT"], !envRoot.isEmpty {
+            root = URL(fileURLWithPath: envRoot, isDirectory: true)
+        } else {
+            root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("prime-fleet-demo", isDirectory: true)
+        }
+
+        let fleetDir = root.appendingPathComponent("fleet", isDirectory: true)
+        let sessionsDir = root.appendingPathComponent("sessions", isDirectory: true)
+        let binDir = root.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: fleetDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        let fleetURL = fleetDir.appendingPathComponent("fleet.json")
+        if resetFleetFile || !FileManager.default.fileExists(atPath: fleetURL.path) {
+            try Data(DemoFixtures.defaultFleetJSON.utf8).write(to: fleetURL)
+        }
+
+        // Seed an offline transcript file for bot-gamma so its mtime supplies offline lastActivityAt.
+        let gammaURL = sessionsDir.appendingPathComponent("fake-session-gamma.jsonl")
+        if !FileManager.default.fileExists(atPath: gammaURL.path) {
+            let line = #"{"type":"message","role":"user","content":"Hello from offline fake bot."}"# + "\n"
+            try Data(line.utf8).write(to: gammaURL)
+            let threeDaysAgo = Date().addingTimeInterval(-3 * 86_400)
+            try? FileManager.default.setAttributes([.modificationDate: threeDaysAgo], ofItemAtPath: gammaURL.path)
+        }
+
+        self.server = try DemoDaemonServer(
+            sessions: sessions,
+            enablePeriodicDemoEvents: enablePeriodicDemoEvents
+        )
+        self.agentDirectory = root
+
+        if let stateURL {
+            self.stateURL = stateURL
+        } else if let envState = env["PRIME_FLEET_STATE"], !envState.isEmpty {
+            self.stateURL = URL(fileURLWithPath: envState)
+        } else {
+            self.stateURL = root.appendingPathComponent("state.json")
+        }
+
+        // Write a fake `prime-agent` CLI whose `status --json` points at this DemoDaemonServer socket.
+        let cliURL = binDir.appendingPathComponent("prime-agent")
+        let script = """
+        #!/bin/bash
+        case "$1 $2" in
+            "status --json")
+                echo '[{"isDefault": true, "socketPath": "\(self.server.socketPath)"}]'
+                ;;
+            *)
+                echo "demo-cli: unsupported command: $*" >&2
+                exit 1
+                ;;
+        esac
+        """
+        try Data(script.utf8).write(to: cliURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cliURL.path)
+        self.cliPath = cliURL.path
+    }
+
+    @MainActor
+    public func makeViewModel(
+        foregroundInterval: TimeInterval = RosterRefresher.foregroundInterval,
+        backgroundInterval: TimeInterval = RosterRefresher.backgroundInterval,
+        reconnectDelay: TimeInterval = 1.0
+    ) -> FleetViewModel {
+        let fleetFile = FleetFile(agentDirectory: agentDirectory)
+        let lister = DaemonSessionLister(cliPath: cliPath)
+        let dir = agentDirectory
+        let offlineLastActivity: @Sendable (String) -> Date? = { sessionId in
+            let url = AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: dir)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            return attrs?[.modificationDate] as? Date
+        }
+        let rosterService = RosterService(
+            fleetFile: fleetFile,
+            lister: lister,
+            offlineLastActivity: offlineLastActivity
+        )
+        let attacher = DaemonSessionAttacher(cliPath: cliPath)
+        return FleetViewModel(
+            store: StateStore(url: stateURL),
+            rosterService: rosterService,
+            attacher: attacher,
+            isDemoMode: true,
+            foregroundInterval: foregroundInterval,
+            backgroundInterval: backgroundInterval,
+            reconnectDelay: reconnectDelay
+        )
+    }
+
+    public func stop() {
+        server.stop()
+    }
+}

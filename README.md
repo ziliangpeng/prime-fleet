@@ -17,7 +17,14 @@ python3 scripts/check_hygiene.py
 ```
 
 `Fixtures/` holds fake data (fake roster, transcripts and a fake `prime-agent` CLI) used by tests
-and demos; it never contains real session data. `scripts/test.sh` adds the framework paths that
-Swift Testing needs when only Command Line Tools are installed.
+and demos; it never contains real session data. Run the app against an in-process fake daemon
+without touching real bots via:
+
+```
+swift run PrimeFleet --fixtures     # or PRIME_FLEET_DEMO=1
+```
+
+`scripts/test.sh` adds the framework paths that Swift Testing needs when only Command Line Tools
+are installed.
 
 Package layout: `Sources/FleetCore` (logic, unit-tested), `Sources/PrimeFleet` (SwiftUI app).

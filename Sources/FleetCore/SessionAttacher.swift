@@ -1,0 +1,209 @@
+/// Abstraction over attaching to one live daemon session so `FleetViewModel`
+/// can be unit-tested with fakes while production uses `DaemonClient` (A3, A7).
+import Foundation
+
+/// Active attachment to one session. Calling `startDeliveringEvents()` flushes
+/// any frames that arrived right after the snapshot and enables live delivery;
+/// `detach()` unsubscribes and closes the client socket without stopping the
+/// remote session.
+public protocol AttachedSessionHandle: Sendable {
+    func startDeliveringEvents()
+    func detach() async
+}
+
+/// The outcome of attaching to one session: the initial snapshot plus the live handle.
+public struct AttachResult: Sendable {
+    public let snapshot: DaemonSnapshot
+    public let handle: any AttachedSessionHandle
+
+    public init(snapshot: DaemonSnapshot, handle: any AttachedSessionHandle) {
+        self.snapshot = snapshot
+        self.handle = handle
+    }
+}
+
+/// Connects to a daemon and attaches to a single live session.
+public protocol SessionAttacher: Sendable {
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult
+}
+
+/// Production `SessionAttacher`: discovers the daemon socket (unless an explicit
+/// `socketPath` is provided), opens one `DaemonClient` for the selected session,
+/// attaches with chunked snapshot support, and buffers any coalesced post-snapshot
+/// frames until `startDeliveringEvents()` is called.
+public struct DaemonSessionAttacher: SessionAttacher {
+    public let cliPath: String
+    public let socketPath: String?
+    public let handshakeTimeout: TimeInterval
+    public let attachTimeout: TimeInterval
+
+    public init(
+        cliPath: String = DaemonDiscovery.cliPath,
+        socketPath: String? = nil,
+        handshakeTimeout: TimeInterval = DaemonClient.handshakeTimeout,
+        attachTimeout: TimeInterval = DaemonClient.requestTimeout
+    ) {
+        self.cliPath = cliPath
+        self.socketPath = socketPath
+        self.handshakeTimeout = handshakeTimeout
+        self.attachTimeout = attachTimeout
+    }
+
+    public func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let gate = EventGate(onEvent: onEvent, onDisconnect: onDisconnect)
+        let cliPath = self.cliPath
+        let explicitSocketPath = self.socketPath
+        let handshakeTimeout = self.handshakeTimeout
+
+        let client: DaemonClient = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let path = try explicitSocketPath ?? DaemonDiscovery.socketPath(cliPath: cliPath)
+                    let client = DaemonClient(socketPath: path, clientId: "prime-fleet-view")
+                    try client.connect(
+                        timeout: handshakeTimeout,
+                        onEvent: { frame in
+                            guard !frame.type.hasPrefix("session_snapshot_") else { return }
+                            gate.receiveEvent(frame)
+                        },
+                        onDisconnect: {
+                            gate.receiveDisconnect()
+                        }
+                    )
+                    continuation.resume(returning: client)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        do {
+            let snapshot = try await client.attach(
+                activeSessionId: activeSessionId,
+                resumeCursor: resumeCursor,
+                timeout: attachTimeout
+            )
+            let handle = DaemonAttachedHandle(
+                client: client,
+                activeSessionId: activeSessionId,
+                gate: gate
+            )
+            return AttachResult(snapshot: snapshot, handle: handle)
+        } catch {
+            gate.cancel()
+            client.disconnect()
+            throw error
+        }
+    }
+}
+
+/// Buffers frames arriving between `connect` and `startDeliveringEvents()` so
+/// coalesced events after a snapshot are neither lost nor applied out of order.
+private final class EventGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let onEvent: @Sendable (DaemonEventFrame) -> Void
+    private let onDisconnect: @Sendable () -> Void
+    private var started = false
+    private var cancelled = false
+    private var bufferedEvents: [DaemonEventFrame] = []
+    private var disconnectedPending = false
+
+    init(
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) {
+        self.onEvent = onEvent
+        self.onDisconnect = onDisconnect
+    }
+
+    func receiveEvent(_ frame: DaemonEventFrame) {
+        let shouldDeliver: Bool = lock.withLock {
+            if cancelled { return false }
+            if started { return true }
+            bufferedEvents.append(frame)
+            return false
+        }
+        if shouldDeliver {
+            onEvent(frame)
+        }
+    }
+
+    func receiveDisconnect() {
+        let shouldDeliver: Bool = lock.withLock {
+            if cancelled { return false }
+            if started { return true }
+            disconnectedPending = true
+            return false
+        }
+        if shouldDeliver {
+            onDisconnect()
+        }
+    }
+
+    func start() {
+        let (events, disconnected): ([DaemonEventFrame], Bool) = lock.withLock {
+            guard !cancelled, !started else { return ([], false) }
+            started = true
+            let events = bufferedEvents
+            bufferedEvents = []
+            let disconnected = disconnectedPending
+            disconnectedPending = false
+            return (events, disconnected)
+        }
+        for frame in events {
+            onEvent(frame)
+        }
+        if disconnected {
+            onDisconnect()
+        }
+    }
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            bufferedEvents = []
+            disconnectedPending = false
+        }
+    }
+}
+
+private final class DaemonAttachedHandle: AttachedSessionHandle, @unchecked Sendable {
+    private let client: DaemonClient
+    private let activeSessionId: String
+    private let gate: EventGate
+    private let lock = NSLock()
+    private var detached = false
+
+    init(client: DaemonClient, activeSessionId: String, gate: EventGate) {
+        self.client = client
+        self.activeSessionId = activeSessionId
+        self.gate = gate
+    }
+
+    func startDeliveringEvents() {
+        gate.start()
+    }
+
+    func detach() async {
+        let alreadyDetached = lock.withLock { () -> Bool in
+            if detached { return true }
+            detached = true
+            return false
+        }
+        guard !alreadyDetached else { return }
+        gate.cancel()
+        // Best-effort polite detach with a short timeout, then always close the socket.
+        _ = try? await client.detach(activeSessionId: activeSessionId, timeout: 1.0)
+        client.disconnect()
+    }
+}

@@ -1,0 +1,581 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// View-model unit tests and end-to-end fake-daemon integration tests for issue #6
+// (requirements/product.md P1–P5; architecture.md A2–A7).
+// All daemon interactions go through fakes; no real daemon is ever contacted.
+
+private func makeTempDir(_ prefix: String = "pf-vm") -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    let payload = "{\"version\": 1, \"bots\": [\(botsJSON)]}"
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private func isoDate(_ raw: String) -> Date {
+    ISO8601DateFormatter().date(from: raw)!
+}
+
+private func waitUntil(
+    timeout: TimeInterval = 5,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return await condition()
+}
+
+// MARK: - In-memory fakes
+
+private final class FakeSessionLister: SessionLister, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [DaemonSessionInfo]
+    private var failure: Error?
+
+    init(sessions: [DaemonSessionInfo] = [], failure: Error? = nil) {
+        self.sessions = sessions
+        self.failure = failure
+    }
+
+    func setSessions(_ sessions: [DaemonSessionInfo]) {
+        lock.withLock { self.sessions = sessions }
+    }
+
+    func setFailure(_ failure: Error?) {
+        lock.withLock { self.failure = failure }
+    }
+
+    func listSessions() async throws -> [DaemonSessionInfo] {
+        try lock.withLock {
+            if let failure { throw failure }
+            return sessions
+        }
+    }
+}
+
+private final class FakeAttachedHandle: AttachedSessionHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private let onEvent: @Sendable (DaemonEventFrame) -> Void
+    private let onDisconnect: @Sendable () -> Void
+    private var started = false
+    private(set) var detached = false
+
+    init(
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) {
+        self.onEvent = onEvent
+        self.onDisconnect = onDisconnect
+    }
+
+    func startDeliveringEvents() {
+        lock.withLock { started = true }
+    }
+
+    func detach() async {
+        lock.withLock { detached = true }
+    }
+
+    func sendEvent(_ frame: DaemonEventFrame) {
+        let canSend = lock.withLock { started && !detached }
+        if canSend { onEvent(frame) }
+    }
+
+    func triggerDisconnect() {
+        let canSend = lock.withLock { started && !detached }
+        if canSend { onDisconnect() }
+    }
+}
+
+private final class FakeSessionAttacher: SessionAttacher, @unchecked Sendable {
+    struct Call: Sendable {
+        let activeSessionId: String
+        let resumeCursor: ResumeCursor?
+    }
+
+    private let lock = NSLock()
+    private var snapshots: [String: DaemonSnapshot]
+    private var failure: Error?
+    private var recordedCalls: [Call] = []
+    private var latestHandles: [String: FakeAttachedHandle] = [:]
+
+    init(snapshots: [String: DaemonSnapshot] = [:]) {
+        self.snapshots = snapshots
+    }
+
+    func setSnapshot(_ snapshot: DaemonSnapshot, for activeSessionId: String) {
+        lock.withLock { snapshots[activeSessionId] = snapshot }
+    }
+
+    func setFailure(_ failure: Error?) {
+        lock.withLock { self.failure = failure }
+    }
+
+    func calls() -> [Call] {
+        lock.withLock { recordedCalls }
+    }
+
+    func latestHandle(for activeSessionId: String) -> FakeAttachedHandle? {
+        lock.withLock { latestHandles[activeSessionId] }
+    }
+
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let (snapshot, failure): (DaemonSnapshot?, Error?) = lock.withLock {
+            recordedCalls.append(Call(activeSessionId: activeSessionId, resumeCursor: resumeCursor))
+            return (snapshots[activeSessionId], self.failure)
+        }
+        if let failure { throw failure }
+        guard let snapshot else {
+            throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
+        }
+        let handle = FakeAttachedHandle(onEvent: onEvent, onDisconnect: onDisconnect)
+        lock.withLock { latestHandles[activeSessionId] = handle }
+        return AttachResult(snapshot: snapshot, handle: handle)
+    }
+}
+
+private func fakeSnapshot(
+    sessionId: String,
+    messages: [JSONValue] = [],
+    working: Bool = false,
+    sequence: UInt64 = 1
+) -> DaemonSnapshot {
+    DaemonSnapshot(
+        activeSessionId: sessionId,
+        sessionFile: "/tmp/\(sessionId).jsonl",
+        snapshot: .object([
+            "state": .object([
+                "status": .string(working ? "working" : "idle"),
+                "isStreaming": .bool(working),
+            ]),
+        ]),
+        messages: messages,
+        lastEventSequence: sequence,
+        lastEventGeneration: "g1",
+        chunkCount: 1
+    )
+}
+
+// MARK: - Sidebar ordering, pinning, drag reorder, and restart persistence
+
+@Test @MainActor func sidebarOrderMatchesStateAndPinsSurviveRestart() async throws {
+    let dir = makeTempDir("pf-pins")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"},
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"},
+        {"name": "bot-retired", "sessionId": "fake-session-retired", "status": "retired"}
+    """#)
+
+    let storeURL = dir.appendingPathComponent("state.json")
+    let store = StateStore(url: storeURL)
+    let initialState = AppState(
+        pinned: ["bot-gamma", "bot-retired", "bot-alpha"],
+        lastSentAt: ["bot-beta": isoDate("2026-01-03T00:00:00Z")],
+        selected: "bot-alpha"
+    )
+    try store.save(initialState)
+
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", lastActivityAt: isoDate("2026-01-01T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "working", lastActivityAt: isoDate("2026-01-02T00:00:00Z")),
+    ])
+    let attacher = FakeSessionAttacher(snapshots: [
+        "fake-session-alpha": fakeSnapshot(sessionId: "fake-session-alpha"),
+        "fake-session-beta": fakeSnapshot(sessionId: "fake-session-beta", working: true),
+    ])
+
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher
+    )
+    await vm.refreshNow()
+
+    // Pinned respects user order and hides retired bots; Recent has bot-beta.
+    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma", "bot-alpha"])
+    #expect(vm.recentBots.map(\.name) == ["bot-beta"])
+    #expect(vm.selectedBotName == "bot-alpha")
+
+    // Pin bot-beta -> appends to end of Pinned.
+    vm.pin("bot-beta")
+    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma", "bot-alpha", "bot-beta"])
+    #expect(vm.recentBots.isEmpty)
+
+    // Drag bot-beta (index 2) to top (offset 0) while preserving retired record in state.pinned.
+    vm.movePinned(fromOffsets: IndexSet(integer: 2), toOffset: 0)
+    #expect(vm.pinnedBots.map(\.name) == ["bot-beta", "bot-gamma", "bot-alpha"])
+    #expect(vm.state.pinned.contains("bot-retired"))
+
+    // Unpin bot-gamma -> moves to Recent.
+    vm.unpin("bot-gamma")
+    #expect(vm.pinnedBots.map(\.name) == ["bot-beta", "bot-alpha"])
+    #expect(vm.recentBots.map(\.name) == ["bot-gamma"])
+
+    vm.stop()
+
+    // Restart: new FleetViewModel with the same StateStore restores exact pins, order, and selection.
+    let restarted = FleetViewModel(
+        store: StateStore(url: storeURL),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher
+    )
+    await restarted.refreshNow()
+    #expect(restarted.pinnedBots.map(\.name) == ["bot-beta", "bot-alpha"])
+    #expect(restarted.recentBots.map(\.name) == ["bot-gamma"])
+    #expect(restarted.selectedBotName == "bot-alpha")
+    restarted.stop()
+}
+
+// MARK: - New, retired, reborn, and renamed bots within one refresh
+
+@Test @MainActor func newRetiredRebornAndRenamedBotsUpdateWithinOneRefresh() async throws {
+    let dir = makeTempDir("pf-lifecycle")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-alpha-1", "status": "active"},
+        {"name": "bot-old-name", "sessionId": "fake-old-1", "status": "active"}
+    """#)
+
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(pinned: ["bot-alpha", "bot-old-name"], selected: "bot-alpha"))
+
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-alpha-1", sessionId: "fake-alpha-1", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "fake-old-1", sessionId: "fake-old-1", activity: "idle"),
+    ])
+    let attacher = FakeSessionAttacher(snapshots: [
+        "fake-alpha-1": fakeSnapshot(
+            sessionId: "fake-alpha-1",
+            messages: [.object(["role": .string("assistant"), "content": .string("Old life")])]
+        ),
+        "fake-alpha-2": fakeSnapshot(
+            sessionId: "fake-alpha-2",
+            messages: [.object(["role": .string("assistant"), "content": .string("Reborn life")])]
+        ),
+        "fake-delta-1": fakeSnapshot(sessionId: "fake-delta-1"),
+    ])
+
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher
+    )
+    await vm.refreshNow()
+    let attachedFirst = await waitUntil { vm.connectionState == .attached }
+    #expect(attachedFirst)
+    #expect(vm.conversation.items.count == 1)
+
+    // 1. Rebirth bot-alpha (new sessionId), rename bot-old-name -> bot-renamed, add bot-delta.
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-alpha-2", "status": "active", "previousSessionIds": ["fake-alpha-1"]},
+        {"name": "bot-renamed", "sessionId": "fake-old-1", "status": "active", "previousNames": ["bot-old-name"]},
+        {"name": "bot-delta", "sessionId": "fake-delta-1", "status": "active"}
+    """#)
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "fake-alpha-2", sessionId: "fake-alpha-2", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "fake-old-1", sessionId: "fake-old-1", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "fake-delta-1", sessionId: "fake-delta-1", activity: "idle"),
+    ])
+
+    await vm.refreshNow()
+    let reattached = await waitUntil { vm.conversation.activeSessionId == "fake-alpha-2" }
+    #expect(reattached)
+    // bot-alpha kept its pin and first position; bot-old-name migrated to bot-renamed; bot-delta appeared in Recent.
+    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha", "bot-renamed"])
+    #expect(vm.recentBots.map(\.name) == ["bot-delta"])
+    if case let .assistant(reply) = vm.conversation.items.first {
+        #expect(reply.text == "Reborn life")
+    } else {
+        Issue.record("expected reborn session message")
+    }
+
+    // 2. Retire the currently selected bot (bot-alpha) -> disappears and selection falls back to first bot.
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-alpha-2", "status": "retired"},
+        {"name": "bot-renamed", "sessionId": "fake-old-1", "status": "active", "previousNames": ["bot-old-name"]},
+        {"name": "bot-delta", "sessionId": "fake-delta-1", "status": "active"}
+    """#)
+    await vm.refreshNow()
+    #expect(vm.pinnedBots.map(\.name) == ["bot-renamed"])
+    #expect(vm.recentBots.map(\.name) == ["bot-delta"])
+    #expect(vm.selectedBotName == "bot-renamed")
+    vm.stop()
+}
+
+// MARK: - Unread indicator and selection not reordering Recent
+
+@Test @MainActor func unreadDotTriggersOnNewActivityAndClearsOnSelectWithoutReorderingRecent() async throws {
+    let dir = makeTempDir("pf-unread")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-beta", "status": "active"}
+    """#)
+
+    let t1 = isoDate("2026-01-01T00:00:00Z")
+    let t2 = isoDate("2026-01-01T01:00:00Z")
+    let t3 = isoDate("2026-01-01T02:00:00Z")
+
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(
+        lastSentAt: ["bot-alpha": t2, "bot-beta": t1],
+        lastSeenAt: ["bot-alpha": t2, "bot-beta": t1],
+        selected: "bot-alpha"
+    ))
+
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-alpha", sessionId: "fake-alpha", activity: "idle", lastActivityAt: t2),
+        DaemonSessionInfo(activeSessionId: "fake-beta", sessionId: "fake-beta", activity: "idle", lastActivityAt: t3),
+    ])
+    let attacher = FakeSessionAttacher(snapshots: [
+        "fake-alpha": fakeSnapshot(sessionId: "fake-alpha"),
+        "fake-beta": fakeSnapshot(sessionId: "fake-beta"),
+    ])
+
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        now: { t3 }
+    )
+    await vm.refreshNow()
+
+    // bot-beta had activity (t3) newer than lastSeenAt (t1) while unselected -> unread.
+    #expect(vm.isUnread("bot-beta"))
+    #expect(!vm.isUnread("bot-alpha"))
+    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-beta"])
+
+    // Selecting bot-beta clears its unread dot and does NOT reorder Recent (P3, P4).
+    vm.selectBot("bot-beta")
+    #expect(!vm.isUnread("bot-beta"))
+    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-beta"])
+    vm.stop()
+}
+
+// MARK: - Offline bot, auto-attach on online, live streaming, reconnect, daemon error
+
+@Test @MainActor func offlineBotTransitionsToAttachedAndStreamsLiveEventsAndReconnects() async throws {
+    let dir = makeTempDir("pf-stream")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-alpha", "status": "active"}
+    """#)
+
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let lister = FakeSessionLister(sessions: []) // initially offline
+    let attacher = FakeSessionAttacher(snapshots: [
+        "fake-alpha": fakeSnapshot(
+            sessionId: "fake-alpha",
+            messages: [
+                .object(["role": .string("user"), "content": .string("Start prompt")]),
+                .object(["role": .string("assistant"), "content": .string("Initial reply")]),
+            ],
+            sequence: 5
+        ),
+    ])
+
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        reconnectDelay: 0.02
+    )
+    await vm.refreshNow()
+
+    // Offline bot does not trigger attach.
+    #expect(vm.selectedBotName == "bot-alpha")
+    #expect(vm.connectionState == .offline)
+    #expect(attacher.calls().isEmpty)
+
+    // Bot comes online -> automatically attaches.
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "fake-alpha", sessionId: "fake-alpha", activity: "idle"),
+    ])
+    await vm.refreshNow()
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+    #expect(vm.conversation.items.count == 2)
+    #expect(attacher.calls().count == 1)
+    #expect(attacher.calls()[0].resumeCursor == nil)
+
+    // Push a live assistant streaming update.
+    let firstHandle = attacher.latestHandle(for: "fake-alpha")!
+    firstHandle.sendEvent(
+        DaemonEventFrame(
+            type: "session_event",
+            value: .object([
+                "type": .string("session_event"),
+                "activeSessionId": .string("fake-alpha"),
+                "event": .object([
+                    "type": .string("message_update"),
+                    "message": .object([
+                        "role": .string("assistant"),
+                        "content": .array([.object(["type": .string("text"), "text": .string("Streaming delta")])]),
+                    ]),
+                ]),
+                "meta": .object([
+                    "sequence": .int(6),
+                    "cursor": .object(["generation": .string("g1"), "sequence": .int(6)]),
+                ]),
+            ])
+        )
+    )
+    let streamed = await waitUntil { vm.conversation.items.count == 3 && vm.isSelectedBotWorking }
+    #expect(streamed)
+
+    // Simulate unexpected disconnect -> reconnects with resumeCursor (g1, seq 6).
+    attacher.setSnapshot(
+        DaemonSnapshot(
+            activeSessionId: "fake-alpha",
+            sessionFile: "/tmp/fake-alpha.jsonl",
+            snapshot: .object([:]),
+            messages: [],
+            lastEventSequence: 6,
+            lastEventGeneration: "g1",
+            chunkCount: 0
+        ),
+        for: "fake-alpha"
+    )
+    firstHandle.triggerDisconnect()
+    let reconnected = await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached }
+    #expect(reconnected)
+    #expect(attacher.calls()[1].resumeCursor?.generation == "g1")
+    #expect(attacher.calls()[1].resumeCursor?.sequence == 6)
+    // Existing items preserved when reconnect response is an empty replay delta.
+    #expect(vm.conversation.items.count == 3)
+
+    // Daemon becomes unreachable on roster refresh -> keeps last good bots and reports failure.
+    lister.setFailure(DaemonClient.ClientError.connectFailed("/tmp/missing.sock"))
+    await vm.refreshNow()
+    #expect(vm.recentBots.map(\.name) == ["bot-alpha"])
+    if case .daemonUnreachable = vm.rosterFailure {
+        // expected
+    } else {
+        Issue.record("expected daemonUnreachable rosterFailure")
+    }
+
+    // App foreground/background cadence switches between 3s and 15s (P2).
+    vm.setAppActive(false)
+    #expect(vm.currentRefreshInterval == RosterRefresher.backgroundInterval)
+    vm.setAppActive(true)
+    #expect(vm.currentRefreshInterval == RosterRefresher.foregroundInterval)
+
+    vm.stop()
+}
+
+// MARK: - End-to-end integration test with DemoEnvironment + real Unix-socket DaemonClient
+
+@Test @MainActor func demoEnvironmentWiresFullStackOverFakeUnixSocket() async throws {
+    let dir = makeTempDir("pf-demo-e2e")
+    let demo = try DemoEnvironment(
+        agentDirectory: dir,
+        stateURL: dir.appendingPathComponent("state.json"),
+        resetFleetFile: true,
+        enablePeriodicDemoEvents: false
+    )
+    defer { demo.stop() }
+
+    let vm = demo.makeViewModel(foregroundInterval: 0.1, backgroundInterval: 0.5, reconnectDelay: 0.05)
+    defer { vm.stop() }
+
+    await vm.refreshNow()
+
+    // Active bots from DemoFixtures: bot-alpha (online), bot-beta (online working), bot-gamma (offline);
+    // bot-retired is filtered out.
+    let allNames = Set((vm.pinnedBots + vm.recentBots).map(\.name))
+    #expect(allNames == Set(["bot-alpha", "bot-beta", "bot-gamma"]))
+    #expect(!allNames.contains("bot-retired"))
+    #expect(vm.rosterFailure == nil)
+
+    // Select bot-alpha -> attaches over real Unix socket and loads rich fixture transcript.
+    vm.selectBot("bot-alpha")
+    let attachedAlpha = await waitUntil {
+        vm.connectionState == .attached && vm.conversation.activeSessionId == "fake-session-alpha"
+    }
+    #expect(attachedAlpha)
+    #expect(vm.conversation.items.contains { if case .startPrompt = $0 { return true }; return false })
+    #expect(vm.conversation.items.contains { if case .activityGroup = $0 { return true }; return false })
+    #expect(vm.conversation.items.contains { if case .compaction = $0 { return true }; return false })
+    #expect(vm.conversation.items.contains { if case .error = $0 { return true }; return false })
+
+    // Push a live event from DemoDaemonServer -> arrives through DaemonClient into ConversationModel.
+    demo.server.pushEvent(
+        activeSessionId: "fake-session-alpha",
+        event: .object([
+            "type": .string("message_end"),
+            "message": .object([
+                "role": .string("assistant"),
+                "content": .array([.object(["type": .string("text"), "text": .string("Live socket push OK")])]),
+            ]),
+        ])
+    )
+    let receivedLive = await waitUntil {
+        vm.conversation.items.contains { item in
+            if case let .assistant(a) = item { return a.text == "Live socket push OK" }
+            return false
+        }
+    }
+    #expect(receivedLive)
+
+    // Pin bot-alpha, verify state.json persists across a fresh ViewModel instance.
+    vm.pin("bot-alpha")
+    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha"])
+
+    // Disconnect client sockets -> FleetViewModel reconnects with resumeCursor over Unix socket.
+    demo.server.disconnectAllClients()
+    let reconnectedWithCursor = await waitUntil {
+        demo.server.recordedAttachCursors().contains { $0?.generation == "demo-g1" }
+            && vm.connectionState == .attached
+    }
+    #expect(reconnectedWithCursor)
+
+    // Select offline bot-gamma -> switches cleanly to .offline.
+    vm.selectBot("bot-gamma")
+    #expect(vm.connectionState == .offline)
+    #expect(vm.conversation.items.isEmpty)
+
+    // Mutate fleet.json (retire bot-gamma, add bot-delta) -> updates on next refresh.
+    let updatedFleet = #"""
+    {
+      "version": 1,
+      "bots": [
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"},
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "retired"},
+        {"name": "bot-delta", "sessionId": "fake-session-delta", "status": "active"}
+      ]
+    }
+    """#
+    try Data(updatedFleet.utf8).write(to: dir.appendingPathComponent("fleet/fleet.json"))
+    await vm.refreshNow()
+    let namesAfter = Set((vm.pinnedBots + vm.recentBots).map(\.name))
+    #expect(namesAfter == Set(["bot-alpha", "bot-beta", "bot-delta"]))
+    #expect(vm.selectedBotName == "bot-alpha") // fell back to first pinned bot after bot-gamma retired
+
+    // Restart ViewModel against the same DemoEnvironment -> pin persists.
+    vm.stop()
+    let vm2 = demo.makeViewModel()
+    defer { vm2.stop() }
+    await vm2.refreshNow()
+    #expect(vm2.pinnedBots.map(\.name) == ["bot-alpha"])
+}

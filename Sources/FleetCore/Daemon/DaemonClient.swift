@@ -59,6 +59,7 @@ public final class DaemonClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "fleet.daemon-client")
     private var pending: [String: PendingSlot] = [:]
     private var eventSink: ((DaemonEventFrame) -> Void)?
+    private var disconnectSink: (() -> Void)?
     private var eventTaps: [UUID: (DaemonEventFrame) -> Void] = [:]
     private var socketFD: Int32 = -1
     private var closed = false
@@ -86,10 +87,12 @@ public final class DaemonClient: @unchecked Sendable {
     }
 
     /// Connect and complete the `daemon_hello` handshake. `onEvent` receives
-    /// every non-response frame while the client stays connected.
+    /// every non-response frame while the client stays connected, and
+    /// `onDisconnect` runs if the connection closes unexpectedly.
     public func connect(
         timeout: TimeInterval = DaemonClient.handshakeTimeout,
-        onEvent: ((DaemonEventFrame) -> Void)? = nil
+        onEvent: ((DaemonEventFrame) -> Void)? = nil,
+        onDisconnect: (() -> Void)? = nil
     ) throws {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -127,6 +130,7 @@ public final class DaemonClient: @unchecked Sendable {
             closed = false
             socketFD = fd
             eventSink = onEvent
+            disconnectSink = onDisconnect
         }
         readBuffer.removeAll(keepingCapacity: true)
 
@@ -413,6 +417,7 @@ public final class DaemonClient: @unchecked Sendable {
             let waiting = pending
             pending = [:]
             eventSink = nil
+            disconnectSink = nil
             eventTaps = [:]
             for slot in waiting.values {
                 slot.resolve(.failure(ClientError.connectionClosed))
@@ -471,14 +476,27 @@ public final class DaemonClient: @unchecked Sendable {
     }
 
     private func failPendingOnClose() {
-        let waiting: [String: PendingSlot] = queue.sync {
+        let (waiting, onDisconnect): ([String: PendingSlot], (() -> Void)?) = queue.sync {
+            let unexpected = !closed
+            closed = true
+            let fd = socketFD
+            socketFD = -1
+            if fd >= 0 {
+                shutdown(fd, Int32(SHUT_RDWR))
+                close(fd)
+            }
             let waiting = pending
             pending = [:]
-            return waiting
+            eventSink = nil
+            eventTaps = [:]
+            let sink = unexpected ? disconnectSink : nil
+            disconnectSink = nil
+            return (waiting, sink)
         }
         for slot in waiting.values {
             slot.resolve(.failure(ClientError.connectionClosed))
         }
+        onDisconnect?()
     }
 
     /// Write all bytes of `data`, retrying short writes and `EINTR`.
