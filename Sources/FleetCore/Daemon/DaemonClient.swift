@@ -314,6 +314,64 @@ public final class DaemonClient: @unchecked Sendable {
         _ = try await request(.kill(activeSessionId: activeSessionId), timeout: timeout)
     }
 
+    /// The models this session can switch to (`get_available_models`), issue #38.
+    public func getAvailableModels(
+        activeSessionId: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> [JSONValue] {
+        let data = try await request(.getAvailableModels(activeSessionId: activeSessionId), timeout: timeout)
+        return data["models"]?.arrayValue ?? []
+    }
+
+    /// Switch the session's model (`set_model`); the response `data` is the
+    /// new model object. The daemon sends no session event afterwards, so the
+    /// caller refreshes the roster itself (issue #38).
+    public func setModel(
+        activeSessionId: String,
+        provider: String,
+        modelId: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> JSONValue {
+        try await request(
+            .setModel(activeSessionId: activeSessionId, provider: provider, modelId: modelId),
+            timeout: timeout
+        )
+    }
+
+    /// Switch the session's thinking level (`set_thinking_level`; issue #38).
+    public func setThinkingLevel(
+        activeSessionId: String,
+        level: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> JSONValue {
+        try await request(
+            .setThinkingLevel(activeSessionId: activeSessionId, level: level),
+            timeout: timeout
+        )
+    }
+
+    /// The session's registered cron jobs (`cron_list`, heartbeats; issue #38).
+    public func cronList(
+        activeSessionId: String,
+        includeInactive: Bool? = false,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> [JSONValue] {
+        let data = try await request(
+            .cronList(activeSessionId: activeSessionId, includeInactive: includeInactive),
+            timeout: timeout
+        )
+        return data["jobs"]?.arrayValue ?? []
+    }
+
+    /// The session's running subagents (`get_rlm_children`; issue #38).
+    public func getRlmChildren(
+        activeSessionId: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> [JSONValue] {
+        let data = try await request(.getRlmChildren(activeSessionId: activeSessionId), timeout: timeout)
+        return data["children"]?.arrayValue ?? []
+    }
+
     public func deleteSavedSession(
         sessionPath: String,
         timeout: TimeInterval = DaemonClient.requestTimeout

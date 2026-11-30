@@ -136,7 +136,7 @@ struct InputBarView: View {
                 .disabled(!canSend)
             }
 
-            StatusLineView(status: entry.status, isOnline: entry.isOnline)
+            StatusLineView(viewModel: viewModel, entry: entry)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -160,27 +160,373 @@ struct InputBarView: View {
     }
 }
 
-/// The read-only status line under the input bar (issue #32, product.md P5):
-/// model, thinking level, current activity detail, running subagents, cron,
-/// queued messages and usage of the selected entry, from the daemon `list`
-/// row the roster refresh already fetched. Hidden when there is nothing to
-/// show; offline entries show only what is known (the model).
+/// The status line under the input bar (product.md P5). Issue #32 renders it
+/// read-only from the daemon `list` row; issue #38 makes it interactive: the
+/// model and thinking level become switch menus (each behind a confirmation
+/// dialog — nothing is sent until the user confirms) and the subagents / cron
+/// items open read-only popovers. Offline entries show only what is known
+/// (the model) and their menus are disabled.
 struct StatusLineView: View {
-    let status: SessionStatus?
-    let isOnline: Bool
+    let viewModel: FleetViewModel
+    let entry: SidebarEntry
+
+    @State private var isHeartbeatPopoverShown = false
+    @State private var isSubagentsPopoverShown = false
+
+    private var items: [StatusLineItem] {
+        entry.status.map { StatusLineFormat.items($0, isOnline: entry.isOnline) } ?? []
+    }
+
+    private var currentModelId: String? {
+        entry.status?.modelId
+    }
+
+    private var modelConfirmationTitle: String {
+        guard let pending = viewModel.pendingModelSwitch else { return "" }
+        let from = pending.fromModelName ?? "current model"
+        return "Switch \(pending.entryName) from \(from) to \(pending.toModel.displayName)?"
+    }
+
+    private var thinkingConfirmationTitle: String {
+        guard let pending = viewModel.pendingThinkingChange else { return "" }
+        let from = pending.fromLevel ?? "current level"
+        return "Switch \(pending.entryName) thinking from \(from) to \(pending.toLevel)?"
+    }
 
     var body: some View {
-        if let status {
-            let line = StatusLineFormat.line(status, isOnline: isOnline)
-            if !line.isEmpty {
-                Text(line)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .help(line)
+        if !items.isEmpty || viewModel.statusActionError != nil {
+            VStack(alignment: .leading, spacing: 3) {
+                if let error = viewModel.statusActionError {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.caption2)
+                        Text(error)
+                            .font(.caption2)
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        Button {
+                            viewModel.clearStatusActionError()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .foregroundStyle(.red)
+                }
+
+                HStack(spacing: 8) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                        itemView(for: item)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .task(id: statusLoadKey) {
+                    if entry.isOnline {
+                        await viewModel.loadAvailableModels()
+                    }
+                }
+                .confirmationDialog(
+                    modelConfirmationTitle,
+                    isPresented: Binding(
+                        get: { viewModel.pendingModelSwitch != nil },
+                        set: { if !$0 { viewModel.cancelModelSwitch() } }
+                    ),
+                    titleVisibility: .visible
+                ) {
+                    Button("Switch model") {
+                        Task { await viewModel.confirmModelSwitch() }
+                    }
+                    Button("Cancel", role: .cancel) {
+                        viewModel.cancelModelSwitch()
+                    }
+                }
+                .confirmationDialog(
+                    thinkingConfirmationTitle,
+                    isPresented: Binding(
+                        get: { viewModel.pendingThinkingChange != nil },
+                        set: { if !$0 { viewModel.cancelThinkingChange() } }
+                    ),
+                    titleVisibility: .visible
+                ) {
+                    Button("Switch thinking level") {
+                        Task { await viewModel.confirmThinkingChange() }
+                    }
+                    Button("Cancel", role: .cancel) {
+                        viewModel.cancelThinkingChange()
+                    }
+                }
             }
+        }
+    }
+
+    /// Refetch the model list when the selected row or its live session changes.
+    private var statusLoadKey: String {
+        "\(entry.listID.list.rawValue)/\(entry.listID.key)/\(entry.activeSessionId ?? "-")"
+    }
+
+    @ViewBuilder
+    private func itemView(for item: StatusLineItem) -> some View {
+        switch item {
+        case let .model(name):
+            if entry.isOnline {
+                modelMenu(currentName: name)
+            } else {
+                Text(name)
+            }
+
+        case let .thinking(level):
+            if entry.isOnline {
+                thinkingMenu(currentLevel: level)
+            } else {
+                Text(item.text)
+            }
+
+        case .subagents:
+            Button {
+                isSubagentsPopoverShown = true
+            } label: {
+                Text(item.text)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Running subagents")
+            .popover(isPresented: $isSubagentsPopoverShown, arrowEdge: .top) {
+                SubagentsPopoverView(viewModel: viewModel)
+            }
+
+        case .cron:
+            Button {
+                isHeartbeatPopoverShown = true
+            } label: {
+                Text(item.text)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Registered heartbeats (cron)")
+            .popover(isPresented: $isHeartbeatPopoverShown, arrowEdge: .top) {
+                HeartbeatsPopoverView(viewModel: viewModel)
+            }
+
+        default:
+            Text(item.text)
+        }
+    }
+
+    private func modelMenu(currentName: String) -> some View {
+        Menu {
+            if viewModel.availableModels.isEmpty {
+                Section(viewModel.isFetchingModels ? "Loading models…" : "No models reported") {}
+            }
+            ForEach(viewModel.availableModels) { model in
+                Button {
+                    viewModel.requestModelSwitch(to: model)
+                } label: {
+                    HStack {
+                        Text(model.displayName)
+                        if model.id == currentModelId {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 2) {
+                if viewModel.isFetchingModels {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Text(currentName)
+            }
+        }
+        .menuIndicator(.visible)
+        .fixedSize()
+        .disabled(!entry.isOnline)
+        .help("Switch model")
+    }
+
+    private func thinkingMenu(currentLevel: String) -> some View {
+        Menu {
+            ForEach(viewModel.supportedThinkingLevels, id: \.rawValue) { level in
+                Button {
+                    viewModel.requestThinkingChange(to: level)
+                } label: {
+                    HStack {
+                        Text(level.label)
+                        if level.rawValue == currentLevel {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Text("thinking \(currentLevel)")
+        }
+        .menuIndicator(.visible)
+        .fixedSize()
+        .disabled(!entry.isOnline)
+        .help("Switch thinking level")
+    }
+}
+
+/// The ⏱ popover: the selected session's registered heartbeats
+/// (`cron_list`), refetched on open and whenever the daemon broadcasts
+/// `heartbeats_changed` while open (issue #38).
+private struct HeartbeatsPopoverView: View {
+    let viewModel: FleetViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Heartbeats")
+                    .font(.headline)
+                if viewModel.isFetchingHeartbeats {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Spacer()
+            }
+            if let error = viewModel.heartbeatError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            } else if viewModel.heartbeatJobs.isEmpty && !viewModel.isFetchingHeartbeats {
+                Text("No active heartbeats.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(viewModel.heartbeatJobs.enumerated()), id: \.offset) { _, job in
+                    HeartbeatRow(job: job)
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 340, alignment: .leading)
+        .onAppear {
+            viewModel.setHeartbeatPopoverOpen(true)
+        }
+        .onDisappear {
+            viewModel.setHeartbeatPopoverOpen(false)
+        }
+    }
+}
+
+private struct HeartbeatRow: View {
+    let job: HeartbeatJob
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(job.label ?? "heartbeat")
+                    .font(.callout)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(job.scheduleExpression ?? "")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                if let status = job.status {
+                    Text(status)
+                }
+                if let mode = job.deliveryMode {
+                    Text(mode)
+                }
+                if job.runCount > 0 {
+                    Text("\(job.runCount) runs")
+                }
+                if let next = job.nextRunAt {
+                    Text("next \(RelativeTime.format(next))")
+                }
+                if let last = job.lastRunAt {
+                    Text("last \(RelativeTime.format(last))")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            if let prompt = job.prompt {
+                Text(prompt)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(.vertical, 3)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+}
+
+/// The ⑂ popover: the selected session's running subagents
+/// (`get_rlm_children`), fetched on open (issue #38).
+private struct SubagentsPopoverView: View {
+    let viewModel: FleetViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Subagents")
+                    .font(.headline)
+                if viewModel.isFetchingSubagents {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Spacer()
+            }
+            if let error = viewModel.subagentsError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            } else if viewModel.subagentChildren.isEmpty && !viewModel.isFetchingSubagents {
+                Text("No running subagents.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(viewModel.subagentChildren) { child in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(child.sessionName ?? child.id)
+                                .font(.callout)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if let status = child.status {
+                                Text(status)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            if let model = child.model {
+                                Text(model)
+                            }
+                            if let durationMs = child.durationMs {
+                                Text(DurationFormat.format(Double(durationMs) / 1000))
+                            }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        if let label = child.label {
+                            Text(label)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(2)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 340, alignment: .leading)
+        .task {
+            await viewModel.loadSubagents()
         }
     }
 }

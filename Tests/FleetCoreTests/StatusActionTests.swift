@@ -1,0 +1,937 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// Status-line actions (issue #38): the wire shapes of the status commands,
+// decoding of `get_available_models` / `cron_list` / `get_rlm_children` data,
+// the thinking-level menu rules, and the view-model flows — confirmation
+// before any write, roster refresh after success, inline errors on refusal.
+// All daemon interactions go through fakes; no real daemon is ever contacted.
+
+private func makeTempDir(_ prefix: String = "pf-status") -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    let payload = "{\"version\": 1, \"bots\": [\(botsJSON)]}"
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private func isoDate(_ raw: String) -> Date {
+    ISO8601DateFormatter().date(from: raw)!
+}
+
+private func waitUntil(
+    timeout: TimeInterval = 5,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return await condition()
+}
+
+private func jsonValue(_ raw: String) -> JSONValue {
+    try! JSONValue.fromString(raw)
+}
+
+// MARK: - In-memory fakes
+
+private final class CountingLister: SessionLister, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [DaemonSessionInfo]
+    private var failure: Error?
+    private var calls = 0
+
+    init(sessions: [DaemonSessionInfo]) {
+        self.sessions = sessions
+    }
+
+    func listSessions() async throws -> [DaemonSessionInfo] {
+        let result: [DaemonSessionInfo]?
+        let thrown: Error?
+        (result, thrown) = lock.withLock {
+            calls += 1
+            if let failure { return (nil, failure) }
+            return (sessions, nil)
+        }
+        if let thrown { throw thrown }
+        return result!
+    }
+
+    func setSessions(_ sessions: [DaemonSessionInfo]) {
+        lock.withLock { self.sessions = sessions }
+    }
+
+    func callCount() -> Int {
+        lock.withLock { calls }
+    }
+}
+
+private final class FakeStatusController: SessionStatusController, @unchecked Sendable {
+    struct SetModelCall: Equatable, Sendable {
+        let activeSessionId: String
+        let provider: String
+        let modelId: String
+    }
+
+    struct SetThinkingCall: Equatable, Sendable {
+        let activeSessionId: String
+        let level: String
+    }
+
+    private let lock = NSLock()
+    private var models: [AvailableModel] = []
+    private var jobs: [HeartbeatJob] = []
+    private var children: [SubagentChild] = []
+    private var setModelFailure: String?
+    private var setThinkingFailure: String?
+    private var queryFailure: String?
+    private var recordedModels: [String] = []
+    private var recordedHeartbeats: [String] = []
+    private var recordedSubagents: [String] = []
+    private(set) var setModelCalls: [SetModelCall] = []
+    private(set) var setThinkingCalls: [SetThinkingCall] = []
+
+    func configure(
+        models: [AvailableModel] = [],
+        jobs: [HeartbeatJob] = [],
+        children: [SubagentChild] = [],
+        setModelFailure: String? = nil,
+        setThinkingFailure: String? = nil,
+        queryFailure: String? = nil
+    ) {
+        lock.withLock {
+            self.models = models
+            self.jobs = jobs
+            self.children = children
+            self.setModelFailure = setModelFailure
+            self.setThinkingFailure = setThinkingFailure
+            self.queryFailure = queryFailure
+        }
+    }
+
+    private func refusal(_ command: String, _ message: String?) -> Error {
+        DaemonClient.ClientError.daemonRefusal(command, message)
+    }
+
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
+        let (models, failure) = lock.withLock {
+            recordedModels.append(activeSessionId)
+            return (self.models, queryFailure)
+        }
+        if let failure { throw refusal("get_available_models", failure) }
+        return models
+    }
+
+    func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
+        let (failure, models) = lock.withLock {
+            setModelCalls.append(SetModelCall(activeSessionId: activeSessionId, provider: provider, modelId: modelId))
+            return (setModelFailure, self.models)
+        }
+        if let failure { throw refusal("set_model", failure) }
+        return models.first { $0.provider == provider && $0.id == modelId }
+            ?? AvailableModel(provider: provider, id: modelId)
+    }
+
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {
+        let failure = lock.withLock {
+            setThinkingCalls.append(SetThinkingCall(activeSessionId: activeSessionId, level: level))
+            return setThinkingFailure
+        }
+        if let failure { throw refusal("set_thinking_level", failure) }
+    }
+
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] {
+        let (jobs, failure) = lock.withLock {
+            recordedHeartbeats.append(activeSessionId)
+            return (self.jobs, queryFailure)
+        }
+        if let failure { throw refusal("cron_list", failure) }
+        return jobs
+    }
+
+    func subagents(activeSessionId: String) async throws -> [SubagentChild] {
+        let (children, failure) = lock.withLock {
+            recordedSubagents.append(activeSessionId)
+            return (self.children, queryFailure)
+        }
+        if let failure { throw refusal("get_rlm_children", failure) }
+        return children
+    }
+
+    func modelsFetchCount() -> Int { lock.withLock { recordedModels.count } }
+    func heartbeatFetchCount() -> Int { lock.withLock { recordedHeartbeats.count } }
+    func subagentFetchCount() -> Int { lock.withLock { recordedSubagents.count } }
+}
+
+private final class FakeAttachedHandle: AttachedSessionHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private let onEvent: @Sendable (DaemonEventFrame) -> Void
+    private var started = false
+    private(set) var detached = false
+
+    init(onEvent: @escaping @Sendable (DaemonEventFrame) -> Void) {
+        self.onEvent = onEvent
+    }
+
+    func startDeliveringEvents() {
+        lock.withLock { started = true }
+    }
+
+    func detach() async {
+        lock.withLock { detached = true }
+    }
+
+    func sendEvent(_ frame: DaemonEventFrame) {
+        let canSend = lock.withLock { started && !detached }
+        if canSend { onEvent(frame) }
+    }
+}
+
+private final class FakeAttacher: SessionAttacher, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshots: [String: DaemonSnapshot]
+    private var latestHandle: FakeAttachedHandle?
+    private var onEvent: (@Sendable (DaemonEventFrame) -> Void)?
+
+    init(snapshots: [String: DaemonSnapshot] = [:]) {
+        self.snapshots = snapshots
+    }
+
+    func setSnapshot(_ snapshot: DaemonSnapshot, for activeSessionId: String) {
+        lock.withLock { snapshots[activeSessionId] = snapshot }
+    }
+
+    func handle() -> FakeAttachedHandle? {
+        lock.withLock { latestHandle }
+    }
+
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let snapshot = lock.withLock {
+            self.onEvent = onEvent
+            return snapshots[activeSessionId]
+        }
+        guard let snapshot else {
+            throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
+        }
+        let handle = FakeAttachedHandle(onEvent: onEvent)
+        lock.withLock { latestHandle = handle }
+        return AttachResult(snapshot: snapshot, handle: handle)
+    }
+}
+
+private func snapshotWithThinkingLevels(
+    sessionId: String,
+    levels: [String]?
+) -> DaemonSnapshot {
+    var state: [String: JSONValue] = [
+        "status": .string("idle"),
+        "isStreaming": .bool(false),
+    ]
+    if let levels {
+        state["availableThinkingLevels"] = .array(levels.map { .string($0) })
+    }
+    return DaemonSnapshot(
+        activeSessionId: sessionId,
+        sessionFile: "/tmp/\(sessionId).jsonl",
+        snapshot: .object(["state": .object(state)]),
+        messages: [],
+        lastEventSequence: 1,
+        lastEventGeneration: "g1",
+        chunkCount: 1
+    )
+}
+
+@MainActor
+private func makeStatusViewModel(
+    lister: SessionLister,
+    attacher: SessionAttacher,
+    statusController: SessionStatusController,
+    storeDir: URL
+) -> FleetViewModel {
+    let fleetFile = writeFleetJSON(
+        storeDir,
+        botsJSON: #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}"#
+    )
+    return FleetViewModel(
+        store: StateStore(url: storeDir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        statusController: statusController
+    )
+}
+
+// MARK: - Wire shapes
+
+@Test func statusCommandsEncodeTheDaemonShapes() {
+    let json = DaemonCommand.getAvailableModels(activeSessionId: "bot-alpha").json
+    #expect(json["type"]?.stringValue == "get_available_models")
+    #expect(json["activeSessionId"]?.stringValue == "bot-alpha")
+
+    let setModel = DaemonCommand.setModel(
+        activeSessionId: "bot-alpha",
+        provider: "demo-provider",
+        modelId: "demo-opus-5"
+    ).json
+    #expect(setModel["type"]?.stringValue == "set_model")
+    #expect(setModel["activeSessionId"]?.stringValue == "bot-alpha")
+    #expect(setModel["provider"]?.stringValue == "demo-provider")
+    #expect(setModel["modelId"]?.stringValue == "demo-opus-5")
+
+    let setThinking = DaemonCommand.setThinkingLevel(activeSessionId: "bot-alpha", level: "high").json
+    #expect(setThinking["type"]?.stringValue == "set_thinking_level")
+    #expect(setThinking["activeSessionId"]?.stringValue == "bot-alpha")
+    #expect(setThinking["level"]?.stringValue == "high")
+
+    let cronList = DaemonCommand.cronList(activeSessionId: "bot-alpha", includeInactive: false).json
+    #expect(cronList["type"]?.stringValue == "cron_list")
+    #expect(cronList["activeSessionId"]?.stringValue == "bot-alpha")
+    #expect(cronList["includeInactive"]?.boolValue == false)
+    // A nil includeInactive is omitted, not sent as null.
+    let cronListDefault = DaemonCommand.cronList(activeSessionId: "bot-alpha", includeInactive: nil).json
+    #expect(cronListDefault["includeInactive"] == nil)
+
+    let children = DaemonCommand.getRlmChildren(activeSessionId: "bot-alpha").json
+    #expect(children["type"]?.stringValue == "get_rlm_children")
+    #expect(children["activeSessionId"]?.stringValue == "bot-alpha")
+}
+
+// MARK: - Decoding
+
+@Test func availableModelsDecodeFromGetData() {
+    let data = jsonValue(
+        #"""
+        {"models": [
+            {"provider": "demo-provider", "id": "demo-opus-5", "name": "demo-opus-5.5", "reasoning": true},
+            {"provider": "demo-alt", "id": "demo-neon-4"},
+            {"name": "no ids"},
+            {"provider": "", "id": "x"},
+            "not-an-object"
+        ]}
+        """#
+    )
+    let models = AvailableModel.models(from: data)
+    #expect(models.count == 2)
+    #expect(models[0].provider == "demo-provider")
+    #expect(models[0].id == "demo-opus-5")
+    #expect(models[0].displayName == "demo-opus-5.5")
+    #expect(models[0].modelID == "demo-provider/demo-opus-5")
+    #expect(models[1].displayName == "demo-neon-4")
+    // Missing models array decodes as empty, not a crash.
+    #expect(AvailableModel.models(from: jsonValue("{}")) == [])
+}
+
+@Test func heartbeatJobsDecodeFromCronListData() {
+    let data = jsonValue(
+        #"""
+        {"jobs": [
+            {
+                "label": "demo-check",
+                "schedule": {"kind": "cron", "expression": "*/5 * * * *"},
+                "nextRunAt": "2026-01-02T00:00:00Z",
+                "lastRunAt": "2026-01-01T23:55:00Z",
+                "status": "active",
+                "deliveryMode": "steer",
+                "runCount": 42,
+                "prompt": "Check the fake demo metrics and report only what changed."
+            },
+            {"label": "bare-heartbeat"}
+        ]}
+        """#
+    )
+    let jobs = HeartbeatJob.jobs(from: data)
+    #expect(jobs.count == 2)
+    let job = jobs[0]
+    #expect(job.label == "demo-check")
+    #expect(job.scheduleExpression == "*/5 * * * *")
+    #expect(job.nextRunAt == isoDate("2026-01-02T00:00:00Z"))
+    #expect(job.lastRunAt == isoDate("2026-01-01T23:55:00Z"))
+    #expect(job.status == "active")
+    #expect(job.deliveryMode == "steer")
+    #expect(job.runCount == 42)
+    #expect(job.prompt == "Check the fake demo metrics and report only what changed.")
+    // Fields the daemon omits stay nil / zero, not a crash.
+    #expect(jobs[1].label == "bare-heartbeat")
+    #expect(jobs[1].scheduleExpression == nil)
+    #expect(jobs[1].runCount == 0)
+    #expect(HeartbeatJob.jobs(from: jsonValue("{}")) == [])
+}
+
+@Test func subagentChildrenDecodeFromGetRlmChildrenData() {
+    let data = jsonValue(
+        #"""
+        {"children": [
+            {
+                "sessionName": "research-worker",
+                "model": "demo-provider/demo-glm-5.3",
+                "status": "running",
+                "durationMs": 84000,
+                "label": "Collect fake release notes for the demo."
+            },
+            {"activeSessionId": "child-2", "sessionName": "minimal-worker"},
+            {"model": "orphan-without-identity"}
+        ]}
+        """#
+    )
+    let children = SubagentChild.children(from: data)
+    #expect(children.count == 2)
+    let child = children[0]
+    #expect(child.sessionName == "research-worker")
+    #expect(child.model == "demo-provider/demo-glm-5.3")
+    #expect(child.status == "running")
+    #expect(child.durationMs == 84_000)
+    #expect(child.label == "Collect fake release notes for the demo.")
+    // Rows without a sessionName fall back to other identifiers.
+    #expect(children[1].id == "child-2")
+    #expect(SubagentChild.children(from: jsonValue("{}")) == [])
+}
+
+// MARK: - Thinking-level menu rules
+
+@Test func thinkingMenuFollowsSnapshotThenReasoningThenAll() {
+    // The snapshot's supported levels win, in canonical order.
+    #expect(
+        ThinkingLevelMenu.supportedLevels(
+            availableThinkingLevels: ["high", "off", "low"],
+            modelReasoning: nil
+        ) == [.off, .low, .high]
+    )
+    // Unknown level names in the snapshot are dropped.
+    #expect(
+        ThinkingLevelMenu.supportedLevels(
+            availableThinkingLevels: ["off", "banana"],
+            modelReasoning: true
+        ) == [.off]
+    )
+    // Without a snapshot, reasoning:false models offer only off.
+    #expect(
+        ThinkingLevelMenu.supportedLevels(availableThinkingLevels: nil, modelReasoning: false) == [.off]
+    )
+    // Unknown reasoning (older daemon): every level stays selectable.
+    #expect(
+        ThinkingLevelMenu.supportedLevels(availableThinkingLevels: nil, modelReasoning: nil)
+            == ThinkingLevel.allCases
+    )
+    #expect(
+        ThinkingLevelMenu.supportedLevels(availableThinkingLevels: [], modelReasoning: nil)
+            == ThinkingLevel.allCases
+    )
+    // The canonical set matches the protocol's level names.
+    #expect(
+        ThinkingLevel.allCases.map(\.rawValue) == ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    )
+}
+
+@Test func statusLineItemsMarkTheInteractiveCases() {
+    let status = SessionStatus(
+        modelName: "demo-opus-5.5",
+        thinkingLevel: "off",
+        isBashRunning: true,
+        hasRunningSubagents: true,
+        hasRegisteredCronJob: true,
+        inputTokens: 257_000,
+        cost: 0.29
+    )
+    let items = StatusLineFormat.items(status, isOnline: true)
+    #expect(items.first == .model("demo-opus-5.5"))
+    #expect(items.contains(.thinking("off")))
+    #expect(items.contains(.activity("running bash")))
+    #expect(items.contains(.subagents))
+    #expect(items.contains(.cron))
+    // The plain line is still the item texts joined.
+    #expect(
+        StatusLineFormat.line(status, isOnline: true) == items.map(\.text).joined(separator: " · ")
+    )
+    // Offline keeps the model item (read-only text in the UI) and drops the rest.
+    let offline = StatusLineFormat.items(status, isOnline: false)
+    #expect(offline == [.model("demo-opus-5.5")])
+}
+
+// MARK: - View-model: confirmation before any write
+
+@Test @MainActor func modelSwitchSendsNothingUntilConfirmedThenRefreshesRoster() async throws {
+    let dir = makeTempDir("pf-vm-model")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", modelId: "demo-opus-5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.configure(models: [
+        AvailableModel(provider: "demo-provider", id: "demo-opus-5", name: "demo-opus-5.5"),
+        AvailableModel(provider: "demo-alt", id: "demo-neon-4", name: "demo-neon-4"),
+    ])
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    #expect(vm.selectedEntry?.isOnline == true)
+
+    await vm.loadAvailableModels()
+    #expect(vm.availableModels.count == 2)
+    #expect(status.modelsFetchCount() == 1)
+
+    // Choosing a model only stages the confirmation; nothing is sent yet.
+    vm.requestModelSwitch(to: vm.availableModels[1])
+    #expect(vm.pendingModelSwitch?.toModel.id == "demo-neon-4")
+    #expect(vm.pendingModelSwitch?.fromModelName == "demo-opus-5.5")
+    #expect(status.setModelCalls.isEmpty)
+
+    // Cancel: still nothing sent.
+    vm.cancelModelSwitch()
+    #expect(vm.pendingModelSwitch == nil)
+    #expect(status.setModelCalls.isEmpty)
+
+    // Request again and confirm: set_model goes out with the provider/id pair,
+    // and the roster refreshes right after success (no session event follows).
+    vm.requestModelSwitch(to: vm.availableModels[1])
+    let refreshesBefore = lister.callCount()
+    await vm.confirmModelSwitch()
+    #expect(status.setModelCalls == [
+        FakeStatusController.SetModelCall(
+            activeSessionId: "live-alpha-1",
+            provider: "demo-alt",
+            modelId: "demo-neon-4"
+        )
+    ])
+    #expect(lister.callCount() == refreshesBefore + 1)
+    #expect(vm.pendingModelSwitch == nil)
+    #expect(vm.statusActionError == nil)
+    vm.stop()
+}
+
+@Test @MainActor func thinkingChangeSendsNothingUntilConfirmed() async throws {
+    let dir = makeTempDir("pf-vm-thinking")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: [
+            "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: ["off", "low", "high"]),
+        ]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+
+    // The menu is limited to the snapshot's levels, in canonical order.
+    #expect(vm.supportedThinkingLevels == [.off, .low, .high])
+
+    vm.requestThinkingChange(to: .high)
+    #expect(vm.pendingThinkingChange?.toLevel == "high")
+    #expect(vm.pendingThinkingChange?.fromLevel == "off")
+    #expect(status.setThinkingCalls.isEmpty)
+
+    vm.cancelThinkingChange()
+    #expect(vm.pendingThinkingChange == nil)
+
+    vm.requestThinkingChange(to: .high)
+    let refreshesBefore = lister.callCount()
+    await vm.confirmThinkingChange()
+    #expect(status.setThinkingCalls == [
+        FakeStatusController.SetThinkingCall(activeSessionId: "live-alpha-1", level: "high")
+    ])
+    #expect(lister.callCount() == refreshesBefore + 1)
+    #expect(vm.statusActionError == nil)
+    vm.stop()
+}
+
+@Test @MainActor func thinkingMenuFallsBackToOffOnlyForNonReasoningModels() async throws {
+    let dir = makeTempDir("pf-vm-thinking-off")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(
+                modelName: "demo-glm-5.3",
+                modelId: "demo-glm-5",
+                modelReasoning: false,
+                thinkingLevel: "high"
+            )
+        ),
+    ])
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: [
+            "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil),
+        ]),
+        statusController: FakeStatusController(),
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    // No snapshot levels and reasoning:false: only off is offered.
+    #expect(vm.supportedThinkingLevels == [.off])
+    vm.stop()
+}
+
+@Test @MainActor func daemonRefusalShowsInlineErrorAndKeepsRoster() async throws {
+    let dir = makeTempDir("pf-vm-refusal")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.configure(
+        models: [AvailableModel(provider: "demo-alt", id: "demo-neon-4")],
+        setModelFailure: "simulated refusal",
+        setThinkingFailure: "simulated thinking refusal"
+    )
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    await vm.loadAvailableModels()
+
+    // set_model refused: error shown inline, roster not refreshed.
+    vm.requestModelSwitch(to: vm.availableModels[0])
+    let refreshesBefore = lister.callCount()
+    await vm.confirmModelSwitch()
+    #expect(vm.statusActionError?.contains("simulated refusal") == true)
+    #expect(lister.callCount() == refreshesBefore)
+    vm.clearStatusActionError()
+    #expect(vm.statusActionError == nil)
+
+    // set_thinking_level refused: same.
+    vm.requestThinkingChange(to: .medium)
+    await vm.confirmThinkingChange()
+    #expect(vm.statusActionError?.contains("simulated thinking refusal") == true)
+    vm.stop()
+}
+
+@Test @MainActor func offlineEntriesNeverQueryOrSwitch() async throws {
+    let dir = makeTempDir("pf-vm-offline")
+    let lister = CountingLister(sessions: [])
+    let status = FakeStatusController()
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    // bot-alpha's worker is not live: the entry is offline.
+    #expect(vm.selectedEntry?.isOnline == false)
+
+    await vm.loadAvailableModels()
+    #expect(vm.availableModels.isEmpty)
+    #expect(status.modelsFetchCount() == 0)
+    vm.requestModelSwitch(to: AvailableModel(provider: "demo-alt", id: "demo-neon-4"))
+    #expect(vm.pendingModelSwitch == nil)
+    vm.requestThinkingChange(to: .high)
+    #expect(vm.pendingThinkingChange == nil)
+    await vm.loadHeartbeats()
+    await vm.loadSubagents()
+    #expect(status.heartbeatFetchCount() == 0)
+    #expect(status.subagentFetchCount() == 0)
+    vm.stop()
+}
+
+// MARK: - View-model: heartbeat and subagent popovers
+
+@Test @MainActor func popoversFetchOnOpenAndHeartbeatsRefetchOnChangeBroadcast() async throws {
+    let dir = makeTempDir("pf-vm-popovers")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.configure(
+        jobs: [
+            HeartbeatJob(
+                label: "demo-check",
+                scheduleExpression: "*/5 * * * *",
+                status: "active",
+                deliveryMode: "steer",
+                runCount: 42,
+                prompt: "Check the fake demo metrics and report only what changed."
+            )
+        ],
+        children: [
+            SubagentChild(
+                sessionName: "research-worker",
+                model: "demo-provider/demo-glm-5.3",
+                status: "running",
+                durationMs: 84_000,
+                label: "Collect fake release notes for the demo."
+            )
+        ]
+    )
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)
+    ])
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: attacher,
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+
+    // Heartbeats popover: fetch on open.
+    vm.setHeartbeatPopoverOpen(true)
+    _ = await waitUntil { status.heartbeatFetchCount() == 1 }
+    #expect(vm.heartbeatJobs.count == 1)
+    #expect(vm.heartbeatJobs.first?.label == "demo-check")
+
+    // A bare heartbeats_changed broadcast refetches while the popover is open.
+    let fetchesBefore = status.heartbeatFetchCount()
+    attacher.handle()?.sendEvent(
+        DaemonEventFrame(type: "heartbeats_changed", value: jsonValue(#"{"type":"heartbeats_changed"}"#))
+    )
+    _ = await waitUntil { status.heartbeatFetchCount() == fetchesBefore + 1 }
+
+    // With the popover closed, the same broadcast does not fetch.
+    vm.setHeartbeatPopoverOpen(false)
+    let closedCount = status.heartbeatFetchCount()
+    attacher.handle()?.sendEvent(
+        DaemonEventFrame(type: "heartbeats_changed", value: jsonValue(#"{"type":"heartbeats_changed"}"#))
+    )
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    #expect(status.heartbeatFetchCount() == closedCount)
+
+    // Subagents popover: fetch on open.
+    await vm.loadSubagents()
+    #expect(vm.subagentChildren.count == 1)
+    #expect(vm.subagentChildren.first?.sessionName == "research-worker")
+    #expect(vm.subagentChildren.first?.durationMs == 84_000)
+    vm.stop()
+}
+
+// MARK: - End-to-end over the fake Unix socket
+
+@Test func statusControllerSpeaksTheWireAgainstTheFakeDaemon() async throws {
+    let server = try DemoDaemonServer(
+        sessions: [
+            DemoSession(
+                activeSessionId: "fake-session-alpha",
+                sessionName: "bot-alpha",
+                status: SessionStatus(
+                    modelName: "demo-opus-5.5",
+                    modelId: "demo-opus-5",
+                    modelReasoning: true,
+                    thinkingLevel: "off"
+                ),
+                heartbeats: [
+                    HeartbeatJob(
+                        label: "demo-check",
+                        scheduleExpression: "*/5 * * * *",
+                        nextRunAt: Date().addingTimeInterval(120),
+                        status: "active",
+                        deliveryMode: "steer",
+                        runCount: 42,
+                        prompt: "Check the fake demo metrics."
+                    )
+                ],
+                children: [
+                    SubagentChild(
+                        sessionName: "research-worker",
+                        model: "demo-provider/demo-glm-5.3",
+                        status: "running",
+                        durationMs: 84_000,
+                        label: "Collect fake release notes for the demo."
+                    )
+                ]
+            ),
+        ],
+        enablePeriodicDemoEvents: false
+    )
+    defer { server.stop() }
+
+    let controller = DaemonStatusController(socketPath: server.socketPath)
+
+    // get_available_models: the fake catalogue decodes.
+    let models = try await controller.availableModels(activeSessionId: "fake-session-alpha")
+    #expect(models.count == 3)
+    #expect(models.contains { $0.provider == "demo-provider" && $0.id == "demo-opus-5" })
+
+    // set_model: the wire carries the provider/id pair, and the roster row
+    // reflects the new model right after (the daemon sends no event).
+    let newModel = try await controller.setModel(
+        activeSessionId: "fake-session-alpha",
+        provider: "demo-alt",
+        modelId: "demo-neon-4"
+    )
+    #expect(newModel.id == "demo-neon-4")
+    let recorded = server.recordedStatusCommands()["set_model"]?.first
+    #expect(recorded?["activeSessionId"]?.stringValue == "fake-session-alpha")
+    #expect(recorded?["provider"]?.stringValue == "demo-alt")
+    #expect(recorded?["modelId"]?.stringValue == "demo-neon-4")
+
+    let lister = DaemonSessionLister(socketPath: server.socketPath)
+    let sessions = try await lister.listSessions()
+    #expect(
+        sessions.first { $0.activeSessionId == "fake-session-alpha" }?.status?.modelName == "demo-neon-4"
+    )
+
+    // set_thinking_level, cron_list, get_rlm_children over the same wire.
+    try await controller.setThinkingLevel(activeSessionId: "fake-session-alpha", level: "high")
+    let thinking = server.recordedStatusCommands()["set_thinking_level"]?.first
+    #expect(thinking?["level"]?.stringValue == "high")
+
+    let jobs = try await controller.heartbeats(activeSessionId: "fake-session-alpha")
+    #expect(jobs.count == 1)
+    #expect(jobs.first?.label == "demo-check")
+    #expect(jobs.first?.scheduleExpression == "*/5 * * * *")
+    #expect(jobs.first?.deliveryMode == "steer")
+    #expect(jobs.first?.runCount == 42)
+    #expect(jobs.first?.prompt == "Check the fake demo metrics.")
+
+    let children = try await controller.subagents(activeSessionId: "fake-session-alpha")
+    #expect(children.count == 1)
+    #expect(children.first?.sessionName == "research-worker")
+    #expect(children.first?.durationMs == 84_000)
+
+    // A refusal surfaces as an error, not a crash.
+    server.setSetModelFailure("simulated refusal")
+    do {
+        _ = try await controller.setModel(
+            activeSessionId: "fake-session-alpha",
+            provider: "demo-alt",
+            modelId: "demo-neon-4"
+        )
+        Issue.record("set_model should have thrown")
+    } catch let error as DaemonClient.ClientError {
+        guard case let .daemonRefusal(command, message) = error else {
+            Issue.record("unexpected error kind")
+            return
+        }
+        #expect(command == "set_model")
+        #expect(message?.contains("simulated refusal") == true)
+    }
+}
+
+@Test @MainActor func endToEndModelSwitchAndHeartbeatPopoverOverFakeSocket() async throws {
+    let dir = makeTempDir("pf-e2e-status")
+    let env = try DemoEnvironment(
+        agentDirectory: dir,
+        resetFleetFile: true,
+        enablePeriodicDemoEvents: false
+    )
+    defer { env.stop() }
+
+    let vm = env.makeViewModel(foregroundInterval: 60, backgroundInterval: 60)
+    await vm.refreshNow()
+
+    // 1. Model menu: bot-alpha offers the fake catalogue; switching to the
+    // fake Neon model refreshes the roster and the status line follows.
+    vm.select("bot-alpha")
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+
+    await vm.loadAvailableModels()
+    #expect(vm.availableModels.contains { $0.id == "demo-neon-4" })
+    #expect(vm.supportedThinkingLevels == [.off, .low, .high])
+
+    guard let neon = vm.availableModels.first(where: { $0.id == "demo-neon-4" }) else {
+        Issue.record("fake catalogue should contain the Neon model")
+        return
+    }
+    vm.requestModelSwitch(to: neon)
+    #expect(vm.pendingModelSwitch != nil)
+    await vm.confirmModelSwitch()
+    let switched = await waitUntil { vm.selectedEntry?.status?.modelName == "demo-neon-4" }
+    #expect(switched)
+    #expect(vm.statusActionError == nil)
+
+    // 2. set_model refusal: error line appears, roster keeps the old model.
+    env.server.setSetModelFailure("simulated refusal")
+    vm.requestModelSwitch(to: neon)
+    await vm.confirmModelSwitch()
+    #expect(vm.statusActionError?.contains("simulated refusal") == true)
+    #expect(vm.selectedEntry?.status?.modelName == "demo-neon-4")
+    env.server.setSetModelFailure(nil)
+
+    // 3. Heartbeats popover for bot-beta: fetch on open, refetch when the
+    // daemon broadcasts heartbeats_changed while open.
+    vm.select("bot-beta")
+    let betaAttached = await waitUntil { vm.connectionState == .attached }
+    #expect(betaAttached)
+    let cronBefore = env.server.recordedStatusCommands()["cron_list"]?.count ?? 0
+
+    vm.setHeartbeatPopoverOpen(true)
+    let fetched = await waitUntil {
+        (env.server.recordedStatusCommands()["cron_list"]?.count ?? 0) > cronBefore
+    }
+    #expect(fetched)
+    let jobsLoaded = await waitUntil { vm.heartbeatJobs.count == 2 }
+    #expect(jobsLoaded)
+    #expect(vm.heartbeatJobs.first?.label == "demo-check")
+    #expect(vm.heartbeatJobs.first?.scheduleExpression == "*/5 * * * *")
+
+    env.server.pushHeartbeatsChanged()
+    let refetched = await waitUntil {
+        (env.server.recordedStatusCommands()["cron_list"]?.count ?? 0) > cronBefore + 1
+    }
+    #expect(refetched)
+    // The refetch keeps the list mounted (no reset while the popover is open).
+    #expect(vm.heartbeatJobs.count == 2)
+
+    // 4. Subagents popover for bot-alpha's fake children.
+    vm.select("bot-alpha")
+    let reattached = await waitUntil { vm.connectionState == .attached }
+    #expect(reattached)
+    await vm.loadSubagents()
+    #expect(vm.subagentChildren.count == 2)
+    #expect(vm.subagentChildren.first?.sessionName == "research-worker")
+
+    vm.stop()
+}

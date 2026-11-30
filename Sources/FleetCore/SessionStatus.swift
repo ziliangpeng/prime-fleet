@@ -13,6 +13,10 @@ import Foundation
 public struct SessionStatus: Equatable, Sendable {
     /// `model.name`, falling back to `model.id`.
     public let modelName: String?
+    /// `model.id` (issue #38: marks the current model in the switch menu).
+    public let modelId: String?
+    /// `model.reasoning` (issue #38: false models only support `thinking off`).
+    public let modelReasoning: Bool?
     /// `thinkingLevel` ("off", "low", "medium", "high").
     public let thinkingLevel: String?
     public let isStreaming: Bool
@@ -34,6 +38,8 @@ public struct SessionStatus: Equatable, Sendable {
 
     public init(
         modelName: String? = nil,
+        modelId: String? = nil,
+        modelReasoning: Bool? = nil,
         thinkingLevel: String? = nil,
         isStreaming: Bool = false,
         isRunningTools: Bool = false,
@@ -50,6 +56,8 @@ public struct SessionStatus: Equatable, Sendable {
         cost: Double = 0
     ) {
         self.modelName = modelName
+        self.modelId = modelId
+        self.modelReasoning = modelReasoning
         self.thinkingLevel = thinkingLevel
         self.isStreaming = isStreaming
         self.isRunningTools = isRunningTools
@@ -70,6 +78,8 @@ public struct SessionStatus: Equatable, Sendable {
     /// carries none of them (older daemon, or a shape that never has them).
     public init?(value: JSONValue) {
         let modelName = value["model"]?["name"]?.stringValue ?? value["model"]?["id"]?.stringValue
+        let modelId = value["model"]?["id"]?.stringValue
+        let modelReasoning = value["model"]?["reasoning"]?.boolValue
         let thinkingLevel = value["thinkingLevel"]?.stringValue
         let isStreaming = value["isStreaming"]?.boolValue ?? false
         let isRunningTools = value["isRunningTools"]?.boolValue ?? false
@@ -102,6 +112,8 @@ public struct SessionStatus: Equatable, Sendable {
 
         self.init(
             modelName: modelName,
+            modelId: modelId,
+            modelReasoning: modelReasoning,
             thinkingLevel: thinkingLevel,
             isStreaming: isStreaming,
             isRunningTools: isRunningTools,
@@ -120,39 +132,83 @@ public struct SessionStatus: Equatable, Sendable {
     }
 }
 
+/// One item of the status line under the input bar. `StatusLineFormat.items`
+/// is the single source both the plain-text line (issue #32) and the
+/// interactive status line (issue #38: model/thinking menus, heartbeat and
+/// subagent popovers) render from.
+public enum StatusLineItem: Equatable, Sendable {
+    /// The model name; a menu switching the model (issue #38).
+    case model(String)
+    /// The thinking level; a menu switching it (issue #38).
+    case thinking(String)
+    /// The most specific current activity detail.
+    case activity(String)
+    /// Running subagents; opens the subagents popover (issue #38).
+    case subagents
+    /// Registered cron (heartbeats); opens the heartbeats popover (issue #38).
+    case cron
+    case queued(Int)
+    case steering(Int)
+    case followUps(Int)
+    case usage(String)
+    case cost(String)
+
+    /// The item's plain-text label (menu and popover affordances included).
+    public var text: String {
+        switch self {
+        case let .model(name): return name
+        case let .thinking(level): return "thinking \(level)"
+        case let .activity(detail): return detail
+        case .subagents: return "⑂ subagents"
+        case .cron: return "⏱ cron"
+        case let .queued(count): return "\(count) queued"
+        case let .steering(count): return "\(count) steering"
+        case let .followUps(count): return count == 1 ? "1 follow-up" : "\(count) follow-ups"
+        case let .usage(usage): return usage
+        case let .cost(cost): return cost
+        }
+    }
+}
+
 /// The one-line status format under the input bar (issue #32), e.g.
 /// `opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued ·
 /// 257k in / 2.4k out · $0.29`. Items that are false or empty are left out;
 /// an offline entry shows only what is known (the model), or nothing.
 public enum StatusLineFormat {
     public static func line(_ status: SessionStatus, isOnline: Bool) -> String {
-        var items: [String] = []
+        items(status, isOnline: isOnline).map(\.text).joined(separator: " · ")
+    }
+
+    /// The status line's items in display order (issue #32; issue #38 makes
+    /// the model, thinking, subagents and cron items interactive).
+    public static func items(_ status: SessionStatus, isOnline: Bool) -> [StatusLineItem] {
+        var items: [StatusLineItem] = []
         if let modelName = status.modelName, !modelName.isEmpty {
-            items.append(modelName)
+            items.append(.model(modelName))
         }
         guard isOnline else {
-            return items.joined(separator: " · ")
+            return items
         }
         if let thinking = status.thinkingLevel, !thinking.isEmpty {
-            items.append("thinking \(thinking)")
+            items.append(.thinking(thinking))
         }
         if let activity = activityDetail(status) {
-            items.append(activity)
+            items.append(.activity(activity))
         }
         if status.hasRunningSubagents {
-            items.append("⑂ subagents")
+            items.append(.subagents)
         }
         if status.hasRegisteredCronJob {
-            items.append("⏱ cron")
+            items.append(.cron)
         }
         if status.queuedCount > 0 {
-            items.append("\(status.queuedCount) queued")
+            items.append(.queued(status.queuedCount))
         }
         if status.steeringCount > 0 {
-            items.append("\(status.steeringCount) steering")
+            items.append(.steering(status.steeringCount))
         }
         if status.followUpCount > 0 {
-            items.append(status.followUpCount == 1 ? "1 follow-up" : "\(status.followUpCount) follow-ups")
+            items.append(.followUps(status.followUpCount))
         }
         if status.inputTokens > 0 || status.outputTokens > 0 {
             var parts: [String] = []
@@ -162,12 +218,12 @@ public enum StatusLineFormat {
             if status.outputTokens > 0 {
                 parts.append("\(tokenCount(status.outputTokens)) out")
             }
-            items.append(parts.joined(separator: " / "))
+            items.append(.usage(parts.joined(separator: " / ")))
         }
         if status.cost > 0 {
-            items.append(cost(status.cost))
+            items.append(.cost(cost(status.cost)))
         }
-        return items.joined(separator: " · ")
+        return items
     }
 
     /// The single most specific current activity (issue #32 objective:

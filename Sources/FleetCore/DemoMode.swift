@@ -31,6 +31,13 @@ public struct DemoSession: Sendable {
     /// model, thinking level, activity detail flags, subagents, cron, queued
     /// messages and usage, so the status line is visible in demo mode.
     public var status: SessionStatus?
+    /// Fake heartbeats served by `cron_list` (issue #38).
+    public var heartbeats: [HeartbeatJob]
+    /// Fake subagents served by `get_rlm_children` (issue #38).
+    public var children: [SubagentChild]
+    /// Thinking levels echoed into the attach snapshot's `state`
+    /// (issue #38); nil means the snapshot omits the field.
+    public var availableThinkingLevels: [String]?
 
     public init(
         activeSessionId: String,
@@ -44,7 +51,10 @@ public struct DemoSession: Sendable {
         sessionFile: String? = nil,
         firstMessage: String? = nil,
         messages: [JSONValue] = [],
-        status: SessionStatus? = nil
+        status: SessionStatus? = nil,
+        heartbeats: [HeartbeatJob] = [],
+        children: [SubagentChild] = [],
+        availableThinkingLevels: [String]? = nil
     ) {
         self.activeSessionId = activeSessionId
         self.sessionId = sessionId ?? activeSessionId
@@ -58,6 +68,9 @@ public struct DemoSession: Sendable {
         self.firstMessage = firstMessage ?? DemoSession.firstUserMessage(in: messages)
         self.messages = messages
         self.status = status
+        self.heartbeats = heartbeats
+        self.children = children
+        self.availableThinkingLevels = availableThinkingLevels
     }
 
     /// The session's first user message, as the daemon reports it in `firstMessage`.
@@ -102,6 +115,11 @@ public final class DemoDaemonServer: @unchecked Sendable {
     private var createdSessionCount = 0
     private var sendFailureMessage: String?
     private var createFailureMessage: String?
+    // Issue #38: raw command objects of the status-line commands, by type.
+    private var statusCommands: [String: [JSONValue]] = [:]
+    private var setModelFailureMessage: String?
+    private var setThinkingFailureMessage: String?
+    private var statusQueryFailureMessage: String?
 
     public init(
         sessions: [DemoSession] = DemoFixtures.defaultSessions(),
@@ -284,6 +302,43 @@ public final class DemoDaemonServer: @unchecked Sendable {
         lock.withLock { createFailureMessage = message }
     }
 
+    /// The raw command objects of the issue #38 status commands, by `type`
+    /// (`get_available_models`, `set_model`, `set_thinking_level`,
+    /// `cron_list`, `get_rlm_children`), in order.
+    public func recordedStatusCommands() -> [String: [JSONValue]] {
+        lock.withLock { statusCommands }
+    }
+
+    /// Make the next `set_model` respond `success: false` (issue #38 tests).
+    public func setSetModelFailure(_ message: String?) {
+        lock.withLock { setModelFailureMessage = message }
+    }
+
+    /// Make the next `set_thinking_level` respond `success: false`.
+    public func setSetThinkingFailure(_ message: String?) {
+        lock.withLock { setThinkingFailureMessage = message }
+    }
+
+    /// Make the next read-only status query (`get_available_models`,
+    /// `cron_list`, `get_rlm_children`) respond `success: false`.
+    public func setStatusQueryFailure(_ message: String?) {
+        lock.withLock { statusQueryFailureMessage = message }
+    }
+
+    /// Broadcast a bare `{"type":"heartbeats_changed"}` frame to every
+    /// attached client, as the real daemon does when a session's cron jobs
+    /// change (issue #38).
+    public func pushHeartbeatsChanged() {
+        let targets: [Int32] = lock.withLock {
+            Array(clientFDs)
+        }
+        let frame: JSONValue = .object(["type": .string("heartbeats_changed")])
+        guard let line = encodeLine(frame) else { return }
+        for fd in targets {
+            writeAll(fd: fd, text: line)
+        }
+    }
+
     // MARK: - Socket server
 
     private func acceptLoop() {
@@ -382,10 +437,14 @@ public final class DemoDaemonServer: @unchecked Sendable {
                     }
                     if let status = session.status {
                         if let modelName = status.modelName {
-                            row["model"] = .object([
-                                "id": .string(modelName),
+                            var modelFields: [String: JSONValue] = [
+                                "id": .string(status.modelId ?? modelName),
                                 "name": .string(modelName),
-                            ])
+                            ]
+                            if let reasoning = status.modelReasoning {
+                                modelFields["reasoning"] = .bool(reasoning)
+                            }
+                            row["model"] = .object(modelFields)
                         }
                         if let thinkingLevel = status.thinkingLevel {
                             row["thinkingLevel"] = .string(thinkingLevel)
@@ -449,12 +508,16 @@ public final class DemoDaemonServer: @unchecked Sendable {
             }
 
             let snapshotId = "\(activeId)-demo-g1-\(lastSeq)"
+            var stateFields: [String: JSONValue] = [
+                "status": .string(session.activity),
+                "isStreaming": .bool(session.activity == "working"),
+                "sessionFile": .string("/tmp/\(session.sessionId).jsonl"),
+            ]
+            if let levels = session.availableThinkingLevels {
+                stateFields["availableThinkingLevels"] = .array(levels.map { .string($0) })
+            }
             let header: JSONValue = .object([
-                "state": .object([
-                    "status": .string(session.activity),
-                    "isStreaming": .bool(session.activity == "working"),
-                    "sessionFile": .string("/tmp/\(session.sessionId).jsonl"),
-                ]),
+                "state": .object(stateFields),
                 "summary": .object([
                     "activity": .string(session.activity),
                 ]),
@@ -758,6 +821,155 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 }
             }
 
+        case "get_available_models":
+            recordStatusCommand(type, cmd)
+            let failure: String? = lock.withLock { statusQueryFailureMessage }
+            let response: JSONValue
+            if let failure {
+                response = refusal(id, type, failure)
+            } else {
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string(type),
+                    "success": .bool(true),
+                    "data": .object([
+                        "models": .array(Self.fakeAvailableModels.map { model in
+                            var fields: [String: JSONValue] = [
+                                "provider": .string(model.provider),
+                                "id": .string(model.id),
+                                "name": .string(model.name ?? model.id),
+                            ]
+                            if let reasoning = model.reasoning {
+                                fields["reasoning"] = .bool(reasoning)
+                            }
+                            return .object(fields)
+                        })
+                    ]),
+                ])
+            }
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
+        case "set_model":
+            recordStatusCommand(type, cmd)
+            let activeId = cmd["activeSessionId"]?.stringValue ?? ""
+            let provider = cmd["provider"]?.stringValue ?? ""
+            let modelId = cmd["modelId"]?.stringValue ?? ""
+            let outcome: (err: String?, name: String?) = lock.withLock {
+                if let err = setModelFailureMessage { return (err, nil) }
+                guard var session = sessions[activeId] else {
+                    return ("no such session: \(activeId)", nil)
+                }
+                let displayName = Self.fakeAvailableModels.first {
+                    $0.provider == provider && $0.id == modelId
+                }?.name ?? modelId
+                session.status = Self.status(session.status, modelProvider: provider, modelId: modelId, modelName: displayName)
+                sessions[activeId] = session
+                return (nil, displayName)
+            }
+            let response: JSONValue
+            if let err = outcome.err {
+                response = refusal(id, type, err)
+            } else {
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string(type),
+                    "success": .bool(true),
+                    "data": .object([
+                        "provider": .string(provider),
+                        "id": .string(modelId),
+                        "name": .string(outcome.name ?? modelId),
+                    ]),
+                ])
+            }
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
+        case "set_thinking_level":
+            recordStatusCommand(type, cmd)
+            let activeId = cmd["activeSessionId"]?.stringValue ?? ""
+            let level = cmd["level"]?.stringValue ?? ""
+            let err: String? = lock.withLock {
+                if let err = setThinkingFailureMessage { return err }
+                guard var session = sessions[activeId] else {
+                    return "no such session: \(activeId)"
+                }
+                session.status = Self.status(session.status, thinkingLevel: level)
+                sessions[activeId] = session
+                return nil
+            }
+            let response: JSONValue
+            if let err {
+                response = refusal(id, type, err)
+            } else {
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string(type),
+                    "success": .bool(true),
+                    "data": .object([:]),
+                ])
+            }
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
+        case "cron_list":
+            recordStatusCommand(type, cmd)
+            let activeId = cmd["activeSessionId"]?.stringValue ?? ""
+            let failure: String? = lock.withLock { statusQueryFailureMessage }
+            let jobs: [HeartbeatJob]
+            if failure != nil {
+                jobs = []
+            } else {
+                jobs = lock.withLock { sessions[activeId]?.heartbeats ?? [] }
+            }
+            let response: JSONValue
+            if let failure {
+                response = refusal(id, type, failure)
+            } else {
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string(type),
+                    "success": .bool(true),
+                    "data": .object(["jobs": .array(jobs.map(Self.encodeHeartbeat))]),
+                ])
+            }
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
+        case "get_rlm_children":
+            recordStatusCommand(type, cmd)
+            let activeId = cmd["activeSessionId"]?.stringValue ?? ""
+            let failure: String? = lock.withLock { statusQueryFailureMessage }
+            let children: [SubagentChild]
+            if failure != nil {
+                children = []
+            } else {
+                children = lock.withLock { sessions[activeId]?.children ?? [] }
+            }
+            let response: JSONValue
+            if let failure {
+                response = refusal(id, type, failure)
+            } else {
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string(type),
+                    "success": .bool(true),
+                    "data": .object(["children": .array(children.map(Self.encodeChild))]),
+                ])
+            }
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
         default:
             let err: JSONValue = .object([
                 "type": .string("response"),
@@ -770,6 +982,114 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 writeAll(fd: fd, text: encoded)
             }
         }
+    }
+
+    private func recordStatusCommand(_ type: String, _ cmd: JSONValue) {
+        lock.withLock {
+            statusCommands[type, default: []].append(cmd)
+        }
+    }
+
+    private func refusal(_ id: String, _ command: String, _ error: String) -> JSONValue {
+        .object([
+            "type": .string("response"),
+            "id": .string(id),
+            "command": .string(command),
+            "success": .bool(false),
+            "error": .string(error),
+        ])
+    }
+
+    /// The fake model catalogue `get_available_models` serves (A7: fake data).
+    private static let fakeAvailableModels: [(provider: String, id: String, name: String?, reasoning: Bool?)] = [
+        ("demo-provider", "demo-opus-5", "demo-opus-5.5", true),
+        ("demo-provider", "demo-glm-5", "demo-glm-5.3", false),
+        ("demo-alt", "demo-neon-4", "demo-neon-4", nil),
+    ]
+
+    /// A copy of `status` with the model replaced (the fake `set_model`).
+    private static func status(
+        _ status: SessionStatus?,
+        modelProvider: String,
+        modelId: String,
+        modelName: String
+    ) -> SessionStatus {
+        SessionStatus(
+            modelName: modelName,
+            modelId: modelId,
+            modelReasoning: status?.modelReasoning,
+            thinkingLevel: status?.thinkingLevel,
+            isStreaming: status?.isStreaming ?? false,
+            isRunningTools: status?.isRunningTools ?? false,
+            isBashRunning: status?.isBashRunning ?? false,
+            isCompacting: status?.isCompacting ?? false,
+            isQuotaParked: status?.isQuotaParked ?? false,
+            hasRunningSubagents: status?.hasRunningSubagents ?? false,
+            hasRegisteredCronJob: status?.hasRegisteredCronJob ?? false,
+            queuedCount: status?.queuedCount ?? 0,
+            steeringCount: status?.steeringCount ?? 0,
+            followUpCount: status?.followUpCount ?? 0,
+            inputTokens: status?.inputTokens ?? 0,
+            outputTokens: status?.outputTokens ?? 0,
+            cost: status?.cost ?? 0
+        )
+    }
+
+    /// A copy of `status` with the thinking level replaced (fake `set_thinking_level`).
+    private static func status(_ status: SessionStatus?, thinkingLevel: String) -> SessionStatus {
+        SessionStatus(
+            modelName: status?.modelName,
+            modelId: status?.modelId,
+            modelReasoning: status?.modelReasoning,
+            thinkingLevel: thinkingLevel,
+            isStreaming: status?.isStreaming ?? false,
+            isRunningTools: status?.isRunningTools ?? false,
+            isBashRunning: status?.isBashRunning ?? false,
+            isCompacting: status?.isCompacting ?? false,
+            isQuotaParked: status?.isQuotaParked ?? false,
+            hasRunningSubagents: status?.hasRunningSubagents ?? false,
+            hasRegisteredCronJob: status?.hasRegisteredCronJob ?? false,
+            queuedCount: status?.queuedCount ?? 0,
+            steeringCount: status?.steeringCount ?? 0,
+            followUpCount: status?.followUpCount ?? 0,
+            inputTokens: status?.inputTokens ?? 0,
+            outputTokens: status?.outputTokens ?? 0,
+            cost: status?.cost ?? 0
+        )
+    }
+
+    private static func encodeHeartbeat(_ job: HeartbeatJob) -> JSONValue {
+        var fields: [String: JSONValue] = [:]
+        if let label = job.label { fields["label"] = .string(label) }
+        if let expression = job.scheduleExpression {
+            fields["schedule"] = .object([
+                "kind": .string("cron"),
+                "expression": .string(expression),
+            ])
+        }
+        if let next = job.nextRunAt { fields["nextRunAt"] = .string(isoStatic(next)) }
+        if let last = job.lastRunAt { fields["lastRunAt"] = .string(isoStatic(last)) }
+        if let status = job.status { fields["status"] = .string(status) }
+        if let mode = job.deliveryMode { fields["deliveryMode"] = .string(mode) }
+        fields["runCount"] = .int(Int64(job.runCount))
+        if let prompt = job.prompt { fields["prompt"] = .string(prompt) }
+        return .object(fields)
+    }
+
+    private static func encodeChild(_ child: SubagentChild) -> JSONValue {
+        var fields: [String: JSONValue] = ["id": .string(child.id)]
+        if let name = child.sessionName { fields["sessionName"] = .string(name) }
+        if let model = child.model { fields["model"] = .string(model) }
+        if let status = child.status { fields["status"] = .string(status) }
+        if let durationMs = child.durationMs { fields["durationMs"] = .int(Int64(durationMs)) }
+        if let label = child.label { fields["label"] = .string(label) }
+        return .object(fields)
+    }
+
+    private static func isoStatic(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
     }
 
     private func scheduleDemoLiveStream(activeSessionId: String) {
@@ -1139,13 +1459,32 @@ public enum DemoFixtures {
                 lastActivityAt: t8,
                 messages: alphaMessages,
                 status: SessionStatus(
-                    modelName: "opus-5.5",
+                    modelName: "demo-opus-5.5",
+                    modelId: "demo-opus-5",
+                    modelReasoning: true,
                     thinkingLevel: "off",
                     hasRunningSubagents: true,
                     inputTokens: 257_000,
                     outputTokens: 2_400,
                     cost: 0.29
-                )
+                ),
+                children: [
+                    SubagentChild(
+                        sessionName: "research-worker",
+                        model: "demo-provider/demo-glm-5.3",
+                        status: "running",
+                        durationMs: 84_000,
+                        label: "Collect fake release notes for the demo."
+                    ),
+                    SubagentChild(
+                        sessionName: "audit-worker",
+                        model: "demo-alt/demo-neon-4",
+                        status: "completed",
+                        durationMs: 12_500,
+                        label: "Run the synthetic audit and report."
+                    ),
+                ],
+                availableThinkingLevels: ["off", "low", "high"]
             ),
             DemoSession(
                 activeSessionId: "fake-session-beta",
@@ -1154,7 +1493,9 @@ public enum DemoFixtures {
                 lastActivityAt: now.addingTimeInterval(-30),
                 messages: betaMessages,
                 status: SessionStatus(
-                    modelName: "glm-5.3",
+                    modelName: "demo-glm-5.3",
+                    modelId: "demo-glm-5",
+                    modelReasoning: false,
                     thinkingLevel: "high",
                     isStreaming: true,
                     isBashRunning: true,
@@ -1164,7 +1505,30 @@ public enum DemoFixtures {
                     inputTokens: 12_400,
                     outputTokens: 858,
                     cost: 1.5758
-                )
+                ),
+                heartbeats: [
+
+                    HeartbeatJob(
+                        label: "demo-check",
+                        scheduleExpression: "*/5 * * * *",
+                        nextRunAt: now.addingTimeInterval(120),
+                        lastRunAt: now.addingTimeInterval(-180),
+                        status: "active",
+                        deliveryMode: "steer",
+                        runCount: 42,
+                        prompt: "Check the fake demo metrics and report only what changed."
+                    ),
+                    HeartbeatJob(
+                        label: "demo-digest",
+                        scheduleExpression: "0 9 * * 1",
+                        nextRunAt: now.addingTimeInterval(86_400),
+                        status: "active",
+                        deliveryMode: "follow_up",
+                        runCount: 3,
+                        prompt: "Write the weekly fake digest."
+                    ),
+                ],
+                availableThinkingLevels: ["off", "low", "medium", "high"]
             ),
             // bot-gamma is an active bot whose worker is not live: a saved
             // row with history, woken through `create` on demand.
@@ -1346,6 +1710,7 @@ public final class DemoEnvironment: @unchecked Sendable {
         let attacher = DaemonSessionAttacher(cliPath: cliPath)
         let sender = DaemonSessionSender(cliPath: cliPath)
         let creator = DaemonSessionCreator(cliPath: cliPath)
+        let statusController = DaemonStatusController(cliPath: cliPath)
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: dir).path
         }
@@ -1355,6 +1720,7 @@ public final class DemoEnvironment: @unchecked Sendable {
             attacher: attacher,
             sender: sender,
             creator: creator,
+            statusController: statusController,
             terminalLauncher: AppleScriptTerminalLauncher(),
             sessionPath: resolveSessionPath,
             cliPath: cliPath,
