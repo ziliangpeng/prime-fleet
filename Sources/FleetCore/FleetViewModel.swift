@@ -768,8 +768,11 @@ public final class FleetViewModel {
         isFetchingModels = true
         defer { isFetchingModels = false }
         do {
-            availableModels = try await statusController.availableModels(activeSessionId: activeId)
-            modelsError = nil
+            let models = try await statusController.availableModels(activeSessionId: activeId)
+            if selectedEntry?.listID == entry.listID {
+                availableModels = models
+                modelsError = nil
+            }
         } catch {
             if selectedEntry?.listID == entry.listID {
                 modelsError = String(describing: error)
@@ -879,8 +882,11 @@ public final class FleetViewModel {
         isFetchingHeartbeats = true
         defer { isFetchingHeartbeats = false }
         do {
-            heartbeatJobs = try await statusController.heartbeats(activeSessionId: activeId)
-            heartbeatError = nil
+            let jobs = try await statusController.heartbeats(activeSessionId: activeId)
+            if selectedEntry?.listID == entry.listID {
+                heartbeatJobs = jobs
+                heartbeatError = nil
+            }
         } catch {
             if selectedEntry?.listID == entry.listID {
                 heartbeatError = String(describing: error)
@@ -898,8 +904,11 @@ public final class FleetViewModel {
         isFetchingSubagents = true
         defer { isFetchingSubagents = false }
         do {
-            subagentChildren = try await statusController.subagents(activeSessionId: activeId)
-            subagentsError = nil
+            let children = try await statusController.subagents(activeSessionId: activeId)
+            if selectedEntry?.listID == entry.listID {
+                subagentChildren = children
+                subagentsError = nil
+            }
         } catch {
             if selectedEntry?.listID == entry.listID {
                 subagentsError = String(describing: error)
@@ -911,6 +920,7 @@ public final class FleetViewModel {
     /// confirmations) when the selected row changes, so data from one entry
     /// never leaks into another's status line.
     private func resetStatusActionState() {
+        isHeartbeatPopoverOpen = false
         availableModels = []
         modelsError = nil
         statusActionError = nil

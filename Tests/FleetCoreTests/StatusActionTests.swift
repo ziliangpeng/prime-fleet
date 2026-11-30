@@ -100,6 +100,7 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
     private var setModelFailure: String?
     private var setThinkingFailure: String?
     private var queryFailure: String?
+    private var modelsDelayNanos: UInt64 = 0
     private var recordedModels: [String] = []
     private var recordedHeartbeats: [String] = []
     private var recordedSubagents: [String] = []
@@ -112,7 +113,8 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
         children: [SubagentChild] = [],
         setModelFailure: String? = nil,
         setThinkingFailure: String? = nil,
-        queryFailure: String? = nil
+        queryFailure: String? = nil,
+        modelsDelayNanos: UInt64 = 0
     ) {
         lock.withLock {
             self.models = models
@@ -121,6 +123,7 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
             self.setModelFailure = setModelFailure
             self.setThinkingFailure = setThinkingFailure
             self.queryFailure = queryFailure
+            self.modelsDelayNanos = modelsDelayNanos
         }
     }
 
@@ -129,9 +132,12 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
     }
 
     func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
-        let (models, failure) = lock.withLock {
+        let (models, failure, delay) = lock.withLock {
             recordedModels.append(activeSessionId)
-            return (self.models, queryFailure)
+            return (self.models, queryFailure, modelsDelayNanos)
+        }
+        if delay > 0 {
+            try? await Task.sleep(nanoseconds: delay)
         }
         if let failure { throw refusal("get_available_models", failure) }
         return models
@@ -675,6 +681,70 @@ private func makeStatusViewModel(
     await vm.loadSubagents()
     #expect(status.heartbeatFetchCount() == 0)
     #expect(status.subagentFetchCount() == 0)
+    vm.stop()
+}
+
+// MARK: - View-model: switching rows mid-fetch
+
+@Test @MainActor func switchingRowsDuringASlowFetchKeepsEntriesDataApart() async throws {
+    let dir = makeTempDir("pf-vm-slow-fetch")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "live-beta-1",
+            sessionId: "fake-session-beta",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-glm-5.3", thinkingLevel: "low")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.configure(
+        models: [AvailableModel(provider: "demo-alt", id: "demo-neon-4")],
+        modelsDelayNanos: 300_000_000
+    )
+    let fleetFile = writeFleetJSON(
+        dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"}
+            """#
+    )
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeAttacher(snapshots: [
+            "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil),
+            "live-beta-1": snapshotWithThinkingLevels(sessionId: "live-beta-1", levels: nil),
+        ]),
+        statusController: status
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+
+    // The heartbeat popover is open and a slow models fetch for bot-alpha is
+    // in flight when the user switches to bot-beta.
+    vm.setHeartbeatPopoverOpen(true)
+    let fetch = Task { await vm.loadAvailableModels() }
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    vm.select("bot-beta")
+    _ = await waitUntil { vm.connectionState == .attached }
+    #expect(vm.selectedEntry?.key == "bot-beta")
+    // Row switches reset per-entry state, the popover flag included.
+    #expect(vm.isHeartbeatPopoverOpen == false)
+
+    // bot-alpha's models land after the switch: they must not be applied to
+    // bot-beta's status line.
+    _ = await fetch.value
+    #expect(vm.availableModels.isEmpty)
+    #expect(vm.modelsError == nil)
     vm.stop()
 }
 
