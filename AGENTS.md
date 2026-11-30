@@ -25,6 +25,9 @@ Instead:
 - Run `python3 scripts/check_hygiene.py` before every commit and push. CI runs it too.
 - Before pushing, read the full diff, not just the final file tree.
 
+Never pass PR, Issue or commit text inline in a shell string (backticks and `$()` get executed and can
+leak local paths). Write the text to a temp file and use `--body-file` / `git commit -F`.
+
 If you find leaked data: stop, do not push, and tell the repository owner.
 
 ## 1. Commit identity
