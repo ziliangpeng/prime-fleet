@@ -38,6 +38,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   activity (`2m`, `1h`, `3d`).
 - Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
 - Context menu: Pin / Unpin, Open in Terminal.
+- Shortcut: `Cmd+Shift+X` (and Bot → Pin / Unpin) toggles pin/unpin of the selected bot.
 
 ## P5. Conversation pane — CONFIRMED
 

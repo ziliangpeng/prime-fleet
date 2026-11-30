@@ -249,6 +249,97 @@ private func fakeSnapshot(
     restarted.stop()
 }
 
+@Test @MainActor func togglePinSelectedBotPinsUnpinsPersistsAndIgnoresNoSelection() async throws {
+    let dir = makeTempDir("pf-toggle-pin")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"},
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+    """#)
+
+    let t1 = isoDate("2026-01-01T00:00:00Z")
+    let t2 = isoDate("2026-01-02T00:00:00Z")
+    let t3 = isoDate("2026-01-03T00:00:00Z")
+
+    let storeURL = dir.appendingPathComponent("state.json")
+    let store = StateStore(url: storeURL)
+    try store.save(AppState(
+        pinned: ["bot-alpha"],
+        lastSentAt: ["bot-beta": t2, "bot-gamma": t1],
+        selected: "bot-beta"
+    ))
+
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", lastActivityAt: t3),
+        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "idle", lastActivityAt: t2),
+        DaemonSessionInfo(activeSessionId: "fake-session-gamma", sessionId: "fake-session-gamma", activity: "idle", lastActivityAt: t1),
+    ])
+    let attacher = FakeSessionAttacher(snapshots: [
+        "fake-session-alpha": fakeSnapshot(sessionId: "fake-session-alpha"),
+        "fake-session-beta": fakeSnapshot(sessionId: "fake-session-beta"),
+        "fake-session-gamma": fakeSnapshot(sessionId: "fake-session-gamma"),
+    ])
+
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher
+    )
+
+    // Before roster loads (no selected bot), toggle is a no-op.
+    #expect(vm.selectedBot == nil)
+    #expect(!vm.isSelectedBotPinned)
+    vm.togglePinSelectedBot()
+    #expect(vm.state.pinned == ["bot-alpha"])
+
+    await vm.refreshNow()
+    #expect(vm.selectedBotName == "bot-beta")
+    #expect(!vm.isSelectedBotPinned)
+    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha"])
+    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-gamma"])
+
+    // Toggle on unpinned selected bot -> appends to end of Pinned and persists.
+    vm.togglePinSelectedBot()
+    #expect(vm.isSelectedBotPinned)
+    #expect(vm.selectedBotName == "bot-beta")
+    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha", "bot-beta"])
+    #expect(vm.recentBots.map(\.name) == ["bot-gamma"])
+    #expect(StateStore(url: storeURL).load().pinned == ["bot-alpha", "bot-beta"])
+
+    // Toggle again on pinned selected bot -> returns to Recent by automatic order (lastSentAt) and persists.
+    vm.togglePinSelectedBot()
+    #expect(!vm.isSelectedBotPinned)
+    #expect(vm.selectedBotName == "bot-beta")
+    #expect(vm.pinnedBots.map(\.name) == ["bot-alpha"])
+    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-gamma"])
+    #expect(StateStore(url: storeURL).load().pinned == ["bot-alpha"])
+
+    // Toggle on an already-pinned bot (bot-alpha, never messaged) -> moves to end of Recent after messaged bots.
+    vm.selectBot("bot-alpha")
+    #expect(vm.isSelectedBotPinned)
+    vm.togglePinSelectedBot()
+    #expect(!vm.isSelectedBotPinned)
+    #expect(vm.pinnedBots.isEmpty)
+    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-gamma", "bot-alpha"])
+    #expect(StateStore(url: storeURL).load().pinned.isEmpty)
+
+    // Clear selection -> toggle is a no-op and state stays persisted.
+    vm.selectBot(nil)
+    #expect(vm.selectedBot == nil)
+    #expect(!vm.isSelectedBotPinned)
+    vm.togglePinSelectedBot()
+    #expect(vm.pinnedBots.isEmpty)
+    #expect(StateStore(url: storeURL).load().pinned.isEmpty)
+
+    // Direct togglePin(_:) pins and unpins the named bot.
+    vm.togglePin("bot-gamma")
+    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma"])
+    vm.togglePin("bot-gamma")
+    #expect(vm.pinnedBots.isEmpty)
+
+    vm.stop()
+}
+
 // MARK: - New, retired, reborn, and renamed bots within one refresh
 
 @Test @MainActor func newRetiredRebornAndRenamedBotsUpdateWithinOneRefresh() async throws {

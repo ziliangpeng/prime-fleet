@@ -176,6 +176,12 @@ public final class FleetViewModel {
         state.pinned.contains(name)
     }
 
+    /// Whether the currently selected bot is pinned (P3, P4).
+    public var isSelectedBotPinned: Bool {
+        guard let bot = selectedBot else { return false }
+        return isPinned(bot.name)
+    }
+
     public func isUnread(_ name: String) -> Bool {
         unreadBots.contains(name)
     }
@@ -269,6 +275,21 @@ public final class FleetViewModel {
         guard state != before else { return }
         persistState()
         recomputeSections()
+    }
+
+    /// Toggle pin/unpin for `name`, delegating to `pin(_:)` / `unpin(_:)` (P3, P4).
+    public func togglePin(_ name: String) {
+        if isPinned(name) {
+            unpin(name)
+        } else {
+            pin(name)
+        }
+    }
+
+    /// Toggle pin/unpin for the currently selected bot; no-op when no bot is selected (P3, P4).
+    public func togglePinSelectedBot() {
+        guard let bot = selectedBot else { return }
+        togglePin(bot.name)
     }
 
     /// Drag-reorder within the visible Pinned section, preserving any retired names in `state.pinned` (P3, A6).
