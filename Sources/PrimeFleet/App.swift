@@ -7,6 +7,7 @@ import SwiftUI
 @MainActor
 final class AppRuntime {
     let viewModel: FleetViewModel?
+    let newSessionFlow = NewSessionFlow()
     let startupError: String?
     private let demoEnvironment: DemoEnvironment?
     private var observers: [NSObjectProtocol] = []
@@ -94,7 +95,7 @@ struct PrimeFleetApp: App {
     var body: some Scene {
         WindowGroup("Prime Fleet") {
             if let viewModel = runtime.viewModel {
-                MainWindowView(viewModel: viewModel)
+                MainWindowView(viewModel: viewModel, newSessionFlow: runtime.newSessionFlow)
                     .onAppear {
                         runtime.start()
                     }
@@ -109,17 +110,21 @@ struct PrimeFleetApp: App {
         }
         .defaultSize(width: 1020, height: 680)
         .commands {
-            SidebarCommands(viewModel: runtime.viewModel)
+            SidebarCommands(
+                viewModel: runtime.viewModel,
+                newSessionFlow: runtime.newSessionFlow
+            )
         }
     }
 }
 
 private struct SidebarCommands: Commands {
     let viewModel: FleetViewModel?
+    let newSessionFlow: NewSessionFlow
 
     var body: some Commands {
         CommandMenu("Sidebar") {
-            SidebarMenuItems(viewModel: viewModel)
+            SidebarMenuItems(viewModel: viewModel, newSessionFlow: newSessionFlow)
         }
     }
 }
@@ -132,6 +137,7 @@ private struct SidebarMenuItems: View {
     ]
 
     let viewModel: FleetViewModel?
+    let newSessionFlow: NewSessionFlow
 
     private var rowNoun: String {
         (viewModel?.visibleList ?? .bots).rowNoun
@@ -149,6 +155,15 @@ private struct SidebarMenuItems: View {
             viewModel?.setVisibleList(.sessions)
         }
         .keyboardShortcut("]", modifiers: [.command, .shift])
+
+        Divider()
+
+        // Issue #27: new root session via the daemon; the sheet closes over
+        // whatever list is visible and switches to Sessions on success.
+        Button("New Session") {
+            newSessionFlow.present()
+        }
+        .keyboardShortcut("n", modifiers: .command)
 
         Divider()
 

@@ -94,6 +94,7 @@ struct InputBarView: View {
                     dynamicHeight: $editorHeight,
                     isComposing: $isComposing,
                     isDisabled: isWaking || isSending,
+                    focusToken: viewModel.inputFocusRequestID,
                     onSubmit: submit
                 )
                 .frame(height: editorHeight)
@@ -172,7 +173,8 @@ final class ComposerTextView: NSTextView {
 }
 
 /// AppKit-backed multi-line text input with IME-safe Return/Shift+Return handling
-/// and smooth dynamic height up to ~6 lines.
+/// and smooth dynamic height up to ~6 lines. `focusToken` focuses the editor
+/// whenever it changes (the New Session flow asks for input focus, issue #27).
 struct ComposerTextEditor: NSViewRepresentable {
     static let minHeight: CGFloat = 34
     static let maxHeight: CGFloat = 132
@@ -181,6 +183,7 @@ struct ComposerTextEditor: NSViewRepresentable {
     @Binding var dynamicHeight: CGFloat
     @Binding var isComposing: Bool
     var isDisabled: Bool
+    var focusToken: UInt64
     var onSubmit: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -236,6 +239,17 @@ struct ComposerTextEditor: NSViewRepresentable {
             textView.isEditable = shouldBeEditable
         }
 
+        if context.coordinator.lastFocusToken != focusToken {
+            let token = focusToken
+            DispatchQueue.main.async {
+                guard context.coordinator.lastFocusToken != token else { return }
+                context.coordinator.lastFocusToken = token
+                if let window = textView.window {
+                    window.makeFirstResponder(textView)
+                }
+            }
+        }
+
         // Never overwrite while an input method has active marked text.
         if !textView.hasMarkedText(), textView.string != text {
             context.coordinator.isProgrammaticUpdate = true
@@ -253,6 +267,7 @@ struct ComposerTextEditor: NSViewRepresentable {
         var parent: ComposerTextEditor
         weak var textView: ComposerTextView?
         var isProgrammaticUpdate = false
+        var lastFocusToken: UInt64 = 0
 
         init(parent: ComposerTextEditor) {
             self.parent = parent

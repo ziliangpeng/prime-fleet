@@ -6,6 +6,7 @@ import SwiftUI
 /// ordered) sections, plus daemon error status at the bottom (product.md P2–P4).
 struct SidebarView: View {
     let viewModel: FleetViewModel
+    let newSessionFlow: NewSessionFlow
     @Environment(\.colorScheme) private var colorScheme
     @State private var commandKeyMonitor = CommandKeyMonitor()
 
@@ -29,17 +30,32 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Sidebar list", selection: listBinding) {
-                Text("Bots").tag(SidebarListKind.bots)
-                Text("Sessions").tag(SidebarListKind.sessions)
+            HStack(spacing: 8) {
+                Picker("Sidebar list", selection: listBinding) {
+                    Text("Bots").tag(SidebarListKind.bots)
+                    Text("Sessions").tag(SidebarListKind.sessions)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .labelsHidden()
+                .help("Ctrl+Tab switches between Bots and Sessions")
+
+                // Issue #27: create a new root session through the daemon;
+                // only offered where the result is shown.
+                if viewModel.visibleList == .sessions {
+                    Button {
+                        newSessionFlow.present()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .help("New Session (Cmd+N)")
+                }
             }
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .labelsHidden()
             .padding(.horizontal, 10)
             .padding(.top, 8)
             .padding(.bottom, 6)
-            .help("Ctrl+Tab switches between Bots and Sessions")
 
             if viewModel.hasLoadedRoster
                 && viewModel.pinnedEntries.isEmpty
