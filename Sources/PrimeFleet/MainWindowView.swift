@@ -1,7 +1,7 @@
 import FleetCore
 import SwiftUI
 
-/// Two-pane main window: sidebar on the left, read-only conversation on the right (P1).
+/// Two-pane main window: sidebar on the left, conversation and input bar on the right (P1).
 struct MainWindowView: View {
     let viewModel: FleetViewModel
 

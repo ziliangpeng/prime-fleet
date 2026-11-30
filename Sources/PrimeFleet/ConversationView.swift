@@ -1,8 +1,8 @@
 import FleetCore
 import SwiftUI
 
-/// Right pane: read-only live conversation view for the selected bot
-/// (requirements/product.md P1, P5).
+/// Right pane: live conversation view and multi-line input bar for the selected bot
+/// (requirements/product.md P1, P5, P6, P7).
 struct ConversationView: View {
     let viewModel: FleetViewModel
 
@@ -12,11 +12,40 @@ struct ConversationView: View {
                 ConversationHeaderView(
                     bot: bot,
                     isWorking: viewModel.isSelectedBotWorking,
+                    isWaking: viewModel.isWaking(bot.name),
                     connectionState: viewModel.connectionState,
-                    isDemoMode: viewModel.isDemoMode
+                    isDemoMode: viewModel.isDemoMode,
+                    onOpenInTerminal: {
+                        Task { await viewModel.openInTerminal(bot.name) }
+                    }
                 )
                 Divider()
+                if let terminalError = viewModel.terminalError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .font(.caption)
+                        Text(terminalError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                        Spacer()
+                        Button {
+                            viewModel.clearTerminalError()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .background(Color.red.opacity(0.08))
+                    Divider()
+                }
                 contentBody(for: bot)
+                Divider()
+                InputBarView(viewModel: viewModel, bot: bot)
             }
         } else {
             ContentUnavailableView("No bot selected", systemImage: "message")
@@ -26,19 +55,22 @@ struct ConversationView: View {
     @ViewBuilder
     private func contentBody(for bot: Bot) -> some View {
         let items = viewModel.conversation.items
+        let pending = viewModel.pendingMessages(for: bot.name)
+        let isWaking = viewModel.isWaking(bot.name)
+
         switch viewModel.connectionState {
         case .none:
             ContentUnavailableView("No bot selected", systemImage: "message")
 
-        case .offline where items.isEmpty:
+        case .offline where items.isEmpty && pending.isEmpty && !isWaking:
             ContentUnavailableView(
                 "\(bot.name) is offline",
                 systemImage: "moon.zzz",
-                description: Text("No live session in the daemon. History appears automatically once the bot is online.")
+                description: Text("No live session in the daemon. Send a message to wake it automatically.")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-        case .attaching where items.isEmpty:
+        case .attaching where items.isEmpty && pending.isEmpty && !isWaking:
             VStack(spacing: 10) {
                 ProgressView()
                 Text("Attaching to \(bot.name)…")
@@ -47,7 +79,7 @@ struct ConversationView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-        case let .error(reason) where items.isEmpty:
+        case let .error(reason) where items.isEmpty && pending.isEmpty:
             ContentUnavailableView {
                 Label("Unable to attach", systemImage: "exclamationmark.triangle")
             } description: {
@@ -66,7 +98,9 @@ struct ConversationView: View {
                     botName: bot.name,
                     sessionId: bot.sessionId,
                     items: items,
-                    isWorking: viewModel.isSelectedBotWorking
+                    pendingMessages: pending,
+                    isWorking: viewModel.isSelectedBotWorking,
+                    isWaking: isWaking
                 )
             }
         }
@@ -119,8 +153,10 @@ struct ConversationView: View {
 private struct ConversationHeaderView: View {
     let bot: Bot
     let isWorking: Bool
+    let isWaking: Bool
     let connectionState: ConversationConnectionState
     let isDemoMode: Bool
+    let onOpenInTerminal: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
@@ -141,12 +177,20 @@ private struct ConversationHeaderView: View {
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
                     .foregroundStyle(Color.accentColor)
             }
+            Button(action: onOpenInTerminal) {
+                Image(systemName: "terminal")
+            }
+            .buttonStyle(.borderless)
+            .help("Open in Terminal")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
     }
 
     private var statusLabel: String {
+        if isWaking {
+            return "waking…"
+        }
         if !bot.isOnline {
             return "offline"
         }
@@ -165,7 +209,9 @@ private struct ConversationTranscriptList: View {
     let botName: String
     let sessionId: String
     let items: [ConversationItem]
+    let pendingMessages: [PendingMessage]
     let isWorking: Bool
+    let isWaking: Bool
 
     private let bottomID = "conversation-bottom-anchor"
 
@@ -173,7 +219,7 @@ private struct ConversationTranscriptList: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if items.isEmpty && !isWorking {
+                    if items.isEmpty && pendingMessages.isEmpty && !isWorking && !isWaking {
                         Text("No messages in this session yet.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -186,6 +232,14 @@ private struct ConversationTranscriptList: View {
 
                     if isWorking {
                         WorkingIndicatorRow(items: items)
+                    }
+
+                    ForEach(pendingMessages) { pending in
+                        PendingMessageBubble(
+                            pending: pending,
+                            isWorking: isWorking,
+                            isWaking: isWaking
+                        )
                     }
 
                     Color.clear
@@ -206,12 +260,67 @@ private struct ConversationTranscriptList: View {
                     proxy.scrollTo(bottomID, anchor: .bottom)
                 }
             }
+            .onChange(of: pendingMessages.last?.id) { _, _ in
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo(bottomID, anchor: .bottom)
+                }
+            }
             .onChange(of: isWorking) { _, nowWorking in
                 if nowWorking {
                     proxy.scrollTo(bottomID, anchor: .bottom)
                 }
             }
+            .onChange(of: isWaking) { _, nowWaking in
+                if nowWaking {
+                    proxy.scrollTo(bottomID, anchor: .bottom)
+                }
+            }
         }
+    }
+}
+
+private struct PendingMessageBubble: View {
+    let pending: PendingMessage
+    let isWorking: Bool
+    let isWaking: Bool
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 60)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(pending.text)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(
+                                Color.accentColor.opacity(0.35),
+                                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                            )
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(statusCaption)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var statusCaption: String {
+        if isWaking {
+            return "waking…"
+        }
+        if isWorking {
+            return pending.mode == .steer ? "queued (steer)" : "queued (follow-up)"
+        }
+        return "sending…"
     }
 }
 

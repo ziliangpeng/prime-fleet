@@ -1,0 +1,757 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// Unit tests and fake-Unix-socket integration tests for issue #7:
+// input IME/Return logic, send (idle / busy follow-up / busy steer),
+// pending bubble reconciliation, failure handling, offline wake,
+// per-bot drafts, send mode persistence, and Open in Terminal.
+// All daemon interactions go through fakes; no real daemon is ever contacted.
+
+private func makeTempDir(_ prefix: String = "pf-send") -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    let payload = "{\"version\": 1, \"bots\": [\(botsJSON)]}"
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private func isoDate(_ raw: String) -> Date {
+    ISO8601DateFormatter().date(from: raw)!
+}
+
+private func waitUntil(
+    timeout: TimeInterval = 5,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return await condition()
+}
+
+// MARK: - In-memory fakes
+
+private final class FakeLister: SessionLister, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [DaemonSessionInfo]
+
+    init(sessions: [DaemonSessionInfo] = []) {
+        self.sessions = sessions
+    }
+
+    func setSessions(_ sessions: [DaemonSessionInfo]) {
+        lock.withLock { self.sessions = sessions }
+    }
+
+    func listSessions() async throws -> [DaemonSessionInfo] {
+        lock.withLock { sessions }
+    }
+}
+
+private final class FakeHandle: AttachedSessionHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private let onEvent: @Sendable (DaemonEventFrame) -> Void
+    private var started = false
+    private(set) var detached = false
+
+    init(onEvent: @escaping @Sendable (DaemonEventFrame) -> Void) {
+        self.onEvent = onEvent
+    }
+
+    func startDeliveringEvents() {
+        lock.withLock { started = true }
+    }
+
+    func detach() async {
+        lock.withLock { detached = true }
+    }
+
+    func push(_ frame: DaemonEventFrame) {
+        let ready = lock.withLock { started && !detached }
+        if ready { onEvent(frame) }
+    }
+}
+
+private final class FakeAttacher: SessionAttacher, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshots: [String: DaemonSnapshot]
+    private var handles: [String: FakeHandle] = [:]
+    private var attachedIds: [String] = []
+
+    init(snapshots: [String: DaemonSnapshot] = [:]) {
+        self.snapshots = snapshots
+    }
+
+    func setSnapshot(_ snapshot: DaemonSnapshot, for activeSessionId: String) {
+        lock.withLock { snapshots[activeSessionId] = snapshot }
+    }
+
+    func latestHandle(for activeSessionId: String) -> FakeHandle? {
+        lock.withLock { handles[activeSessionId] }
+    }
+
+    func recordedAttachedIds() -> [String] {
+        lock.withLock { attachedIds }
+    }
+
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let snapshot: DaemonSnapshot? = lock.withLock {
+            attachedIds.append(activeSessionId)
+            return snapshots[activeSessionId]
+        }
+        guard let snapshot else {
+            throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
+        }
+        let handle = FakeHandle(onEvent: onEvent)
+        lock.withLock { handles[activeSessionId] = handle }
+        return AttachResult(snapshot: snapshot, handle: handle)
+    }
+}
+
+private final class FakeSender: SessionSender, @unchecked Sendable {
+    struct SendCall: Equatable, Sendable {
+        let activeSessionId: String
+        let message: String
+        let mode: SendMode
+    }
+
+    private let lock = NSLock()
+    private var sendCalls: [SendCall] = []
+    private var openCalls: [String] = []
+    private var sendError: Error?
+    private var openError: Error?
+    private var wokenIdToReturn: String = "woken-session-1"
+    private var openDelayNanos: UInt64 = 0
+    private var onOpen: (@Sendable () -> Void)?
+
+    func setSendError(_ error: Error?) {
+        lock.withLock { sendError = error }
+    }
+
+    func setOpenError(_ error: Error?) {
+        lock.withLock { openError = error }
+    }
+
+    func setWokenId(_ id: String) {
+        lock.withLock { wokenIdToReturn = id }
+    }
+
+    func setOpenDelay(nanoseconds: UInt64, onOpen: (@Sendable () -> Void)? = nil) {
+        lock.withLock {
+            openDelayNanos = nanoseconds
+            self.onOpen = onOpen
+        }
+    }
+
+    func recordedSends() -> [SendCall] {
+        lock.withLock { sendCalls }
+    }
+
+    func recordedOpens() -> [String] {
+        lock.withLock { openCalls }
+    }
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        let error: Error? = lock.withLock {
+            sendCalls.append(SendCall(activeSessionId: activeSessionId, message: message, mode: mode))
+            return sendError
+        }
+        if let error { throw error }
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        let (delay, callback, error, wokenId): (UInt64, (@Sendable () -> Void)?, Error?, String) = lock.withLock {
+            openCalls.append(sessionPath)
+            return (openDelayNanos, onOpen, openError, wokenIdToReturn)
+        }
+        callback?()
+        if delay > 0 {
+            try? await Task.sleep(nanoseconds: delay)
+        }
+        if let error { throw error }
+        return wokenId
+    }
+}
+
+private final class FakeTerminalLauncher: TerminalLaunching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var commands: [String] = []
+    private var failure: Error?
+
+    func setFailure(_ error: Error?) {
+        lock.withLock { failure = error }
+    }
+
+    func launchedCommands() -> [String] {
+        lock.withLock { commands }
+    }
+
+    func launch(command: String) async throws {
+        let error: Error? = lock.withLock {
+            commands.append(command)
+            return failure
+        }
+        if let error { throw error }
+    }
+}
+
+private func fakeSnapshot(
+    sessionId: String,
+    messages: [JSONValue] = [],
+    working: Bool = false,
+    sequence: UInt64 = 1
+) -> DaemonSnapshot {
+    DaemonSnapshot(
+        activeSessionId: sessionId,
+        sessionFile: "/tmp/\(sessionId).jsonl",
+        snapshot: .object([
+            "state": .object([
+                "status": .string(working ? "working" : "idle"),
+                "isStreaming": .bool(working),
+            ]),
+        ]),
+        messages: messages,
+        lastEventSequence: sequence,
+        lastEventGeneration: "g1",
+        chunkCount: 1
+    )
+}
+
+private func userMessageEventFrame(
+    activeSessionId: String,
+    text: String,
+    sequence: UInt64
+) -> DaemonEventFrame {
+    DaemonEventFrame(
+        type: "session_event",
+        value: .object([
+            "type": .string("session_event"),
+            "activeSessionId": .string(activeSessionId),
+            "event": .object([
+                "type": .string("message_start"),
+                "message": .object([
+                    "role": .string("user"),
+                    "content": .string(text),
+                ]),
+            ]),
+            "meta": .object([
+                "sequence": .int(Int64(sequence)),
+                "cursor": .object([
+                    "generation": .string("g1"),
+                    "sequence": .int(Int64(sequence)),
+                ]),
+            ]),
+        ])
+    )
+}
+
+// MARK: - Composer IME / Return key logic
+
+@Test func composerReturnKeyRespectsShiftModifiersAndIMEComposition() {
+    // Plain Return sends.
+    #expect(
+        ComposerKeyLogic.actionForReturn(
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false
+        ) == .send
+    )
+
+    // Shift+Return inserts a newline.
+    #expect(
+        ComposerKeyLogic.actionForReturn(
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: true
+        ) == .insertNewline
+    )
+
+    // Option/Control/Command+Return inserts a newline.
+    #expect(
+        ComposerKeyLogic.actionForReturn(
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            otherModifiersPressed: true
+        ) == .insertNewline
+    )
+
+    // Return while an IME is composing never sends (both live marked text and keyDown marked text).
+    #expect(
+        ComposerKeyLogic.actionForReturn(
+            hasMarkedText: true,
+            hadMarkedTextOnKeyDown: true,
+            shiftPressed: false
+        ) == .ignoreForIME
+    )
+    #expect(
+        ComposerKeyLogic.actionForReturn(
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: true,
+            shiftPressed: false
+        ) == .ignoreForIME
+    )
+}
+
+// MARK: - Send mode persistence & per-bot drafts
+
+@Test @MainActor func sendModePersistsAcrossRestartAndDraftsStayPerBot() async throws {
+    let dir = makeTempDir("pf-mode-drafts")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"}
+    """#)
+    let storeURL = dir.appendingPathComponent("state.json")
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "live-beta", sessionId: "fake-session-beta", activity: "idle"),
+    ])
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
+        "live-beta": fakeSnapshot(sessionId: "live-beta"),
+    ])
+
+    let vm1 = FleetViewModel(
+        store: StateStore(url: storeURL),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: FakeSender()
+    )
+    await vm1.refreshNow()
+
+    #expect(vm1.sendMode == .followUp)
+    vm1.setSendMode(.steer)
+    #expect(vm1.sendMode == .steer)
+
+    // Per-bot drafts are kept when switching bots.
+    vm1.selectBot("bot-alpha")
+    vm1.currentDraft = "Draft for alpha"
+    vm1.selectBot("bot-beta")
+    #expect(vm1.currentDraft == "")
+    vm1.currentDraft = "Draft for beta"
+    vm1.selectBot("bot-alpha")
+    #expect(vm1.currentDraft == "Draft for alpha")
+    vm1.selectBot("bot-beta")
+    #expect(vm1.currentDraft == "Draft for beta")
+
+    // Restart preserves persisted sendMode (.steer).
+    let vm2 = FleetViewModel(
+        store: StateStore(url: storeURL),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: FakeSender()
+    )
+    #expect(vm2.sendMode == .steer)
+}
+
+// MARK: - Online send, pending bubble reconciliation, Recent reorder, failure rollback
+
+@Test @MainActor func onlineSendReconcilesPendingBubbleUpdatesRecentOrderAndHandlesFailure() async throws {
+    let dir = makeTempDir("pf-online-send")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"}
+    """#)
+    let storeURL = dir.appendingPathComponent("state.json")
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "live-beta",
+            sessionId: "fake-session-beta",
+            activity: "working",
+            lastActivityAt: isoDate("2026-01-01T00:00:00Z")
+        ),
+    ])
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
+        "live-beta": fakeSnapshot(
+            sessionId: "live-beta",
+            messages: [
+                .object(["role": .string("user"), "content": .string("Initial prompt")]),
+                .object(["role": .string("user"), "content": .string("Ping")]),
+            ],
+            working: true,
+            sequence: 2
+        ),
+    ])
+    let sender = FakeSender()
+    let sendTime = isoDate("2026-01-05T12:00:00Z")
+
+    let vm = FleetViewModel(
+        store: StateStore(url: storeURL),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: sender,
+        now: { sendTime }
+    )
+    await vm.refreshNow()
+
+    // Initially bot-alpha is above bot-beta by lastActivityAt.
+    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-beta"])
+
+    // Select busy bot-beta, wait for attach.
+    vm.selectBot("bot-beta")
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+
+    // Whitespace-only draft is ignored.
+    vm.currentDraft = "   \n  "
+    await vm.sendMessage()
+    #expect(sender.recordedSends().isEmpty)
+
+    // Send "Ping" (same text as an older message!) in followUp mode.
+    vm.currentDraft = "Ping"
+    await vm.sendMessage()
+
+    #expect(sender.recordedSends() == [
+        FakeSender.SendCall(activeSessionId: "live-beta", message: "Ping", mode: .followUp),
+    ])
+    #expect(vm.currentDraft == "")
+    #expect(vm.currentSendError == nil)
+    // bot-beta jumped to top of Recent and persisted lastSentAt.
+    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-alpha"])
+    #expect(vm.state.lastSentAt["bot-beta"] == sendTime)
+    #expect(StateStore(url: storeURL).load().lastSentAt["bot-beta"] == sendTime)
+
+    // Pending bubble MUST still be present because the existing "Ping" was counted in baseline!
+    #expect(vm.currentPendingMessages.count == 1)
+    #expect(vm.currentPendingMessages.first?.text == "Ping")
+    #expect(vm.currentPendingMessages.first?.mode == .followUp)
+
+    // Send a steer while still busy.
+    vm.setSendMode(.steer)
+    vm.currentDraft = "Stop and answer"
+    await vm.sendMessage()
+    #expect(sender.recordedSends().last == FakeSender.SendCall(
+        activeSessionId: "live-beta",
+        message: "Stop and answer",
+        mode: .steer
+    ))
+    #expect(vm.currentPendingMessages.count == 2)
+
+    // Once the daemon emits the live user message events, each pending bubble clears cleanly.
+    let handle = try #require(attacher.latestHandle(for: "live-beta"))
+    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "Stop and answer", sequence: 3))
+    let steerCleared = await waitUntil { vm.currentPendingMessages.count == 1 }
+    #expect(steerCleared)
+    #expect(vm.currentPendingMessages.first?.text == "Ping")
+
+    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "Ping", sequence: 4))
+    let allCleared = await waitUntil { vm.currentPendingMessages.isEmpty }
+    #expect(allCleared)
+
+    // On failure: draft stays in input, error line is shown, pending bubble removed, lastSentAt unchanged.
+    sender.setSendError(DaemonClient.ClientError.daemonRefusal("prompt", "quota exceeded"))
+    vm.selectBot("bot-alpha")
+    let alphaAttached = await waitUntil { vm.connectionState == .attached }
+    #expect(alphaAttached)
+    vm.currentDraft = "Will fail"
+    await vm.sendMessage()
+
+    #expect(vm.currentDraft == "Will fail")
+    #expect(vm.currentSendError?.contains("quota exceeded") == true)
+    #expect(vm.currentPendingMessages.isEmpty)
+    #expect(vm.state.lastSentAt["bot-alpha"] == nil)
+    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-alpha"])
+}
+
+// MARK: - Offline wake flow and failure
+
+@Test @MainActor func offlineWakeOpensSavedSessionAttachesSendsAndMovesToTopOfRecent() async throws {
+    let dir = makeTempDir("pf-wake")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+    """#)
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+        ),
+    ])
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
+        "woken-gamma-9": fakeSnapshot(
+            sessionId: "woken-gamma-9",
+            messages: [
+                .object(["role": .string("user"), "content": .string("Old prompt")]),
+                .object([
+                    "role": .string("assistant"),
+                    "content": .array([.object(["type": .string("text"), "text": .string("Old reply")])]),
+                ]),
+            ],
+            sequence: 2
+        ),
+    ])
+    let sender = FakeSender()
+    sender.setWokenId("woken-gamma-9")
+    let wakeTime = isoDate("2026-01-05T15:00:00Z")
+
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: sender,
+        sessionPath: { AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path },
+        now: { wakeTime }
+    )
+    await vm.refreshNow()
+
+    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-gamma"])
+    vm.selectBot("bot-gamma")
+    #expect(vm.connectionState == .offline)
+
+    // Simulate a brief wake delay so we can observe isWaking == true.
+    sender.setOpenDelay(nanoseconds: 120_000_000)
+    vm.currentDraft = "Wake up!"
+    let sendTask = Task { await vm.sendMessage() }
+
+    let sawWaking = await waitUntil(timeout: 2) { vm.isWaking("bot-gamma") }
+    #expect(sawWaking)
+
+    // Update fake lister so the post-wake refresh sees bot-gamma online.
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle"),
+        DaemonSessionInfo(activeSessionId: "woken-gamma-9", sessionId: "fake-session-gamma", activity: "working"),
+    ])
+
+    await sendTask.value
+
+    let expectedPath = AgentPaths.transcriptURL(sessionId: "fake-session-gamma", agentDirectory: dir).path
+    #expect(sender.recordedOpens() == [expectedPath])
+    #expect(sender.recordedSends() == [
+        FakeSender.SendCall(activeSessionId: "woken-gamma-9", message: "Wake up!", mode: .followUp),
+    ])
+    #expect(!vm.isWaking("bot-gamma"))
+    #expect(vm.connectionState == .attached)
+    // Saved history loaded on wake.
+    #expect(vm.conversation.items.count == 2)
+    // Moved to top of Recent.
+    #expect(vm.recentBots.map(\.name) == ["bot-gamma", "bot-alpha"])
+    #expect(vm.state.lastSentAt["bot-gamma"] == wakeTime)
+    #expect(vm.currentDraft == "")
+}
+
+@Test @MainActor func offlineWakeFailureRestoresDraftAndShowsError() async throws {
+    let dir = makeTempDir("pf-wake-fail")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+    """#)
+    let sender = FakeSender()
+    sender.setOpenError(DaemonClient.ClientError.daemonRefusal("create", "session file missing"))
+
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: FakeLister()),
+        attacher: FakeAttacher(),
+        sender: sender
+    )
+    await vm.refreshNow()
+
+    vm.currentDraft = "Try waking"
+    await vm.sendMessage()
+
+    #expect(!vm.isWaking("bot-gamma"))
+    #expect(vm.currentDraft == "Try waking")
+    #expect(vm.currentSendError?.contains("session file missing") == true)
+    #expect(vm.currentPendingMessages.isEmpty)
+    #expect(vm.state.lastSentAt["bot-gamma"] == nil)
+    #expect(vm.connectionState == .offline)
+}
+
+// MARK: - Open in Terminal wiring in FleetViewModel
+
+@Test @MainActor func openInTerminalUsesStateTemplateAndReportsErrors() async throws {
+    let dir = makeTempDir("pf-terminal")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+    """#)
+    let storeURL = dir.appendingPathComponent("state.json")
+    let store = StateStore(url: storeURL)
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha-1", sessionId: "fake-session-alpha", activity: "idle"),
+    ])
+    let launcher = FakeTerminalLauncher()
+
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": fakeSnapshot(sessionId: "live-alpha-1")]),
+        sender: FakeSender(),
+        terminalLauncher: launcher,
+        cliPath: "prime-agent"
+    )
+    await vm.refreshNow()
+
+    await vm.openInTerminal("bot-alpha")
+    await vm.openInTerminal("bot-gamma")
+    #expect(launcher.launchedCommands() == [
+        "prime-agent attach live-alpha-1",
+        "prime-agent -r fake-session-gamma",
+    ])
+    #expect(vm.terminalError == nil)
+
+    // Custom template from state.json.
+    try store.save(AppState(terminalCommand: "custom-term {name} {sessionId} {activeSessionId}"))
+    let vm2 = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": fakeSnapshot(sessionId: "live-alpha-1")]),
+        sender: FakeSender(),
+        terminalLauncher: launcher,
+        cliPath: "prime-agent"
+    )
+    await vm2.refreshNow()
+    await vm2.openInTerminal("bot-alpha")
+    #expect(launcher.launchedCommands().last == "custom-term bot-alpha fake-session-alpha live-alpha-1")
+
+    // Failure surfaces in terminalError.
+    launcher.setFailure(TerminalLaunchError.osascriptFailed(1, "not authorized"))
+    await vm2.openInTerminal("bot-alpha")
+    #expect(vm2.terminalError?.contains("not authorized") == true)
+    vm2.clearTerminalError()
+    #expect(vm2.terminalError == nil)
+}
+
+// MARK: - End-to-end integration over fake Unix socket (DemoDaemonServer)
+
+@Test @MainActor func endToEndSendFollowUpSteerAndOfflineWakeOverFakeSocket() async throws {
+    let dir = makeTempDir("pf-e2e-send")
+    let env = try DemoEnvironment(
+        agentDirectory: dir,
+        resetFleetFile: true,
+        enablePeriodicDemoEvents: false
+    )
+    defer { env.stop() }
+
+    let vm = env.makeViewModel(foregroundInterval: 60, backgroundInterval: 60)
+    await vm.refreshNow()
+
+    // 1. Online idle send to bot-alpha (follow-up).
+    vm.selectBot("bot-alpha")
+    let alphaAttached = await waitUntil { vm.connectionState == .attached }
+    #expect(alphaAttached)
+
+    vm.currentDraft = "Hello idle alpha"
+    await vm.sendMessage()
+
+    let alphaArrived = await waitUntil {
+        vm.conversation.items.contains { item in
+            if case let .user(u) = item { return u.text == "Hello idle alpha" }
+            return false
+        } && vm.pendingMessages(for: "bot-alpha").isEmpty
+    }
+    #expect(alphaArrived)
+    #expect(env.server.recordedSends().last == DemoDaemonServer.RecordedSend(
+        command: "prompt",
+        activeSessionId: "fake-session-alpha",
+        message: "Hello idle alpha",
+        streamingBehavior: "followUp",
+        queueIfBusy: true
+    ))
+
+    // 2. Online busy bot-beta: follow-up and steer.
+    vm.selectBot("bot-beta")
+    let betaAttached = await waitUntil { vm.connectionState == .attached }
+    #expect(betaAttached)
+
+    vm.setSendMode(.followUp)
+    vm.currentDraft = "Queue after turn"
+    await vm.sendMessage()
+
+    vm.setSendMode(.steer)
+    vm.currentDraft = "Steer now"
+    await vm.sendMessage()
+
+    let betaArrived = await waitUntil {
+        let userTexts = vm.conversation.items.compactMap { item -> String? in
+            if case let .user(u) = item { return u.text }
+            return nil
+        }
+        return userTexts.contains("Queue after turn")
+            && userTexts.contains("Steer now")
+            && vm.pendingMessages(for: "bot-beta").isEmpty
+    }
+    #expect(betaArrived)
+    let sends = env.server.recordedSends()
+    #expect(sends.contains(DemoDaemonServer.RecordedSend(
+        command: "prompt",
+        activeSessionId: "fake-session-beta",
+        message: "Queue after turn",
+        streamingBehavior: "followUp",
+        queueIfBusy: true
+    )))
+    #expect(sends.contains(DemoDaemonServer.RecordedSend(
+        command: "prompt",
+        activeSessionId: "fake-session-beta",
+        message: "Steer now",
+        streamingBehavior: "steer",
+        queueIfBusy: true
+    )))
+
+    // 3. Offline bot-gamma wakes via create(sessionPath:), attaches, receives message, moves to top of Recent.
+    vm.selectBot("bot-gamma")
+    #expect(vm.connectionState == .offline)
+
+    vm.setSendMode(.followUp)
+    vm.currentDraft = "Wake gamma over socket"
+    await vm.sendMessage()
+
+    let gammaArrived = await waitUntil {
+        vm.connectionState == .attached
+            && vm.conversation.items.contains { item in
+                if case let .user(u) = item { return u.text == "Wake gamma over socket" }
+                return false
+            }
+            && vm.pendingMessages(for: "bot-gamma").isEmpty
+    }
+    #expect(gammaArrived)
+    #expect(env.server.recordedCreates().count == 1)
+    #expect(env.server.recordedCreates().first?.hasSuffix("fake-session-gamma.jsonl") == true)
+    #expect(vm.recentBots.first?.name == "bot-gamma")
+
+    // 4. Daemon refusal keeps draft in input and surfaces error line.
+    env.server.setSendFailure("simulated refusal")
+    vm.currentDraft = "Should stay in input"
+    await vm.sendMessage()
+    #expect(vm.currentDraft == "Should stay in input")
+    #expect(vm.currentSendError?.contains("simulated refusal") == true)
+    #expect(vm.pendingMessages(for: "bot-gamma").isEmpty)
+
+    vm.stop()
+}
+
+@Test func demoEnvironmentThrowsWhenRootCannotBeCreated() {
+    let impossibleRoot = URL(fileURLWithPath: "/dev/null/prime-fleet-demo-impossible", isDirectory: true)
+    #expect(throws: (any Error).self) {
+        _ = try DemoEnvironment(agentDirectory: impossibleRoot, enablePeriodicDemoEvents: false)
+    }
+}
