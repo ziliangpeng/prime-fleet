@@ -1,0 +1,57 @@
+# AGENTS.md
+
+Rules for every agent (and human) working in this repository.
+
+## 0. PUBLIC REPOSITORY — no personal or company information (HARD)
+
+This repository is **public**. Everything in it is visible to the world forever: files, git history,
+Issues, PRs, comments, CI logs, screenshots and test fixtures. Deleting something in a later commit does
+not remove it from history.
+
+Never put any of these into the repository, commit messages, Issues, PRs or CI output:
+
+- Real names of bots, sessions, people, teams, projects, employers or customers.
+- Real conversation content, transcripts, logs or state files copied from a real machine.
+- Absolute paths with a user name (`/Users/<name>/...`, `/home/<name>/...`), host names, IP addresses,
+  internal URLs or service names.
+- Credentials of any kind: API keys, tokens, cookies, `.env` contents, SSH keys.
+- Screenshots of a real fleet.
+
+Instead:
+
+- Derive all paths at runtime from the home directory (`FileManager.default.homeDirectoryForCurrentUser`).
+  Document paths as `~/.prime/agent/...`.
+- Test fixtures use obviously fake data (`bot-alpha`, `bot-beta`, `Hello from a fake bot.`).
+- Run `python3 scripts/check_hygiene.py` before every commit and push. CI runs it too.
+- Before pushing, read the full diff, not just the final file tree.
+
+If you find leaked data: stop, do not push, and tell the repository owner.
+
+## 1. Commit identity
+
+Commits use the owner's personal identity only: `Victor Ziliang Peng <ziliangdotme@gmail.com>`.
+Never commit with a work or company email address. Check with `git log --format='%an <%ae>'` before pushing.
+
+## 2. Workflow (lightweight software factory)
+
+1. `requirements/` is the single source of truth for what the app does.
+2. Work is planned as GitHub Milestones and Issues. Each Issue has: Objective, Requirement references,
+   Scope, Non-goals, Dependencies (`Blocked by: #N` / `None`), Acceptance criteria, Tests.
+3. One Issue = one PR, on branch `issue-<N>-<short-scope>`, PR body contains exactly one `Refs #N`.
+   No direct pushes to `main` (except the initial bootstrap commit).
+4. Each PR gets one independent, fresh-context reviewer. Only demonstrated problems block a merge
+   (unmet acceptance criterion, bug with a reproducible path, missing tests, hygiene leak). Style
+   preferences are non-blocking; record follow-ups as new Issues.
+5. The orchestrator merges after review passes and CI is green, then closes the Issue.
+6. No drive-by changes outside the Issue scope.
+
+This is a prototype: favour simple, working code over completeness. It is expected to be rewritten.
+
+## 3. Build and test
+
+See `README.md`. Everything must build with the Swift toolchain from Xcode Command Line Tools
+(no Xcode project required).
+
+## 4. Language
+
+All repository artifacts are in English.

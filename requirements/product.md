@@ -1,0 +1,81 @@
+# Product requirements
+
+Prime Fleet is a native macOS chat app for long-running Prime Agent sessions that are registered as
+FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
+
+## P1. Window layout — CONFIRMED
+
+- One window, two panes, like a desktop chat-bot app.
+- Left: a sidebar with one row ("tab") per bot.
+- Right: the conversation with the selected bot: the full history of the bot's output and an input box.
+
+## P2. Which bots are shown — CONFIRMED
+
+- Exactly the entries of the fleet roster (`~/.prime/agent/fleet/fleet.json`) whose `status` is `active`.
+  Ordinary sessions and retired bots are not shown.
+- The roster is re-read regularly (PROPOSED: every 3 s while the app is frontmost, every 15 s otherwise).
+  New bots appear, retired bots disappear, without restarting the app.
+- A bot's identity is its **name**. When a bot is reborn (same name, new `sessionId`) it keeps its row,
+  pin and position; the chat pane switches to the new session.
+
+## P3. Sidebar ordering — CONFIRMED
+
+- Two sections: **Pinned** (top) and **Recent** (below).
+- The user pins and unpins a bot from the row's context menu. A newly pinned bot goes to the end of Pinned.
+- Pinned bots keep the order the user gives them by drag and drop (drag only within Pinned — PROPOSED).
+- Recent is sorted automatically:
+  1. bots the user has sent a message to from this app, by time of the last successful send, newest first;
+  2. then bots never messaged from the app, by the bot's last activity, newest first.
+- Only sending changes the Recent order; selecting a row or bot background activity does not (PROPOSED),
+  so the list does not jump around.
+- Pins, order and send times persist across app restarts, keyed by bot name.
+
+## P4. Sidebar row — CONFIRMED (v1 scope)
+
+- Status dot: online (green), offline (hollow grey; the whole row greyed out).
+- Bot name.
+- Right side: a spinner and `working` while the bot is running a turn; otherwise the relative time of last
+  activity (`2m`, `1h`, `3d`).
+- Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
+- Context menu: Pin / Unpin, Open in Terminal.
+
+## P5. Conversation pane — CONFIRMED
+
+- Shows the current session's transcript, including history before context compactions.
+- User messages: right-aligned bubbles, plain text.
+- Assistant text: left, full width, rendered Markdown (paragraphs, bullet and numbered lists, headings,
+  fenced code, tables, bold/italic/inline code/links). Text is selectable.
+- Everything between two visible messages that is not user or assistant text (tool calls, tool results,
+  subagent replies, heartbeats, messages from other agents, thinking) collapses into one line
+  `▸ ran N tools` that expands to one line per event and, on a second click, the full content
+  (truncated to a sane length).
+- The first user message of a session (the bot's start prompt) is collapsed into `▸ session start prompt`.
+- A compaction shows as a thin divider `context compacted`.
+- Failed or aborted assistant turns show a short red line with the error.
+- New transcript lines appear without manual refresh (target: within 1 s of being written).
+- No token-by-token streaming in v1; a `working` indicator shows at the bottom while the bot is busy.
+
+## P6. Input — CONFIRMED
+
+- Multi-line input. Return sends, Shift+Return inserts a newline. Return while an input method (e.g.
+  Chinese IME) is composing must not send.
+- Send mode toggle: **Follow-up** (default; queued after the current turn if the bot is busy) or
+  **Steer** (delivered into the running turn). The choice is remembered.
+- A sent message appears as a pending bubble until it shows up in the transcript.
+- On failure the text stays in the input and an error line is shown.
+- Messages must arrive at the bot as a genuine **user** message (not an agent-to-agent message).
+- Sending to an offline bot wakes it automatically and shows `waking…` meanwhile.
+- Per-bot drafts are kept while the app runs.
+
+## P7. Open in Terminal — CONFIRMED
+
+- Opens the bot in a terminal through a configurable command template with `{name}`, `{sessionId}`,
+  `{activeSessionId}`. The public default uses plain `prime-agent attach` / `prime-agent -r`.
+- The app coexists with terminal clients attached to the same session.
+
+## P8. Out of scope for v1 — CONFIRMED
+
+Streaming output; aborting a turn; showing bot state files, question counts, costs, models, subagents or
+heartbeats; notifications or Dock badges; bot lifecycle actions (create, rebirth, retire, rename);
+non-bot sessions; history of previous sessions of a reborn bot; images and attachments; search; settings
+UI (settings are edited in the state file); menu bar icon; login item; Developer ID signing.
