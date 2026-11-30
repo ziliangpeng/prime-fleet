@@ -138,6 +138,20 @@ private struct SidebarMenuItems: View {
     }
 
     var body: some View {
+        // Issue #26: explicit list selectors next to the Ctrl+Tab toggle. Setting
+        // the already-visible list is a no-op in `setVisibleList`.
+        Button("Show Bots") {
+            viewModel?.setVisibleList(.bots)
+        }
+        .keyboardShortcut("[", modifiers: [.command, .shift])
+
+        Button("Show Sessions") {
+            viewModel?.setVisibleList(.sessions)
+        }
+        .keyboardShortcut("]", modifiers: [.command, .shift])
+
+        Divider()
+
         Button(viewModel?.isSelectedEntryPinned == true ? "Unpin" : "Pin") {
             viewModel?.togglePinSelected()
         }

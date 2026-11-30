@@ -492,6 +492,41 @@ private func makeViewModel(
     vm.stop()
 }
 
+// MARK: - Explicit list selection (issue #26) is idempotent
+
+@Test @MainActor func setVisibleListToTheAlreadyVisibleListIsIdempotent() async throws {
+    let dir = makeTempDir()
+    let lister = FakeLister(sessions: [
+        listRow("live-alpha", durableId: "fake-session-alpha", name: "bot-alpha", online: true),
+        listRow("live-research", name: "research-notes", online: true),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister)
+    await vm.refreshNow()
+
+    vm.select("bot-alpha")
+    vm.setVisibleList(.sessions)
+    #expect(vm.visibleList == .sessions)
+    vm.select("live-research")
+
+    // Cmd+Shift+] / Right while Sessions is already shown: nothing changes.
+    vm.setVisibleList(.sessions)
+    #expect(vm.visibleList == .sessions)
+    #expect(vm.selectedKey == "live-research")
+    #expect(vm.state.sidebarList == .sessions)
+
+    // Switching to Bots keeps the bots list's own selection where it was.
+    vm.setVisibleList(.bots)
+    #expect(vm.visibleList == .bots)
+    #expect(vm.selectedKey == "bot-alpha")
+
+    // Cmd+Shift+[ while Bots is already shown: still idempotent.
+    vm.setVisibleList(.bots)
+    #expect(vm.visibleList == .bots)
+    #expect(vm.selectedKey == "bot-alpha")
+    #expect(vm.state.sidebarList == .bots)
+    vm.stop()
+}
+
 // MARK: - Ctrl+Tab toggle key logic
 
 @Test func ctrlTabToggleKeyLogicMatchesOnlyPlainControlTab() {

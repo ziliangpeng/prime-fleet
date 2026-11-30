@@ -105,6 +105,18 @@ struct SidebarView: View {
                         }
                     }
                     .listStyle(.sidebar)
+                    // Issue #26: with the sidebar list focused (e.g. after
+                    // clicking a row), Left shows Bots and Right shows Sessions;
+                    // the composer never sees these, so its caret keys are
+                    // untouched. Up/Down row selection is not intercepted.
+                    .onKeyPress(.leftArrow) {
+                        viewModel.setVisibleList(.bots)
+                        return .handled
+                    }
+                    .onKeyPress(.rightArrow) {
+                        viewModel.setVisibleList(.sessions)
+                        return .handled
+                    }
                 }
             }
 

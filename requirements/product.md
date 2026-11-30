@@ -44,6 +44,11 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Ctrl+Tab toggles between Bots and Sessions, also while the input bar has focus (the composer
   inserts no tab and keyboard focus does not move). Cmd+1…9, the Command-held number badges and
   Cmd+Shift+X act only on the visible list.
+- Shortcuts: `Cmd+Shift+[` shows Bots and `Cmd+Shift+]` shows Sessions (also Sidebar → Show Bots /
+  Show Sessions); they work while the input bar has focus, and pressing the key for the list already
+  shown does nothing. Left / Right arrow keys also show Bots / Sessions, but only while the sidebar
+  list has keyboard focus; in the composer, arrows keep moving the text cursor. Up/Down in the
+  sidebar keep normal row selection.
 - Status dot: online (green), offline (hollow grey; the whole row greyed out).
 - Bot name.
 - Right side: a spinner and `working` while the bot is running a turn; otherwise the relative time of last
