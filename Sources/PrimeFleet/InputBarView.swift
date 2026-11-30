@@ -524,7 +524,11 @@ private struct SubagentsPopoverView: View {
 
 /// Custom `NSTextView` capturing marked-text and modifier state at `keyDown`
 /// before AppKit's input manager runs, so Return during IME composition never
-/// triggers send (even for third-party IMEs that emit `insertNewline:` on commit).
+/// triggers send (even for third-party IMEs that emit `insertNewline:` on
+/// commit). Return commands reach the coordinator through several selectors
+/// (`insertNewline:`, `insertNewlineIgnoringFieldEditor:` for Option+Return,
+/// `insertLineBreak:` for Control+Return, `noop:` for Command+Return);
+/// `ComposerKeyLogic.actionForReturnSelector` decides each one.
 final class ComposerTextView: NSTextView {
     private(set) var hadMarkedTextOnKeyDown = false
     private(set) var lastKeyEventModifiers: NSEvent.ModifierFlags = []
@@ -536,8 +540,9 @@ final class ComposerTextView: NSTextView {
     }
 }
 
-/// AppKit-backed multi-line text input with IME-safe Return/Shift+Return handling
-/// and smooth dynamic height up to ~6 lines. `focusToken` focuses the editor
+/// AppKit-backed multi-line text input with IME-safe Return-key handling
+/// (Return = steer, Option+Return = follow-up, Shift+Return = newline) and
+/// smooth dynamic height up to ~6 lines. `focusToken` focuses the editor
 /// whenever it changes (the New Session flow asks for input focus, issue #27).
 struct ComposerTextEditor: NSViewRepresentable {
     static let minHeight: CGFloat = 34
@@ -651,21 +656,19 @@ struct ComposerTextEditor: NSViewRepresentable {
         }
 
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            guard commandSelector == #selector(NSResponder.insertNewline(_:)) else {
-                return false
-            }
-
             let composerView = textView as? ComposerTextView
             let modifiers = composerView?.lastKeyEventModifiers
                 ?? NSApp.currentEvent?.modifierFlags.intersection(.deviceIndependentFlagsMask)
                 ?? []
-            let action = ComposerKeyLogic.actionForReturn(
+            let action = ComposerKeyLogic.actionForReturnSelector(
+                selectorName: NSStringFromSelector(commandSelector),
                 hasMarkedText: textView.hasMarkedText(),
                 hadMarkedTextOnKeyDown: composerView?.hadMarkedTextOnKeyDown ?? false,
                 shiftPressed: modifiers.contains(.shift),
                 optionPressed: modifiers.contains(.option),
-                otherModifiersPressed: !modifiers.intersection([.control, .command]).isEmpty
+                controlOrCommandPressed: !modifiers.intersection([.control, .command]).isEmpty
             )
+            guard let action else { return false }
 
             switch action {
             case let .send(mode):
@@ -675,10 +678,10 @@ struct ComposerTextEditor: NSViewRepresentable {
                 }
                 parent.onSubmit(mode)
                 return true
-            case .insertNewline:
+            case .insertNewline, .appkitDefault:
                 return false
             case .ignoreForIME:
-                return !textView.hasMarkedText()
+                return true
             }
         }
 

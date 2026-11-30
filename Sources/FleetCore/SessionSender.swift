@@ -29,34 +29,93 @@ public struct PendingMessage: Equatable, Sendable, Identifiable {
     }
 }
 
-/// Pure decision logic for Return / Shift+Return / Option+Return / IME
-/// composition in the multi-line composer (requirements/product.md P6, #43).
+/// Pure decision logic for the composer's Return keys, driven by the AppKit
+/// `doCommandBy:` selector they resolve to (requirements/product.md P6, #43).
 public enum ComposerReturnAction: Equatable, Sendable {
     /// Send now, carrying the mode the keys picked (#43).
     case send(SendMode)
+    /// A newline (or line break) should be inserted: the coordinator lets the
+    /// text system run its own command.
     case insertNewline
+    /// Let the selector's own AppKit default run. For `noop:` (Command+Return)
+    /// that does nothing; for `insertNewlineIgnoringFieldEditor:` arriving
+    /// without Option (e.g. Control+O's open-line) it keeps AppKit's meaning.
+    case appkitDefault
+    /// An input method was composing when the key went down (live marked text,
+    /// or marked text at `keyDown` that the IME has since committed): send
+    /// nothing and insert nothing. The coordinator swallows the event so
+    /// AppKit inserts no newline either.
     case ignoreForIME
 }
 
 public enum ComposerKeyLogic {
-    /// Decide what Return should do (#43): Return sends as **steer**,
-    /// Option+Return sends as **follow-up**, Shift+Return (or any other
-    /// modifier combination) inserts a newline. Return while an input method
-    /// (e.g. Chinese IME) is composing must never send.
-    public static func actionForReturn(
+    /// Real `doCommandBy:` selector names a Return key resolves to (macOS
+    /// `StandardKeyBinding.dict`). Return (also Shift+Return) is
+    /// `insertNewline:`; Option+Return (`~\r`, also Shift+Option+Return) is
+    /// `insertNewlineIgnoringFieldEditor:`; Control+Return (`^\r`) is
+    /// `insertLineBreak:`; Command+Return is unbound and arrives as `noop:`.
+    /// Control+O (`^o`) also resolves to `insertNewlineIgnoringFieldEditor:`
+    /// (followed by `moveBackward:`) — it is not a Return key.
+    public static let insertNewlineSelector = "insertNewline:"
+    public static let insertNewlineIgnoringFieldEditorSelector =
+        "insertNewlineIgnoringFieldEditor:"
+    public static let insertLineBreakSelector = "insertLineBreak:"
+    public static let noopSelector = "noop:"
+
+    /// Map a `doCommandBy:` selector name plus the modifier state captured at
+    /// `keyDown` to the composer action (#43). Returns nil for selectors that
+    /// are not Return-key commands; the coordinator leaves those to AppKit.
+    ///
+    /// Decisions: Return sends as **steer**, Option+Return sends as
+    /// **follow-up**, Shift+Return (and Shift+Option+Return) inserts a
+    /// newline. Control+Return inserts a line break (AppKit's own meaning for
+    /// the key); Command+Return does nothing (`noop:`). Any Return command
+    /// while an input method is composing — live marked text, or marked text
+    /// at `keyDown` that the IME has since committed — sends nothing and
+    /// inserts nothing (the event is swallowed, so AppKit's default newline
+    /// never lands in the composition).
+    public static func actionForReturnSelector(
+        selectorName: String,
         hasMarkedText: Bool,
         hadMarkedTextOnKeyDown: Bool,
         shiftPressed: Bool,
-        optionPressed: Bool = false,
-        otherModifiersPressed: Bool = false
-    ) -> ComposerReturnAction {
+        optionPressed: Bool,
+        controlOrCommandPressed: Bool = false
+    ) -> ComposerReturnAction? {
+        switch selectorName {
+        case insertNewlineSelector, insertNewlineIgnoringFieldEditorSelector,
+            insertLineBreakSelector, noopSelector:
+            break
+        default:
+            return nil
+        }
+
         if hasMarkedText || hadMarkedTextOnKeyDown {
             return .ignoreForIME
         }
-        if shiftPressed || otherModifiersPressed {
+
+        switch selectorName {
+        case insertNewlineSelector, insertNewlineIgnoringFieldEditorSelector:
+            if shiftPressed || controlOrCommandPressed {
+                return .insertNewline
+            }
+            if optionPressed {
+                return .send(.followUp)
+            }
+            // Option+Return arrives as insertNewlineIgnoringFieldEditor:;
+            // insertNewline: without Option is a plain Return. The ignoring
+            // selector without Option or Shift is not a Return key at all
+            // (Control+O), so AppKit's own meaning is kept.
+            return selectorName == insertNewlineSelector ? .send(.steer) : .appkitDefault
+        case insertLineBreakSelector:
+            // Control+Return: AppKit inserts a line break itself.
             return .insertNewline
+        case noopSelector:
+            // Command+Return: AppKit's no-op.
+            return .appkitDefault
+        default:
+            return nil
         }
-        return optionPressed ? .send(.followUp) : .send(.steer)
     }
 }
 

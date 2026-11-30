@@ -268,19 +268,39 @@ private func userMessageEventFrame(
 
 // MARK: - Composer IME / Return key logic
 
-@Test func composerReturnKeySendsSteerOptionReturnSendsFollowUp() {
-    // Plain Return sends as steer (#43).
+/// `ComposerKeyLogic.actionForReturnSelector` maps the real `doCommandBy:`
+/// selector names (macOS StandardKeyBinding.dict) plus the modifier state
+/// captured at `keyDown` to the composer action (#43).
+@Test func composerReturnSelectorsMapKeysToModesNewlinesAndIMESafety() {
+    // Return ("\r" → insertNewline:) sends as steer (#43).
     #expect(
-        ComposerKeyLogic.actionForReturn(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
             hasMarkedText: false,
             hadMarkedTextOnKeyDown: false,
-            shiftPressed: false
+            shiftPressed: false,
+            optionPressed: false
         ) == .send(.steer)
     )
 
-    // Option+Return sends as follow-up (#43).
+    // Shift+Return still resolves to insertNewline: and inserts a newline.
     #expect(
-        ComposerKeyLogic.actionForReturn(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: true,
+            optionPressed: false
+        ) == .insertNewline
+    )
+
+    // Option+Return ("~\r") resolves to insertNewlineIgnoringFieldEditor:
+    // and sends as follow-up (#43) — the bug fixed after review: the old
+    // coordinator only handled insertNewline:, so Option+Return let AppKit
+    // insert a newline instead of sending.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
             hasMarkedText: false,
             hadMarkedTextOnKeyDown: false,
             shiftPressed: false,
@@ -288,16 +308,11 @@ private func userMessageEventFrame(
         ) == .send(.followUp)
     )
 
-    // Shift+Return inserts a newline (also with Option held).
+    // Shift+Option+Return also resolves to insertNewlineIgnoringFieldEditor:
+    // and inserts a newline.
     #expect(
-        ComposerKeyLogic.actionForReturn(
-            hasMarkedText: false,
-            hadMarkedTextOnKeyDown: false,
-            shiftPressed: true
-        ) == .insertNewline
-    )
-    #expect(
-        ComposerKeyLogic.actionForReturn(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
             hasMarkedText: false,
             hadMarkedTextOnKeyDown: false,
             shiftPressed: true,
@@ -305,26 +320,109 @@ private func userMessageEventFrame(
         ) == .insertNewline
     )
 
-    // Control/Command+Return still inserts a newline.
+    // insertNewlineIgnoringFieldEditor: without Option is not a Return key
+    // (Control+O, "^o"): AppKit's own open-line meaning is kept, no send.
     #expect(
-        ComposerKeyLogic.actionForReturn(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
             hasMarkedText: false,
             hadMarkedTextOnKeyDown: false,
             shiftPressed: false,
-            otherModifiersPressed: true
+            optionPressed: false,
+            controlOrCommandPressed: true
         ) == .insertNewline
     )
 
-    // Return while an IME is composing never sends (both live marked text and keyDown marked text).
+    // A custom binding that maps Option+Return to insertNewline: still sends
+    // as follow-up.
     #expect(
-        ComposerKeyLogic.actionForReturn(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: true
+        ) == .send(.followUp)
+    )
+
+    // Control+Return ("^\r") resolves to insertLineBreak:: AppKit inserts a
+    // line break itself; no send.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertLineBreak:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: false
+        ) == .insertNewline
+    )
+
+    // Command+Return is unbound and arrives as noop:: it does nothing.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "noop:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: false
+        ) == .appkitDefault
+    )
+
+    // Selectors that are not Return commands are not our business.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "moveDown:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: false,
+            shiftPressed: false,
+            optionPressed: false
+        ) == nil
+    )
+
+    // Live marked text: every Return command is swallowed — no send, and no
+    // newline landing in (or discarding) the composition.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
             hasMarkedText: true,
             hadMarkedTextOnKeyDown: true,
-            shiftPressed: false
+            shiftPressed: false,
+            optionPressed: false
         ) == .ignoreForIME
     )
     #expect(
-        ComposerKeyLogic.actionForReturn(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
+            hasMarkedText: true,
+            hadMarkedTextOnKeyDown: true,
+            shiftPressed: false,
+            optionPressed: true
+        ) == .ignoreForIME
+    )
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertLineBreak:",
+            hasMarkedText: true,
+            hadMarkedTextOnKeyDown: true,
+            shiftPressed: false,
+            optionPressed: false
+        ) == .ignoreForIME
+    )
+
+    // Marked text at keyDown that the IME committed before doCommandBy: the
+    // leftover Return sends nothing and inserts no newline.
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewline:",
+            hasMarkedText: false,
+            hadMarkedTextOnKeyDown: true,
+            shiftPressed: false,
+            optionPressed: false
+        ) == .ignoreForIME
+    )
+    #expect(
+        ComposerKeyLogic.actionForReturnSelector(
+            selectorName: "insertNewlineIgnoringFieldEditor:",
             hasMarkedText: false,
             hadMarkedTextOnKeyDown: true,
             shiftPressed: false,

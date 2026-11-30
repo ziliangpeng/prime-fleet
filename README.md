@@ -38,8 +38,9 @@ does not need to re-render the icon.
 
 In the input bar: `Return` sends the message as **steer** (delivered into the running turn),
 `Option+Return` sends it as **follow-up** (queued behind the running turn), `Shift+Return` inserts a
-newline. A hint under the composer names both keys, and each pending message carries a small
-`steer`/`follow-up` tag until the daemon delivers it.
+newline. `Control+Return` inserts a line break and `Command+Return` does nothing (AppKit's own
+bindings for those keys). A hint under the composer names both keys, and each pending message
+carries a small `steer`/`follow-up` tag until the daemon delivers it.
 
 - `Ctrl+Tab` — toggle the sidebar between **Bots** and **Sessions** (works while typing in the
   input bar; no tab is inserted and focus does not move).
