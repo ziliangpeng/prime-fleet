@@ -155,6 +155,23 @@ public final class FleetViewModel {
         return botsByName[selectedBotName]
     }
 
+    /// Visible sidebar bots in top-to-bottom order: Pinned first, then Recent (P3, P4).
+    public var sidebarBots: [Bot] {
+        pinnedBots + recentBots
+    }
+
+    /// Returns the bot at the 0-based top-to-bottom sidebar index (Pinned first,
+    /// then Recent), or `nil` when `index` is out of range (P3, P4).
+    public func bot(atSidebarIndex index: Int) -> Bot? {
+        guard index >= 0 else { return nil }
+        if index < pinnedBots.count {
+            return pinnedBots[index]
+        }
+        let recentIndex = index - pinnedBots.count
+        guard recentIndex < recentBots.count else { return nil }
+        return recentBots[recentIndex]
+    }
+
     /// Whether the currently selected bot is actively working (prefers live attached
     /// conversation events over the 3 s roster poll when attached).
     public var isSelectedBotWorking: Bool {
@@ -257,6 +274,15 @@ public final class FleetViewModel {
             markBotSeen(name)
         }
         syncAttachmentForSelection(forceReconnect: false)
+    }
+
+    /// Select the bot at the 0-based top-to-bottom sidebar index (Pinned first,
+    /// then Recent). Out-of-range indices are a no-op. Delegates to `selectBot(_:)`
+    /// so attaching, clearing unread, persisting selection, and preserving Recent
+    /// order match clicking the row (P3, P4).
+    public func selectBot(atSidebarIndex index: Int) {
+        guard let bot = bot(atSidebarIndex: index) else { return }
+        selectBot(bot.name)
     }
 
     /// Pin a bot (appends to the end of Pinned and persists; P3).

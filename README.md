@@ -30,5 +30,6 @@ are installed.
 ## Shortcuts
 
 - `Cmd+Shift+X` — Pin / Unpin the selected bot (also in the **Bot** menu).
+- `Cmd+1`…`Cmd+9` — Go to the N-th bot in the sidebar, Pinned first then Recent (also in the **Bot** menu).
 
 Package layout: `Sources/FleetCore` (logic, unit-tested), `Sources/PrimeFleet` (SwiftUI app).

@@ -118,6 +118,12 @@ private struct BotCommands: Commands {
 }
 
 private struct BotMenuItems: View {
+    private static let sidebarSlots: [(position: Int, key: KeyEquivalent)] = [
+        (1, "1"), (2, "2"), (3, "3"),
+        (4, "4"), (5, "5"), (6, "6"),
+        (7, "7"), (8, "8"), (9, "9"),
+    ]
+
     let viewModel: FleetViewModel?
 
     var body: some View {
@@ -126,5 +132,15 @@ private struct BotMenuItems: View {
         }
         .keyboardShortcut("x", modifiers: [.command, .shift])
         .disabled(viewModel?.selectedBot == nil)
+
+        Divider()
+
+        ForEach(Self.sidebarSlots, id: \.position) { slot in
+            Button("Go to Bot \(slot.position)") {
+                viewModel?.selectBot(atSidebarIndex: slot.position - 1)
+            }
+            .keyboardShortcut(slot.key, modifiers: .command)
+            .disabled(viewModel?.bot(atSidebarIndex: slot.position - 1) == nil)
+        }
     }
 }
