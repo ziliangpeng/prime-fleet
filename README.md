@@ -29,6 +29,10 @@ swift run PrimeFleet --fixtures     # or PRIME_FLEET_DEMO=1
 `scripts/test.sh` adds the framework paths that Swift Testing needs when only Command Line Tools
 are installed.
 
+`scripts/make-icon.sh` regenerates `Resources/AppIcon.icns` from `Resources/AppIcon.svg` (needs
+only `swift` and `iconutil` from the Command Line Tools). The icns is committed, so a normal build
+does not need to re-render the icon.
+
 ## Shortcuts
 
 - `Ctrl+Tab` — toggle the sidebar between **Bots** and **Sessions** (works while typing in the
