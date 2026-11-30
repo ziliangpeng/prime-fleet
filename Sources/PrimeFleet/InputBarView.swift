@@ -2,10 +2,12 @@ import AppKit
 import FleetCore
 import SwiftUI
 
-/// Bottom input bar for the conversation pane (requirements/product.md P6):
-/// - Multi-line composer: Return sends, Shift+Return inserts a newline, Return
-///   while an input method (e.g. Chinese IME) is composing never sends.
-/// - Send mode toggle: Follow-up (default) or Steer, persisted in `state.json`.
+/// Bottom input bar for the conversation pane (requirements/product.md P6, #43):
+/// - Multi-line composer: Return sends as steer, Option+Return sends as
+///   follow-up, Shift+Return inserts a newline, and Return while an input
+///   method (e.g. Chinese IME) is composing never sends.
+/// - A key cue under the composer (`↩ steer · ⌥↩ follow-up`, longer while the
+///   row is busy) shows which key does what.
 /// - Shows `waking…` while waking an offline row (bot or session) and a red
 ///   error line on failure.
 struct InputBarView: View {
@@ -19,13 +21,6 @@ struct InputBarView: View {
         Binding(
             get: { viewModel.draft(for: entry.key) },
             set: { viewModel.setDraft($0, for: entry.key) }
-        )
-    }
-
-    private var sendModeBinding: Binding<SendMode> {
-        Binding(
-            get: { viewModel.sendMode },
-            set: { viewModel.setSendMode($0) }
         )
     }
 
@@ -106,34 +101,28 @@ struct InputBarView: View {
             )
 
             HStack(spacing: 10) {
-                Picker("Send mode", selection: sendModeBinding) {
-                    Text("Follow-up").tag(SendMode.followUp)
-                    Text("Steer").tag(SendMode.steer)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .frame(maxWidth: 180)
-                .help(
-                    viewModel.sendMode == .followUp
-                        ? "Follow-up: queues behind the running turn when it is busy"
-                        : "Steer: delivers into the running turn when it is busy"
-                )
-
-                Text("Return to send · Shift+Return for newline")
+                Text(ComposerHint.hint(isBusy: viewModel.isSelectedEntryWorking))
                     .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .help(
+                        "Return sends as steer (delivered into the running turn); "
+                            + "Option+Return sends as follow-up (queued behind it). "
+                            + "Shift+Return inserts a newline."
+                    )
 
                 Spacer(minLength: 8)
 
-                Button(action: submit) {
+                Button {
+                    submit(.steer)
+                } label: {
                     Label(isWaking ? "Waking…" : "Send", systemImage: "arrow.up.circle.fill")
                         .labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(!canSend)
+                .help("Send as steer (Option+Return sends as follow-up)")
             }
 
             StatusLineView(viewModel: viewModel, entry: entry)
@@ -151,11 +140,13 @@ struct InputBarView: View {
         return "Message \(entry.displayName) (wakes offline \(noun))…"
     }
 
-    private func submit() {
+    /// Submit with the mode the key press picked (#43): Return → steer,
+    /// Option+Return → follow-up. The Send button submits as steer.
+    private func submit(_ mode: SendMode) {
         guard canSend else { return }
         let targetKey = entry.key
         Task {
-            await viewModel.sendMessage(for: targetKey)
+            await viewModel.sendMessage(for: targetKey, mode: mode)
         }
     }
 }
@@ -557,7 +548,8 @@ struct ComposerTextEditor: NSViewRepresentable {
     @Binding var isComposing: Bool
     var isDisabled: Bool
     var focusToken: UInt64
-    var onSubmit: () -> Void
+    /// Called with the send mode the Return key picked (#43).
+    var onSubmit: (SendMode) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -671,16 +663,17 @@ struct ComposerTextEditor: NSViewRepresentable {
                 hasMarkedText: textView.hasMarkedText(),
                 hadMarkedTextOnKeyDown: composerView?.hadMarkedTextOnKeyDown ?? false,
                 shiftPressed: modifiers.contains(.shift),
-                otherModifiersPressed: !modifiers.intersection([.option, .control, .command]).isEmpty
+                optionPressed: modifiers.contains(.option),
+                otherModifiersPressed: !modifiers.intersection([.control, .command]).isEmpty
             )
 
             switch action {
-            case .send:
+            case let .send(mode):
                 // Sync the final committed string before submitting.
                 if parent.text != textView.string {
                     parent.text = textView.string
                 }
-                parent.onSubmit()
+                parent.onSubmit(mode)
                 return true
             case .insertNewline:
                 return false

@@ -89,10 +89,13 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 ## P6. Input — CONFIRMED
 
-- Multi-line input. Return sends, Shift+Return inserts a newline. Return while an input method (e.g.
-  Chinese IME) is composing must not send.
-- Send mode toggle: **Follow-up** (default; queued after the current turn if the bot is busy) or
-  **Steer** (delivered into the running turn). The choice is remembered.
+- Multi-line input. **Return sends as steer** (delivered into the running turn); **Option+Return sends
+  as follow-up** (queued after the current turn); **Shift+Return inserts a newline**. Return while an
+  input method (e.g. Chinese IME) is composing must not send.
+- A key cue under the composer names the modes (`↩ steer · ⌥↩ follow-up`); while the entry is busy it
+  reads `Busy — ↩ steer (next step) · ⌥↩ follow-up (after it finishes)`. The Send button sends as steer.
+- Each queued/pending user message shows a small tag `steer` or `follow-up` until the daemon delivers
+  it into the transcript.
 - A sent message appears as a pending bubble until it shows up in the transcript.
 - On failure the text stays in the input and an error line is shown.
 - Messages must arrive at the bot as a genuine **user** message (not an agent-to-agent message).

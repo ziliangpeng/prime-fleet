@@ -29,21 +29,25 @@ public struct PendingMessage: Equatable, Sendable, Identifiable {
     }
 }
 
-/// Pure decision logic for Return / Shift+Return / IME composition in the
-/// multi-line composer (requirements/product.md P6).
+/// Pure decision logic for Return / Shift+Return / Option+Return / IME
+/// composition in the multi-line composer (requirements/product.md P6, #43).
 public enum ComposerReturnAction: Equatable, Sendable {
-    case send
+    /// Send now, carrying the mode the keys picked (#43).
+    case send(SendMode)
     case insertNewline
     case ignoreForIME
 }
 
 public enum ComposerKeyLogic {
-    /// Decide what Return should do. Return while an input method (e.g. Chinese IME)
-    /// is composing must never send; Shift+Return (or other modifiers) inserts a newline.
+    /// Decide what Return should do (#43): Return sends as **steer**,
+    /// Option+Return sends as **follow-up**, Shift+Return (or any other
+    /// modifier combination) inserts a newline. Return while an input method
+    /// (e.g. Chinese IME) is composing must never send.
     public static func actionForReturn(
         hasMarkedText: Bool,
         hadMarkedTextOnKeyDown: Bool,
         shiftPressed: Bool,
+        optionPressed: Bool = false,
         otherModifiersPressed: Bool = false
     ) -> ComposerReturnAction {
         if hasMarkedText || hadMarkedTextOnKeyDown {
@@ -52,7 +56,26 @@ public enum ComposerKeyLogic {
         if shiftPressed || otherModifiersPressed {
             return .insertNewline
         }
-        return .send
+        return optionPressed ? .send(.followUp) : .send(.steer)
+    }
+}
+
+/// Key-cue text for the composer (#43): which key sends in which mode, and a
+/// longer form while the target session is busy that says what each mode does.
+public enum ComposerHint {
+    public static let idle = "↩ steer · ⌥↩ follow-up"
+    public static let busy =
+        "Busy — ↩ steer (next step) · ⌥↩ follow-up (after it finishes)"
+
+    public static func hint(isBusy: Bool) -> String {
+        isBusy ? busy : idle
+    }
+}
+
+public extension SendMode {
+    /// Short tag shown next to a pending message until the daemon delivers it (#43).
+    var label: String {
+        self == .steer ? "steer" : "follow-up"
     }
 }
 

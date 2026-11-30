@@ -304,7 +304,14 @@ private struct PendingMessageBubble: View {
                     )
                     .fixedSize(horizontal: false, vertical: true)
 
+                // Small tag naming the mode this message was sent with, shown
+                // until the daemon delivers it (#43).
                 HStack(spacing: 4) {
+                    Text(pending.mode.label)
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
                     ProgressView()
                         .controlSize(.mini)
                     Text(statusCaption)
@@ -320,7 +327,7 @@ private struct PendingMessageBubble: View {
             return "waking…"
         }
         if isWorking {
-            return pending.mode == .steer ? "queued (steer)" : "queued (follow-up)"
+            return "queued"
         }
         return "sending…"
     }

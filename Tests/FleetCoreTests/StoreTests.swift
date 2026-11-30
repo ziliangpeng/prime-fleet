@@ -20,7 +20,6 @@ private func fullState() -> AppState {
     state.lastSentAt = ["bot-alpha": date("2026-02-01T00:00:00Z")]
     state.lastSeenAt = ["bot-beta": date("2026-02-02T00:00:00Z")]
     state.selected = "bot-alpha"
-    state.sendMode = .steer
     state.terminalCommand = "open -a Terminal {name}"
     state.wakePrompt = "Wake up."
     state.sessionsList = SidebarListState(
@@ -81,7 +80,9 @@ private func fullState() -> AppState {
 
 @Test func legacyStateFileWithoutSessionsFieldsKeepsWorking() throws {
     // A state.json written before issue #24 has no "sessions" or "sidebarList"
-    // keys; it must load with defaults instead of failing.
+    // keys, and one written before #43 may still carry a "sendMode" field;
+    // both must load with defaults instead of failing (the stale sendMode is
+    // ignored — the mode is chosen per send by the Return key, #43).
     let store = StateStore(url: temporaryStateURL())
     let legacy = #"{"version": 1, "pinned": ["bot-alpha"], "selected": "bot-alpha", "sendMode": "steer"}"#
     try FileManager.default.createDirectory(
@@ -91,7 +92,6 @@ private func fullState() -> AppState {
     let loaded = store.load()
     #expect(loaded.pinned == ["bot-alpha"])
     #expect(loaded.selected == "bot-alpha")
-    #expect(loaded.sendMode == .steer)
     #expect(loaded.sessionsList == SidebarListState())
     #expect(loaded.sidebarList == .bots)
 }

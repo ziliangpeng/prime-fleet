@@ -136,7 +136,6 @@ public struct AppState: Equatable, Sendable {
     public var lastSeenAt: [String: Date]
     /// The selected bot (legacy bots-list field).
     public var selected: String?
-    public var sendMode: SendMode
     /// Settings editable in the state file; nil means the default.
     public var terminalCommand: String?
     public var wakePrompt: String?
@@ -151,7 +150,6 @@ public struct AppState: Equatable, Sendable {
         lastSentAt: [String: Date] = [:],
         lastSeenAt: [String: Date] = [:],
         selected: String? = nil,
-        sendMode: SendMode = .followUp,
         terminalCommand: String? = nil,
         wakePrompt: String? = nil,
         sessionsList: SidebarListState = SidebarListState(),
@@ -162,7 +160,6 @@ public struct AppState: Equatable, Sendable {
         self.lastSentAt = lastSentAt
         self.lastSeenAt = lastSeenAt
         self.selected = selected
-        self.sendMode = sendMode
         self.terminalCommand = terminalCommand
         self.wakePrompt = wakePrompt
         self.sessionsList = sessionsList
@@ -172,7 +169,7 @@ public struct AppState: Equatable, Sendable {
 
 extension AppState: Codable {
     enum CodingKeys: String, CodingKey {
-        case version, pinned, lastSentAt, lastSeenAt, selected, sendMode
+        case version, pinned, lastSentAt, lastSeenAt, selected
         case terminalCommand, wakePrompt
         case sessionsList = "sessions"
         case sidebarList
@@ -186,7 +183,6 @@ extension AppState: Codable {
         lastSentAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSentAt) ?? [:]
         lastSeenAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSeenAt) ?? [:]
         selected = try c.decodeIfPresent(String.self, forKey: .selected)
-        sendMode = try c.decodeIfPresent(SendMode.self, forKey: .sendMode) ?? .followUp
         terminalCommand = try c.decodeIfPresent(String.self, forKey: .terminalCommand)
         wakePrompt = try c.decodeIfPresent(String.self, forKey: .wakePrompt)
         sessionsList = try c.decodeIfPresent(SidebarListState.self, forKey: .sessionsList)

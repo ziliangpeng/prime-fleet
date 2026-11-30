@@ -65,7 +65,7 @@ attached to the same session. Rendering rules for event types follow product P5.
   "pinned": ["bot-alpha", "bot-beta"],
   "lastSentAt": { "bot-alpha": "2026-01-01T00:00:00Z" },
   "lastSeenAt": { "bot-beta": "2026-01-01T00:00:00Z" },
-  "selected": "bot-alpha", "sendMode": "followUp",
+  "selected": "bot-alpha",
   "terminalCommand": null, "wakePrompt": null,
   "sessions": { "pinned": ["session-42"], "lastSentAt": {}, "lastSeenAt": {}, "selected": "session-42" },
   "sidebarList": "bots" }
