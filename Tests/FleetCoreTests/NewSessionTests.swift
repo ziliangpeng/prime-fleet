@@ -470,9 +470,15 @@ private func makeViewModel(
     // Selected and attached through the provisional row, driven by the ids
     // from the create response rather than the roster.
     #expect(vm.selectedKey == "fake-session-new-1")
-    let attached = await waitUntil { vm.connectionState == .attached }
+    // The view model cancels the previously selected row's attach, but the
+    // cancelled call can still record after the new session's attach (the
+    // two calls race on the concurrent executor; the stale result is
+    // discarded by attach generation). So wait for the new session's attach
+    // and assert on it, not on the recording order.
+    let attached = await waitUntil {
+        vm.connectionState == .attached && attacher.recordedAttachedIds().contains("new-live-1")
+    }
     #expect(attached)
-    #expect(attacher.recordedAttachedIds().last == "new-live-1")
     // Exactly one attach for the new session (earlier ids are the rows the
     // test selected before creating).
     #expect(attacher.recordedAttachedIds().filter { $0.hasPrefix("new-live-") } == ["new-live-1"])
