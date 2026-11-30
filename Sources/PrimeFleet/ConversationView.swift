@@ -208,9 +208,12 @@ private struct ConversationHeaderView: View {
 }
 
 /// Transcript list with follow-at-bottom behaviour (issue #35): new output
-/// auto-scrolls only while the user is at the bottom. Scrolled up to read
-/// history, the position stays, a "New messages" button appears, and following
-/// resumes on click, on send, or when another row/session is selected.
+/// auto-scrolls only while the user is following. Only an explicit user scroll
+/// away from the bottom stops following; geometry changes from programmatic
+/// scrolls or lazy layout never do. Scrolled up to read history, the position
+/// stays, a "New messages" button appears, and following resumes on click, on
+/// scrolling back to the bottom, on send, or when another row/session is
+/// selected.
 private struct ConversationTranscriptList: View {
     let entryName: String
     let sessionId: String
@@ -221,11 +224,8 @@ private struct ConversationTranscriptList: View {
 
     /// Pure follow/at-bottom state (see `ConversationFollowState`).
     @State private var follow = ConversationFollowState()
-    @State private var viewportHeight: CGFloat = 0
-    @State private var anchorBottomY: CGFloat?
 
     private let bottomID = "conversation-bottom-anchor"
-    private let coordinateSpaceName = "conversation-transcript"
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -254,43 +254,38 @@ private struct ConversationTranscriptList: View {
                         )
                     }
 
-                    // Bottom anchor: scroll target and geometry probe for the
-                    // at-bottom measurement (issue #35).
+                    // Bottom anchor and bottom inset: keeping the inset inside
+                    // the anchor lets `scrollTo(bottomID, anchor: .bottom)`
+                    // land at the true bottom of the scroll view's document
+                    // bounds (`bottomDistance == 0`).
                     Color.clear
-                        .frame(height: 1)
+                        .frame(height: 16)
                         .id(bottomID)
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear.preference(
-                                    key: TranscriptBottomAnchorPreferenceKey.self,
-                                    value: geo.frame(in: .named(coordinateSpaceName)).maxY
-                                )
-                            }
-                        )
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 16)
-            }
-            .coordinateSpace(name: coordinateSpaceName)
-            .background(
-                GeometryReader { geo in
-                    Color.clear.preference(
-                        key: TranscriptViewportHeightPreferenceKey.self,
-                        value: geo.size.height
+                .padding(.top, 16)
+                .background(
+                    TranscriptScrollObserver(
+                        onUserScroll: { distance, movedUp in
+                            follow.handleUserScroll(bottomDistance: distance, movedUp: movedUp)
+                        },
+                        onBottomDistanceChanged: { distance in
+                            follow.observeBottomDistance(distance)
+                        }
                     )
-                }
-            )
+                )
+            }
             .overlay(alignment: .bottom) {
                 newMessagesButton(proxy: proxy)
             }
             .animation(.easeOut(duration: 0.2), value: follow.hasNewMessages)
             .onAppear {
-                follow.resumeFollowing()
+                follow.resume()
                 scrollToBottom(proxy)
             }
             .onChange(of: sessionId) { _, _ in
                 // Selecting another bot/session jumps to the bottom as before.
-                follow.resumeFollowing()
+                follow.resume()
                 scrollToBottom(proxy)
             }
             .onChange(of: items) { _, _ in
@@ -301,7 +296,7 @@ private struct ConversationTranscriptList: View {
             .onChange(of: pendingMessages.count) { oldCount, newCount in
                 if newCount > oldCount {
                     // The user just sent a message: jump to the bottom.
-                    follow.resumeFollowing()
+                    follow.resume()
                     scrollToBottom(proxy)
                 }
             }
@@ -315,51 +310,13 @@ private struct ConversationTranscriptList: View {
                     scrollToBottom(proxy)
                 }
             }
-            .onPreferenceChange(TranscriptBottomAnchorPreferenceKey.self) { bottomY in
-                anchorBottomY = bottomY
-                observeGeometry()
-            }
-            .onPreferenceChange(TranscriptViewportHeightPreferenceKey.self) { height in
-                viewportHeight = height
-                observeGeometry()
-            }
         }
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        withAnimation(.easeOut(duration: 0.15)) {
-            proxy.scrollTo(bottomID, anchor: .bottom)
-        }
-        scheduleSettleReobservation()
-    }
-
-    /// Re-observe the geometry once a programmatic scroll has had time to
-    /// settle. The follow state clears its settling latch only from a geometry
-    /// reading; when the scroll is a no-op (content shorter than the viewport,
-    /// already at the bottom) no reading ever arrives and the latch would stick
-    /// set forever. Feeding the current stored readings again is idempotent:
-    /// an at-bottom reading clears the latch, a mid-flight reading just
-    /// updates the settling baseline.
-    private func scheduleSettleReobservation() {
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(400))
-            observeGeometry()
-        }
-    }
-
-    /// Feed the measured distance from the bottom of the visible area to the
-    /// bottom of the content into the follow state. The sign convention lives
-    /// in `ConversationFollowState.bottomDistance` (positive = scrolled up);
-    /// a missing anchor reading (`nil`, the lazy list dropped the bottom anchor
-    /// while scrolled far up) is passed through so the follow state can stop
-    /// following on it.
-    private func observeGeometry() {
-        guard viewportHeight > 0 else { return }
-        follow.observeBottomDistance(
-            anchorBottomY.map {
-                ConversationFollowState.bottomDistance(anchorMaxY: $0, viewportHeight: viewportHeight)
-            }
-        )
+        // Unanimated: animated scrollTo can land short under rapid bursts and
+        // leave the bottom anchor offscreen.
+        proxy.scrollTo(bottomID, anchor: .bottom)
     }
 
     /// Small floating button shown when content arrived while the user was
@@ -369,7 +326,7 @@ private struct ConversationTranscriptList: View {
     private func newMessagesButton(proxy: ScrollViewProxy) -> some View {
         if follow.hasNewMessages {
             Button {
-                follow.resumeFollowing()
+                follow.resume()
                 scrollToBottom(proxy)
             } label: {
                 Label("New messages", systemImage: "arrow.down")
@@ -386,23 +343,6 @@ private struct ConversationTranscriptList: View {
             .padding(.bottom, 12)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
-    }
-}
-
-/// Bottom edge of the transcript content in the scroll view's coordinate space;
-/// `nil` while the anchor is not measured (a lazy list keeps it offscreen).
-private struct TranscriptBottomAnchorPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat? = nil
-    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
-        value = nextValue() ?? value
-    }
-}
-
-/// Height of the transcript scroll view's visible area.
-private struct TranscriptViewportHeightPreferenceKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
     }
 }
 
