@@ -340,6 +340,136 @@ private func fakeSnapshot(
     vm.stop()
 }
 
+private struct NoopSessionSender: SessionSender {
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {}
+    func openSavedSession(sessionPath: String) async throws -> String { "fake-woken" }
+}
+
+@Test @MainActor func selectBotAtSidebarIndexFollowsPinnedThenRecentOrderAndUpdatesAfterReorder() async throws {
+    let dir = makeTempDir("pf-shortcuts")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"},
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"},
+        {"name": "bot-delta", "sessionId": "fake-session-delta", "status": "active"},
+        {"name": "bot-retired", "sessionId": "fake-session-retired", "status": "retired"}
+    """#)
+
+    let t1 = isoDate("2026-01-01T00:00:00Z")
+    let t2 = isoDate("2026-01-02T00:00:00Z")
+    let t3 = isoDate("2026-01-03T00:00:00Z")
+    let t4 = isoDate("2026-01-04T00:00:00Z")
+
+    let storeURL = dir.appendingPathComponent("state.json")
+    let store = StateStore(url: storeURL)
+    try store.save(AppState(
+        pinned: ["bot-gamma", "bot-retired", "bot-alpha"],
+        lastSentAt: ["bot-beta": t2],
+        lastSeenAt: ["bot-gamma": t3, "bot-alpha": t3, "bot-beta": t1, "bot-delta": t1],
+        selected: "bot-gamma"
+    ))
+
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", lastActivityAt: t2),
+        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "idle", lastActivityAt: t3),
+        DaemonSessionInfo(activeSessionId: "fake-session-gamma", sessionId: "fake-session-gamma", activity: "idle", lastActivityAt: t1),
+        // bot-delta is offline (not in live daemon list).
+    ])
+    let attacher = FakeSessionAttacher(snapshots: [
+        "fake-session-alpha": fakeSnapshot(sessionId: "fake-session-alpha"),
+        "fake-session-beta": fakeSnapshot(sessionId: "fake-session-beta"),
+        "fake-session-gamma": fakeSnapshot(sessionId: "fake-session-gamma"),
+    ])
+
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: NoopSessionSender(),
+        now: { t4 }
+    )
+
+    // Before roster loads: sidebar is empty and any index is a no-op.
+    #expect(vm.sidebarBots.isEmpty)
+    #expect(vm.bot(atSidebarIndex: 0) == nil)
+    #expect(vm.bot(atSidebarIndex: -1) == nil)
+    vm.selectBot(atSidebarIndex: 0)
+    #expect(vm.selectedBotName == nil)
+
+    await vm.refreshNow()
+
+    // Visible order: Pinned [bot-gamma, bot-alpha] (retired skipped), then Recent [bot-beta, bot-delta].
+    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma", "bot-alpha"])
+    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-delta"])
+    #expect(vm.sidebarBots.map(\.name) == ["bot-gamma", "bot-alpha", "bot-beta", "bot-delta"])
+    #expect(vm.bot(atSidebarIndex: 0)?.name == "bot-gamma")
+    #expect(vm.bot(atSidebarIndex: 1)?.name == "bot-alpha")
+    #expect(vm.bot(atSidebarIndex: 2)?.name == "bot-beta")
+    #expect(vm.bot(atSidebarIndex: 3)?.name == "bot-delta")
+    #expect(vm.bot(atSidebarIndex: -1) == nil)
+    #expect(vm.bot(atSidebarIndex: 4) == nil)
+    #expect(vm.bot(atSidebarIndex: 8) == nil)
+
+    // bot-beta had newer activity (t3 > lastSeenAt t1) while unselected -> unread.
+    #expect(vm.isUnread("bot-beta"))
+
+    // Cmd+3 (index 2) -> selects 1st Recent bot (bot-beta), attaches, clears unread, persists, does not reorder Recent.
+    vm.selectBot(atSidebarIndex: 2)
+    #expect(vm.selectedBotName == "bot-beta")
+    #expect(!vm.isUnread("bot-beta"))
+    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-delta"])
+    #expect(StateStore(url: storeURL).load().selected == "bot-beta")
+    let attachedBeta = await waitUntil {
+        vm.connectionState == .attached && vm.conversation.activeSessionId == "fake-session-beta"
+    }
+    #expect(attachedBeta)
+
+    // Cmd+4 (index 3) -> selects offline bot-delta.
+    vm.selectBot(atSidebarIndex: 3)
+    #expect(vm.selectedBotName == "bot-delta")
+    #expect(vm.connectionState == .offline)
+
+    // Out-of-range indices (negative and beyond list length) are no-ops.
+    vm.selectBot(atSidebarIndex: -1)
+    vm.selectBot(atSidebarIndex: 4)
+    vm.selectBot(atSidebarIndex: 8)
+    #expect(vm.selectedBotName == "bot-delta")
+
+    // Reorder Pinned (drag bot-alpha before bot-gamma) -> index 0/1 follow the new order.
+    vm.movePinned(fromOffsets: IndexSet(integer: 1), toOffset: 0)
+    #expect(vm.sidebarBots.map(\.name) == ["bot-alpha", "bot-gamma", "bot-beta", "bot-delta"])
+    vm.selectBot(atSidebarIndex: 0)
+    #expect(vm.selectedBotName == "bot-alpha")
+    let attachedAlpha = await waitUntil {
+        vm.connectionState == .attached && vm.conversation.activeSessionId == "fake-session-alpha"
+    }
+    #expect(attachedAlpha)
+    vm.selectBot(atSidebarIndex: 1)
+    #expect(vm.selectedBotName == "bot-gamma")
+
+    // Pin bot-delta and unpin bot-alpha -> Pinned [bot-gamma, bot-delta], Recent [bot-beta, bot-alpha].
+    vm.pin("bot-delta")
+    vm.unpin("bot-alpha")
+    #expect(vm.pinnedBots.map(\.name) == ["bot-gamma", "bot-delta"])
+    #expect(vm.recentBots.map(\.name) == ["bot-beta", "bot-alpha"])
+    vm.selectBot(atSidebarIndex: 1)
+    #expect(vm.selectedBotName == "bot-delta")
+    vm.selectBot(atSidebarIndex: 3)
+    #expect(vm.selectedBotName == "bot-alpha")
+
+    // Send a message to bot-alpha (currently last in Recent) -> moves to top of Recent (index 2).
+    vm.setDraft("Hello from test", for: "bot-alpha")
+    await vm.sendMessage(for: "bot-alpha")
+    #expect(vm.recentBots.map(\.name) == ["bot-alpha", "bot-beta"])
+    #expect(vm.sidebarBots.map(\.name) == ["bot-gamma", "bot-delta", "bot-alpha", "bot-beta"])
+    vm.selectBot(atSidebarIndex: 3)
+    #expect(vm.selectedBotName == "bot-beta")
+    vm.selectBot(atSidebarIndex: 2)
+    #expect(vm.selectedBotName == "bot-alpha")
+
+    vm.stop()
+}
+
 // MARK: - New, retired, reborn, and renamed bots within one refresh
 
 @Test @MainActor func newRetiredRebornAndRenamedBotsUpdateWithinOneRefresh() async throws {
