@@ -33,6 +33,10 @@ are installed.
 
 - `Ctrl+Tab` — toggle the sidebar between **Bots** and **Sessions** (works while typing in the
   input bar; no tab is inserted and focus does not move).
+- `Cmd+Shift+[` / `Cmd+Shift+]` — show **Bots** / **Sessions** (also in the **Sidebar** menu; works
+  while typing in the input bar; pressing the key for the list already shown does nothing).
+- `←` / `→` — show **Bots** / **Sessions** while the sidebar list has keyboard focus; in the input
+  bar the arrows keep moving the text cursor.
 - `Cmd+Shift+X` — Pin / Unpin the selected row (also in the **Sidebar** menu).
 - `Cmd+1`…`Cmd+9` — Go to the N-th row of the visible list, Pinned first then Recent (also in the
   **Sidebar** menu).
