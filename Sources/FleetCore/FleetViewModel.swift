@@ -183,6 +183,10 @@ public final class FleetViewModel {
     private var childReconnectAttempts: Int = 0
 
     private var refresher: RosterRefresher?
+    /// Debounced streaming-render flush (issue #71): one scheduled task while
+    /// a throttled streaming delta waits to be re-projected.
+    private var streamingRenderFlushTask: Task<Void, Never>?
+
     /// Every root's subagent tree of the last roster snapshot (issue #50).
     private var subagentForest: SubagentForest = .empty
     /// Sidebar keys whose root has a failed descendant the user has not
@@ -1388,15 +1392,22 @@ public final class FleetViewModel {
         let cursor = isReconnect ? childConversation.resumeCursor : nil
         let attacher = self.attacher
 
+        // Issue #71: frames hop to the main actor through the coalescer, not
+        // one Task per frame (streaming bursts otherwise peg the main thread).
+        let childEventCoalescer = DaemonFrameCoalescer(
+            deliver: { [weak self] frame in
+                self?.handleChildLiveEvent(frame, generation: generation, target: target)
+            },
+            collapsible: Self.isCollapsibleStreamingUpdate
+        )
+
         childAttachTask = Task { @MainActor [weak self] in
             do {
                 let result = try await attacher.attach(
                     activeSessionId: target.activeSessionId,
                     resumeCursor: cursor,
-                    onEvent: { [weak self] frame in
-                        Task { @MainActor [weak self] in
-                            self?.handleChildLiveEvent(frame, generation: generation, target: target)
-                        }
+                    onEvent: { frame in
+                        childEventCoalescer.enqueue(frame)
                     },
                     onDisconnect: { [weak self] in
                         Task { @MainActor [weak self] in
@@ -1466,6 +1477,9 @@ public final class FleetViewModel {
         }
 
         _ = childConversation.apply(frame)
+        if childConversation.isStreamingRebuildPending {
+            scheduleStreamingRenderFlush()
+        }
         // The child's ctx readout moves at turn boundaries and compactions,
         // like the root's (issue #51), with the same debounced, exact
         // matching (issue #61).
@@ -1519,6 +1533,8 @@ public final class FleetViewModel {
         childAttachTask?.cancel()
         childAttachTask = nil
         childContextStatsRefreshTask?.cancel()
+        streamingRenderFlushTask?.cancel()
+        streamingRenderFlushTask = nil
         childReconnectAttempts = 0
         let handle = childActiveHandle
         childActiveHandle = nil
@@ -2209,15 +2225,22 @@ public final class FleetViewModel {
         let cursor = isReconnect ? conversation.resumeCursor : nil
         let attacher = self.attacher
 
+        // Issue #71: frames hop to the main actor through the coalescer, not
+        // one Task per frame (streaming bursts otherwise peg the main thread).
+        let eventCoalescer = DaemonFrameCoalescer(
+            deliver: { [weak self] frame in
+                self?.handleLiveEvent(frame, generation: generation, target: target)
+            },
+            collapsible: Self.isCollapsibleStreamingUpdate
+        )
+
         attachTask = Task { @MainActor [weak self] in
             do {
                 let result = try await attacher.attach(
                     activeSessionId: target.activeSessionId,
                     resumeCursor: cursor,
-                    onEvent: { [weak self] frame in
-                        Task { @MainActor [weak self] in
-                            self?.handleLiveEvent(frame, generation: generation, target: target)
-                        }
+                    onEvent: { frame in
+                        eventCoalescer.enqueue(frame)
                     },
                     onDisconnect: { [weak self] in
                         Task { @MainActor [weak self] in
@@ -2329,6 +2352,9 @@ public final class FleetViewModel {
                 markEntrySeen(id)
             }
         }
+        if conversation.isStreamingRebuildPending {
+            scheduleStreamingRenderFlush()
+        }
         // The context size only moves at turn boundaries and compactions, so
         // it is refetched exactly there — no polling loop (issue #42). Only
         // `compaction_*` events match the compaction trigger (a loose
@@ -2343,10 +2369,51 @@ public final class FleetViewModel {
         }
     }
 
+    /// Schedule the debounced streaming-render flush (issue #71): while a
+    /// throttled streaming delta waits to be re-projected, exactly one task
+    /// is pending; it fires one render interval later and re-projects the
+    /// newest partial (both the root and the child conversation).
+    private func scheduleStreamingRenderFlush() {
+        guard streamingRenderFlushTask == nil else { return }
+        streamingRenderFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(ConversationLimits.streamingRenderInterval * 1_000_000_000)
+            )
+            guard let self else { return }
+            self.streamingRenderFlushTask = nil
+            if self.conversation.isStreamingRebuildPending {
+                _ = self.conversation.flushPendingStreamingUpdate()
+            }
+            if self.childConversation.isStreamingRebuildPending {
+                _ = self.childConversation.flushPendingStreamingUpdate()
+            }
+        }
+    }
+
     /// Whether a session event of `eventType` moves the context size
     /// (issue #42): turn boundaries and compactions.
     static func refetchesContextStats(_ eventType: String) -> Bool {
         eventType == "turn_end" || eventType == "agent_end" || eventType.hasPrefix("compaction")
+    }
+
+    /// Whether two consecutive buffered frames may collapse into one
+    /// (issue #71): the daemon streams assistant deltas as full-message
+    /// `message_update` frames, so a run of them for one session leaves the
+    /// same model state as applying only the newest (its cursor sequence is
+    /// the highest). Collapsing a burst run applies the final text once
+    /// instead of re-projecting per delta.
+    nonisolated static func isCollapsibleStreamingUpdate(
+        _ previous: DaemonEventFrame,
+        _ next: DaemonEventFrame
+    ) -> Bool {
+        guard previous.type == "session_event", next.type == "session_event",
+            previous.sessionEventType == "message_update",
+            next.sessionEventType == "message_update",
+            let sessionId = previous.activeSessionId,
+            sessionId == next.activeSessionId,
+            previous.eventGeneration == next.eventGeneration
+        else { return false }
+        return true
     }
 
     /// Debounced `get_session_stats` fetch (issue #61). Cancelling and
@@ -2392,6 +2459,8 @@ public final class FleetViewModel {
         attachTask?.cancel()
         attachTask = nil
         contextStatsRefreshTask?.cancel()
+        streamingRenderFlushTask?.cancel()
+        streamingRenderFlushTask = nil
         currentTarget = nil
         reconnectAttempts = 0
         let handle = activeHandle
@@ -2429,14 +2498,20 @@ public final class FleetViewModel {
         let generation = attachGeneration
         connectionState = .attaching
 
+        // Issue #71: batched main-actor hops, like the root attachment.
+        let eventCoalescer = DaemonFrameCoalescer(
+            deliver: { [weak self] frame in
+                self?.handleLiveEvent(frame, generation: generation, target: target)
+            },
+            collapsible: Self.isCollapsibleStreamingUpdate
+        )
+
         do {
             let result = try await attacher.attach(
                 activeSessionId: activeSessionId,
                 resumeCursor: nil,
-                onEvent: { [weak self] frame in
-                    Task { @MainActor [weak self] in
-                        self?.handleLiveEvent(frame, generation: generation, target: target)
-                    }
+                onEvent: { frame in
+                    eventCoalescer.enqueue(frame)
                 },
                 onDisconnect: { [weak self] in
                     Task { @MainActor [weak self] in
