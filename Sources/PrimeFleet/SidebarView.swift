@@ -79,6 +79,7 @@ struct SidebarView: View {
                                         entry: entry,
                                         isWorking: viewModel.isWorking(entry),
                                         isUnread: viewModel.isUnread(entry.key),
+                                        hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
                                         now: context.date,
                                         shortcutNumber: commandKeyMonitor.isCommandHeld
                                             ? viewModel.shortcutNumber(for: entry) : nil,
@@ -119,6 +120,7 @@ struct SidebarView: View {
                                         entry: entry,
                                         isWorking: viewModel.isWorking(entry),
                                         isUnread: viewModel.isUnread(entry.key),
+                                        hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
                                         now: context.date,
                                         shortcutNumber: commandKeyMonitor.isCommandHeld
                                             ? viewModel.shortcutNumber(for: entry) : nil,
@@ -249,6 +251,8 @@ private struct SidebarRowView: View {
     let entry: SidebarEntry
     let isWorking: Bool
     let isUnread: Bool
+    /// A failed subagent descendant the user has not seen yet (issue #50).
+    let hasSubagentFailure: Bool
     let now: Date
     /// The Cmd+1…9 shortcut number to badge the row with while Command is held,
     /// or `nil` (not held, or beyond the ninth visible row) (P4).
@@ -294,6 +298,16 @@ private struct SidebarRowView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+            }
+
+            // The red subagent-failure dot (issue #50): cleared when the
+            // subagent panel is opened for this row.
+            if hasSubagentFailure {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel("A subagent failed")
+                    .help("A subagent of this session failed — open the subagent panel (Cmd+Option+I)")
             }
 
             if isUnread {

@@ -1,0 +1,732 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// The subagent tree panel's FleetCore model (issue #50, requirements/product.md
+// P10): tree building from roster rows (parent-path linkage, depth 2, offline
+// roots and children, orphans, spawn order), the two-axis outcome mapping, the
+// folded row layout, counts, the red-dot rule and the view-model glue. All rows
+// are fake; no real daemon or session file is ever touched.
+
+private func makeTempDir(_ prefix: String = "pf-tree") -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    let payload = "{\"version\": 1, \"bots\": [\(botsJSON)]}"
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private func date(_ offset: TimeInterval, from base: Date = Date(timeIntervalSince1970: 1_700_000_000)) -> Date {
+    base.addingTimeInterval(offset)
+}
+
+/// A fake root row with the tree linkage fields.
+private func rootRow(
+    id: String,
+    name: String? = nil,
+    file: String? = nil,
+    online: Bool = true,
+    working: Bool = false,
+    created: Date? = nil,
+    lastActivity: Date? = nil,
+    taskState: String? = nil,
+    statusLabel: String? = nil,
+    model: String? = nil
+) -> DaemonSessionInfo {
+    DaemonSessionInfo(
+        activeSessionId: id,
+        sessionId: id,
+        name: name,
+        activity: working ? "working" : "idle",
+        hasLiveWorker: online,
+        lastActivityAt: lastActivity,
+        rlmDepth: 0,
+        sessionFile: file ?? "/tmp/pf-tree/\(id).jsonl",
+        createdAt: created,
+        taskState: taskState,
+        statusLabel: statusLabel,
+        status: model.map { SessionStatus(modelName: $0) }
+    )
+}
+
+/// A fake subagent row: `parentFile` is the parent row's `sessionFile`.
+private func childRow(
+    id: String,
+    name: String? = nil,
+    parentFile: String,
+    depth: Int,
+    online: Bool = true,
+    working: Bool = false,
+    created: Date? = nil,
+    lastActivity: Date? = nil,
+    taskState: String? = nil,
+    statusLabel: String? = nil,
+    firstMessage: String? = nil,
+    model: String? = nil
+) -> DaemonSessionInfo {
+    DaemonSessionInfo(
+        activeSessionId: id,
+        sessionId: id,
+        name: name,
+        activity: working ? "working" : "idle",
+        hasLiveWorker: online,
+        lastActivityAt: lastActivity,
+        rlmDepth: depth,
+        firstMessage: firstMessage,
+        sessionFile: "/tmp/pf-tree/\(id).jsonl",
+        parentSessionPath: parentFile,
+        rlmChildId: "child-\(id)",
+        createdAt: created,
+        taskState: taskState,
+        statusLabel: statusLabel,
+        status: model.map { SessionStatus(modelName: $0) }
+    )
+}
+
+// MARK: - Tree building
+
+@Test func treeBuildsDepthTwoWithOfflineRootAndChildren() {
+    // Offline root and offline children: the roster still links everything
+    // (issue #50: works when root and children are offline).
+    let rows = [
+        rootRow(id: "root-1", name: "bot-alpha", online: false, created: date(0)),
+        childRow(
+            id: "sub-1",
+            name: "research-worker",
+            parentFile: "/tmp/pf-tree/root-1.jsonl",
+            depth: 1,
+            online: false,
+            created: date(100),
+            taskState: "completed"
+        ),
+        childRow(
+            id: "sub-1-1",
+            name: "notes-worker",
+            parentFile: "/tmp/pf-tree/sub-1.jsonl",
+            depth: 2,
+            online: false,
+            created: date(200),
+            taskState: "completed"
+        ),
+    ]
+    let forest = SubagentForest.build(rows: rows)
+    let tree = forest.tree(
+        matching: SubagentForest.RootIdentity(activeSessionId: nil, sessionId: "root-1", sessionFile: nil)
+    )
+    #expect(tree != nil)
+    #expect(tree?.depth == 0)
+    #expect(tree?.workerLoaded == false)
+    #expect(tree?.childNodes.count == 1)
+    let child = tree?.childNodes.first
+    #expect(child?.depth == 1)
+    #expect(child?.workerLoaded == false)
+    #expect(child?.outcome == .done)
+    let grandchild = child?.childNodes.first
+    #expect(grandchild?.depth == 2)
+    #expect(grandchild?.name == "notes-worker")
+    // A depth-2 row reaches the panel as a grandchild (indent deeper).
+    #expect(tree?.descendants.count == 2)
+}
+
+@Test func treeLinksByParentSessionPathAndDropsOrphans() {
+    let rows = [
+        rootRow(id: "root-1", created: date(0)),
+        // Linked child.
+        childRow(id: "sub-1", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: date(10)),
+        // Orphan: parent path matches no row's sessionFile.
+        childRow(id: "sub-orphan", parentFile: "/tmp/pf-tree/gone-root.jsonl", depth: 1, created: date(20)),
+        // Orphan: depth-0 row with a parent path (a fork-like binding, not a child).
+        rootRow(id: "fork-1", created: date(30)),
+        // Same-depth binding under root-1: a sibling, not a child.
+        childRow(id: "sub-fork", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: date(40)),
+        // Depth-inconsistent binding (2 under a depth-0 root): dropped.
+        childRow(id: "sub-skip", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 2, created: date(50)),
+    ]
+    // sub-fork has the same depth as a real child (1) — spawn order keeps
+    // both; only sub-skip (depth 2) and sub-orphan are excluded.
+    let forest = SubagentForest.build(rows: rows)
+    let tree = forest.tree(
+        matching: SubagentForest.RootIdentity(activeSessionId: "root-1", sessionId: nil, sessionFile: nil)
+    )
+    let ids = tree?.childNodes.map(\.id)
+    #expect(ids?.contains("sub-1") == true)
+    #expect(ids?.contains("sub-fork") == true)
+    // The orphans never attach anywhere.
+    let allIDs = forest.trees.values.flatMap { $0.descendants.map(\.id) }
+    #expect(!allIDs.contains("sub-orphan"))
+    #expect(!allIDs.contains("sub-skip"))
+    // The fork row is still a root of its own (empty) tree.
+    #expect(
+        forest.tree(
+            matching: SubagentForest.RootIdentity(activeSessionId: nil, sessionId: "fork-1", sessionFile: nil)
+        ) != nil
+    )
+}
+
+@Test func treeChildrenKeepStableSpawnOrder() {
+    let rows = [
+        rootRow(id: "root-1", created: date(0)),
+        childRow(id: "sub-late", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: date(300)),
+        childRow(id: "sub-early", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: date(100)),
+        childRow(id: "sub-mid", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: date(200)),
+        // Rows without `created` sort after the dated ones, by id.
+        childRow(id: "sub-undated-b", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: nil),
+        childRow(id: "sub-undated-a", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: nil),
+    ]
+    let tree = SubagentForest.build(rows: rows).trees["root-1"]
+    #expect(tree?.childNodes.map(\.id) == ["sub-early", "sub-mid", "sub-late", "sub-undated-a", "sub-undated-b"])
+}
+
+@Test func outcomeAxesFollowLivenessActivityAndFailureMarks() {
+    // Running: a live worker mid-turn.
+    #expect(
+        SubagentForest.outcome(
+            of: childRow(id: "s", parentFile: "p", depth: 1, online: true, working: true)
+        ) == .running
+    )
+    // Running also via the runtime flags when `activity` lags.
+    let streaming = DaemonSessionInfo(
+        activeSessionId: "s",
+        activity: "idle",
+        hasLiveWorker: true,
+        rlmDepth: 1,
+        parentSessionPath: "p",
+        status: SessionStatus(modelName: "m", isStreaming: true)
+    )
+    #expect(SubagentForest.outcome(of: streaming) == .running)
+    // Idle: a live worker between turns.
+    #expect(
+        SubagentForest.outcome(
+            of: childRow(id: "s", parentFile: "p", depth: 1, online: true, working: false)
+        ) == .idle
+    )
+    // Done: no worker, nothing says it failed.
+    #expect(
+        SubagentForest.outcome(
+            of: childRow(id: "s", parentFile: "p", depth: 1, online: false)
+        ) == .done
+    )
+    // Error: the daemon's failure marks win, even with a worker still loaded.
+    #expect(
+        SubagentForest.outcome(
+            of: childRow(id: "s", parentFile: "p", depth: 1, online: true, taskState: "error")
+        ) == .error
+    )
+    #expect(
+        SubagentForest.outcome(
+            of: childRow(id: "s", parentFile: "p", depth: 1, statusLabel: "failed")
+        ) == .error
+    )
+    // Cancelled.
+    #expect(
+        SubagentForest.outcome(
+            of: childRow(id: "s", parentFile: "p", depth: 1, taskState: "cancelled")
+        ) == .cancelled
+    )
+}
+
+@Test func forestFindsTreesByAnyRootIdentity() {
+    let rows = [
+        rootRow(id: "root-1", name: "bot-alpha", created: date(0)),
+        childRow(id: "sub-1", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1),
+    ]
+    let forest = SubagentForest.build(rows: rows)
+    // By active session id, durable session id and session file.
+    for identity in [
+        SubagentForest.RootIdentity(activeSessionId: "root-1", sessionId: nil, sessionFile: nil),
+        SubagentForest.RootIdentity(activeSessionId: nil, sessionId: "root-1", sessionFile: nil),
+        SubagentForest.RootIdentity(activeSessionId: nil, sessionId: nil, sessionFile: "/tmp/pf-tree/root-1.jsonl"),
+    ] {
+        #expect(forest.tree(matching: identity)?.id == "root-1")
+    }
+    // A sidebar row carries all three when online.
+    let entry = SidebarEntry(
+        kind: .bots,
+        key: "bot-alpha",
+        sessionId: "root-1",
+        activeSessionId: "root-1",
+        isOnline: true,
+        savedSessionPath: "/tmp/pf-tree/root-1.jsonl"
+    )
+    #expect(forest.tree(matching: SubagentForest.RootIdentity(entry: entry))?.id == "root-1")
+    // Unknown root: no tree.
+    #expect(
+        forest.tree(
+            matching: SubagentForest.RootIdentity(activeSessionId: nil, sessionId: "missing", sessionFile: nil)
+        ) == nil
+    )
+}
+
+@Test func unnamedNodesFallBackToTheFirstMessage() {
+    let rows = [
+        rootRow(id: "root-1", created: date(0)),
+        childRow(
+            id: "sub-1",
+            parentFile: "/tmp/pf-tree/root-1.jsonl",
+            depth: 1,
+            firstMessage: "Summarize the fake quarterly metrics report."
+        ),
+    ]
+    let tree = SubagentForest.build(rows: rows).trees["root-1"]
+    #expect(tree?.childNodes.first?.name == "Summarize the fake quarterly metrics report.")
+}
+
+// MARK: - Counts and the status-line readout
+
+@Test func countsReadTheWholeSubtree() {
+    let rows = [
+        rootRow(id: "root-1", created: date(0)),
+        childRow(id: "sub-run", name: "run-worker", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, online: true, working: true, created: date(10)),
+        childRow(id: "sub-idle", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, online: true, created: date(20)),
+        // A running grandchild under the idle child.
+        childRow(id: "sub-nested", name: "nested-worker", parentFile: "/tmp/pf-tree/sub-idle.jsonl", depth: 2, online: true, working: true, created: date(30)),
+        childRow(id: "sub-done", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, online: false, created: date(40), taskState: "completed"),
+        childRow(id: "sub-cancel", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: date(50), taskState: "cancelled"),
+        childRow(id: "sub-err", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: date(60), lastActivity: date(160), taskState: "error"),
+    ]
+    let tree = SubagentForest.build(rows: rows).trees["root-1"]!
+    let running = tree.runningDescendants
+    #expect(running.map { $0.id } == ["sub-run", "sub-nested"])
+    #expect(running.map { $0.name } == ["run-worker", "nested-worker"])
+    #expect(tree.finishedDescendants.count == 2)
+    #expect(tree.errorDescendants.count == 1)
+    #expect(tree.latestFailureAt == date(160))
+    #expect(tree.hasDescendants)
+
+    // The status line readout (issue #50): counts, names, red tint.
+    let unseen = SubagentLineInfo(tree: tree, panelOpenedAt: nil)
+    #expect(unseen.runningCount == 2)
+    #expect(unseen.runningNames == ["run-worker", "nested-worker"])
+    #expect(unseen.hasUnopenedFailure == true)
+    // Opening after the failure clears the tint; opening before keeps it.
+    let seen = SubagentLineInfo(tree: tree, panelOpenedAt: date(200))
+    #expect(seen.hasUnopenedFailure == false)
+    let openedTooEarly = SubagentLineInfo(tree: tree, panelOpenedAt: date(100))
+    #expect(openedTooEarly.hasUnopenedFailure == true)
+}
+
+// MARK: - Red dot
+
+@Test func redDotNeedsAttentionOnlyForUnseenFailures() {
+    let failing = SubagentNode(
+        id: "root-1", name: "bot-alpha", depth: 0,
+        outcome: .idle, workerLoaded: true,
+        childNodes: [
+            SubagentNode(
+                id: "sub-err", name: "cleanup-worker", depth: 1,
+                outcome: .error, workerLoaded: false,
+                lastActivityAt: date(160)
+            ),
+        ]
+    )
+    let healthy = SubagentNode(
+        id: "root-2", name: "bot-beta", depth: 0,
+        outcome: .idle, workerLoaded: true
+    )
+    // No tree at all, or no failures: no dot.
+    #expect(SubagentAttention.needsAttention(tree: nil, panelOpenedAt: nil) == false)
+    #expect(SubagentAttention.needsAttention(tree: healthy, panelOpenedAt: nil) == false)
+    // Never opened: dot.
+    #expect(SubagentAttention.needsAttention(tree: failing, panelOpenedAt: nil) == true)
+    // Opened after the failure: cleared.
+    #expect(SubagentAttention.needsAttention(tree: failing, panelOpenedAt: date(200)) == false)
+    // Opened before the failure: dot stays.
+    #expect(SubagentAttention.needsAttention(tree: failing, panelOpenedAt: date(100)) == true)
+}
+
+// MARK: - Layout (folding)
+
+private func layoutTree() -> SubagentNode {
+    SubagentNode(
+        id: "root-1", name: "bot-alpha", depth: 0,
+        outcome: .running, workerLoaded: true,
+        createdAt: date(0),
+        childNodes: [
+            SubagentNode(
+                id: "sub-err", name: "cleanup-worker", depth: 1,
+                outcome: .error, workerLoaded: false,
+                createdAt: date(10), lastActivityAt: date(110)
+            ),
+            SubagentNode(
+                id: "sub-idle", name: "notes-worker", depth: 1,
+                outcome: .idle, workerLoaded: true,
+                createdAt: date(20)
+            ),
+            SubagentNode(
+                id: "sub-run", name: "run-worker", depth: 1,
+                outcome: .running, workerLoaded: true,
+                createdAt: date(30)
+            ),
+            // Finished children: folded, newest first once expanded.
+            SubagentNode(
+                id: "sub-old", name: "old-worker", depth: 1,
+                outcome: .done, workerLoaded: false,
+                createdAt: date(40)
+            ),
+            SubagentNode(
+                id: "sub-new", name: "new-worker", depth: 1,
+                outcome: .cancelled, workerLoaded: false,
+                createdAt: date(50)
+            ),
+        ]
+    )
+}
+
+@Test func layoutPutsRunningAndIdleFirstAndKeepsErrorsVisible() {
+    let rows = SubagentTreeLayout.rows(
+        tree: layoutTree(), expandedFolds: [], selectedNodeID: nil
+    )
+    let ids = rows.compactMap(\.node?.id)
+    // Root first, then idle and running (spawn order within the group),
+    // then the error row; the finished children are folded away.
+    #expect(ids == ["root-1", "sub-idle", "sub-run", "sub-err"])
+    // The fold row gathers the two finished children.
+    let fold = rows.last
+    if case let .finishedFold(parentID, count) = fold {
+        #expect(parentID == "root-1")
+        #expect(count == 2)
+    } else {
+        Issue.record("expected a finished fold row")
+    }
+}
+
+@Test func layoutExpandsFinishedRowsNewestFirstAndNeverFoldsTheSelection() {
+    let tree = layoutTree()
+    // Expanded fold: finished rows show, newest first, before the fold row.
+    let expanded = SubagentTreeLayout.rows(
+        tree: tree, expandedFolds: ["root-1"], selectedNodeID: nil
+    )
+    #expect(expanded.compactMap(\.node?.id) == ["root-1", "sub-idle", "sub-run", "sub-err", "sub-new", "sub-old"])
+
+    // The selected finished node is never folded away, even with the fold
+    // closed (issue #50).
+    let selected = SubagentTreeLayout.rows(
+        tree: tree, expandedFolds: [], selectedNodeID: "sub-old"
+    )
+    #expect(selected.compactMap(\.node?.id).contains("sub-old") == true)
+    // Its sibling stays folded.
+    #expect(selected.compactMap(\.node?.id).contains("sub-new") == false)
+}
+
+@Test func layoutFilterUnfoldsMatchingFinishedRows() {
+    let tree = layoutTree()
+    // A filter unfolds finished rows matching by name, case-insensitively;
+    // non-matching finished rows hide.
+    let filtered = SubagentTreeLayout.rows(
+        tree: tree, expandedFolds: [], selectedNodeID: nil, filter: "NEW"
+    )
+    #expect(filtered.compactMap(\.node?.id) == ["root-1", "sub-idle", "sub-run", "sub-err", "sub-new"])
+    // A filter that matches nothing leaves only the unfolded groups.
+    let none = SubagentTreeLayout.rows(
+        tree: tree, expandedFolds: [], selectedNodeID: nil, filter: "banana"
+    )
+    #expect(none.compactMap(\.node?.id) == ["root-1", "sub-idle", "sub-run", "sub-err"])
+    // The panel offers the filter field above this many finished rows.
+    #expect(SubagentTreeLayout.filterThreshold == 20)
+}
+
+@Test func layoutFoldsFinishedRowsUnderTheirOwnParent() {
+    // Finished grandchildren fold under their own parent, not the root.
+    let tree = SubagentNode(
+        id: "root-1", name: "bot-alpha", depth: 0,
+        outcome: .idle, workerLoaded: true,
+        childNodes: [
+            SubagentNode(
+                id: "sub-1", name: "run-worker", depth: 1,
+                outcome: .running, workerLoaded: true,
+                childNodes: [
+                    SubagentNode(
+                        id: "sub-1-done", name: "deep-worker", depth: 2,
+                        outcome: .done, workerLoaded: false
+                    ),
+                ]
+            ),
+        ]
+    )
+    let rows = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil)
+    let ids = rows.compactMap(\.node?.id)
+    #expect(ids == ["root-1", "sub-1"])
+    if case let .finishedFold(parentID, count) = rows.last {
+        #expect(parentID == "sub-1")
+        #expect(count == 1)
+    } else {
+        Issue.record("expected a fold under sub-1")
+    }
+}
+
+// MARK: - Row decoding
+
+@Test func daemonSessionInfoParsesTreeFields() throws {
+    let json = #"""
+    {
+        "activeSessionId": "sub-1",
+        "sessionId": "durable-1",
+        "sessionName": "research-worker",
+        "rlmDepth": 1,
+        "parentSessionPath": "/tmp/pf-tree/root-1.jsonl",
+        "rlmChildId": "child-1",
+        "created": "2026-01-02T03:04:05Z",
+        "taskState": "error",
+        "statusLabel": "failed",
+        "model": {"id": "glm-5.3", "name": "glm-5.3"}
+    }
+    """#
+    let value = try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))
+    let row = DaemonSessionInfo(value: value)
+    #expect(row?.parentSessionPath == "/tmp/pf-tree/root-1.jsonl")
+    #expect(row?.rlmChildId == "child-1")
+    #expect(row?.rlmDepth == 1)
+    #expect(row?.createdAt != nil)
+    #expect(row?.taskState == "error")
+    #expect(row?.statusLabel == "failed")
+    #expect(row?.status?.modelName == "glm-5.3")
+
+    // Older daemons: the fields are simply absent.
+    let plain = DaemonSessionInfo(value: try JSONDecoder().decode(JSONValue.self, from: Data(#"{"activeSessionId": "r"}"#.utf8)))
+    #expect(plain?.parentSessionPath == nil)
+    #expect(plain?.rlmChildId == nil)
+    #expect(plain?.createdAt == nil)
+    #expect(plain?.taskState == nil)
+}
+
+@Test func demoDaemonListRowsCarryTreeFields() async throws {
+    let server = try DemoDaemonServer(
+        sessions: [
+            DemoSession(activeSessionId: "fake-root-1", sessionName: "bot-alpha"),
+            DemoSession(
+                activeSessionId: "fake-sub-1",
+                sessionName: "research-worker",
+                rlmDepth: 1,
+                parentSessionPath: "/tmp/pf-demo-sessions/fake-root-1.jsonl",
+                rlmChildId: "sub-1",
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                taskState: "error"
+            ),
+        ]
+    )
+    defer { server.stop() }
+    let lister = DaemonSessionLister(socketPath: server.socketPath)
+    let rows = try await lister.listSessions()
+    let sub = rows.first { $0.activeSessionId == "fake-sub-1" }
+    #expect(sub?.parentSessionPath == "/tmp/pf-demo-sessions/fake-root-1.jsonl")
+    #expect(sub?.rlmChildId == "sub-1")
+    #expect(sub?.rlmDepth == 1)
+    #expect(sub?.createdAt != nil)
+    #expect(sub?.taskState == "error")
+
+    // The fake socket rows link into a tree.
+    let forest = SubagentForest.build(rows: rows)
+    #expect(forest.trees["fake-root-1"]?.childNodes.first?.outcome == .error)
+}
+
+@Test func demoFixturesIncludeAFakeSubagentTree() {
+    let sessions = DemoFixtures.defaultSessions()
+    let forest = SubagentForest.build(rows: sessions.map { info($0) })
+    let alpha = forest.trees["fake-session-alpha"]
+    #expect(alpha?.childNodes.count == 3)
+    // Running child with an idle grandchild, a finished child and a failed one.
+    #expect(alpha?.runningDescendants.count == 1)
+    #expect(alpha?.childNodes.first?.id == "fake-sub-research")
+    #expect(alpha?.childNodes.first?.childNodes.first?.id == "fake-sub-notes")
+    #expect(alpha?.finishedDescendants.count == 1)
+    #expect(alpha?.errorDescendants.count == 1)
+}
+
+/// The `list` row a `DemoSession` serves, decoded the way production does.
+private func info(_ session: DemoSession) -> DaemonSessionInfo {
+    var row: [String: JSONValue] = [
+        "activeSessionId": .string(session.activeSessionId),
+        "sessionId": .string(session.sessionId),
+        "sessionName": .string(session.sessionName),
+        "lifecycle": .string(session.lifecycle),
+        "activity": .string(session.activity),
+        "rlmDepth": .int(Int64(session.rlmDepth)),
+        "sessionFile": .string(session.sessionFile),
+    ]
+    if session.online {
+        row["workerState"] = .string("running")
+    }
+    if let parent = session.parentSessionPath {
+        row["parentSessionPath"] = .string(parent)
+    }
+    if let childId = session.rlmChildId {
+        row["rlmChildId"] = .string(childId)
+    }
+    if let created = session.createdAt {
+        row["created"] = .string(ISO8601DateFormatter().string(from: created))
+    }
+    if let taskState = session.taskState {
+        row["taskState"] = .string(taskState)
+    }
+    if let status = session.status {
+        row["model"] = .object(["id": .string(status.modelId ?? "demo"), "name": .string(status.modelName ?? "demo")])
+    }
+    return DaemonSessionInfo(value: .object(row))!
+}
+
+// MARK: - Status line item
+
+@Test func statusLineSubagentsItemFollowsTheTreeReadout() {
+    let status = SessionStatus(modelName: "opus-5.5", thinkingLevel: "off", hasRunningSubagents: true)
+    // With a tree readout: `⑂ N` (issue #50), even while offline.
+    let info = SubagentLineInfo(runningCount: 2, runningNames: ["run-worker", "nested-worker"], hasUnopenedFailure: false)
+    #expect(
+        StatusLineFormat.line(status, subagents: info, isOnline: true)
+            == "opus-5.5 · thinking off · ⑂ 2"
+    )
+    #expect(
+        StatusLineFormat.line(status, subagents: info, isOnline: false)
+            == "opus-5.5 · ⑂ 2"
+    )
+    // Zero running: the item stays, dim, when the root ever had children.
+    let idle = SubagentLineInfo(runningCount: 0, runningNames: [], hasUnopenedFailure: false)
+    #expect(
+        StatusLineFormat.line(status, subagents: idle, isOnline: true)
+            == "opus-5.5 · thinking off · ⑂ 0"
+    )
+    // Without a readout the legacy label remains (rows without a tree).
+    #expect(
+        StatusLineFormat.line(status, isOnline: true)
+            == "opus-5.5 · thinking off · ⑂ subagents"
+    )
+    // No readout and no running subagents: no item.
+    let quiet = SessionStatus(modelName: "opus-5.5")
+    #expect(StatusLineFormat.line(quiet, isOnline: true) == "opus-5.5")
+}
+
+// MARK: - State persistence
+
+@Test func subagentPanelOpenedAtPersistsInStateJSON() throws {
+    let dir = makeTempDir("pf-tree-state")
+    let url = dir.appendingPathComponent("state.json")
+    let store = StateStore(url: url)
+    var state = AppState()
+    state.subagentPanelOpenedAt["bot-alpha"] = date(500)
+    try store.save(state)
+
+    let loaded = store.load()
+    #expect(loaded.subagentPanelOpenedAt["bot-alpha"] == date(500))
+    // Older state files without the field load with an empty map.
+    try Data(#"{"version": 1}"#.utf8).write(to: url)
+    #expect(store.load().subagentPanelOpenedAt.isEmpty)
+}
+
+// MARK: - View model glue
+
+private final class FakeTreeLister: SessionLister, @unchecked Sendable {
+    let sessions: [DaemonSessionInfo]
+    init(sessions: [DaemonSessionInfo]) {
+        self.sessions = sessions
+    }
+    func listSessions() async throws -> [DaemonSessionInfo] { sessions }
+}
+
+@Test @MainActor func panelOpenClearsTheRedDotAndPersistsTheOpenTime() async throws {
+    let dir = makeTempDir("pf-vm-panel")
+    let fleetFile = writeFleetJSON(
+        dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "root-1", "status": "active"}
+            """#
+    )
+    let rows = [
+        rootRow(id: "root-1", name: "bot-alpha", online: false, created: date(0)),
+        childRow(
+            id: "sub-err",
+            name: "cleanup-worker",
+            parentFile: "/tmp/pf-tree/root-1.jsonl",
+            depth: 1,
+            created: date(10),
+            lastActivity: date(110),
+            taskState: "error"
+        ),
+    ]
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: FakeTreeLister(sessions: rows)),
+        attacher: FakeOfflineAttacher()
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+
+    // The failure is unseen: red dot on the row, red status-line readout.
+    #expect(vm.hasUnopenedSubagentFailure("bot-alpha"))
+    #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == true)
+    #expect(vm.selectedSubagentLineInfo?.runningCount == 0)
+    #expect(vm.isSubagentPanelVisible == false)
+
+    // Opening the panel clears the dot and persists the open time.
+    vm.setSubagentPanelVisible(true)
+    #expect(vm.isSubagentPanelVisible == true)
+    #expect(vm.hasUnopenedSubagentFailure("bot-alpha") == false)
+    #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == false)
+
+    // The open time survived the store round-trip.
+    let saved = StateStore(url: dir.appendingPathComponent("state.json")).load()
+    #expect(saved.subagentPanelOpenedAt["bot-alpha"] != nil)
+
+    // Toggling hides the panel again without touching the red dot.
+    vm.toggleSubagentPanel()
+    #expect(vm.isSubagentPanelVisible == false)
+    #expect(vm.hasUnopenedSubagentFailure("bot-alpha") == false)
+    vm.stop()
+}
+
+@Test @MainActor func treeSelectionResetsWhenTheRootChanges() async throws {
+    let dir = makeTempDir("pf-vm-selection")
+    let fleetFile = writeFleetJSON(
+        dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "root-1", "status": "active"},
+            {"name": "bot-beta", "sessionId": "root-2", "status": "active"}
+            """#
+    )
+    let rows = [
+        rootRow(id: "root-1", name: "bot-alpha", created: date(0)),
+        childRow(id: "sub-1", parentFile: "/tmp/pf-tree/root-1.jsonl", depth: 1, created: date(10)),
+        rootRow(id: "root-2", name: "bot-beta", created: date(0)),
+    ]
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: FakeTreeLister(sessions: rows)),
+        attacher: FakeOfflineAttacher()
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+
+    // Default selection: the root.
+    #expect(vm.selectedSubagentNode?.id == "root-1")
+    #expect(vm.selectedSubagentTree?.childNodes.count == 1)
+
+    // Select the child, then switch roots: the tree selection resets.
+    vm.selectSubagentNode("sub-1")
+    #expect(vm.selectedSubagentNode?.id == "sub-1")
+    vm.select("bot-beta")
+    #expect(vm.selectedSubagentNode?.id == "root-2")
+    #expect(vm.selectedSubagentTree?.hasDescendants == false)
+    // A root without children: "No subagents" (nil readout for the status line).
+    #expect(vm.selectedSubagentLineInfo == nil)
+    vm.stop()
+}
+
+/// An attacher that never attaches (offline roots in these tests).
+private struct FakeOfflineAttacher: SessionAttacher {
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        throw DaemonClient.ClientError.daemonRefusal("attach", "offline in test")
+    }
+}

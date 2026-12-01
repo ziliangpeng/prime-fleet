@@ -125,7 +125,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 ## P8. Out of scope for v1 — CONFIRMED
 
-Aborting a turn; showing bot state files, question counts, costs, models, subagents or
+Aborting a turn; showing bot state files, question counts, costs, models or
 heartbeats; notifications or Dock badges; bot lifecycle actions (create, rebirth, retire, rename);
 archived sessions (the Sessions list shows drafts and live/saved sessions only); history of
 previous sessions of a reborn bot; images and attachments;
@@ -157,3 +157,34 @@ Developer ID signing.
   sessions; a second quick trigger while a create is in flight does nothing (no second create, no
   sheet). A failed quick create opens the sheet with the error.
 - The new session is a normal non-bot session; it is not added to `fleet.json`.
+
+
+## P10. Subagent tree — CONFIRMED (issue #50)
+
+- A right-side panel shows the subagent tree of the current top-level session (the sidebar's
+  selected row). It opens from the status line's `⑂` item or `Cmd+Option+I` (View › Show Subagents)
+  and stays independent from what the main pane shows; opening it never takes focus from the input
+  box. It is a trailing panel column (~260 pt), hidden below a minimum window width
+  (~900 pt). Its visibility survives sidebar switches; there is no Esc-to-close.
+- The tree is built from the daemon roster only (`list --all`): a child row links to its parent by
+  `parentSessionPath` matching the parent row's `sessionFile`, exactly one `rlmDepth` below it;
+  `rlmChildId` rides along. It works while the root and the children are offline; no session files
+  are read. Rows whose parent path matches nothing are orphans and stay out of the tree.
+- A node's status has two axes: outcome (running, idle, done, cancelled, error — from the row's
+  liveness and activity, `taskState`/`statusLabel` when the daemon reports them) and worker
+  (loaded = filled dot, unloaded = hollow dot).
+- The panel shows the tree only: root, children indented, grandchildren further, in stable spawn
+  order (`created`). Running and idle nodes come first; error nodes always stay visible (red);
+  done/cancelled nodes fold into one `+ N finished` row (newest first once expanded, with a filter
+  field above 20 finished rows). The selected node is never folded away. A row shows status dot,
+  name (middle-truncated), short model and duration. A root without children shows
+  "No subagents".
+- Selection: the sidebar selection picks the root; the tree selection (a node in that root's tree,
+  the root by default) lives in the panel. Switching the sidebar row resets the tree selection to
+  the root. Selecting a child only sets the tree selection for now (the child conversation view is
+  a later issue). Arrows move the tree selection; Return selects.
+- The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = running
+  descendants (highlighted when N > 0, dim otherwise), its tooltip lists the running names, and a
+  red tint marks a failed descendant the user has not yet seen.
+- The parent's sidebar row carries a red dot while a failed descendant is unopened; opening the
+  panel clears it (the last open time per root persists in `state.json`).

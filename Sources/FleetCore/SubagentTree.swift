@@ -1,0 +1,412 @@
+/// The subagent tree panel's model (issue #50, requirements/product.md P10):
+/// trees built from daemon roster rows only, node status on two axes
+/// (outcome and worker), the folded row layout the panel renders, and the
+/// red-dot attention rule. No session files are read, so the tree works
+/// while the root and its children are offline.
+///
+/// Linking follows the daemon's roster vocabulary (docs/daemon-protocol.md):
+/// a child row's `parentSessionPath` names the parent row's `sessionFile`,
+/// and a spawn-consistent child sits exactly one `rlmDepth` below its
+/// parent. Rows whose parent path matches no roster row (the parent was
+/// deleted, or the rows come from different daemons) are orphans and stay
+/// out of every tree.
+import Foundation
+
+/// The outcome axis of one tree node (issue #50). The worker axis is
+/// `SubagentNode.workerLoaded`.
+public enum SubagentOutcome: Equatable, Sendable {
+    /// A live worker is running a turn (`activity` "working").
+    case running
+    /// A live worker is parked between turns.
+    case idle
+    /// The worker is gone and nothing says it failed: a finished subagent.
+    case done
+    /// The daemon reported the task cancelled (`taskState` "cancelled").
+    case cancelled
+    /// The daemon reported a failure (`taskState` "error" or
+    /// `statusLabel` "failed"): always visible, drawn red.
+    case error
+}
+
+/// One node of a root session's subagent tree (issue #50): the root itself
+/// at `depth` 0, its children at 1, grandchildren at 2, and so on.
+public struct SubagentNode: Equatable, Identifiable, Sendable {
+    /// The daemon row's key (`activeSessionId`, falling back to
+    /// `sessionId`); stable within one roster snapshot.
+    public let id: String
+    /// The row's display name: `sessionName`, the first characters of the
+    /// first message when unnamed, else the id.
+    public let name: String
+    /// 0 for the root, 1 for a child, 2 for a grandchild (structural depth
+    /// from the parent-path linkage).
+    public let depth: Int
+    /// The outcome axis (see `SubagentOutcome`).
+    public let outcome: SubagentOutcome
+    /// The worker axis: filled dot while the row has a live worker, hollow
+    /// otherwise (offline subagents are finished, offline roots are just
+    /// offline).
+    public let workerLoaded: Bool
+    /// The short model name from the row's status fields, if any.
+    public let modelName: String?
+    /// Spawn time (`created`); the stable tree order.
+    public let createdAt: Date?
+    /// Last activity; a running node's duration runs from `createdAt` to
+    /// now, a finished one ends here.
+    public let lastActivityAt: Date?
+    /// Children in spawn order.
+    public let childNodes: [SubagentNode]
+
+    public init(
+        id: String,
+        name: String,
+        depth: Int,
+        outcome: SubagentOutcome,
+        workerLoaded: Bool,
+        modelName: String? = nil,
+        createdAt: Date? = nil,
+        lastActivityAt: Date? = nil,
+        childNodes: [SubagentNode] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.depth = depth
+        self.outcome = outcome
+        self.workerLoaded = workerLoaded
+        self.modelName = modelName
+        self.createdAt = createdAt
+        self.lastActivityAt = lastActivityAt
+        self.childNodes = childNodes
+    }
+
+    /// The node's duration at `now` (issue #50): elapsed since spawn, ended
+    /// at the last activity. `nil` when the row carried no `created`.
+    public func duration(at now: Date) -> TimeInterval? {
+        guard let createdAt else { return nil }
+        let end = lastActivityAt ?? now
+        return max(0, end.timeIntervalSince(createdAt))
+    }
+
+    /// Whether this node has any descendant below it.
+    public var hasDescendants: Bool { !childNodes.isEmpty }
+
+    /// All nodes below this one, depth-first, in tree order.
+    public var descendants: [SubagentNode] {
+        childNodes.flatMap { [$0] + $0.descendants }
+    }
+
+    /// The running descendants of this node (running subtree readout of the
+    /// status line's `⑂ N`, issue #50), excluding the node itself.
+    public var runningDescendants: [SubagentNode] {
+        descendants.filter { $0.outcome == .running }
+    }
+
+    /// The finished (done or cancelled) descendants, excluding the node
+    /// itself; what the panel folds into "+ N finished".
+    public var finishedDescendants: [SubagentNode] {
+        descendants.filter { $0.outcome == .done || $0.outcome == .cancelled }
+    }
+
+    /// The error descendants, excluding the node itself; always visible and
+    /// red in the panel (issue #50).
+    public var errorDescendants: [SubagentNode] {
+        descendants.filter { $0.outcome == .error }
+    }
+
+    /// When the latest failure among the error descendants happened (their
+    /// last activity); the red-dot comparison point (issue #50).
+    public var latestFailureAt: Date? {
+        errorDescendants.compactMap(\.lastActivityAt).max()
+    }
+}
+
+/// Every root's tree in one roster snapshot (issue #50), built in a single
+/// pass over the daemon rows; a sidebar row finds its tree by any of its
+/// session identities.
+public struct SubagentForest: Sendable {
+    /// Trees keyed by every identity their root row answers to: its
+    /// `activeSessionId`, `sessionId` and `sessionFile`.
+    public let trees: [String: SubagentNode]
+
+    public init(trees: [String: SubagentNode] = [:]) {
+        self.trees = trees
+    }
+
+    public static let empty = SubagentForest()
+
+    /// The identity a root can be looked up by (issue #50): a sidebar row
+    /// carries its durable id, its live id while online, and its saved
+    /// session file path.
+    public struct RootIdentity: Equatable, Sendable {
+        public let activeSessionId: String?
+        public let sessionId: String?
+        public let sessionFile: String?
+
+        public init(activeSessionId: String?, sessionId: String?, sessionFile: String?) {
+            self.activeSessionId = activeSessionId
+            self.sessionId = sessionId
+            self.sessionFile = sessionFile
+        }
+
+        /// The identity of a sidebar row.
+        public init(entry: SidebarEntry) {
+            self.init(
+                activeSessionId: entry.activeSessionId,
+                sessionId: entry.sessionId,
+                sessionFile: entry.savedSessionPath
+            )
+        }
+
+        var lookupKeys: [String] {
+            [activeSessionId, sessionId, sessionFile].compactMap { $0 }
+        }
+    }
+
+    /// The tree of the root matching `identity`, or `nil` when the roster
+    /// has no such root row.
+    public func tree(matching identity: RootIdentity) -> SubagentNode? {
+        for key in identity.lookupKeys {
+            if let tree = trees[key] { return tree }
+        }
+        return nil
+    }
+
+    /// Build every root's tree from the daemon rows (issue #50). Children
+    /// link to the row whose `sessionFile` their `parentSessionPath` names,
+    /// exactly one `rlmDepth` below it; rows that link to nothing are
+    /// orphans and are dropped. Children keep stable spawn order (`created`,
+    /// then id).
+    public static func build(rows: [DaemonSessionInfo]) -> SubagentForest {
+        // Subagent candidates by parent file: only rows one level below
+        // their parent count (a same-depth binding is a fork, a sibling).
+        var childrenByParentFile: [String: [DaemonSessionInfo]] = [:]
+        for row in rows where row.rlmDepth > 0 {
+            guard let parentPath = row.parentSessionPath, !parentPath.isEmpty else { continue }
+            childrenByParentFile[parentPath, default: []].append(row)
+        }
+
+        var trees: [String: SubagentNode] = [:]
+        for root in rows where root.rlmDepth == 0 {
+            let node = node(
+                for: root,
+                depth: 0,
+                childrenByParentFile: childrenByParentFile,
+                visited: []
+            )
+            for key in [root.activeSessionId, root.sessionId, root.sessionFile].compactMap({ $0 }) {
+                if trees[key] == nil {
+                    trees[key] = node
+                }
+            }
+        }
+        return SubagentForest(trees: trees)
+    }
+
+    /// One node plus its subtree; `visited` breaks pathological cycles.
+    private static func node(
+        for row: DaemonSessionInfo,
+        depth: Int,
+        childrenByParentFile: [String: [DaemonSessionInfo]],
+        visited: Set<String>
+    ) -> SubagentNode {
+        let childRows = (row.sessionFile.flatMap { childrenByParentFile[$0] } ?? [])
+            .filter { $0.rlmDepth == depth + 1 && !visited.contains($0.activeSessionId) }
+            .sorted(by: spawnOrder)
+        var nextVisited = visited
+        nextVisited.insert(row.activeSessionId)
+        let children = childRows.map { child in
+            node(
+                for: child,
+                depth: depth + 1,
+                childrenByParentFile: childrenByParentFile,
+                visited: nextVisited
+            )
+        }
+        return SubagentNode(
+            id: row.activeSessionId,
+            name: row.name
+                ?? row.firstMessage.flatMap(SessionDisplayName.from(firstMessage:))
+                ?? row.activeSessionId,
+            depth: depth,
+            outcome: outcome(of: row),
+            workerLoaded: row.hasLiveWorker,
+            modelName: row.status?.modelName,
+            createdAt: row.createdAt,
+            lastActivityAt: row.lastActivityAt,
+            childNodes: children
+        )
+    }
+
+    /// The stable spawn order: `created`, oldest first, ties by row id.
+    private static func spawnOrder(_ a: DaemonSessionInfo, _ b: DaemonSessionInfo) -> Bool {
+        switch (a.createdAt, b.createdAt) {
+        case let (x?, y?):
+            return x != y ? x < y : a.activeSessionId < b.activeSessionId
+        case (nil, _?):
+            return false
+        case (_?, nil):
+            return true
+        default:
+            return a.activeSessionId < b.activeSessionId
+        }
+    }
+
+    /// The outcome axis of one row (issue #50): the daemon's failure marks
+    /// win, then liveness and activity decide, and a subagent without a
+    /// worker has finished.
+    public static func outcome(of row: DaemonSessionInfo) -> SubagentOutcome {
+        if row.taskState == "error" || row.statusLabel == "failed" {
+            return .error
+        }
+        if row.taskState == "cancelled" {
+            return .cancelled
+        }
+        if row.hasLiveWorker {
+            let busy = row.activity == "working"
+                || (row.status?.isRunningTools ?? false)
+                || (row.status?.isStreaming ?? false)
+            return busy ? .running : .idle
+        }
+        return .done
+    }
+}
+
+/// The panel's visible rows (issue #50): a tree node, or the fold that
+/// gathers one parent's finished children.
+public enum SubagentTreeRow: Equatable, Identifiable, Sendable {
+    /// A tree node row; the node's `depth` is the indent.
+    case node(SubagentNode)
+    /// The "+ N finished" fold under the parent `parentID` (indent =
+    /// parent depth + 1), with `count` finished children behind it.
+    case finishedFold(parentID: String, count: Int)
+
+    public var id: String {
+        switch self {
+        case let .node(node): return "node:\(node.id)"
+        case let .finishedFold(parentID, _): return "fold:\(parentID)"
+        }
+    }
+
+    /// The tree node this row shows, if it is a node row.
+    public var node: SubagentNode? {
+        if case let .node(node) = self { return node }
+        return nil
+    }
+}
+
+/// The pure layout of the panel's rows (issue #50): running and idle nodes
+/// first, error nodes always visible, finished children folded into
+/// "+ N finished" (newest first once expanded). The selected node is never
+/// folded away, and a filter matches finished rows by name.
+public enum SubagentTreeLayout {
+    /// Above this many finished descendants the panel offers the filter
+    /// field (issue #50).
+    public static let filterThreshold = 20
+
+    /// The rows to render for `tree` (issue #50).
+    ///
+    /// - `expandedFolds`: parent ids whose finished fold is expanded.
+    /// - `selectedNodeID`: the tree selection; its fold never stays closed.
+    /// - `filter`: when non-empty, finished rows show unfolded, filtered by
+    ///   name (case-insensitive).
+    public static func rows(
+        tree: SubagentNode,
+        expandedFolds: Set<String>,
+        selectedNodeID: String?,
+        filter: String = ""
+    ) -> [SubagentTreeRow] {
+        var rows: [SubagentTreeRow] = []
+        appendSubtree(of: tree, to: &rows, expandedFolds: expandedFolds, selectedNodeID: selectedNodeID, filter: filter)
+        return rows
+    }
+
+    private static func appendSubtree(
+        of node: SubagentNode,
+        to rows: inout [SubagentTreeRow],
+        expandedFolds: Set<String>,
+        selectedNodeID: String?,
+        filter: String
+    ) {
+        rows.append(.node(node))
+        let active = node.childNodes.filter { $0.outcome == .running || $0.outcome == .idle }
+        let failed = node.childNodes.filter { $0.outcome == .error }
+        // Finished children, newest first once unfolded (issue #50).
+        let finished = node.childNodes
+            .filter { $0.outcome == .done || $0.outcome == .cancelled }
+            .sorted { lhs, rhs in
+                switch (lhs.createdAt, rhs.createdAt) {
+                case let (x?, y?): return x > y
+                case (nil, _?): return false
+                case (_?, nil): return true
+                default: return lhs.id < rhs.id
+                }
+            }
+
+        for child in active + failed {
+            appendSubtree(of: child, to: &rows, expandedFolds: expandedFolds, selectedNodeID: selectedNodeID, filter: filter)
+        }
+
+        guard !finished.isEmpty else { return }
+        let needle = filter.trimmingCharacters(in: .whitespaces).lowercased()
+        let expanded = !needle.isEmpty || expandedFolds.contains(node.id)
+        if expanded {
+            for child in finished where needle.isEmpty || child.name.lowercased().contains(needle) {
+                appendSubtree(of: child, to: &rows, expandedFolds: expandedFolds, selectedNodeID: selectedNodeID, filter: filter)
+            }
+        } else {
+            // The fold stays closed, but the selected node is never folded
+            // away (issue #50): it shows alone, between its active siblings
+            // and the fold.
+            for child in finished where subtreeContains(child, selectedNodeID) {
+                appendSubtree(of: child, to: &rows, expandedFolds: expandedFolds, selectedNodeID: selectedNodeID, filter: filter)
+            }
+        }
+        rows.append(.finishedFold(parentID: node.id, count: finished.count))
+    }
+
+    private static func subtreeContains(_ node: SubagentNode, _ id: String?) -> Bool {
+        guard let id else { return false }
+        return node.id == id || node.childNodes.contains { subtreeContains($0, id) }
+    }
+}
+
+/// The red-dot rule (issue #50): a failed descendant needs attention until
+/// the user has opened the panel for that root after the failure.
+public enum SubagentAttention {
+    /// True when `tree` has an error descendant the user has not seen: the
+    /// panel was never opened for the root (`panelOpenedAt` nil), or was
+    /// last opened before the latest failure.
+    public static func needsAttention(tree: SubagentNode?, panelOpenedAt: Date?) -> Bool {
+        guard let tree, !tree.errorDescendants.isEmpty else { return false }
+        guard let openedAt = panelOpenedAt else { return true }
+        // A failure without a timestamp is treated as unseen.
+        guard let failedAt = tree.latestFailureAt else { return true }
+        return openedAt < failedAt
+    }
+}
+
+/// What the status line's ⑂ item shows (issue #50): the running-descendant
+/// count with names for the tooltip, and the unopened-failure tint.
+public struct SubagentLineInfo: Equatable, Sendable {
+    /// Running descendants of the selected root; the `N` in `⑂ N`.
+    public let runningCount: Int
+    /// The running descendants' names, for the item's tooltip.
+    public let runningNames: [String]
+    /// A failed descendant the user has not seen yet (red tint).
+    public let hasUnopenedFailure: Bool
+
+    public init(runningCount: Int, runningNames: [String], hasUnopenedFailure: Bool) {
+        self.runningCount = runningCount
+        self.runningNames = runningNames
+        self.hasUnopenedFailure = hasUnopenedFailure
+    }
+
+    /// The readout of one root's tree (issue #50).
+    public init(tree: SubagentNode, panelOpenedAt: Date?) {
+        let running = tree.runningDescendants
+        self.init(
+            runningCount: running.count,
+            runningNames: running.map(\.name),
+            hasUnopenedFailure: SubagentAttention.needsAttention(tree: tree, panelOpenedAt: panelOpenedAt)
+        )
+    }
+}

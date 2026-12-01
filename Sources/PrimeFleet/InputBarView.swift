@@ -164,17 +164,29 @@ struct StatusLineView: View {
     let entry: SidebarEntry
 
     @State private var isHeartbeatPopoverShown = false
-    @State private var isSubagentsPopoverShown = false
 
     private var items: [StatusLineItem] {
         if let status = entry.status {
-            return StatusLineFormat.items(status, context: viewModel.contextStats, isOnline: entry.isOnline)
+            return StatusLineFormat.items(
+                status,
+                context: viewModel.contextStats,
+                subagents: viewModel.selectedSubagentLineInfo,
+                isOnline: entry.isOnline
+            )
         }
-        // A row without list-row status fields can still carry a context item.
+        // A row without list-row status fields can still carry a context
+        // item, and the subagent tree readout is roster-driven, not
+        // status-driven (issue #50).
+        var fallback: [StatusLineItem] = []
+        if let subagents = viewModel.selectedSubagentLineInfo {
+            fallback.append(.subagents(subagents))
+        } else if entry.status?.hasRunningSubagents == true {
+            fallback.append(.subagents(nil))
+        }
         if entry.isOnline, let context = viewModel.contextStats {
-            return [.context(context)]
+            fallback.append(.context(context))
         }
-        return []
+        return fallback
     }
 
     /// The context item's tooltip: the cumulative usage (issue #42).
@@ -192,6 +204,20 @@ struct StatusLineView: View {
             return "Cumulative usage: \(usage)"
         }
         return ""
+    }
+
+    /// The ⑂ item's tooltip (issue #50): the running names, plus how to open
+    /// the panel.
+    private func subagentsTooltip(_ info: SubagentLineInfo?) -> String {
+        var lines: [String] = []
+        if let info, !info.runningNames.isEmpty {
+            lines.append("Running: " + info.runningNames.joined(separator: ", "))
+        }
+        if info?.hasUnopenedFailure == true {
+            lines.append("A subagent failed")
+        }
+        lines.append("Show the subagent tree (Cmd+Option+I)")
+        return lines.joined(separator: "\n")
     }
 
     private var currentModelId: String? {
@@ -302,18 +328,23 @@ struct StatusLineView: View {
                 Text(item.text)
             }
 
-        case .subagents:
+        case let .subagents(info):
+            // Issue #50: the ⑂ item toggles the subagent tree panel
+            // (replacing the issue #38 popover). Highlighted with running
+            // descendants, dim without, red while a failed descendant is
+            // unopened.
             Button {
-                isSubagentsPopoverShown = true
+                viewModel.toggleSubagentPanel()
             } label: {
                 Text(item.text)
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help("Running subagents")
-            .popover(isPresented: $isSubagentsPopoverShown, arrowEdge: .top) {
-                SubagentsPopoverView(viewModel: viewModel)
-            }
+            .foregroundStyle(
+                info?.hasUnopenedFailure == true
+                    ? Color.red
+                    : (info?.runningCount ?? 0) > 0 ? Color.accentColor : Color.secondary
+            )
+            .help(subagentsTooltip(info))
 
         case .cron:
             Button {
@@ -481,75 +512,6 @@ private struct HeartbeatRow: View {
         .padding(.vertical, 3)
         .overlay(alignment: .bottom) {
             Divider()
-        }
-    }
-}
-
-/// The ⑂ popover: the selected session's running subagents
-/// (`get_rlm_children`), fetched on open (issue #38).
-private struct SubagentsPopoverView: View {
-    let viewModel: FleetViewModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("Subagents")
-                    .font(.headline)
-                if viewModel.isFetchingSubagents {
-                    ProgressView()
-                        .controlSize(.mini)
-                }
-                Spacer()
-            }
-            if let error = viewModel.subagentsError {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .lineLimit(3)
-            } else if viewModel.subagentChildren.isEmpty && !viewModel.isFetchingSubagents {
-                Text("No running subagents.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(viewModel.subagentChildren) { child in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(child.sessionName ?? child.id)
-                                .font(.callout)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            if let status = child.status {
-                                Text(status)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        HStack(spacing: 8) {
-                            if let model = child.model {
-                                Text(model)
-                            }
-                            if let durationMs = child.durationMs {
-                                Text(DurationFormat.format(Double(durationMs) / 1000))
-                            }
-                        }
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        if let label = child.label {
-                            Text(label)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(2)
-                                .truncationMode(.tail)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                }
-            }
-        }
-        .padding(12)
-        .frame(width: 340, alignment: .leading)
-        .task {
-            await viewModel.loadSubagents()
         }
     }
 }
