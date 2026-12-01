@@ -152,10 +152,10 @@ public enum DaemonDiscovery {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
-        // Both pipes are drained concurrently (readability handlers started
-        // before `run`, so no output can fill a pipe buffer first): reading
-        // one pipe to EOF before the other can deadlock against a child that
-        // fills the other pipe's buffer.
+        // Both pipes are drained concurrently (readability handlers installed
+        // right after `run` returns, before either pipe's buffer can fill):
+        // reading one pipe to EOF before the other can deadlock against a
+        // child that fills the other pipe's buffer.
         let stdoutReader = PipeReader(handle: stdoutPipe.fileHandleForReading)
         let stderrReader = PipeReader(handle: stderrPipe.fileHandleForReading)
         do {

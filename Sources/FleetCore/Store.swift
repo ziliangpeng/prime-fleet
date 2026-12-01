@@ -52,7 +52,11 @@ public struct StateStore: Sendable {
     /// A state file written by a newer Prime Fleet loads as empty state; this
     /// version must not then silently overwrite it. Before saving, an existing
     /// future-version file is moved aside (next to the target) so the newer
-    /// app (or the user) still has it. A failed move never blocks the save.
+    /// app (or the user) still has it. A stale backup of the same version is
+    /// replaced first, so a future version that runs again (version ping-pong
+    /// between two installs) never leaves its newest data stuck in state.json
+    /// where the next save would overwrite it. A failed move never blocks the
+    /// save.
     private func preserveFutureVersionFile() {
         struct VersionProbe: Decodable {
             let version: Int
@@ -62,6 +66,7 @@ public struct StateStore: Sendable {
             probe.version > AppState.currentVersion
         else { return }
         let backup = url.appendingPathExtension("v\(probe.version)")
+        try? FileManager.default.removeItem(at: backup)
         try? FileManager.default.moveItem(at: url, to: backup)
     }
 

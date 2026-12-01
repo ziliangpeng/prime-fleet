@@ -60,6 +60,11 @@ public final class DaemonClient: @unchecked Sendable {
     private let clientId: String
     private var nextRequestId = 0
     private let queue = DispatchQueue(label: "fleet.daemon-client")
+    /// Serializes `writeAll` calls only. The main queue must never host a
+    /// stalled write (it also runs event dispatch), so writes get their own
+    /// queue: two concurrent requests on one client write whole lines one
+    /// after the other instead of interleaving bytes on the socket (#60).
+    private let writeQueue = DispatchQueue(label: "fleet.daemon-client.write")
     private var pending: [String: PendingSlot] = [:]
     private var eventSink: ((DaemonEventFrame) -> Void)?
     private var disconnectSink: (() -> Void)?
@@ -460,9 +465,10 @@ public final class DaemonClient: @unchecked Sendable {
 
         let slot = PendingSlot()
         // Only the slot registration runs on the serial queue; the write
-        // itself happens outside it, so a stalled daemon (a socket whose
-        // buffer is full) cannot also block event dispatch and every other
-        // caller of the queue.
+        // itself runs on the dedicated write queue, so a stalled daemon (a
+        // socket whose buffer is full) cannot also block event dispatch and
+        // every other caller of the queue, while whole lines still reach the
+        // socket one at a time (#60).
         let fd = try queue.sync { () -> Int32 in
             guard !closed, socketFD >= 0 else {
                 throw ClientError.connectionClosed
@@ -470,7 +476,7 @@ public final class DaemonClient: @unchecked Sendable {
             pending[id] = slot
             return socketFD
         }
-        if !writeAll(fd: fd, data: frame) {
+        if !writeQueue.sync(execute: { writeAll(fd: fd, data: frame) }) {
             _ = queue.sync { () -> Bool in
                 if pending[id] === slot {
                     pending.removeValue(forKey: id)
