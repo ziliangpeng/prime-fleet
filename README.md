@@ -60,6 +60,11 @@ carries a small `steer`/`follow-up` tag until the daemon delivers it.
 - `Cmd+Option+I` — Show Subagents (also the **View** menu and the status line's `⑂` item): the
   right-side panel with the selected session's subagent tree. It hides below a ~900 pt window
   width; arrows move the tree selection and Return selects.
+- `Cmd+[` — go to the parent of the subagent selected in the tree panel (also the **View** menu's
+  "Go to Parent Subagent"); at the root it does nothing. Selecting a subagent shows it in the main
+  pane: a live read-only conversation while its worker is loaded, a summary page (task, status,
+  model, duration, final answer preview) otherwise — no waking, no loading, and nothing is ever
+  sent to a subagent.
 - Hold `Cmd` — the first 9 visible rows show their `Cmd+N` shortcut number.
 
 Offline rows (both lists) show a small wake button on hover (and while selected) that starts the

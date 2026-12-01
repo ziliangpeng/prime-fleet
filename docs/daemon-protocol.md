@@ -138,6 +138,13 @@ After the snapshot, every session activity arrives as:
   (assistant streaming deltas are full-message `message_update` frames),
   `agent_start`/`turn_start`, `turn_end`, `agent_end`, `compaction_*`,
   `session_info_changed`, and more; treat unknown types as opaque.
+- When a subagent terminates, the parent session receives a custom message
+  `rlm_child_terminal_notice` (in the snapshot history and as a live
+  `message_end` event): `details.childId` (the `rlmChildId`), `details.kind`
+  (for example `completed`, `completed_without_reply`), `details.sessionName`
+  and `details.lastAssistantTextPreview` — the child's final answer preview.
+  Prime Fleet's child summary page reads it from the parent's snapshot and
+  events (issue #51).
 - The daemon also broadcasts bare frames such as
   `{"type": "heartbeats_changed"}` (no `activeSessionId`) when a session's
   cron jobs change; a client showing a heartbeats list refetches it then.

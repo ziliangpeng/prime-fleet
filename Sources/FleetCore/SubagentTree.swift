@@ -30,6 +30,10 @@ public enum SubagentOutcome: Equatable, Sendable {
 
 /// One node of a root session's subagent tree (issue #50): the root itself
 /// at `depth` 0, its children at 1, grandchildren at 2, and so on.
+///
+/// Issue #51 adds the child-view fields: the task prompt text and the
+/// child id, both from the roster row only (no session files are read), so
+/// the summary page of an unloaded child works while everything is offline.
 public struct SubagentNode: Equatable, Identifiable, Sendable {
     /// The daemon row's key (`activeSessionId`, falling back to
     /// `sessionId`); stable within one roster snapshot.
@@ -48,6 +52,17 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
     public let workerLoaded: Bool
     /// The short model name from the row's status fields, if any.
     public let modelName: String?
+    /// The subagent task prompt: the roster row's `firstMessage` (issue #51;
+    /// the spawn task as the daemon reports it). `nil` on rows without one.
+    public let taskText: String?
+    /// The child id within its parent (`rlmChildId`); keys the answer
+    /// previews captured from the parent's child-terminal notices (issue #51).
+    public let rlmChildId: String?
+    /// A final-answer preview straight from the roster row, when a daemon
+    /// reports one (`answerPreview` / `lastAssistantTextPreview`). The
+    /// installed daemon does not send these on `list` rows, so this is
+    /// usually `nil` and the preview comes from the notice data instead.
+    public let answerPreview: String?
     /// Spawn time (`created`); the stable tree order.
     public let createdAt: Date?
     /// Last activity; a running node's duration runs from `createdAt` to
@@ -63,6 +78,9 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
         outcome: SubagentOutcome,
         workerLoaded: Bool,
         modelName: String? = nil,
+        taskText: String? = nil,
+        rlmChildId: String? = nil,
+        answerPreview: String? = nil,
         createdAt: Date? = nil,
         lastActivityAt: Date? = nil,
         childNodes: [SubagentNode] = []
@@ -73,9 +91,25 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
         self.outcome = outcome
         self.workerLoaded = workerLoaded
         self.modelName = modelName
+        self.taskText = taskText
+        self.rlmChildId = rlmChildId
+        self.answerPreview = answerPreview
         self.createdAt = createdAt
         self.lastActivityAt = lastActivityAt
         self.childNodes = childNodes
+    }
+
+    /// The path from this node down to the node with `id`, root first,
+    /// including both ends; `nil` when `id` is not in this subtree
+    /// (issue #51: the breadcrumb).
+    public func path(to id: String) -> [SubagentNode]? {
+        if self.id == id { return [self] }
+        for child in childNodes {
+            if let childPath = child.path(to: id) {
+                return [self] + childPath
+            }
+        }
+        return nil
     }
 
     /// The node's duration at `now` (issue #50): elapsed since spawn, ended
@@ -230,6 +264,9 @@ public struct SubagentForest: Sendable {
             outcome: outcome(of: row),
             workerLoaded: row.hasLiveWorker,
             modelName: row.status?.modelName,
+            taskText: row.firstMessage,
+            rlmChildId: row.rlmChildId,
+            answerPreview: row.answerPreview,
             createdAt: row.createdAt,
             lastActivityAt: row.lastActivityAt,
             childNodes: children

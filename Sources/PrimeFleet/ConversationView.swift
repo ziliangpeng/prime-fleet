@@ -7,8 +7,19 @@ struct ConversationView: View {
     let viewModel: FleetViewModel
 
     var body: some View {
-        if let entry = viewModel.selectedEntry {
+        if viewModel.isViewingSubagentChild {
+            // Issue #51: the main pane follows the tree selection; a child
+            // replaces the root conversation until the user goes back
+            // (breadcrumb click, Cmd+[, or selecting the root in the panel).
+            SubagentChildView(viewModel: viewModel)
+        } else if let entry = viewModel.selectedEntry {
             VStack(spacing: 0) {
+                if let notice = viewModel.childViewNotice {
+                    ChildFallbackNoticeView(notice: notice) {
+                        viewModel.clearChildViewNotice()
+                    }
+                    Divider()
+                }
                 ConversationHeaderView(
                     entry: entry,
                     isWorking: viewModel.isSelectedEntryWorking,
@@ -180,8 +191,9 @@ private struct ConversationHeaderView: View {
 /// scrolls or lazy layout never do. Scrolled up to read history, the position
 /// stays, a "New messages" button appears, and following resumes on click, on
 /// scrolling back to the bottom, on send, or when another row/session is
-/// selected.
-private struct ConversationTranscriptList: View {
+/// selected. Internal (not private): the subagent child view reuses it for
+/// the read-only child transcript (issue #51).
+struct ConversationTranscriptList: View {
     let entryName: String
     let sessionId: String
     let items: [ConversationItem]

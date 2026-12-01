@@ -181,8 +181,17 @@ Developer ID signing.
   "No subagents".
 - Selection: the sidebar selection picks the root; the tree selection (a node in that root's tree,
   the root by default) lives in the panel. Switching the sidebar row resets the tree selection to
-  the root. Selecting a child only sets the tree selection for now (the child conversation view is
-  a later issue). Arrows move the tree selection; Return selects.
+  the root. Arrows move the tree selection; Return selects. The main pane follows the tree
+  selection: a selected child replaces the root conversation until the user returns to the root
+  (breadcrumb click, `Cmd+[`, or selecting the root in the panel). The child view has a tinted
+  header strip with a clickable breadcrumb (root › child › grandchild), status, model, duration,
+  ctx and a collapsible task prompt. A child whose worker is loaded shows its live transcript
+  read-only — attached only while it is viewed, detached on leaving; the input box is replaced by
+  "Read-only — talk to the parent", the status line shows the child's model/ctx and keeps the root's
+  `⑂` item, and nothing is ever sent to a child. An unloaded or finished child shows a summary page
+  only: full task plus a final answer preview (from the parent's child-terminal notice data or the
+  roster row); no wake, no load button. A deleted viewed child falls back to its parent with a
+  notice; new children never move the selection. Opening a failed child clears the red dot.
 - The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = running
   descendants (highlighted when N > 0, dim otherwise), its tooltip lists the running names, and a
   red tint marks a failed descendant the user has not yet seen.

@@ -35,6 +35,11 @@ public struct DaemonSessionInfo: Equatable, Sendable {
     /// The subagent task's outcome as the daemon reports it (`taskState`:
     /// "error", "completed"); `nil` when the row carries none (issue #50).
     public let taskState: String?
+    /// A final-answer preview on the row, when a daemon reports one
+    /// (`answerPreview` / `lastAssistantTextPreview`). The installed daemon
+    /// does not send either on `list` rows; the field is optional so a
+    /// future daemon keeps working (issue #51).
+    public let answerPreview: String?
     /// An exceptional worker state (`statusLabel`: "failed", "queued",
     /// "recovering"); `nil` on ordinary rows (issue #50).
     public let statusLabel: String?
@@ -64,6 +69,7 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         createdAt: Date? = nil,
         taskState: String? = nil,
         statusLabel: String? = nil,
+        answerPreview: String? = nil,
         status: SessionStatus? = nil
     ) {
         self.activeSessionId = activeSessionId
@@ -81,6 +87,7 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         self.createdAt = createdAt
         self.taskState = taskState
         self.statusLabel = statusLabel
+        self.answerPreview = answerPreview
         self.hasLiveWorker = hasLiveWorker
         self.status = status
     }
@@ -100,6 +107,8 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         let createdAt = value["created"]?.stringValue.flatMap(RosterDates.parse)
         let taskState = value["taskState"]?.stringValue
         let statusLabel = value["statusLabel"]?.stringValue
+        let answerPreview = value["answerPreview"]?.stringValue
+            ?? value["lastAssistantTextPreview"]?.stringValue
         let firstMessage = value["firstMessage"]?.stringValue
         let sessionFile = value["sessionFile"]?.stringValue
         self.init(
@@ -119,6 +128,7 @@ public struct DaemonSessionInfo: Equatable, Sendable {
             createdAt: createdAt,
             taskState: taskState,
             statusLabel: statusLabel,
+            answerPreview: answerPreview,
             status: SessionStatus(value: value)
         )
     }
