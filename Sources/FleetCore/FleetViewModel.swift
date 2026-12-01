@@ -22,6 +22,11 @@
 /// command is sent until the user confirms) and viewing its heartbeats and
 /// subagents in popovers. The daemon sends no session event after
 /// `set_model` / `set_thinking_level`, so both refresh the roster on success.
+///
+/// Issue #48 factors the offline wake out of the send path into one
+/// `wake(entry:)` used by both: sending to an offline row (P6) and the
+/// sidebar's wake button, which starts a row's worker without sending
+/// anything and without changing the selection.
 import Foundation
 import Observation
 
@@ -50,6 +55,9 @@ public final class FleetViewModel {
     public private(set) var draftsByEntry: [SidebarEntryID: String] = [:]
     public private(set) var pendingMessagesByEntry: [SidebarEntryID: [PendingMessage]] = [:]
     public private(set) var sendErrorByEntry: [SidebarEntryID: String] = [:]
+    /// Error of the last failed wake of a row (the wake button's dismissible
+    /// error icon, issue #48).
+    public private(set) var wakeErrorByEntry: [SidebarEntryID: String] = [:]
     public private(set) var wakingEntries: Set<SidebarEntryID> = []
     public private(set) var sendingEntries: Set<SidebarEntryID> = []
     public private(set) var terminalError: String?
@@ -551,6 +559,17 @@ public final class FleetViewModel {
         sendErrorByEntry.removeValue(forKey: SidebarEntryID(visibleList, key))
     }
 
+    /// Error of the visible-list row `key`'s last failed wake; shown as a
+    /// dismissible icon on the row (issue #48).
+    public func wakeError(for key: String) -> String? {
+        wakeErrorByEntry[SidebarEntryID(visibleList, key)]
+    }
+
+    /// Dismiss the row's wake error (issue #48).
+    public func clearWakeError(for key: String) {
+        wakeErrorByEntry.removeValue(forKey: SidebarEntryID(visibleList, key))
+    }
+
     public func clearTerminalError() {
         terminalError = nil
     }
@@ -624,38 +643,17 @@ public final class FleetViewModel {
             } else {
                 didWake = true
                 wakingEntries.insert(id)
-                let path = entry.savedSessionPath ?? sessionPath(entry.sessionId)
-                let wokenId = try await sender.openSavedSession(sessionPath: path)
-                let wokenAt = now()
-                recentlyWoken[id] = RecentlyWoken(
-                    sessionId: entry.sessionId,
-                    activeSessionId: wokenId,
-                    wokenAt: wokenAt
+                // One wake implementation for both paths (#48): open the saved
+                // session, mark the row online, and attach when it is selected
+                // (so history loads first, giving an exact baseline for
+                // pending-bubble reconciliation and capturing the immediate
+                // live events of the reply).
+                let wokenId = try await wake(entry: entry)
+                updatePendingBaseline(
+                    id: pending.id,
+                    for: id,
+                    text: messageText
                 )
-                entriesByList[list]?[key] = entry.withLiveState(
-                    activeSessionId: wokenId,
-                    isOnline: true,
-                    isWorking: false,
-                    lastActivityAt: entry.lastActivityAt ?? wokenAt
-                )
-                recomputeSections(list)
-
-                // Attach before sending when viewing this row so history loads first,
-                // giving an exact baseline for pending-bubble reconciliation and
-                // capturing the immediate live events of the reply.
-                if selectedKeys[list] == key {
-                    await attachForWake(
-                        list: list,
-                        key: key,
-                        sessionId: entry.sessionId,
-                        activeSessionId: wokenId
-                    )
-                    updatePendingBaseline(
-                        id: pending.id,
-                        for: id,
-                        text: messageText
-                    )
-                }
                 activeSessionId = wokenId
             }
 
@@ -690,6 +688,71 @@ public final class FleetViewModel {
                 draftsByEntry[id] = originalDraft
             }
             sendErrorByEntry[id] = String(describing: error)
+        }
+    }
+
+    /// The one wake implementation, shared by send-on-offline (P6) and the
+    /// sidebar's wake button (#48): open the entry's saved session through the
+    /// daemon (`create` with the session file — the daemon list row's
+    /// `sessionFile` for sessions, the transcript path for bots), record the
+    /// live id in the roster overlay so the row turns online until the next
+    /// refresh confirms it, and — when the row is selected — attach to the
+    /// woken session so history loads and live events arrive (a send needs the
+    /// history first for exact pending-bubble reconciliation; the wake button
+    /// attaches like a send-wake). Returns the live `activeSessionId`.
+    private func wake(entry: SidebarEntry) async throws -> String {
+        let list = entry.kind
+        let key = entry.key
+        let id = entry.listID
+        let path = entry.savedSessionPath ?? sessionPath(entry.sessionId)
+        let wokenId = try await sender.openSavedSession(sessionPath: path)
+        let wokenAt = now()
+        recentlyWoken[id] = RecentlyWoken(
+            sessionId: entry.sessionId,
+            activeSessionId: wokenId,
+            wokenAt: wokenAt
+        )
+        entriesByList[list]?[key] = entry.withLiveState(
+            activeSessionId: wokenId,
+            isOnline: true,
+            isWorking: false,
+            lastActivityAt: entry.lastActivityAt ?? wokenAt
+        )
+        recomputeSections(list)
+        if selectedKeys[list] == key {
+            await attachForWake(
+                list: list,
+                key: key,
+                sessionId: entry.sessionId,
+                activeSessionId: wokenId
+            )
+        }
+        return wokenId
+    }
+
+    /// Wake the visible list's offline row `key` (the sidebar's wake button
+    /// and its "Wake" context-menu item, issue #48): start the session's
+    /// worker through the daemon without sending anything and without
+    /// changing the selection. While waking the row shows a spinner and
+    /// ignores a second wake. On success the row turns online on the immediate
+    /// roster refresh; a selected row attaches to the woken session as after a
+    /// send-wake. A failure shows as a dismissible error on the row.
+    public func wake(_ key: String) async {
+        let list = visibleList
+        let id = SidebarEntryID(list, key)
+        guard let entry = entriesByList[list]?[key], !entry.isOnline else { return }
+        guard !wakingEntries.contains(id), !sendingEntries.contains(id) else { return }
+        wakingEntries.insert(id)
+        wakeErrorByEntry.removeValue(forKey: id)
+        do {
+            _ = try await wake(entry: entry)
+            wakingEntries.remove(id)
+            Task { [weak self] in
+                await self?.refreshNow()
+            }
+        } catch {
+            wakingEntries.remove(id)
+            wakeErrorByEntry[id] = String(describing: error)
         }
     }
 
@@ -1165,6 +1228,9 @@ public final class FleetViewModel {
         if let sendErr = sendErrorByEntry.removeValue(forKey: old), sendErrorByEntry[new] == nil {
             sendErrorByEntry[new] = sendErr
         }
+        if let wakeErr = wakeErrorByEntry.removeValue(forKey: old), wakeErrorByEntry[new] == nil {
+            wakeErrorByEntry[new] = wakeErr
+        }
         if wakingEntries.remove(old) != nil {
             wakingEntries.insert(new)
         }
@@ -1221,6 +1287,11 @@ public final class FleetViewModel {
                     sendErrorByEntry[SidebarEntryID(.bots, rename.to)] == nil
                 {
                     sendErrorByEntry[SidebarEntryID(.bots, rename.to)] = sendErr
+                }
+                if let wakeErr = wakeErrorByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
+                    wakeErrorByEntry[SidebarEntryID(.bots, rename.to)] == nil
+                {
+                    wakeErrorByEntry[SidebarEntryID(.bots, rename.to)] = wakeErr
                 }
                 if wakingEntries.remove(SidebarEntryID(.bots, rename.from)) != nil {
                     wakingEntries.insert(SidebarEntryID(.bots, rename.to))

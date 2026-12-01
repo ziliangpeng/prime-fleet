@@ -55,6 +55,11 @@ carries a small `steer`/`follow-up` tag until the daemon delivers it.
   the **Sidebar** menu).
 - Hold `Cmd` — the first 9 visible rows show their `Cmd+N` shortcut number.
 
+Offline rows (both lists) show a small wake button on hover (and while selected) that starts the
+session's worker through the daemon without sending anything; the row's context menu has a matching
+**Wake** item. While waking the button is a spinner; a failed wake shows a dismissible error on the
+row. Sending to an offline row uses the same wake automatically.
+
 The Bots / Sessions choice, each list's pins, order and selection, and per-row send times are
 persisted in `state.json` (bots keyed by name, sessions keyed by session id).
 
