@@ -88,6 +88,14 @@ struct MarkdownBlocksView: View {
             }
             .padding(.vertical, 2)
             .padding(.leading, 2)
+
+        case .thematicBreak:
+            // A standalone `---` renders as a horizontal rule, not as the
+            // paragraph "---" (issue #73).
+            Rectangle()
+                .fill(Color.secondary.opacity(0.25))
+                .frame(height: 1)
+                .padding(.vertical, 6)
         }
     }
 

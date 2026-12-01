@@ -12,11 +12,12 @@ public enum SubagentPanelWidth {
     /// The horizontal space (points) the leading columns claim whenever the
     /// panel is shown: the `NavigationSplitView` refuses to shrink below its
     /// measured minimum (~587 pt: the sidebar's 190 pt floor plus the detail
-    /// column's own floor and the divider), and the panel's 9 pt resize
-    /// handle sits between it and the panel. A panel wider than the window
-    /// minus this amount overflows the window's `HStack` and clips the
-    /// sidebar on the left and the panel on the right (PR #68 review).
-    public static let reservedLeadingWidth: Double = 596
+    /// column's own floor and the divider), and the panel's 14 pt resize
+    /// handle (widened hit strip, issue #73) sits between it and the panel.
+    /// A panel wider than the window minus this amount overflows the
+    /// window's `HStack` and clips the sidebar on the left and the panel on
+    /// the right (PR #68 review).
+    public static let reservedLeadingWidth: Double = 601
 
     /// The width to use for a raw value (dragged, hand-edited state file):
     /// clamped into the allowed range and rounded to whole points.

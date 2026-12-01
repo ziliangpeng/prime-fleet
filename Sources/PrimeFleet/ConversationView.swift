@@ -216,13 +216,14 @@ struct ConversationTranscriptList: View {
     /// Pure follow/at-bottom state (see `ConversationFollowState`).
     @State private var follow = ConversationFollowState()
 
-    /// Issue #71: only the last `windowSize` items are mounted in the lazy
+    /// Issue #71: only a tail window of the transcript is mounted in the lazy
     /// stack; a multi-thousand-item session otherwise keeps SwiftUI's lazy
-    /// layout working over the whole transcript on every change. The window
-    /// is anchored to the bottom; "Show earlier messages" grows it. Ids stay
+    /// layout working over the whole transcript on every change. Ids stay
     /// stable, so growing the window prepends rows without moving anything
-    /// already on screen.
-    @State private var windowSize = TranscriptWindow.initialSize
+    /// already on screen. Issue #73: while the user is not following, the
+    /// window start is pinned, so newly committed items never unmount the
+    /// row being read; switching sessions resets the window.
+    @State private var window = TranscriptWindowState()
 
     /// Tail snapshot of the previously observed revision (issue #71): whether
     /// the last change touched the tail is decided from this O(1) snapshot
@@ -233,7 +234,7 @@ struct ConversationTranscriptList: View {
     private let bottomID = "conversation-bottom-anchor"
 
     private var windowedItems: ArraySlice<ConversationItem> {
-        TranscriptWindow.windowedItems(items, windowSize: windowSize)
+        window.windowedItems(items)
     }
 
     /// Snapshot the current tail as the baseline for the next revision.
@@ -256,14 +257,11 @@ struct ConversationTranscriptList: View {
                     // Issue #71: the head of a very long transcript stays in
                     // the model but is not mounted; the button grows the
                     // window (ids stay stable, so nothing on screen moves).
-                    if TranscriptWindow.hiddenCount(itemCount: items.count, windowSize: windowSize) > 0 {
+                    if window.hiddenCount(itemCount: items.count) > 0 {
                         ShowEarlierMessagesButton(
-                            hiddenCount: TranscriptWindow.hiddenCount(
-                                itemCount: items.count,
-                                windowSize: windowSize
-                            )
+                            hiddenCount: window.hiddenCount(itemCount: items.count)
                         ) {
-                            windowSize = TranscriptWindow.grown(from: windowSize)
+                            window.revealEarlier(itemCount: items.count)
                         }
                         .padding(.bottom, 6)
                     }
@@ -301,10 +299,26 @@ struct ConversationTranscriptList: View {
                 .background(
                     TranscriptScrollObserver(
                         onUserScroll: { distance, movedUp in
+                            let wasFollowing = follow.isFollowing
                             follow.handleUserScroll(bottomDistance: distance, movedUp: movedUp)
+                            // Issue #73: leaving the bottom pins the window
+                            // start where it is, so items committed later
+                            // extend the transcript below the window instead
+                            // of sliding it forward under the reading
+                            // position. Back at the bottom, the window
+                            // re-anchors itself to the tail.
+                            if follow.isFollowing {
+                                window.unpin()
+                            } else if wasFollowing {
+                                window.pin(itemCount: items.count)
+                            }
                         },
                         onBottomDistanceChanged: { distance in
+                            let wasFollowing = follow.isFollowing
                             follow.observeBottomDistance(distance)
+                            if !wasFollowing, follow.isFollowing {
+                                window.unpin()
+                            }
                         }
                     )
                 )
@@ -319,7 +333,11 @@ struct ConversationTranscriptList: View {
                 recordTailBaseline()
             }
             .onChange(of: sessionId) { _, _ in
-                // Selecting another bot/session jumps to the bottom as before.
+                // Selecting another bot/session jumps to the bottom as
+                // before, and the render window starts over: a window grown
+                // in the previous long session must not mount every item of
+                // the next one (issue #73).
+                window.reset()
                 follow.resume()
                 scrollToBottom(proxy)
                 recordTailBaseline()
@@ -342,8 +360,10 @@ struct ConversationTranscriptList: View {
             }
             .onChange(of: pendingMessages.count) { oldCount, newCount in
                 if newCount > oldCount {
-                    // The user just sent a message: jump to the bottom.
+                    // The user just sent a message: jump to the bottom and
+                    // follow the tail again (the window re-anchors).
                     follow.resume()
+                    window.unpin()
                     scrollToBottom(proxy)
                 }
             }
@@ -377,6 +397,7 @@ struct ConversationTranscriptList: View {
         if follow.hasNewMessages {
             Button {
                 follow.resume()
+                window.unpin()
                 scrollToBottom(proxy)
             } label: {
                 Label("New messages", systemImage: "arrow.down")

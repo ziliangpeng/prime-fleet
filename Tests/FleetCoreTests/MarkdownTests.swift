@@ -271,9 +271,89 @@ import Testing
     let blocks = MarkdownParser.parse(md)
     #expect(blocks[0] == .heading(level: 1, text: "Title one"))
     #expect(blocks[1] == .heading(level: 2, text: "Title two"))
-    // A dash line with no preceding paragraph is not a setext underline.
+    // A dash line with no preceding paragraph is not a setext underline:
+    // standalone it is a thematic break (issue #73).
     #expect(blocks[2] == .bulletList([MarkdownBulletItem(text: "list item")]))
-    #expect(blocks[3] == .paragraph("---"))
+    #expect(blocks[3] == .thematicBreak)
+}
+
+@Test func parsesStandaloneThematicBreaks() {
+    // Issue #73: `---` alone used to render as a paragraph.
+    #expect(MarkdownParser.parse("---") == [.thematicBreak])
+    #expect(MarkdownParser.parse("***") == [.thematicBreak])
+    #expect(MarkdownParser.parse("___") == [.thematicBreak])
+    // Three or more markers, optional spaces, up to three leading spaces.
+    #expect(MarkdownParser.parse("  - - -") == [.thematicBreak])
+    #expect(MarkdownParser.parse("* * * * *") == [.thematicBreak])
+
+    // Fewer than three markers, other characters, or deeper indentation are
+    // not breaks.
+    #expect(MarkdownParser.parse("--") == [.paragraph("--")])
+    #expect(MarkdownParser.parse("- x") == [.bulletList([MarkdownBulletItem(text: "x")])])
+    #expect(MarkdownParser.parse("    ---") == [.codeBlock(language: nil, code: "---")])
+
+    // Between paragraphs it separates them; directly under text it stays a
+    // setext underline (level 2), and `***` under text stays paragraph text
+    // (a thematic break cannot interrupt a paragraph, CommonMark).
+    #expect(
+        MarkdownParser.parse("Above\n\n---\n\nBelow") == [
+            .paragraph("Above"), .thematicBreak, .paragraph("Below"),
+        ]
+    )
+    #expect(MarkdownParser.parse("Title\n---") == [.heading(level: 2, text: "Title")])
+    #expect(MarkdownParser.parse("Text ***") == [.paragraph("Text ***")])
+}
+
+@Test func dedentedBulletStartsANewListInsteadOfJoiningAtDepthZero() {
+    // Issue #73: a bullet dedented below the list's base indent used to join
+    // the list at depth 0.
+    let md = """
+      - nested list first
+      - second item
+    - back at the left margin
+    """
+    #expect(
+        MarkdownParser.parse(md) == [
+            .bulletList([
+                MarkdownBulletItem(depth: 0, text: "nested list first"),
+                MarkdownBulletItem(depth: 0, text: "second item"),
+            ]),
+            .bulletList([MarkdownBulletItem(depth: 0, text: "back at the left margin")]),
+        ]
+    )
+
+    // Same rule for numbered lists.
+    let numbered = """
+      1. nested first
+      2. second
+    1. back at the left margin
+    """
+    #expect(
+        MarkdownParser.parse(numbered) == [
+            .numberedList([
+                MarkdownListItem(number: 1, depth: 0, text: "nested first"),
+                MarkdownListItem(number: 2, depth: 0, text: "second"),
+            ]),
+            .numberedList([MarkdownListItem(number: 1, depth: 0, text: "back at the left margin")]),
+        ]
+    )
+
+    // An indented sub-item still nests, and a bullet at the base indent
+    // still joins the same list.
+    let mixed = """
+    - top
+      - child
+    - sibling
+    """
+    #expect(
+        MarkdownParser.parse(mixed) == [
+            .bulletList([
+                MarkdownBulletItem(depth: 0, text: "top"),
+                MarkdownBulletItem(depth: 1, text: "child"),
+                MarkdownBulletItem(depth: 0, text: "sibling"),
+            ])
+        ]
+    )
 }
 
 @Test func parsesIndentedCodeBlocks() {
