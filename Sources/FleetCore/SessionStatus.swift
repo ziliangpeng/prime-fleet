@@ -150,8 +150,9 @@ public enum StatusLineItem: Equatable, Sendable {
     case queued(Int)
     case steering(Int)
     case followUps(Int)
-    case usage(String)
-    case cost(String)
+    /// Context size against the model's context window (issue #42); the
+    /// cumulative usage moved from the line into this item's tooltip.
+    case context(ContextStats)
 
     /// The item's plain-text label (menu and popover affordances included).
     public var text: String {
@@ -164,24 +165,34 @@ public enum StatusLineItem: Equatable, Sendable {
         case let .queued(count): return "\(count) queued"
         case let .steering(count): return "\(count) steering"
         case let .followUps(count): return count == 1 ? "1 follow-up" : "\(count) follow-ups"
-        case let .usage(usage): return usage
-        case let .cost(cost): return cost
+        case let .context(stats): return StatusLineFormat.contextText(stats)
         }
     }
 }
 
 /// The one-line status format under the input bar (issue #32), e.g.
 /// `opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued ·
-/// 257k in / 2.4k out · $0.29`. Items that are false or empty are left out;
-/// an offline entry shows only what is known (the model), or nothing.
+/// ctx 103k / 300k (34%)`. Items that are false or empty are left out; an
+/// offline entry shows only what is known (the model), or nothing. The
+/// cumulative usage is no longer an item: it lives in the context item's
+/// tooltip (issue #42).
 public enum StatusLineFormat {
-    public static func line(_ status: SessionStatus, isOnline: Bool) -> String {
-        items(status, isOnline: isOnline).map(\.text).joined(separator: " · ")
+    public static func line(
+        _ status: SessionStatus,
+        context: ContextStats? = nil,
+        isOnline: Bool
+    ) -> String {
+        items(status, context: context, isOnline: isOnline).map(\.text).joined(separator: " · ")
     }
 
     /// The status line's items in display order (issue #32; issue #38 makes
-    /// the model, thinking, subagents and cron items interactive).
-    public static func items(_ status: SessionStatus, isOnline: Bool) -> [StatusLineItem] {
+    /// the model, thinking, subagents and cron items interactive; issue #42
+    /// adds the context item when a `get_session_stats` response provided it).
+    public static func items(
+        _ status: SessionStatus,
+        context: ContextStats? = nil,
+        isOnline: Bool
+    ) -> [StatusLineItem] {
         var items: [StatusLineItem] = []
         if let modelName = status.modelName, !modelName.isEmpty {
             items.append(.model(modelName))
@@ -210,20 +221,37 @@ public enum StatusLineFormat {
         if status.followUpCount > 0 {
             items.append(.followUps(status.followUpCount))
         }
-        if status.inputTokens > 0 || status.outputTokens > 0 {
-            var parts: [String] = []
-            if status.inputTokens > 0 {
-                parts.append("\(tokenCount(status.inputTokens)) in")
-            }
-            if status.outputTokens > 0 {
-                parts.append("\(tokenCount(status.outputTokens)) out")
-            }
-            items.append(.usage(parts.joined(separator: " / ")))
-        }
-        if status.cost > 0 {
-            items.append(.cost(cost(status.cost)))
+        if let context {
+            items.append(.context(context))
         }
         return items
+    }
+
+    /// The context item's text: `ctx 103k / 300k (34%)` (issue #42), token
+    /// counts in k/M like the cumulative usage.
+    public static func contextText(_ stats: ContextStats) -> String {
+        "ctx \(tokenCount(stats.contextTokens)) / \(tokenCount(stats.contextWindow)) (\(stats.percent)%)"
+    }
+
+    /// The context item's tooltip: the cumulative usage that used to be a
+    /// line item (`257k in / 2.4k out · $0.29`; issue #42). Returns `nil`
+    /// when the entry reported no usage at all.
+    public static func usageTooltip(_ status: SessionStatus) -> String? {
+        var parts: [String] = []
+        if status.inputTokens > 0 {
+            parts.append("\(tokenCount(status.inputTokens)) in")
+        }
+        if status.outputTokens > 0 {
+            parts.append("\(tokenCount(status.outputTokens)) out")
+        }
+        guard !parts.isEmpty else {
+            return status.cost > 0 ? cost(status.cost) : nil
+        }
+        var text = parts.joined(separator: " / ")
+        if status.cost > 0 {
+            text += " · \(cost(status.cost))"
+        }
+        return text
     }
 
     /// The single most specific current activity (issue #32 objective:
