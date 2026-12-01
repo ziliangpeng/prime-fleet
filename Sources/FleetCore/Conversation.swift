@@ -231,11 +231,17 @@ public struct SpawnLineItem: Equatable, Sendable, Identifiable {
     public let rlmChildId: String
     /// The child's display name.
     public let name: String
+    /// When the event that added or anchored the line happened, when it
+    /// carries a timestamp (the terminal notice does; a live
+    /// `rlm_child_update` does not); `nil` hides the line's timestamp
+    /// affordances (issue #76).
+    public let timestamp: Date?
 
-    public init(id: String, rlmChildId: String, name: String) {
+    public init(id: String, rlmChildId: String, name: String, timestamp: Date? = nil) {
         self.id = id
         self.rlmChildId = rlmChildId
         self.name = name
+        self.timestamp = timestamp
     }
 }
 
@@ -760,7 +766,11 @@ public struct ConversationModel: Equatable, Sendable {
                 !childId.isEmpty
             else { return false }
             let name = child["sessionName"]?.stringValue ?? childId
-            return appendOrUpdateSpawnLine(childId: childId, name: name)
+            return appendOrUpdateSpawnLine(
+                childId: childId,
+                name: name,
+                timestamp: parseTimestamp(event["timestamp"])
+            )
 
         case "tool_execution_start":
             finalizeStreamingAssistant()
@@ -1032,7 +1042,7 @@ public struct ConversationModel: Equatable, Sendable {
             !childId.isEmpty
         {
             let name = details?["sessionName"]?.stringValue ?? childId
-            return appendOrUpdateSpawnLine(childId: childId, name: name)
+            return appendOrUpdateSpawnLine(childId: childId, name: name, timestamp: timestamp)
         }
 
         let kind = classifyCustomActivity(customType: customType, content: contentText, details: details)
@@ -1064,9 +1074,14 @@ public struct ConversationModel: Equatable, Sendable {
     /// line (a re-emitted update or a late terminal notice). Returns whether
     /// anything changed. The committed lines themselves are the dedupe state
     /// (issue #61): a child id whose line is missing is simply (re-)appended
-    /// instead of silently dropped.
+    /// instead of silently dropped. Issue #76: a timestamp the event carries
+    /// rides along; an existing line keeps the first timestamp it got.
     @discardableResult
-    private mutating func appendOrUpdateSpawnLine(childId: String, name: String) -> Bool {
+    private mutating func appendOrUpdateSpawnLine(
+        childId: String,
+        name: String,
+        timestamp: Date? = nil
+    ) -> Bool {
         guard !childId.isEmpty else { return false }
         // Match on `rlmChildId`, never on the name, so with several children
         // one child's update never rewrites another's line.
@@ -1074,14 +1089,27 @@ public struct ConversationModel: Equatable, Sendable {
             guard case let .spawnLine(item) = committedRecords[index],
                 item.rlmChildId == childId
             else { continue }
-            guard item.name != name else { return false }
+            let newTimestamp = item.timestamp ?? timestamp
+            guard item.name != name || newTimestamp != item.timestamp else { return false }
             committedRecords[index] = .spawnLine(
-                SpawnLineItem(id: item.id, rlmChildId: item.rlmChildId, name: name)
+                SpawnLineItem(
+                    id: item.id,
+                    rlmChildId: item.rlmChildId,
+                    name: name,
+                    timestamp: newTimestamp
+                )
             )
             return true
         }
         committedRecords.append(
-            .spawnLine(SpawnLineItem(id: "spawn-\(childId)", rlmChildId: childId, name: name))
+            .spawnLine(
+                SpawnLineItem(
+                    id: "spawn-\(childId)",
+                    rlmChildId: childId,
+                    name: name,
+                    timestamp: timestamp
+                )
+            )
         )
         return true
     }

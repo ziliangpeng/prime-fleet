@@ -152,6 +152,9 @@ public struct AppState: Equatable, Sendable {
     /// the panel was resizable). The raw value is stored; readers clamp it
     /// into `SubagentPanelWidth`'s range.
     public var subagentPanelWidth: Double?
+    /// How the transcript shows timestamps (issue #76): centered gap
+    /// dividers (default) or a per-item left gutter.
+    public var timestampMode: TranscriptTimestampMode
 
     public init(
         version: Int = currentVersion,
@@ -163,7 +166,8 @@ public struct AppState: Equatable, Sendable {
         sessionsList: SidebarListState = SidebarListState(),
         sidebarList: SidebarListKind = .bots,
         subagentPanelOpenedAt: [String: Date] = [:],
-        subagentPanelWidth: Double? = nil
+        subagentPanelWidth: Double? = nil,
+        timestampMode: TranscriptTimestampMode = .gaps
     ) {
         self.version = version
         self.pinned = pinned
@@ -175,6 +179,7 @@ public struct AppState: Equatable, Sendable {
         self.sidebarList = sidebarList
         self.subagentPanelOpenedAt = subagentPanelOpenedAt
         self.subagentPanelWidth = subagentPanelWidth
+        self.timestampMode = timestampMode
     }
 }
 
@@ -189,6 +194,7 @@ extension AppState: Codable {
         case subagentPanelOpenedAt
         case version
         case subagentPanelWidth
+        case timestampMode
     }
 
     /// Tolerates missing keys (the file is user-editable) but stays strict
@@ -216,6 +222,16 @@ extension AppState: Codable {
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
         subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
         subagentPanelWidth = try c.decodeIfPresent(Double.self, forKey: .subagentPanelWidth)
+        // Issue #76: tolerant decode — a missing key or an unknown value
+        // (hand-edited file) falls back to the default instead of failing
+        // the whole state file.
+        if let raw = try c.decodeIfPresent(String.self, forKey: .timestampMode),
+            let mode = TranscriptTimestampMode(rawValue: raw)
+        {
+            timestampMode = mode
+        } else {
+            timestampMode = .gaps
+        }
     }
 
     /// Writes only the unified form (issue #11): both lists as objects, the
@@ -232,6 +248,7 @@ extension AppState: Codable {
         try c.encode(sidebarList, forKey: .sidebarList)
         try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
         try c.encodeIfPresent(subagentPanelWidth, forKey: .subagentPanelWidth)
+        try c.encode(timestampMode, forKey: .timestampMode)
     }
 }
 
