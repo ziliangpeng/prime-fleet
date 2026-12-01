@@ -601,6 +601,103 @@ private func userMessageEventFrame(
     #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
 }
 
+@Test @MainActor func pendingBubbleOfARowYouSwitchedAwayFromClearsOnRosterFinish() async throws {
+    // #62: without a live attachment there are no transcript events to
+    // reconcile against, so the roster's row state stands in: once the row
+    // finished its turn (no longer working, activity past the send), the
+    // pending bubble clears without reselecting the row.
+    let dir = makeTempDir("pf-detached-pending")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"}
+        """#)
+    let sendTime = isoDate("2026-01-05T12:00:00Z")
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "live-beta",
+            sessionId: "fake-session-beta",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-01T00:00:00Z")
+        ),
+    ])
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
+        "live-beta": fakeSnapshot(sessionId: "live-beta"),
+    ])
+    let sender = FakeSender()
+
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: sender,
+        now: { sendTime }
+    )
+    await vm.refreshNow()
+
+    vm.select("bot-beta")
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+
+    vm.currentDraft = "Work on this"
+    await vm.sendMessage()
+    #expect(vm.pendingMessages(for: "bot-beta").count == 1)
+
+    // Switch away: no transcript events for bot-beta arrive anymore.
+    vm.select("bot-alpha")
+    #expect(vm.pendingMessages(for: "bot-beta").count == 1)
+
+    // The row is working: the turn is not finished, the bubble stays.
+    lister.setSessions([
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "live-beta",
+            sessionId: "fake-session-beta",
+            activity: "working",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-05T12:00:05Z")
+        ),
+    ])
+    await vm.refreshNow()
+    #expect(vm.pendingMessages(for: "bot-beta").count == 1)
+
+    // The turn finished (idle, activity past the send): the bubble clears
+    // without reselecting bot-beta.
+    lister.setSessions([
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "live-beta",
+            sessionId: "fake-session-beta",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-05T12:01:00Z")
+        ),
+    ])
+    await vm.refreshNow()
+    #expect(vm.pendingMessages(for: "bot-beta").isEmpty)
+    #expect(vm.selectedKey == "bot-alpha")
+}
+
 // MARK: - Offline wake flow and failure
 
 @Test @MainActor func offlineWakeOpensSavedSessionAttachesSendsAndMovesToTopOfRecent() async throws {

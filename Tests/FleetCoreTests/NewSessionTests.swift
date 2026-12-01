@@ -132,6 +132,7 @@ private final class FakeCreator: SessionCreator, @unchecked Sendable {
     private var delayNanos: UInt64 = 0
     private var onCreated: (@Sendable (CreatedSession) -> Void)?
     private var omitSessionId = false
+    private var sessionFile: String?
 
     func setFailure(_ error: Error?) {
         lock.withLock { failure = error }
@@ -141,6 +142,12 @@ private final class FakeCreator: SessionCreator, @unchecked Sendable {
     /// provisional row must be keyed by the live id (#36).
     func setOmitSessionId(_ value: Bool) {
         lock.withLock { omitSessionId = value }
+    }
+
+    /// The session file the create response reports (some daemons omit it,
+    /// #62).
+    func setSessionFile(_ path: String?) {
+        lock.withLock { sessionFile = path }
     }
 
     func setDelay(nanoseconds: UInt64, onCreated: (@Sendable (CreatedSession) -> Void)? = nil) {
@@ -155,14 +162,15 @@ private final class FakeCreator: SessionCreator, @unchecked Sendable {
     }
 
     func createSession(config: NewSessionConfig) async throws -> CreatedSession {
-        let (failure, delay, hook, number, noDurableId): (Error?, UInt64, (@Sendable (CreatedSession) -> Void)?, Int, Bool) = lock.withLock {
+        let (failure, delay, hook, number, noDurableId, file): (Error?, UInt64, (@Sendable (CreatedSession) -> Void)?, Int, Bool, String?) = lock.withLock {
             calls.append(Call(cwd: config.cwd, provider: config.provider, model: config.model))
             counter += 1
-            return (self.failure, delayNanos, onCreated, counter, omitSessionId)
+            return (self.failure, delayNanos, onCreated, counter, omitSessionId, sessionFile)
         }
         let created = CreatedSession(
             activeSessionId: "new-live-\(number)",
-            sessionId: noDurableId ? nil : "fake-session-new-\(number)"
+            sessionId: noDurableId ? nil : "fake-session-new-\(number)",
+            sessionFile: file
         )
         hook?(created)
         if delay > 0 {
@@ -434,108 +442,139 @@ private func makeViewModel(
     #expect(vm.createSessionError == nil)
 }
 
-// MARK: - New Session shortcut key logic (issue #49)
+// MARK: - New Session shortcut key logic (issue #49, #62)
 
 @Test func newSessionKeyLogicMatchesExactModifiersOnly() {
     let n = NewSessionKeyLogic.nKeyCode
 
     // Cmd+N quick-creates; Cmd+Shift+N opens the sheet.
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "n", keyCode: n,
+        charactersIgnoringModifiers: "n",
         commandPressed: true, shiftPressed: false, optionPressed: false,
         controlPressed: false, isRepeat: false
     ) == .quickCreate)
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "n", keyCode: n,
+        charactersIgnoringModifiers: "N",
         commandPressed: true, shiftPressed: true, optionPressed: false,
         controlPressed: false, isRepeat: false
     ) == .presentOptions)
     // Any extra modifier is not a New Session shortcut: left to AppKit.
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "n", keyCode: n,
+        charactersIgnoringModifiers: "n",
         commandPressed: true, shiftPressed: false, optionPressed: true,
         controlPressed: false, isRepeat: false
     ) == .none)
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "n", keyCode: n,
+        charactersIgnoringModifiers: "n",
         commandPressed: true, shiftPressed: false, optionPressed: false,
         controlPressed: true, isRepeat: false
     ) == .none)
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "n", keyCode: n,
+        charactersIgnoringModifiers: "n",
         commandPressed: true, shiftPressed: true, optionPressed: true,
         controlPressed: false, isRepeat: false
     ) == .none)
 
     // No modifiers, Shift only, or another key: not ours.
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "n", keyCode: n,
+        charactersIgnoringModifiers: "n",
         commandPressed: false, shiftPressed: false, optionPressed: false,
         controlPressed: false, isRepeat: false
     ) == .none)
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "n", keyCode: n,
+        charactersIgnoringModifiers: "n",
         commandPressed: false, shiftPressed: true, optionPressed: false,
         controlPressed: false, isRepeat: false
     ) == .none)
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "m", keyCode: 46,
+        charactersIgnoringModifiers: "m",
         commandPressed: true, shiftPressed: false, optionPressed: false,
         controlPressed: false, isRepeat: false
     ) == .none)
 
     // Key repeats never trigger a second create.
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "n", keyCode: n,
+        charactersIgnoringModifiers: "n",
         commandPressed: true, shiftPressed: false, optionPressed: false,
         controlPressed: false, isRepeat: true
     ) == .none)
 
-    // The monitor is the single owner of the N+Command keys: EVERY such event
-    // is swallowed (repeats included), because AppKit's menu key-equivalent
-    // matching ignores Option and would fire the Cmd+N menu item for them.
-    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: true))
-    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: false) == false)
-    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: 46, commandPressed: true) == false)
+    // The monitor is the single owner of the N+Command keys: EVERY such
+    // event is swallowed (repeats included), because AppKit's menu
+    // key-equivalent matching ignores Option and would fire the Cmd+N menu
+    // item for them. Matching is by characters (the logical key), so it also
+    // works on non-QWERTY layouts where the N key sits on another physical
+    // key code (#62).
+    #expect(NewSessionKeyLogic.shouldSwallow(
+        keyCode: n, commandPressed: true, charactersIgnoringModifiers: "n"
+    ))
+    #expect(NewSessionKeyLogic.shouldSwallow(
+        keyCode: 40, commandPressed: true, charactersIgnoringModifiers: "n"
+    ))
+    #expect(!NewSessionKeyLogic.shouldSwallow(
+        keyCode: n, commandPressed: false, charactersIgnoringModifiers: "n"
+    ))
+    #expect(!NewSessionKeyLogic.shouldSwallow(
+        keyCode: 46, commandPressed: true, charactersIgnoringModifiers: "m"
+    ))
+    // Non-QWERTY layouts: the physical key 45 types another letter — Cmd plus
+    // that key is not ours and must pass through untouched (#62).
+    #expect(!NewSessionKeyLogic.shouldSwallow(
+        keyCode: n, commandPressed: true, charactersIgnoringModifiers: "k"
+    ))
+    // Without characters (rare) the ANSI code is the conservative fallback.
+    #expect(NewSessionKeyLogic.shouldSwallow(
+        keyCode: n, commandPressed: true, charactersIgnoringModifiers: nil
+    ))
+    #expect(!NewSessionKeyLogic.shouldSwallow(
+        keyCode: 46, commandPressed: true, charactersIgnoringModifiers: nil
+    ))
 }
 
 @Test func newSessionKeyLogicSwallowsEveryCommandNCombination() {
     // All five modifier combinations on the N key with Command held are
     // claimed by the monitor, whatever `action` decides for them.
+    // `charactersIgnoringModifiers` ignores Option/Control, so the logical N
+    // reports "n" in every combination (#62).
     let n = NewSessionKeyLogic.nKeyCode
     let combos: [(
-        shift: Bool, option: Bool, control: Bool,
+        shift: Bool, option: Bool, control: Bool, characters: String,
         action: NewSessionKeyAction, swallow: Bool
     )] = [
         // Cmd: quick create, swallowed and handled.
-        (false, false, false, .quickCreate, true),
-        // Cmd+Shift: options sheet, swallowed and handled.
-        (true, false, false, .presentOptions, true),
+        (false, false, false, "n", .quickCreate, true),
+        // Cmd+Shift: options sheet, swallowed and handled (Shift uppercases).
+        (true, false, false, "N", .presentOptions, true),
         // Cmd+Option / Cmd+Ctrl / Cmd+Shift+Option: not shortcuts, but still
         // swallowed so the lenient menu matching cannot fire the Cmd+N item.
-        (false, true, false, .none, true),
-        (false, false, true, .none, true),
-        (true, true, false, .none, true),
+        (false, true, false, "n", .none, true),
+        (false, false, true, "n", .none, true),
+        (true, true, false, "N", .none, true),
     ]
     for combo in combos {
         let action = NewSessionKeyLogic.action(
-            charactersIgnoringModifiers: "n", keyCode: n,
+            charactersIgnoringModifiers: combo.characters,
             commandPressed: true, shiftPressed: combo.shift,
             optionPressed: combo.option, controlPressed: combo.control,
             isRepeat: false
         )
         #expect(action == combo.action)
         #expect(
-            NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: true)
-                == combo.swallow
+            NewSessionKeyLogic.shouldSwallow(
+                keyCode: n,
+                commandPressed: true,
+                charactersIgnoringModifiers: combo.characters
+            ) == combo.swallow
         )
     }
 
     // A key repeat of Cmd+N is swallowed too (single owner) but triggers
     // nothing — holding the shortcut never creates a second session.
-    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: true))
+    #expect(NewSessionKeyLogic.shouldSwallow(
+        keyCode: n, commandPressed: true, charactersIgnoringModifiers: "n"
+    ))
     #expect(NewSessionKeyLogic.action(
-        charactersIgnoringModifiers: "n", keyCode: n,
+        charactersIgnoringModifiers: "n",
         commandPressed: true, shiftPressed: false, optionPressed: false,
         controlPressed: false, isRepeat: true
     ) == .none)
@@ -779,6 +818,116 @@ private func makeViewModel(
     let again = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
     #expect(again)
     #expect(creator.recordedCalls().count == 2)
+}
+
+/// An injectable clock for `FleetViewModel(now:)` in the #62 tests below.
+private final class MutableClock: @unchecked Sendable {
+    var date = Date(timeIntervalSince1970: 1_769_990_400)
+}
+
+@Test @MainActor func createWithoutSessionIdMergesOfflineFirstListingBySessionFile() async throws {
+    let dir = makeTempDir()
+    let existingSession = listRow("research-live", durableId: "fake-session-research")
+    let baseSessions = [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true
+        ),
+        existingSession,
+    ]
+    let lister = FakeLister(sessions: baseSessions)
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+    // No durable session id, but the create response carries the session
+    // file: the provisional row is keyed by the live id (#36).
+    creator.setOmitSessionId(true)
+    creator.setSessionFile("/tmp/pf-fake-sessions/new-1.jsonl")
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+
+    let ok = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
+    #expect(ok)
+    #expect(vm.selectedKey == "new-live-1")
+
+    // The roster's first listing of the new session is OFFLINE (a draft with
+    // no live worker), so neither the key nor the live id can match it — the
+    // session file does (#62).
+    lister.setSessions(baseSessions + [
+        DaemonSessionInfo(
+            activeSessionId: "new-live-1",
+            sessionId: "fake-session-new-1",
+            lifecycle: "draft",
+            hasLiveWorker: false,
+            sessionFile: "/tmp/pf-fake-sessions/new-1.jsonl"
+        ),
+    ])
+    await vm.refreshNow()
+
+    // Exactly one row for the new session, keyed by the durable id; no
+    // duplicate provisional row, and the selection migrated.
+    let keys = vm.recentEntries.map(\.key)
+    #expect(keys.filter { $0 == "fake-session-new-1" }.count == 1)
+    #expect(!keys.contains("new-live-1"))
+    #expect(keys.contains("fake-session-research"))
+    #expect(vm.selectedKey == "fake-session-new-1")
+    #expect(vm.selectedEntry?.savedSessionPath == "/tmp/pf-fake-sessions/new-1.jsonl")
+}
+
+@Test @MainActor func provisionalRowThatNeverAppearsExpiresAfterTheLifetime() async throws {
+    let dir = makeTempDir()
+    let existingSession = listRow("research-live", durableId: "fake-session-research")
+    let baseSessions = [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true
+        ),
+        existingSession,
+    ]
+    // The roster never lists the new session (lagging forever).
+    let lister = FakeLister(sessions: baseSessions)
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+    let clock = MutableClock()
+
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(
+            fleetFile: writeFleetJSON(dir, botsJSON: #"""
+                {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+                """#),
+            lister: lister
+        ),
+        attacher: attacher,
+        sender: FakeSender(),
+        creator: creator,
+        now: { clock.date }
+    )
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+
+    let ok = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
+    #expect(ok)
+    #expect(vm.recentEntries.map(\.key).contains("fake-session-new-1"))
+    #expect(vm.selectedKey == "fake-session-new-1")
+
+    // Well past the old 5 s bridge: the provisional row still stands in.
+    clock.date = clock.date.addingTimeInterval(10)
+    await vm.refreshNow()
+    #expect(vm.recentEntries.map(\.key).contains("fake-session-new-1"))
+    #expect(vm.selectedKey == "fake-session-new-1")
+
+    // Past the provisional lifetime the phantom row is dropped and the
+    // selection falls back to a real row (#62).
+    clock.date = clock.date.addingTimeInterval(31)
+    await vm.refreshNow()
+    #expect(!vm.recentEntries.map(\.key).contains("fake-session-new-1"))
+    #expect(vm.selectedKey == "fake-session-research")
 }
 
 @Test @MainActor func createSessionFailureShowsErrorAndChangesNothing() async throws {

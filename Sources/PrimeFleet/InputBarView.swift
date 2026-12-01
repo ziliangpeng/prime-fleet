@@ -37,9 +37,9 @@ struct InputBarView: View {
     }
 
     private var canSend: Bool {
-        !isWaking
-            && !isSending
-            && !viewModel.draft(for: entry.key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // The view model owns the condition (shared with
+        // `canSendCurrentDraft`, #62).
+        viewModel.canSendDraft(for: entry.key)
     }
 
     var body: some View {
@@ -452,8 +452,12 @@ private struct HeartbeatsPopoverView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(Array(viewModel.heartbeatJobs.enumerated()), id: \.offset) { _, job in
+                // Dividers between rows only — none after the last one (#62).
+                ForEach(Array(viewModel.heartbeatJobs.enumerated()), id: \.offset) { index, job in
                     HeartbeatRow(job: job)
+                    if index < viewModel.heartbeatJobs.count - 1 {
+                        Divider()
+                    }
                 }
             }
         }
@@ -510,9 +514,6 @@ private struct HeartbeatRow: View {
             }
         }
         .padding(.vertical, 3)
-        .overlay(alignment: .bottom) {
-            Divider()
-        }
     }
 }
 

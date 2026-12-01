@@ -9,6 +9,9 @@ import SwiftUI
 struct MainWindowView: View {
     let viewModel: FleetViewModel
     @Bindable var newSessionFlow: NewSessionFlow
+    /// App-lifetime Command-key tracker for the sidebar's shortcut badges
+    /// (owned by `AppRuntime`, #62).
+    let commandKeyMonitor: CommandKeyMonitor
 
     /// Below this window width the subagent panel stays hidden (issue #50).
     static let subagentPanelMinWindowWidth: CGFloat = 900
@@ -25,7 +28,11 @@ struct MainWindowView: View {
             let panelShown = panelFits && panelWanted
             HStack(spacing: 0) {
                 NavigationSplitView {
-                    SidebarView(viewModel: viewModel, newSessionFlow: newSessionFlow)
+                    SidebarView(
+                        viewModel: viewModel,
+                        newSessionFlow: newSessionFlow,
+                        commandKeyMonitor: commandKeyMonitor
+                    )
                         .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 320)
                 } detail: {
                     ConversationView(viewModel: viewModel)

@@ -221,11 +221,15 @@ struct TranscriptScrollObserver: NSViewRepresentable {
             let originY = scrollView.contentView.bounds.origin.y
             let isFlipped = scrollView.documentView?.isFlipped ?? true
 
+            // Without a preceding willStartLiveScroll there is no gesture
+            // start to compare against; the fallbacks default to false (not
+            // "moved up"), so a stray didLiveScroll cannot stop following on
+            // its own (#62).
             let movedUpStep: Bool
             if let previousY = liveScrollLastOriginY ?? lastKnownOriginY {
                 movedUpStep = didMoveUp(from: previousY, to: originY, isFlipped: isFlipped)
             } else {
-                movedUpStep = true
+                movedUpStep = false
             }
 
             let movedUpFromStart: Bool
@@ -239,7 +243,7 @@ struct TranscriptScrollObserver: NSViewRepresentable {
             if let startDistance = liveScrollStartDistance {
                 movedAwayFromBottom = distance > startDistance
             } else {
-                movedAwayFromBottom = true
+                movedAwayFromBottom = false
             }
 
             if movedUpStep || movedUpFromStart || movedAwayFromBottom {

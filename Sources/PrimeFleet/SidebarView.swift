@@ -8,8 +8,11 @@ import SwiftUI
 struct SidebarView: View {
     let viewModel: FleetViewModel
     let newSessionFlow: NewSessionFlow
+    /// App-lifetime Command-key tracker (owned by `AppRuntime`); a `@State`
+    /// initializer here would install and remove a monitor on every view
+    /// init (#62).
+    let commandKeyMonitor: CommandKeyMonitor
     @Environment(\.colorScheme) private var colorScheme
-    @State private var commandKeyMonitor = CommandKeyMonitor()
 
     private var listBinding: Binding<SidebarListKind> {
         Binding(
@@ -63,99 +66,106 @@ struct SidebarView: View {
             .padding(.top, 8)
             .padding(.bottom, 6)
 
-            if viewModel.hasLoadedRoster
-                && viewModel.pinnedEntries.isEmpty
-                && viewModel.recentEntries.isEmpty
-            {
-                emptyState
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    List(selection: selectionBinding) {
-                        if !viewModel.pinnedEntries.isEmpty {
-                            Section("Pinned") {
-                                ForEach(viewModel.pinnedEntries, id: \.key) { entry in
-                                    SidebarRowView(
-                                        entry: entry,
-                                        isWorking: viewModel.isWorking(entry),
-                                        isUnread: viewModel.isUnread(entry.key),
-                                        hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
-                                        now: context.date,
-                                        shortcutNumber: commandKeyMonitor.isCommandHeld
-                                            ? viewModel.shortcutNumber(for: entry) : nil,
-                                        isWaking: viewModel.isWaking(entry.key),
-                                        wakeError: viewModel.wakeError(for: entry.key),
-                                        isSelected: viewModel.selectedKey == entry.key,
-                                        onWake: {
-                                            Task { await viewModel.wake(entry.key) }
-                                        },
-                                        onDismissWakeError: {
-                                            viewModel.clearWakeError(for: entry.key)
+            Group {
+                if viewModel.hasLoadedRoster
+                    && viewModel.pinnedEntries.isEmpty
+                    && viewModel.recentEntries.isEmpty
+                {
+                    emptyState
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        List(selection: selectionBinding) {
+                            if !viewModel.pinnedEntries.isEmpty {
+                                Section("Pinned") {
+                                    ForEach(viewModel.pinnedEntries, id: \.key) { entry in
+                                        SidebarRowView(
+                                            entry: entry,
+                                            isWorking: viewModel.isWorking(entry),
+                                            isUnread: viewModel.isUnread(entry.key),
+                                            hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
+                                            now: context.date,
+                                            shortcutNumber: commandKeyMonitor.isCommandHeld
+                                                ? viewModel.shortcutNumber(for: entry) : nil,
+                                            isWaking: viewModel.isWaking(entry.key),
+                                            wakeError: viewModel.wakeError(for: entry.key),
+                                            isSelected: viewModel.selectedKey == entry.key,
+                                            onWake: {
+                                                Task { await viewModel.wake(entry.key) }
+                                            },
+                                            onDismissWakeError: {
+                                                viewModel.clearWakeError(for: entry.key)
+                                            }
+                                        )
+                                        .tag(entry.key)
+                                        .listRowBackground(
+                                            pinnedRowBackground(isSelected: viewModel.selectedKey == entry.key)
+                                        )
+                                        .contextMenu {
+                                            Button("Unpin") {
+                                                viewModel.unpin(entry.key)
+                                            }
+                                            wakeMenuItem(for: entry, viewModel: viewModel)
                                         }
-                                    )
-                                    .tag(entry.key)
-                                    .listRowBackground(
-                                        pinnedRowBackground(isSelected: viewModel.selectedKey == entry.key)
-                                    )
-                                    .contextMenu {
-                                        Button("Unpin") {
-                                            viewModel.unpin(entry.key)
-                                        }
-                                        wakeMenuItem(for: entry, viewModel: viewModel)
+                                    }
+                                    .onMove { source, destination in
+                                        viewModel.movePinned(fromOffsets: source, toOffset: destination)
                                     }
                                 }
-                                .onMove { source, destination in
-                                    viewModel.movePinned(fromOffsets: source, toOffset: destination)
-                                }
                             }
-                        }
 
-                        if !viewModel.recentEntries.isEmpty {
-                            Section("Recent") {
-                                ForEach(viewModel.recentEntries, id: \.key) { entry in
-                                    SidebarRowView(
-                                        entry: entry,
-                                        isWorking: viewModel.isWorking(entry),
-                                        isUnread: viewModel.isUnread(entry.key),
-                                        hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
-                                        now: context.date,
-                                        shortcutNumber: commandKeyMonitor.isCommandHeld
-                                            ? viewModel.shortcutNumber(for: entry) : nil,
-                                        isWaking: viewModel.isWaking(entry.key),
-                                        wakeError: viewModel.wakeError(for: entry.key),
-                                        isSelected: viewModel.selectedKey == entry.key,
-                                        onWake: {
-                                            Task { await viewModel.wake(entry.key) }
-                                        },
-                                        onDismissWakeError: {
-                                            viewModel.clearWakeError(for: entry.key)
+                            if !viewModel.recentEntries.isEmpty {
+                                Section("Recent") {
+                                    ForEach(viewModel.recentEntries, id: \.key) { entry in
+                                        SidebarRowView(
+                                            entry: entry,
+                                            isWorking: viewModel.isWorking(entry),
+                                            isUnread: viewModel.isUnread(entry.key),
+                                            hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
+                                            now: context.date,
+                                            shortcutNumber: commandKeyMonitor.isCommandHeld
+                                                ? viewModel.shortcutNumber(for: entry) : nil,
+                                            isWaking: viewModel.isWaking(entry.key),
+                                            wakeError: viewModel.wakeError(for: entry.key),
+                                            isSelected: viewModel.selectedKey == entry.key,
+                                            onWake: {
+                                                Task { await viewModel.wake(entry.key) }
+                                            },
+                                            onDismissWakeError: {
+                                                viewModel.clearWakeError(for: entry.key)
+                                            }
+                                        )
+                                        .tag(entry.key)
+                                        .contextMenu {
+                                            Button("Pin") {
+                                                viewModel.pin(entry.key)
+                                            }
+                                            wakeMenuItem(for: entry, viewModel: viewModel)
                                         }
-                                    )
-                                    .tag(entry.key)
-                                    .contextMenu {
-                                        Button("Pin") {
-                                            viewModel.pin(entry.key)
-                                        }
-                                        wakeMenuItem(for: entry, viewModel: viewModel)
                                     }
                                 }
                             }
                         }
-                    }
-                    .listStyle(.sidebar)
-                    // Issue #26: with the sidebar list focused (e.g. after
-                    // clicking a row), Left shows Bots and Right shows Sessions;
-                    // the composer never sees these, so its caret keys are
-                    // untouched. Up/Down row selection is not intercepted.
-                    .onKeyPress(.leftArrow) {
-                        viewModel.setVisibleList(.bots)
-                        return .handled
-                    }
-                    .onKeyPress(.rightArrow) {
-                        viewModel.setVisibleList(.sessions)
-                        return .handled
+                        .listStyle(.sidebar)
                     }
                 }
+            }
+            // Issue #26: with the sidebar (its list, the picker, or the empty
+            // state) focused, Left shows Bots and Right shows Sessions; the
+            // composer never sees these, so its caret keys are untouched.
+            // Up/Down row selection is not intercepted. Attached to the whole
+            // sidebar so the empty state is covered too, and `.ignored` when
+            // the target list is already visible, so future sections (for
+            // example expandable ones) can claim the key (#62).
+            .onKeyPress(.leftArrow) {
+                guard viewModel.visibleList != .bots else { return .ignored }
+                viewModel.setVisibleList(.bots)
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                guard viewModel.visibleList != .sessions else { return .ignored }
+                viewModel.setVisibleList(.sessions)
+                return .handled
             }
 
             if let failure = viewModel.rosterFailure {
@@ -213,10 +223,17 @@ struct SidebarView: View {
         Color.blue.opacity(colorScheme == .dark ? 0.18 : 0.12)
     }
 
+    /// The pinned tint pill's horizontal inset, mirroring the native sidebar
+    /// selection pill so an unpinned row's tint aligns with where the
+    /// selection highlight sits. macOS exposes no API for that inset; this
+    /// documents the one magic number instead of hiding it in the modifier
+    /// chain (#62).
+    private static let selectionPillInset: CGFloat = 10
+
     private func pinnedRowBackground(isSelected: Bool) -> some View {
         RoundedRectangle(cornerRadius: 6, style: .continuous)
             .fill(isSelected ? Color.clear : pinnedRowTint)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, Self.selectionPillInset)
             .padding(.vertical, 1)
     }
 
@@ -336,7 +353,8 @@ private struct SidebarRowView: View {
 
     /// The trailing wake control of an offline row (#48): a spinner while
     /// waking, a dismissible error icon after a failed wake, otherwise a small
-    /// power button visible on hover and while the row is selected.
+    /// power button — the error icon and the button are visible on hover and
+    /// while the row is selected, so a quiet row stays quiet (#62).
     @ViewBuilder
     private var wakeControl: some View {
         if isWaking {
@@ -344,7 +362,7 @@ private struct SidebarRowView: View {
                 .controlSize(.mini)
                 .help("Waking…")
                 .accessibilityLabel("Waking")
-        } else if let wakeError {
+        } else if let wakeError, isHovering || isSelected {
             Button {
                 onDismissWakeError()
             } label: {

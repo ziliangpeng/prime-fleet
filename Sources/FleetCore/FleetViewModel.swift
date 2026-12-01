@@ -196,6 +196,12 @@ public final class FleetViewModel {
         let wokenAt: Date
     }
 
+    /// How long a successful wake's online overlay survives roster refreshes
+    /// that still list the row offline (list lag). Long enough to bridge a
+    /// few slow refresh cycles (#62); the row drops back to offline only if
+    /// the roster keeps denying it for this long.
+    private static let wakeOverlayGrace: TimeInterval = 30
+
     private var recentlyWoken: [SidebarEntryID: RecentlyWoken] = [:]
 
     private struct AttachTarget: Equatable {
@@ -640,13 +646,22 @@ public final class FleetViewModel {
         return isSending(key)
     }
 
+    /// Whether the visible-list row `key`'s draft is sendable right now: the
+    /// row exists, no send or wake is in flight for it, and the draft is not
+    /// blank. The single source of this condition for the input bar's Send
+    /// button and `canSendCurrentDraft` (#62).
+    public func canSendDraft(for key: String) -> Bool {
+        guard entriesByList[visibleList]?[key] != nil else { return false }
+        guard !isSending(key), !isWaking(key) else { return false }
+        return !draft(for: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     public var canSendCurrentDraft: Bool {
         // The composer is read-only while a subagent child is viewed; the
         // user talks to the parent (issue #51).
         guard !isViewingSubagentChild else { return false }
-        guard let key = selectedKey, entriesByList[visibleList]?[key] != nil else { return false }
-        guard !isSending(key), !isWaking(key) else { return false }
-        return !draft(for: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard let key = selectedKey else { return false }
+        return canSendDraft(for: key)
     }
 
     /// Submit the selected row's current draft through the daemon (#43: the
@@ -703,6 +718,10 @@ public final class FleetViewModel {
                 // pending-bubble reconciliation and capturing the immediate
                 // live events of the reply).
                 let wokenId = try await wake(entry: entry)
+                // The wake attached first and loaded the saved history, so
+                // the exact baseline (this text's matches in the transcript
+                // plus earlier pendings) can replace the pre-wake estimate —
+                // required for exact pending-bubble reconciliation (#62).
                 updatePendingBaseline(
                     id: pending.id,
                     for: id,
@@ -766,11 +785,15 @@ public final class FleetViewModel {
             activeSessionId: wokenId,
             wokenAt: wokenAt
         )
-        entriesByList[list]?[key] = entry.withLiveState(
+        // Re-read the row instead of writing the captured entry back: a
+        // roster refresh may have updated it while the open was in flight,
+        // and overlaying onto the fresh row keeps those fields (#62).
+        let current = entriesByList[list]?[key] ?? entry
+        entriesByList[list]?[key] = current.withLiveState(
             activeSessionId: wokenId,
             isOnline: true,
             isWorking: false,
-            lastActivityAt: entry.lastActivityAt ?? wokenAt
+            lastActivityAt: current.lastActivityAt ?? wokenAt
         )
         recomputeSections(list)
         if selectedKeys[list] == key {
@@ -1610,6 +1633,10 @@ public final class FleetViewModel {
     /// a double-click.
     @discardableResult
     public func createSession(cwd: String, modelSpec: String?) async -> Bool {
+        // Double-trigger safety (#62): the view model is @MainActor, so a
+        // second trigger cannot interleave before the first suspension, and
+        // the flag is set before the first await — a raced Cmd+N plus menu
+        // click creates exactly one session.
         guard !isCreatingSession else { return false }
         isCreatingSession = true
         createSessionError = nil
@@ -1686,9 +1713,20 @@ public final class FleetViewModel {
 
     /// Provisional Sessions rows for just-created sessions the roster does
     /// not list yet (#36), keyed like a roster row would be (the durable
-    /// session id when the create response carries one). Cleared by
+    /// session id when the create response carries one), with the time the
+    /// row was registered for expiry. Cleared by
     /// `reconcileProvisionalSessions` once the roster lists the real row.
-    private var provisionalSessions: [String: SidebarEntry] = [:]
+    private struct ProvisionalSession {
+        let entry: SidebarEntry
+        let registeredAt: Date
+    }
+
+    private var provisionalSessions: [String: ProvisionalSession] = [:]
+
+    /// How long a provisional row bridges roster lag before it is dropped
+    /// (#62): the create response's ids should appear in a listing within a
+    /// few refresh cycles; past this the row is a phantom and is removed.
+    private static let provisionalRowLifetime: TimeInterval = 30
 
     /// Stand in a Sessions row for a just-created session the roster does not
     /// list yet (#36) and return its key. The row is online with the live id
@@ -1705,12 +1743,10 @@ public final class FleetViewModel {
             lastActivityAt: now(),
             savedSessionPath: created.sessionFile
         )
-        provisionalSessions[key] = entry
+        provisionalSessions[key] = ProvisionalSession(entry: entry, registeredAt: now())
         var entries = entriesByList[.sessions] ?? [:]
-        if entries[key] == nil {
-            entries[key] = entry
-            entriesByList[.sessions] = entries
-        }
+        entries[key] = entry
+        entriesByList[.sessions] = entries
         recomputeSections(.sessions)
         return key
     }
@@ -1719,29 +1755,49 @@ public final class FleetViewModel {
     /// a provisional whose real row has appeared is dropped — migrating the
     /// row's records to the real key when it differs, so there is no
     /// duplicate row and no selection jump — and a provisional the roster
-    /// still omits is kept until a later refresh lists it.
+    /// still omits is kept until a later refresh lists it. A real row is
+    /// matched by the live id, or — when the create response omitted the
+    /// durable session id and the first listing is offline (no live id) — by
+    /// the saved session file (#62). A provisional the roster still omits
+    /// after `provisionalRowLifetime` is expired instead of standing in
+    /// forever (#62).
     private func reconcileProvisionalSessions() {
         guard !provisionalSessions.isEmpty else { return }
         var entries = entriesByList[.sessions] ?? [:]
         var stateChanged = false
-        for (provisionalKey, provisional) in provisionalSessions {
+        let currentTime = now()
+        for (provisionalKey, record) in provisionalSessions {
+            let provisional = record.entry
             let realKey: String?
             if entries[provisionalKey] != nil {
                 realKey = provisionalKey
             } else {
                 realKey = entries.first {
                     $0.value.activeSessionId == provisional.activeSessionId
+                        || ($0.value.savedSessionPath != nil
+                            && $0.value.savedSessionPath == provisional.savedSessionPath)
                 }?.key
             }
-            guard let realKey else {
-                entries[provisionalKey] = provisional
+            if let realKey {
+                if realKey != provisionalKey {
+                    migrateSessionsRowState(from: provisionalKey, to: realKey)
+                    stateChanged = true
+                }
+                provisionalSessions.removeValue(forKey: provisionalKey)
                 continue
             }
-            if realKey != provisionalKey {
-                migrateSessionsRowState(from: provisionalKey, to: realKey)
+            if currentTime.timeIntervalSince(record.registeredAt) > Self.provisionalRowLifetime {
+                // The roster never listed the session: drop the phantom row
+                // (a fresh snapshot does not contain it) and repair the
+                // selection; `resolveSelection` falls back to a real row.
+                if selectedKeys[.sessions] == provisionalKey {
+                    selectedKeys[.sessions] = nil
+                }
+                provisionalSessions.removeValue(forKey: provisionalKey)
                 stateChanged = true
+            } else {
+                entries[provisionalKey] = provisional
             }
-            provisionalSessions.removeValue(forKey: provisionalKey)
         }
         entriesByList[.sessions] = entries
         if stateChanged {
@@ -1886,6 +1942,12 @@ public final class FleetViewModel {
         reconcileProvisionalSessions()
         recomputeSections(.bots)
         recomputeSections(.sessions)
+        // Pending bubbles of rows the user switched away from have no
+        // attached transcript to reconcile against, so the roster's row
+        // state stands in (#62). Runs before `updateUnread` refreshes
+        // `previousWorking`, so the "was working, now idle" signal refers to
+        // the previous refresh.
+        reconcileDetachedPendingMessages()
 
         // Resolve each list's selection: restore the saved selection on initial
         // load, or fall back to the first ordered row when the selected row is
@@ -1941,7 +2003,8 @@ public final class FleetViewModel {
                 if entry.isOnline {
                     recentlyWoken.removeValue(forKey: id)
                 } else if entry.sessionId == woken.sessionId
-                    && (wakingEntries.contains(id) || currentTime.timeIntervalSince(woken.wokenAt) < 5.0)
+                    && (wakingEntries.contains(id)
+                        || currentTime.timeIntervalSince(woken.wokenAt) < Self.wakeOverlayGrace)
                 {
                     result[key] = entry.withLiveState(
                         activeSessionId: woken.activeSessionId,
@@ -2409,6 +2472,30 @@ public final class FleetViewModel {
             pendingMessagesByEntry.removeValue(forKey: entryID)
         } else {
             pendingMessagesByEntry[entryID] = list
+        }
+    }
+
+    /// Reconcile pending bubbles of rows without a live attachment (#62):
+    /// the user switched away, so no transcript events arrive for them. The
+    /// roster's row state stands in — a pending message is delivered once the
+    /// row is online, no longer working, and its activity moved past the send
+    /// (or it was observed working and has gone idle since, which means the
+    /// turn it was running ended).
+    private func reconcileDetachedPendingMessages() {
+        for (id, pendings) in pendingMessagesByEntry where loadedTarget != id {
+            guard let entry = entriesByList[id.list]?[id.key],
+                entry.isOnline, !entry.isWorking
+            else { continue }
+            let wasWorking = previousWorking[id] ?? false
+            let remaining = pendings.filter { pending in
+                let newerActivity = entry.lastActivityAt.map { $0 > pending.sentAt } ?? false
+                return !(newerActivity || wasWorking)
+            }
+            if remaining.isEmpty {
+                pendingMessagesByEntry.removeValue(forKey: id)
+            } else if remaining.count != pendings.count {
+                pendingMessagesByEntry[id] = remaining
+            }
         }
     }
 

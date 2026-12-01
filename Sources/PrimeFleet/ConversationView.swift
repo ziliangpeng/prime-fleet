@@ -278,9 +278,18 @@ struct ConversationTranscriptList: View {
                 follow.resume()
                 scrollToBottom(proxy)
             }
-            .onChange(of: items) { _, _ in
-                if follow.contentArrived() {
-                    scrollToBottom(proxy)
+            .onChange(of: items) { oldItems, newItems in
+                // While following, any change keeps the view pinned to the
+                // bottom. While the user reads history, only content that
+                // changed the tail (a new item, or new output in the last
+                // one) raises the "New messages" button — a mid-history item
+                // edit does not (#62).
+                if ConversationFollowState.tailContentChanged(old: oldItems, new: newItems)
+                    || follow.isFollowing
+                {
+                    if follow.contentArrived() {
+                        scrollToBottom(proxy)
+                    }
                 }
             }
             .onChange(of: pendingMessages.count) { oldCount, newCount in
@@ -291,12 +300,15 @@ struct ConversationTranscriptList: View {
                 }
             }
             .onChange(of: isWorking) { _, nowWorking in
-                if nowWorking, follow.contentArrived() {
+                // The working/waking indicator is not a message: it keeps a
+                // following view pinned, but never raises the "New messages"
+                // button while the user reads history (#62).
+                if nowWorking, follow.isFollowing {
                     scrollToBottom(proxy)
                 }
             }
             .onChange(of: isWaking) { _, nowWaking in
-                if nowWaking, follow.contentArrived() {
+                if nowWaking, follow.isFollowing {
                     scrollToBottom(proxy)
                 }
             }

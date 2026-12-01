@@ -8,6 +8,10 @@ import SwiftUI
 final class AppRuntime {
     let viewModel: FleetViewModel?
     let newSessionFlow = NewSessionFlow()
+    /// Tracks the Command modifier for the sidebar's Cmd+1…9 badges. Owned
+    /// here for the whole app lifetime, so the monitor is installed once,
+    /// not on every `SidebarView` init (#62).
+    let commandKeyMonitor = CommandKeyMonitor()
     let startupError: String?
     private let demoEnvironment: DemoEnvironment?
     private var observers: [NSObjectProtocol] = []
@@ -91,6 +95,7 @@ final class AppRuntime {
                     demo?.stop()
                     self.listToggleMonitor?.stop()
                     self.newSessionKeyMonitor?.stop()
+                    self.commandKeyMonitor.stop()
                 }
             }
         )
@@ -118,7 +123,11 @@ struct PrimeFleetApp: App {
     var body: some Scene {
         WindowGroup("Prime Fleet") {
             if let viewModel = runtime.viewModel {
-                MainWindowView(viewModel: viewModel, newSessionFlow: runtime.newSessionFlow)
+                MainWindowView(
+                    viewModel: viewModel,
+                    newSessionFlow: runtime.newSessionFlow,
+                    commandKeyMonitor: runtime.commandKeyMonitor
+                )
                     .onAppear {
                         runtime.start()
                     }
@@ -213,21 +222,23 @@ private struct SidebarMenuItems: View {
 
         // Issue #49: Cmd+N creates right away in the home directory with the
         // daemon default model; the sheet (issue #27) stays available behind
-        // Option-click on "+" and Cmd+Shift+N. The keyboard events themselves
-        // are routed through NewSessionKeyMonitor (exact modifiers, ahead of
-        // menu matching); the shortcuts shown here remain the menu's own
-        // labels and mouse fallback.
+        // Option-click on "+" and Cmd+Shift+N. The keyboard events are routed
+        // through NewSessionKeyMonitor (exact modifier matching, ahead of
+        // menu matching), so the items carry no key equivalents — a displayed
+        // ⌘N/⇧⌘N would never fire from the keyboard and mislead (#62). The
+        // menu is the mouse fallback; without a view model (startup error)
+        // the items are disabled instead of dead clicks (#62).
         Button("New Session") {
             if let viewModel {
                 newSessionFlow.quickCreate(viewModel: viewModel)
             }
         }
-        .keyboardShortcut("n", modifiers: .command)
+        .disabled(viewModel == nil)
 
         Button("New Session with Options…") {
             newSessionFlow.present()
         }
-        .keyboardShortcut("n", modifiers: [.command, .shift])
+        .disabled(viewModel == nil)
 
         Divider()
 

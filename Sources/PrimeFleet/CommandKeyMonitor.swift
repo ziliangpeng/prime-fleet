@@ -7,6 +7,12 @@ import Observation
 /// Uses a local `NSEvent` monitor for `.flagsChanged` (fires as modifiers are
 /// pressed and released) and clears the flag when the app resigns active, so
 /// badges never stay stuck when Command is released outside Prime Fleet.
+/// Re-activating the app re-reads the live modifier state, so the badges also
+/// show when Command was still held while the app was inactive (#62).
+///
+/// Owned by `AppRuntime` for the whole app lifetime (not per `SidebarView`):
+/// a `@State` initializer in the view installed and removed a monitor on
+/// every view init (#62).
 @MainActor
 @Observable
 final class CommandKeyMonitor {
@@ -20,6 +26,7 @@ final class CommandKeyMonitor {
     private final class MonitorTokens: @unchecked Sendable {
         var eventMonitor: Any?
         var resignObserver: (any NSObjectProtocol)?
+        var activateObserver: (any NSObjectProtocol)?
     }
 
     init() {
@@ -43,6 +50,17 @@ final class CommandKeyMonitor {
                 self?.setCommandHeld(false)
             }
         }
+        tokens.activateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                // No flagsChanged fires while the app is inactive: re-read
+                // the live state so a still-held Command shows the badges.
+                self?.setCommandHeld(NSEvent.modifierFlags.contains(.command))
+            }
+        }
     }
 
     func stop() {
@@ -53,6 +71,10 @@ final class CommandKeyMonitor {
         if let resignObserver = tokens.resignObserver {
             NotificationCenter.default.removeObserver(resignObserver)
             tokens.resignObserver = nil
+        }
+        if let activateObserver = tokens.activateObserver {
+            NotificationCenter.default.removeObserver(activateObserver)
+            tokens.activateObserver = nil
         }
         setCommandHeld(false)
     }
@@ -69,6 +91,9 @@ final class CommandKeyMonitor {
         }
         if let resignObserver = tokens.resignObserver {
             NotificationCenter.default.removeObserver(resignObserver)
+        }
+        if let activateObserver = tokens.activateObserver {
+            NotificationCenter.default.removeObserver(activateObserver)
         }
     }
 }
