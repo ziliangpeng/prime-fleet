@@ -56,9 +56,9 @@ import Testing
     #expect(
         blocks == [
             .bulletList([
-                "first item\ncontinued line",
-                "second item",
-                "third item",
+                MarkdownBulletItem(text: "first item\ncontinued line"),
+                MarkdownBulletItem(text: "second item"),
+                MarkdownBulletItem(text: "third item"),
             ])
         ]
     )
@@ -186,13 +186,119 @@ import Testing
     #expect(blocks.count == 6)
     #expect(blocks[0] == .heading(level: 1, text: "Report"))
     #expect(blocks[1] == .paragraph("Intro paragraph with **bold** and `code`."))
-    #expect(blocks[2] == .bulletList(["alpha", "beta"]))
+    #expect(blocks[2] == .bulletList([MarkdownBulletItem(text: "alpha"), MarkdownBulletItem(text: "beta")]))
     #expect(blocks[3] == .numberedList([
         MarkdownListItem(number: 1, text: "step one"),
         MarkdownListItem(number: 2, text: "step two"),
     ]))
     #expect(blocks[4] == .codeBlock(language: "bash", code: "echo ok"))
     #expect(blocks[5] == .table(MarkdownTable(headers: ["Col", "Val"], alignments: [.none, .none], rows: [["a", "1"]])))
+}
+
+@Test func parsesNestedBulletAndNumberedListsByIndent() {
+    let md = """
+    - top item
+      - nested item
+        - deeper item
+      - second nested
+    - back to top
+      continued line
+    """
+    let blocks = MarkdownParser.parse(md)
+    #expect(
+        blocks == [
+            .bulletList([
+                MarkdownBulletItem(depth: 0, text: "top item"),
+                MarkdownBulletItem(depth: 1, text: "nested item"),
+                MarkdownBulletItem(depth: 2, text: "deeper item"),
+                MarkdownBulletItem(depth: 1, text: "second nested"),
+                MarkdownBulletItem(depth: 0, text: "back to top\ncontinued line"),
+            ])
+        ]
+    )
+
+    let numbered = """
+    1. first
+       1. nested first
+    2. second
+    """
+    #expect(
+        MarkdownParser.parse(numbered) == [
+            .numberedList([
+                MarkdownListItem(number: 1, text: "first"),
+                MarkdownListItem(number: 1, depth: 1, text: "nested first"),
+                MarkdownListItem(number: 2, text: "second"),
+            ])
+        ]
+    )
+}
+
+@Test func parsesBlockquotesRecursively() {
+    let md = """
+    > A quoted paragraph with **bold**.
+    >
+    > - quoted item one
+    > - quoted item two
+
+    Plain paragraph after.
+    """
+    let blocks = MarkdownParser.parse(md)
+    #expect(
+        blocks == [
+            .blockquote([
+                .paragraph("A quoted paragraph with **bold**."),
+                .bulletList([
+                    MarkdownBulletItem(text: "quoted item one"),
+                    MarkdownBulletItem(text: "quoted item two"),
+                ]),
+            ]),
+            .paragraph("Plain paragraph after."),
+        ]
+    )
+}
+
+@Test func parsesSetextHeadings() {
+    let md = """
+    Title one
+    =========
+
+    Title two
+    ---------
+
+    - list item
+    ---
+    """
+    let blocks = MarkdownParser.parse(md)
+    #expect(blocks[0] == .heading(level: 1, text: "Title one"))
+    #expect(blocks[1] == .heading(level: 2, text: "Title two"))
+    // A dash line with no preceding paragraph is not a setext underline.
+    #expect(blocks[2] == .bulletList([MarkdownBulletItem(text: "list item")]))
+    #expect(blocks[3] == .paragraph("---"))
+}
+
+@Test func parsesIndentedCodeBlocks() {
+    let md = """
+    Intro paragraph.
+
+        let x = 1
+        print(x)
+
+        // still the same block
+
+    Outro paragraph.
+    """
+    let blocks = MarkdownParser.parse(md)
+    #expect(
+        blocks == [
+            .paragraph("Intro paragraph."),
+            .codeBlock(language: nil, code: "let x = 1\nprint(x)\n\n// still the same block"),
+            .paragraph("Outro paragraph."),
+        ]
+    )
+
+    // Indented code cannot interrupt a paragraph (CommonMark): it stays text.
+    let lazy = "Paragraph\n    looks like code"
+    #expect(MarkdownParser.parse(lazy) == [.paragraph("Paragraph\nlooks like code")])
 }
 
 @Test func inlineAttributedStringRendersBoldItalicCodeAndLinks() {

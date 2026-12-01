@@ -16,14 +16,20 @@ import Testing
 
     // TLV entries: 4-byte type, 4-byte total length (including the header).
     // Pixel size per icon type; iconutil emits one entry per distinct size.
+    // ic11–ic14 are the @2x variants: ic11 covers 32 px because it is
+    // 16x16@2x (not a second 32x32 encoding), ic12 is 32x32@2x, ic13
+    // 128x128@2x, ic14 256x256@2x, ic10 512x512@2x.
     let pixelSizesByType: [String: Int] = [
-        "ic04": 16, "icp4": 16,           // 16x16
-        "ic05": 32, "icp5": 32, "ic11": 32, // 32x32, 16x16@2x
-        "ic12": 64,                        // 32x32@2x
-        "ic07": 128,                       // 128x128
-        "ic08": 256, "ic13": 256,          // 256x256, 128x128@2x
-        "ic09": 512, "ic14": 512,          // 512x512, 256x256@2x
-        "ic10": 1024,                      // 512x512@2x
+        "ic04": 16, "icp4": 16,    // 16x16
+        "ic05": 32, "icp5": 32,    // 32x32
+        "ic11": 32,                // 16x16@2x
+        "ic12": 64,                // 32x32@2x
+        "ic07": 128,               // 128x128
+        "ic08": 256,               // 256x256
+        "ic13": 256,               // 128x128@2x
+        "ic09": 512,               // 512x512
+        "ic14": 512,               // 256x256@2x
+        "ic10": 1024,              // 512x512@2x
     ]
 
     var available = Set<Int>()

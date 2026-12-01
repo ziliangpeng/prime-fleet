@@ -834,6 +834,125 @@ private struct NoopSessionSender: SessionSender {
     #expect(vm2.pinnedEntries.map(\.key) == ["bot-alpha"])
 }
 
+// MARK: - Live reconnect with resumeCursor over the fake Unix socket (issue #11)
+
+@Test @MainActor func socketDropReconnectsWithExactResumeCursorAndKeepsStreaming() async throws {
+    let dir = makeTempDir("pf-reconnect-e2e")
+    let demo = try DemoEnvironment(
+        agentDirectory: dir,
+        stateURL: dir.appendingPathComponent("state.json"),
+        resetFleetFile: true,
+        enablePeriodicDemoEvents: false
+    )
+    defer { demo.stop() }
+    let vm = demo.makeViewModel(foregroundInterval: 60, backgroundInterval: 60, reconnectDelay: 0.05)
+    defer { vm.stop() }
+
+    await vm.refreshNow()
+    // The roster refresh auto-selects the first bot (and attaches to it);
+    // switching to bot-alpha is the attachment under test.
+    vm.select("bot-alpha")
+    let attached = await waitUntil {
+        vm.connectionState == .attached && vm.conversation.activeSessionId == "fake-session-alpha"
+    }
+    #expect(attached)
+    let attachCountBefore = demo.server.recordedAttachCursors().count
+    #expect(attachCountBefore >= 1)
+
+    // A live event over the socket: the conversation tracks its cursor.
+    demo.server.pushEvent(
+        activeSessionId: "fake-session-alpha",
+        event: .object([
+            "type": .string("message_end"),
+            "message": .object([
+                "role": .string("assistant"),
+                "content": .array([.object(["type": .string("text"), "text": .string("Before the drop")])]),
+            ]),
+        ])
+    )
+    let gotEvent = await waitUntil {
+        vm.conversation.items.contains { item in
+            if case let .assistant(a) = item { return a.text == "Before the drop" }
+            return false
+        }
+    }
+    #expect(gotEvent)
+    let cursor = vm.conversation.resumeCursor
+    #expect(cursor?.generation == "demo-g1")
+
+    // The daemon drops every client socket. The view model notices, then
+    // reconnects on its backoff schedule and re-attaches with the exact
+    // cursor of the last applied event — not a fresh attach.
+    demo.server.disconnectAllClients()
+    let noticedDrop = await waitUntil { vm.connectionState == .reconnecting("Reconnecting to daemon…") }
+    #expect(noticedDrop)
+    let reconnected = await waitUntil(timeout: 10) {
+        vm.connectionState == .attached && demo.server.recordedAttachCursors().count > attachCountBefore
+    }
+    #expect(reconnected)
+    let secondCursor = demo.server.recordedAttachCursors().last ?? nil
+    #expect(secondCursor?.activeSessionId == "fake-session-alpha")
+    #expect(secondCursor?.generation == "demo-g1")
+    #expect(secondCursor?.sequence == cursor?.sequence)
+
+    // The reconnected attachment keeps streaming live events.
+    demo.server.pushEvent(
+        activeSessionId: "fake-session-alpha",
+        event: .object([
+            "type": .string("message_end"),
+            "message": .object([
+                "role": .string("assistant"),
+                "content": .array([.object(["type": .string("text"), "text": .string("After the drop")])]),
+            ]),
+        ])
+    )
+    let streamed = await waitUntil {
+        vm.conversation.items.contains { item in
+            if case let .assistant(a) = item { return a.text == "After the drop" }
+            return false
+        }
+    }
+    #expect(streamed)
+}
+
+// MARK: - Sidebar menu "Go to …" items name their target row (issue #11)
+
+@Test @MainActor func goToMenuTitlesNameTheTargetRow() async throws {
+    let dir = makeTempDir("pf-goto-title")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "s-beta", "status": "active"}
+    """#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "s-alpha", sessionId: "s-alpha", name: "bot-alpha",
+                          activity: "idle", hasLiveWorker: true,
+                          lastActivityAt: isoDate("2026-01-02T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "s-beta", sessionId: "s-beta", name: "bot-beta",
+                          activity: "idle", hasLiveWorker: true,
+                          lastActivityAt: isoDate("2026-01-01T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "live-s1", sessionId: "live-s1", name: "session-one",
+                          activity: "idle", hasLiveWorker: true,
+                          lastActivityAt: isoDate("2026-01-03T00:00:00Z")),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeSessionAttacher()
+    )
+    await vm.refreshNow()
+
+    // Bots list: items 1 and 2 name their rows; 3+ (no row there) stays positional.
+    #expect(vm.goToMenuTitle(position: 1) == "Go to Bot 1 — bot-alpha")
+    #expect(vm.goToMenuTitle(position: 2) == "Go to Bot 2 — bot-beta")
+    #expect(vm.goToMenuTitle(position: 3) == "Go to Bot 3")
+
+    // The Sessions list uses its own noun and the session's display name.
+    vm.setVisibleList(SidebarListKind.sessions)
+    #expect(vm.goToMenuTitle(position: 1) == "Go to Session 1 — session-one")
+    #expect(vm.goToMenuTitle(position: 9) == "Go to Session 9")
+    vm.stop()
+}
+
 // MARK: - Cmd+1…9 shortcut numbers shown while Command is held (issue #22, P4)
 
 @Test @MainActor func shortcutNumbersMatchCmdPlusNTargets() async throws {

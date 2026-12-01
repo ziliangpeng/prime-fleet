@@ -36,9 +36,10 @@ struct MarkdownBlocksView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("•")
                             .foregroundStyle(.secondary)
-                        Text(MarkdownParser.inlineAttributedString(item))
+                        Text(MarkdownParser.inlineAttributedString(item.text))
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(.leading, CGFloat(item.depth) * 16)
                 }
             }
             .padding(.leading, 4)
@@ -53,6 +54,7 @@ struct MarkdownBlocksView: View {
                         Text(MarkdownParser.inlineAttributedString(item.text))
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(.leading, CGFloat(item.depth) * 16)
                 }
             }
             .padding(.leading, 4)
@@ -76,6 +78,16 @@ struct MarkdownBlocksView: View {
 
         case let .table(table):
             MarkdownTableView(table: table)
+
+        case let .blockquote(blocks):
+            HStack(alignment: .top, spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.secondary.opacity(0.4))
+                    .frame(width: 3)
+                MarkdownBlocksView(blocks: blocks)
+            }
+            .padding(.vertical, 2)
+            .padding(.leading, 2)
         }
     }
 

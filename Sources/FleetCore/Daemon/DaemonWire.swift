@@ -477,6 +477,10 @@ public struct SnapshotAssembler: Sendable {
             guard let end = endFrame else {
                 return .waitingForStream
             }
+            // Accepted tradeoff (issue #63): in a mixed stream of indexed
+            // and unindexed chunks, the unindexed ones land after all
+            // indexed ones regardless of arrival order. Real daemons send
+            // only one style per snapshot.
             let orderedMessages = chunksByIndex.keys.sorted().flatMap { chunksByIndex[$0] ?? [] }
                 + unindexedChunks.flatMap { $0 }
             let lastSeq = (end.value["lastEventSequence"] ?? data["lastEventSequence"])?

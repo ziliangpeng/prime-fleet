@@ -4,10 +4,10 @@
 # All arguments are forwarded to `swift test`. Subset selection: `--filter`
 # takes a bare suite or test name, or a regex fragment, e.g.
 # `--filter MarkdownTests`, `--filter statusLineTokenUnits`,
-# `--filter 'tableRows.*escaped'`. The XCTest-style `<target>.<suite>` and
-# `<suite>/<test>` forms silently match NO Swift Testing test on this
-# toolchain (issue #61), so they are normalized to the name the matcher
-# accepts (the suite name resp. the test name).
+# `--filter 'tableRows.*escaped'`. The XCTest-style `<target>.<suite>`,
+# `<suite>/<test>` and `<suite>.<test>` forms silently match NO Swift Testing
+# test on this toolchain (issues #61, #11), so they are normalized to the name
+# the matcher accepts (the suite name resp. the test name).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

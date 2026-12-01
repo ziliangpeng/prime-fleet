@@ -34,8 +34,10 @@ public struct StateStore: Sendable {
         }
         do {
             let state = try StateStore.decoder.decode(AppState.self, from: data)
-            // A file from a future version is not something we can interpret safely.
-            return state.version == AppState.currentVersion ? state : AppState()
+            // A file from a future version is not something we can interpret
+            // safely; older versions (the legacy flat Bots fields of version 1)
+            // are migrated on load and saved back in the current form (issue #11).
+            return (1...AppState.currentVersion).contains(state.version) ? state : AppState()
         } catch {
             return AppState()
         }
