@@ -36,6 +36,35 @@ private func makeTempDir(_ prefix: String) -> URL {
     #expect(SubagentPanelWidth.effective(320) == 320)
 }
 
+// MARK: - Window-fit cap (PR #68 review fix: a panel wider than the window
+// can fit next to the split view's ~587 pt minimum overflows the HStack and
+// clips the sidebar and the panel).
+
+@Test func maxWidthCapsToWhatTheWindowCanFit() {
+    // A wide window: room for the absolute maximum.
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 1400) == 480)
+    // 1020 pt window: 1020 - 596 (split minimum + handle) = 424 pt of room.
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 1020) == 424)
+    // 900 pt window (the panel's minimum window): 304 pt of room.
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 900) == 304)
+    // A window too narrow to leave room even for the minimum panel still
+    // reports the minimum (the panel is hidden below 900 pt anyway).
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 700) == 200)
+}
+
+@Test func effectiveCapsAStoredWidthToWhatTheWindowFits() {
+    #expect(SubagentPanelWidth.effective(480, windowWidth: 1400) == 480)
+    #expect(SubagentPanelWidth.effective(480, windowWidth: 1020) == 424)
+    #expect(SubagentPanelWidth.effective(480, windowWidth: 900) == 304)
+    // A stored width that fits the window is rendered unchanged; the
+    // default too.
+    #expect(SubagentPanelWidth.effective(300, windowWidth: 900) == 300)
+    #expect(SubagentPanelWidth.effective(nil, windowWidth: 900) == 260)
+    // A hand-edited out-of-range value is capped by both the range and the
+    // window's room.
+    #expect(SubagentPanelWidth.effective(5000, windowWidth: 900) == 304)
+}
+
 // MARK: - state.json decoding
 
 @Test func missingKeyDecodesAsNilSoOlderFilesKeepWorking() throws {

@@ -30,6 +30,18 @@ struct MainWindowView: View {
             // observed).
             let panelWanted = viewModel.isSubagentPanelVisible
             let panelShown = panelFits && panelWanted
+            // The widest width the panel may take in this window: the split
+            // view keeps its ~587 pt minimum, so a wider panel overflows the
+            // HStack and clips the sidebar and the panel (PR #68 review).
+            let panelMaxWidth = SubagentPanelWidth.maxWidth(windowWidth: Double(geo.size.width))
+            // The rendered width: the stored preference capped for this
+            // window (the stored value itself stays as chosen for wider
+            // windows); a drag in progress shows its live width, capped by
+            // the same limit so the panel never overflows mid-drag.
+            let panelWidth = dragWidth ?? SubagentPanelWidth.effective(
+                viewModel.subagentPanelWidth,
+                windowWidth: Double(geo.size.width)
+            )
             HStack(spacing: 0) {
                 NavigationSplitView {
                     SidebarView(
@@ -46,17 +58,25 @@ struct MainWindowView: View {
                 if panelShown {
                     SubagentPanelResizeHandle(
                         committedWidth: viewModel.subagentPanelWidth,
-                        onResize: { dragWidth = SubagentPanelWidth.normalized($0) },
+                        onResize: { dragWidth = min(SubagentPanelWidth.normalized($0), panelMaxWidth) },
                         onEnd: { width in
                             dragWidth = nil
                             viewModel.setSubagentPanelWidth(width)
                         }
                     )
                     SubagentPanelView(viewModel: viewModel)
-                        .frame(width: dragWidth ?? viewModel.subagentPanelWidth)
+                        .frame(width: panelWidth)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            // A hidden panel ends any drag: without this a live drag width
+            // captured before the panel hid (window narrowed below 900 pt,
+            // or the user toggled the panel off mid-drag) would survive as
+            // a stale value and apply when the panel comes back (PR #68
+            // review). The handle resets its own drag anchor on disappear.
+            .onChange(of: panelShown) { _, shown in
+                if !shown { dragWidth = nil }
+            }
         }
         .frame(minWidth: 740, minHeight: 480)
         .sheet(isPresented: $newSessionFlow.isPresented) {
@@ -114,5 +134,12 @@ private struct SubagentPanelResizeHandle: View {
                     onEnd(finalWidth)
                 }
         )
+        // The panel — and with it the handle — can leave the view tree while
+        // a drag runs (window narrowed below 900 pt, panel toggled off), so
+        // the gesture never gets its end event: drop the anchor here or the
+        // next drag would start from the stale one (PR #68 review).
+        .onDisappear {
+            startWidth = nil
+        }
     }
 }
