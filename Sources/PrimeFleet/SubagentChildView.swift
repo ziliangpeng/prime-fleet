@@ -76,7 +76,12 @@ struct SubagentChildView: View {
                 items: viewModel.childConversation.items,
                 pendingMessages: [],
                 isWorking: viewModel.childConversation.isWorking,
-                isWaking: false
+                isWaking: false,
+                // A child's own transcript can carry spawn lines for its
+                // children (grandchildren of the root); the root's tree and
+                // the same Open action serve them (issue #52).
+                spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
+                onOpenSpawnLine: viewModel.openSpawnLine
             )
         }
     }

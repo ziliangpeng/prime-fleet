@@ -138,6 +138,30 @@ After the snapshot, every session activity arrives as:
   (assistant streaming deltas are full-message `message_update` frames),
   `agent_start`/`turn_start`, `turn_end`, `agent_end`, `compaction_*`,
   `session_info_changed`, and more; treat unknown types as opaque.
+- When a subagent is spawned or changes status, the parent session receives
+  a `rlm_child_update` session event — **live only**: it never appears in an
+  attach snapshot, so a client re-attaching sees no trace of past updates.
+  Example with fake values:
+
+  ```json
+  {"type": "session_event", "activeSessionId": "<parent-active-session-id>",
+   "event": {"type": "rlm_child_update",
+             "child": {"id": "sub-1a2b3c4d",
+                       "activeSessionId": "<child-active-session-id>",
+                       "sessionName": "fake-worker",
+                       "label": "<the task prompt, truncated>",
+                       "status": "running", "durationMs": 0,
+                       "sessionDir": ".../session-artifacts/<parent-session-id>/sub-1a2b3c4d",
+                       "model": "fake-provider/fake-model"}},
+   "meta": {"sequence": 62, "cursor": {"generation": "g1", "sequence": 62}}}
+  ```
+
+  The child object mirrors a `get_rlm_children` row. Observed `status`
+  values: `running` while the child works, `done` / `cancelled` / `error`
+  once it settled; the event re-emits on status changes. A client that needs
+  the authoritative status should read the roster rows instead (Prime
+  Fleet's spawn lines do — issue #52: the event only tells the client *that*
+  a child exists, the tree model owns the status).
 - When a subagent terminates, the parent session receives a custom message
   `rlm_child_terminal_notice` (in the snapshot history and as a live
   `message_end` event): `details.childId` (the `rlmChildId`), `details.kind`

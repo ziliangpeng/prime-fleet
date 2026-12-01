@@ -85,7 +85,9 @@ struct ConversationView: View {
                     items: items,
                     pendingMessages: pending,
                     isWorking: viewModel.isSelectedEntryWorking,
-                    isWaking: isWaking
+                    isWaking: isWaking,
+                    spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
+                    onOpenSpawnLine: viewModel.openSpawnLine
                 )
             }
         }
@@ -200,6 +202,11 @@ struct ConversationTranscriptList: View {
     let pendingMessages: [PendingMessage]
     let isWorking: Bool
     let isWaking: Bool
+    /// Issue #52: a spawn line's status from the tree model (one source) and
+    /// its Open action. Defaults render the line without status and without
+    /// a working Open (kept for any call site that has no tree at hand).
+    var spawnLineStatus: (SpawnLineItem) -> SubagentOutcome? = { _ in nil }
+    var onOpenSpawnLine: (SpawnLineItem) -> Void = { _ in }
 
     /// Pure follow/at-bottom state (see `ConversationFollowState`).
     @State private var follow = ConversationFollowState()
@@ -218,7 +225,11 @@ struct ConversationTranscriptList: View {
                     }
 
                     ForEach(items) { item in
-                        ConversationItemRow(item: item)
+                        ConversationItemRow(
+                            item: item,
+                            spawnLineStatus: spawnLineStatus,
+                            onOpenSpawnLine: onOpenSpawnLine
+                        )
                     }
 
                     if isWorking {
@@ -379,6 +390,8 @@ private struct PendingMessageBubble: View {
 
 private struct ConversationItemRow: View {
     let item: ConversationItem
+    var spawnLineStatus: (SpawnLineItem) -> SubagentOutcome? = { _ in nil }
+    var onOpenSpawnLine: (SpawnLineItem) -> Void = { _ in }
 
     var body: some View {
         switch item {
@@ -394,6 +407,66 @@ private struct ConversationItemRow: View {
             CompactionDividerView(item: compaction)
         case let .error(error):
             ErrorLineView(item: error)
+        case let .spawnLine(spawnLine):
+            SpawnLineRow(
+                item: spawnLine,
+                status: spawnLineStatus(spawnLine),
+                onOpen: onOpenSpawnLine
+            )
+        }
+    }
+}
+
+/// One subagent spawn line (issue #52): `⑂ name · status · Open ›`. The
+/// status comes from the tree model (`nil` while the roster does not list
+/// the child yet); `Open ›` selects the child in the tree — the same action
+/// as clicking its tree row — and is disabled while there is no node to
+/// select. No live duration.
+private struct SpawnLineRow: View {
+    let item: SpawnLineItem
+    let status: SubagentOutcome?
+    let onOpen: (SpawnLineItem) -> Void
+
+    var body: some View {
+        Button {
+            onOpen(item)
+        } label: {
+            HStack(spacing: 6) {
+                Text("⑂ \(item.name)")
+                    .lineLimit(1)
+                    // Long worker names keep head and tail, like the tree.
+                    .truncationMode(.middle)
+                if let status {
+                    Text("·")
+                    Text(Self.statusLabel(status))
+                        .foregroundStyle(status == .error ? Color.red : Color.secondary)
+                }
+                Spacer(minLength: 8)
+                Text("Open ›")
+                    .foregroundStyle(
+                        status == nil
+                            ? AnyShapeStyle(Color.primary.opacity(0.35))
+                            : AnyShapeStyle(Color.accentColor)
+                    )
+            }
+            .font(.callout)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .disabled(status == nil)
+        .help(status == nil ? "Subagent not listed in the roster yet" : "Open \(item.name)")
+    }
+
+    static func statusLabel(_ status: SubagentOutcome) -> String {
+        switch status {
+        case .running: return "running"
+        case .idle: return "idle"
+        case .done: return "done"
+        case .cancelled: return "cancelled"
+        case .error: return "error"
         }
     }
 }

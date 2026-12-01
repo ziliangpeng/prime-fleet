@@ -690,6 +690,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
             if enablePeriodicDemoEvents && session.activity == "working" {
                 scheduleDemoLiveStream(activeSessionId: activeId)
             }
+            if enablePeriodicDemoEvents {
+                scheduleDemoChildUpdate(activeSessionId: activeId)
+            }
 
         case "detach":
             let activeId = cmd["activeSessionId"]?.stringValue
@@ -1256,6 +1259,51 @@ public final class DemoDaemonServer: @unchecked Sendable {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.string(from: date)
+    }
+
+    /// Issue #52: after a client attaches, emit one live `rlm_child_update`
+    /// session event for the parent's running child (fake data) — the live
+    /// half of the spawn-line demo (the history half is the fake
+    /// `rlm_child_terminal_notice` in bot-alpha's transcript). No-op when the
+    /// parent has no running child in the fake roster.
+    private func scheduleDemoChildUpdate(activeSessionId: String) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self, !self.lock.withLock({ self.stopped }) else { return }
+            let child: DemoSession? = self.lock.withLock {
+                guard let parent = self.sessions[activeSessionId] else { return nil }
+                return self.sessions.values
+                    .filter {
+                        $0.rlmDepth == parent.rlmDepth + 1
+                            && $0.parentSessionPath == parent.sessionFile
+                            && $0.online
+                            && $0.activity == "working"
+                    }
+                    .min {
+                        ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast)
+                    }
+            }
+            guard let child else { return }
+            var childFields: [String: JSONValue] = [
+                "id": .string(child.rlmChildId ?? child.sessionId),
+                "activeSessionId": .string(child.activeSessionId),
+                "sessionName": .string(child.sessionName ?? child.activeSessionId),
+                "status": .string("running"),
+                "durationMs": .int(0),
+            ]
+            if let firstMessage = child.firstMessage {
+                childFields["label"] = .string(firstMessage)
+            }
+            if let model = child.status?.modelName {
+                childFields["model"] = .string(model)
+            }
+            self.pushEvent(
+                activeSessionId: activeSessionId,
+                event: .object([
+                    "type": .string("rlm_child_update"),
+                    "child": .object(childFields),
+                ])
+            )
+        }
     }
 
     private func scheduleDemoLiveStream(activeSessionId: String) {

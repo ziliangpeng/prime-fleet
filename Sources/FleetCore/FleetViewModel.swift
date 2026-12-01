@@ -1111,6 +1111,40 @@ public final class FleetViewModel {
         return nil
     }
 
+    private func findNode(rlmChildId: String, in node: SubagentNode) -> SubagentNode? {
+        if node.rlmChildId == rlmChildId { return node }
+        for child in node.childNodes {
+            if let match = findNode(rlmChildId: rlmChildId, in: child) { return match }
+        }
+        return nil
+    }
+
+    // MARK: - Spawn lines in the conversation (issue #52)
+
+    /// The tree node of the child carrying `rlmChildId` in the selected
+    /// root's tree (issue #52); `nil` while the roster does not list it
+    /// (the spawn line then shows no status and a disabled Open).
+    public func subagentNode(forRLMChildId childId: String) -> SubagentNode? {
+        guard let tree = selectedSubagentTree else { return nil }
+        return findNode(rlmChildId: childId, in: tree)
+    }
+
+    /// A spawn line's status (issue #52): the tree model is the one source —
+    /// looked up by `rlmChildId` from the latest roster snapshot, never
+    /// from the event payload.
+    public func subagentOutcome(forSpawnLine item: SpawnLineItem) -> SubagentOutcome? {
+        subagentNode(forRLMChildId: item.rlmChildId)?.outcome
+    }
+
+    /// `Open ›` on a spawn line (issue #52): select the child in the tree —
+    /// the same action as clicking its tree row, opening the child view —
+    /// without touching the panel's visibility. A child the roster does not
+    /// list is a no-op.
+    public func openSpawnLine(_ item: SpawnLineItem) {
+        guard let node = subagentNode(forRLMChildId: item.rlmChildId) else { return }
+        selectSubagentNode(node.id)
+    }
+
     /// Refresh the red-dot set from the last forest and the persisted open
     /// times (issue #50); called after each roster snapshot and whenever a
     /// panel open marks a root's failures seen.
