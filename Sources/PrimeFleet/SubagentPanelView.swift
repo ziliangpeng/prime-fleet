@@ -100,13 +100,27 @@ struct SubagentPanelView: View {
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 List(selection: selectionBinding) {
                     ForEach(rows) { row in
-                        SubagentTreeRowView(
-                            row: row,
-                            now: context.date,
-                            onToggleFold: toggleFold
-                        )
-                        // Only node rows select; fold rows toggle.
-                        .tag(row.tag)
+                        if let node = row.node {
+                            SubagentTreeRowView(
+                                row: row,
+                                now: context.date,
+                                onToggleFold: toggleFold
+                            )
+                            // Only node rows select; fold rows toggle. The
+                            // tag must be the plain node id (String), not an
+                            // optional: a List bound to `String?` matches row
+                            // tags against the non-optional wrapped type, so
+                            // optional tags never match and clicks select
+                            // nothing (issue #67; the sidebar's rows tag the
+                            // plain String key and work).
+                            .tag(node.id)
+                        } else {
+                            SubagentTreeRowView(
+                                row: row,
+                                now: context.date,
+                                onToggleFold: toggleFold
+                            )
+                        }
                     }
                 }
                 .listStyle(.plain)
@@ -139,14 +153,6 @@ struct SubagentPanelView: View {
     }
 }
 
-extension SubagentTreeRow {
-    /// Node rows take part in the List selection; fold rows do not.
-    var tag: String? {
-        if case let .node(node) = self { return node.id }
-        return nil
-    }
-}
-
 /// One row of the panel (issue #50): a tree node (status dot — filled or
 /// hollow for the worker axis, red for errors — name middle-truncated,
 /// short model, duration) or the "+ N finished" fold.
@@ -173,7 +179,11 @@ private struct SubagentTreeRowView: View {
                     Spacer(minLength: 0)
                 }
             }
-            .buttonStyle(.plain)
+            // `.plain` buttons inside List rows never receive the click on
+            // macOS (the row's cell view swallows it), so the fold could not
+            // be toggled; `.borderless` works and is what the sidebar's
+            // in-row buttons already use (issue #67, verified by probe).
+            .buttonStyle(.borderless)
             .padding(.leading, 12)
             .help("Show the finished subagents, newest first")
         }
