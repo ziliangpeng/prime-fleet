@@ -1,0 +1,211 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import FleetCore
+
+// Unit tests for the pure follow/at-bottom state of the conversation pane
+// (issue #35, requirements/product.md P5).
+
+@Test func followsNewContentByDefault() {
+    var state = ConversationFollowState()
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+
+    let scrolls = state.contentArrived()
+    #expect(scrolls)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+}
+
+@Test func geometryReadingsAloneNeverStopFollowing() {
+    var state = ConversationFollowState()
+
+    // Transient large distances and nil readings (unmounted lazy anchor during
+    // rapid appends or programmatic scroll) must never stop following.
+    state.observeBottomDistance(500)
+    #expect(state.isFollowing)
+    state.observeBottomDistance(nil)
+    #expect(state.isFollowing)
+    state.observeBottomDistance(2000)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+
+    // Rapid content arrivals keep auto-scrolling regardless of geometry noise.
+    for _ in 0..<30 {
+        let scrolls = state.contentArrived()
+        #expect(scrolls)
+        state.observeBottomDistance(nil)
+        state.observeBottomDistance(300)
+    }
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+}
+
+@Test func userScrollLeavingBottomStopsFollowing() {
+    var state = ConversationFollowState()
+
+    state.userScrolled(leftBottom: true)
+    #expect(!state.isFollowing)
+    // Scrolling up by itself does not show the "New messages" button.
+    #expect(!state.hasNewMessages)
+
+    // New content must not pull the view back down; the button appears.
+    let firstBatch = state.contentArrived()
+    #expect(!firstBatch)
+    #expect(!state.isFollowing)
+    #expect(state.hasNewMessages)
+
+    // Subsequent arrivals keep position and keep the flag set.
+    let secondBatch = state.contentArrived()
+    #expect(!secondBatch)
+    #expect(state.hasNewMessages)
+}
+
+@Test func userScrollStayingAtBottomKeepsFollowing() {
+    var state = ConversationFollowState()
+    state.userScrolled(leftBottom: false)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+    let scrolls = state.contentArrived()
+    #expect(scrolls)
+}
+
+@Test func resumeRestoresFollowingAndClearsNewMessages() {
+    var state = ConversationFollowState()
+    state.userScrolled(leftBottom: true)
+    let firstBatch = state.contentArrived()
+    #expect(!firstBatch)
+    #expect(state.hasNewMessages)
+
+    // Button click, sending a message, or selecting another session.
+    state.resume()
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+    let afterResume = state.contentArrived()
+    #expect(afterResume)
+}
+
+@Test func userReachingBottomResumesFollowing() {
+    var state = ConversationFollowState()
+    state.userScrolled(leftBottom: true)
+    let firstBatch = state.contentArrived()
+    #expect(!firstBatch)
+    #expect(state.hasNewMessages)
+
+    state.userReachedBottom()
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+    let afterBottom = state.contentArrived()
+    #expect(afterBottom)
+}
+
+@Test func observeBottomDistanceResumesOnlyWhenAtBottom() {
+    var state = ConversationFollowState()
+    state.userScrolled(leftBottom: true)
+    let firstBatch = state.contentArrived()
+    #expect(!firstBatch)
+    #expect(state.hasNewMessages)
+
+    // Missing or far readings keep the user unfollowed.
+    state.observeBottomDistance(nil)
+    #expect(!state.isFollowing)
+    #expect(state.hasNewMessages)
+
+    state.observeBottomDistance(100)
+    #expect(!state.isFollowing)
+    #expect(state.hasNewMessages)
+
+    // Reaching within threshold resumes following and clears the button.
+    state.observeBottomDistance(10)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+    let afterBottom = state.contentArrived()
+    #expect(afterBottom)
+}
+
+@Test func shortContentCountsAsAtBottom() {
+    var state = ConversationFollowState()
+    #expect(state.isAtBottom(-524))
+
+    // Scrolling on short content (negative distance) never stops following.
+    state.handleUserScroll(bottomDistance: -524, movedUp: true)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+    let scrolls = state.contentArrived()
+    #expect(scrolls)
+
+    // If unfollowed and content shrinks shorter than viewport, geometry resumes.
+    state.userScrolled(leftBottom: true)
+    let flagged = state.contentArrived()
+    #expect(!flagged)
+    state.observeBottomDistance(-200)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+}
+
+@Test func thresholdBoundaryForIsAtBottom() {
+    let state = ConversationFollowState(bottomThreshold: 40)
+    #expect(state.isAtBottom(-10))
+    #expect(state.isAtBottom(0))
+    #expect(state.isAtBottom(40))
+    #expect(!state.isAtBottom(41))
+    #expect(!state.isAtBottom(nil))
+
+    let clamped = ConversationFollowState(bottomThreshold: -5)
+    #expect(clamped.bottomThreshold == 0)
+    #expect(clamped.isAtBottom(0))
+    #expect(!clamped.isAtBottom(1))
+}
+
+@Test func handleUserScrollDirectionAndDistance() {
+    var state = ConversationFollowState(bottomThreshold: 32)
+
+    // Small upward nudge still inside threshold stays following.
+    state.handleUserScroll(bottomDistance: 20, movedUp: true)
+    #expect(state.isFollowing)
+
+    // Downward scroll while following against transient layout slack does not
+    // stop following.
+    state.handleUserScroll(bottomDistance: 45, movedUp: false)
+    #expect(state.isFollowing)
+
+    // Upward scroll past threshold stops following.
+    state.handleUserScroll(bottomDistance: 100, movedUp: true)
+    #expect(!state.isFollowing)
+    let flagged = state.contentArrived()
+    #expect(!flagged)
+    #expect(state.hasNewMessages)
+
+    // Partial scroll back down (still above threshold) stays unfollowed.
+    state.handleUserScroll(bottomDistance: 60, movedUp: false)
+    #expect(!state.isFollowing)
+    #expect(state.hasNewMessages)
+
+    // Scrolling all the way back down to the bottom resumes following.
+    state.handleUserScroll(bottomDistance: 0, movedUp: false)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+
+    // Scrolling far up (nil distance) stops following.
+    state.handleUserScroll(bottomDistance: nil, movedUp: true)
+    #expect(!state.isFollowing)
+}
+
+@Test func bottomDistanceFromScrollViewBounds() {
+    // Flipped document view (AppKit HostingScrollView / SwiftUI ScrollView).
+    let doc = CGRect(x: 0, y: 0, width: 400, height: 2000)
+    let atBottom = CGRect(x: 0, y: 1400, width: 400, height: 600)
+    let scrolledUp500 = CGRect(x: 0, y: 900, width: 400, height: 600)
+    let shortDoc = CGRect(x: 0, y: 0, width: 400, height: 250)
+    let shortVisible = CGRect(x: 0, y: 0, width: 400, height: 600)
+
+    #expect(ConversationFollowState.bottomDistance(contentBounds: doc, visibleBounds: atBottom, isFlipped: true) == 0)
+    #expect(ConversationFollowState.bottomDistance(contentBounds: doc, visibleBounds: scrolledUp500, isFlipped: true) == 500)
+    #expect(ConversationFollowState.bottomDistance(contentBounds: shortDoc, visibleBounds: shortVisible, isFlipped: true) == -350)
+
+    // Non-flipped document view (origin at bottom).
+    let nonFlippedAtBottom = CGRect(x: 0, y: 0, width: 400, height: 600)
+    let nonFlippedScrolledUp = CGRect(x: 0, y: 500, width: 400, height: 600)
+    #expect(ConversationFollowState.bottomDistance(contentBounds: doc, visibleBounds: nonFlippedAtBottom, isFlipped: false) == 0)
+    #expect(ConversationFollowState.bottomDistance(contentBounds: doc, visibleBounds: nonFlippedScrolledUp, isFlipped: false) == 500)
+}

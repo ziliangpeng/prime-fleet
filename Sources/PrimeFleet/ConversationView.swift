@@ -207,6 +207,13 @@ private struct ConversationHeaderView: View {
     }
 }
 
+/// Transcript list with follow-at-bottom behaviour (issue #35): new output
+/// auto-scrolls only while the user is following. Only an explicit user scroll
+/// away from the bottom stops following; geometry changes from programmatic
+/// scrolls or lazy layout never do. Scrolled up to read history, the position
+/// stays, a "New messages" button appears, and following resumes on click, on
+/// scrolling back to the bottom, on send, or when another row/session is
+/// selected.
 private struct ConversationTranscriptList: View {
     let entryName: String
     let sessionId: String
@@ -214,6 +221,9 @@ private struct ConversationTranscriptList: View {
     let pendingMessages: [PendingMessage]
     let isWorking: Bool
     let isWaking: Bool
+
+    /// Pure follow/at-bottom state (see `ConversationFollowState`).
+    @State private var follow = ConversationFollowState()
 
     private let bottomID = "conversation-bottom-anchor"
 
@@ -244,39 +254,94 @@ private struct ConversationTranscriptList: View {
                         )
                     }
 
+                    // Bottom anchor and bottom inset: keeping the inset inside
+                    // the anchor lets `scrollTo(bottomID, anchor: .bottom)`
+                    // land at the true bottom of the scroll view's document
+                    // bounds (`bottomDistance == 0`).
                     Color.clear
-                        .frame(height: 1)
+                        .frame(height: 16)
                         .id(bottomID)
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 16)
+                .padding(.top, 16)
+                .background(
+                    TranscriptScrollObserver(
+                        onUserScroll: { distance, movedUp in
+                            follow.handleUserScroll(bottomDistance: distance, movedUp: movedUp)
+                        },
+                        onBottomDistanceChanged: { distance in
+                            follow.observeBottomDistance(distance)
+                        }
+                    )
+                )
             }
+            .overlay(alignment: .bottom) {
+                newMessagesButton(proxy: proxy)
+            }
+            .animation(.easeOut(duration: 0.2), value: follow.hasNewMessages)
             .onAppear {
-                proxy.scrollTo(bottomID, anchor: .bottom)
+                follow.resume()
+                scrollToBottom(proxy)
             }
             .onChange(of: sessionId) { _, _ in
-                proxy.scrollTo(bottomID, anchor: .bottom)
+                // Selecting another bot/session jumps to the bottom as before.
+                follow.resume()
+                scrollToBottom(proxy)
             }
-            .onChange(of: items.last?.id) { _, _ in
-                withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+            .onChange(of: items) { _, _ in
+                if follow.contentArrived() {
+                    scrollToBottom(proxy)
                 }
             }
-            .onChange(of: pendingMessages.last?.id) { _, _ in
-                withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+            .onChange(of: pendingMessages.count) { oldCount, newCount in
+                if newCount > oldCount {
+                    // The user just sent a message: jump to the bottom.
+                    follow.resume()
+                    scrollToBottom(proxy)
                 }
             }
             .onChange(of: isWorking) { _, nowWorking in
-                if nowWorking {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+                if nowWorking, follow.contentArrived() {
+                    scrollToBottom(proxy)
                 }
             }
             .onChange(of: isWaking) { _, nowWaking in
-                if nowWaking {
-                    proxy.scrollTo(bottomID, anchor: .bottom)
+                if nowWaking, follow.contentArrived() {
+                    scrollToBottom(proxy)
                 }
             }
+        }
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy) {
+        // Unanimated: animated scrollTo can land short under rapid bursts and
+        // leave the bottom anchor offscreen.
+        proxy.scrollTo(bottomID, anchor: .bottom)
+    }
+
+    /// Small floating button shown when content arrived while the user was
+    /// scrolled up (issue #35); clicking it jumps to the bottom and resumes
+    /// following.
+    @ViewBuilder
+    private func newMessagesButton(proxy: ScrollViewProxy) -> some View {
+        if follow.hasNewMessages {
+            Button {
+                follow.resume()
+                scrollToBottom(proxy)
+            } label: {
+                Label("New messages", systemImage: "arrow.down")
+                    .font(.callout)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(Color.primary.opacity(0.15))
+                    )
+                    .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, 12)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 }
