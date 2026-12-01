@@ -40,6 +40,22 @@
 import Foundation
 import Observation
 
+/// Reconnect delay schedule (issue #61): the base delay doubles with each
+/// consecutive failed attempt, capped, so an unreachable daemon is not
+/// hammered every second. Reset happens on a successful attach.
+public enum ReconnectBackoff {
+    /// The cap of the exponential schedule.
+    public static let maxDelay: TimeInterval = 30
+
+    /// The delay before reconnect attempt `attempt` (0-based, counting
+    /// failures since the last successful attach).
+    public static func delay(base: TimeInterval, attempt: Int) -> TimeInterval {
+        guard base > 0 else { return 0 }
+        let doubled = base * pow(2.0, Double(max(0, attempt)))
+        return min(doubled, maxDelay)
+    }
+}
+
 /// Connection lifecycle of the conversation pane for the currently selected row.
 public enum ConversationConnectionState: Equatable, Sendable {
     case none
@@ -156,6 +172,10 @@ public final class FleetViewModel {
     private let backgroundInterval: TimeInterval
     private let reconnectDelay: TimeInterval
     private let activityFlag = ActiveFlag(isActive: true)
+    /// Consecutive failed reconnect attempts of the root attachment (backoff).
+    private var reconnectAttempts: Int = 0
+    /// Consecutive failed reconnect attempts of the child attachment (backoff).
+    private var childReconnectAttempts: Int = 0
 
     private var refresher: RosterRefresher?
     /// Every root's subagent tree of the last roster snapshot (issue #50).
@@ -1008,18 +1028,20 @@ public final class FleetViewModel {
         subagentFailureKeys.contains(key)
     }
 
-    /// Show or hide the subagent tree panel (issue #50). Opening it for the
-    /// selected root marks that root's failures as seen (the red dot
-    /// clears) and persists the open time.
+    /// Show or hide the subagent tree panel (issue #50). Only the flag
+    /// changes here: the open time is recorded when the panel actually
+    /// appears on screen (`markSubagentPanelOpened`, issue #61) — a window
+    /// narrower than the panel's minimum width shows nothing, so the red dot
+    /// must survive the flag flip.
     public func setSubagentPanelVisible(_ visible: Bool) {
         isSubagentPanelVisible = visible
-        guard visible, let key = selectedKey else { return }
-        let openedAt = now()
-        if state.subagentPanelOpenedAt[key] != openedAt {
-            state.subagentPanelOpenedAt[key] = openedAt
-            persistState()
-        }
-        recomputeSubagentFailureFlags()
+    }
+
+    /// Record that the selected root's subagent failures are seen now: the
+    /// panel appeared on screen (its `onAppear`, issue #61). Clears the red
+    /// dot and persists the open time.
+    public func markSubagentPanelOpened() {
+        markSubagentFailuresSeen()
     }
 
     /// Toggle the panel (the status line's ⑂, `Cmd+Option+I`, View › Show
@@ -1168,6 +1190,11 @@ public final class FleetViewModel {
     /// responses across row switches, rebirths, offline transitions and
     /// back-to-back events (issue #42).
     private var contextStatsGeneration: UInt64 = 0
+    /// Debounced context-stats fetch (issue #61): a turn boundary sends
+    /// `turn_end` and `agent_end` back to back; one request serves both.
+    private var contextStatsRefreshTask: Task<Void, Never>?
+    /// The debounce window, in milliseconds.
+    private static let contextStatsRefreshDelayMs = 200
 
     /// Fetch the selected entry's context size against its model's context
     /// window (`get_session_stats`, issue #42). Called when an entry is
@@ -1254,6 +1281,10 @@ public final class FleetViewModel {
     private struct ChildAttachTarget: Equatable {
         let nodeID: String
         let activeSessionId: String
+        /// The child id within its parent, captured at attach time: the
+        /// answer preview stays capturable even after a roster refresh
+        /// deletes the node (issue #61).
+        let rlmChildId: String?
     }
 
     private var childTarget: ChildAttachTarget?
@@ -1261,6 +1292,8 @@ public final class FleetViewModel {
     private var childAttachTask: Task<Void, Never>?
     private var childActiveHandle: (any AttachedSessionHandle)?
     private var childContextStatsGeneration: UInt64 = 0
+    /// Debounced child context-stats fetch (issue #61), like the root's.
+    private var childContextStatsRefreshTask: Task<Void, Never>?
 
     /// Issue #51: attach to the viewed child while — and only while — it is
     /// viewed and its worker is loaded (same protocol as a root; the root's
@@ -1272,7 +1305,7 @@ public final class FleetViewModel {
             teardownChildAttachment()
             return
         }
-        let target = ChildAttachTarget(nodeID: child.id, activeSessionId: child.id)
+        let target = ChildAttachTarget(nodeID: child.id, activeSessionId: child.id, rlmChildId: child.rlmChildId)
         if childTarget == target {
             switch childConnectionState {
             case .attaching, .attached, .reconnecting:
@@ -1331,6 +1364,7 @@ public final class FleetViewModel {
                     self.childConversation.load(snapshot: result.snapshot)
                 }
                 self.childConnectionState = .attached
+                self.childReconnectAttempts = 0
                 result.handle.startDeliveringEvents()
                 await self.loadChildContextStats(for: target)
             } catch {
@@ -1366,7 +1400,7 @@ public final class FleetViewModel {
             // The child's worker stopped (finished or was killed): keep its
             // final answer as the summary preview, detach, and let the roster
             // refresh switch the view to the summary page (issue #51).
-            captureChildAnswerPreview(conversation: childConversation, nodeID: target.nodeID)
+            captureChildAnswerPreview(conversation: childConversation, rlmChildId: target.rlmChildId)
             teardownChildAttachment()
             Task { [weak self] in
                 await self?.refreshNow()
@@ -1376,11 +1410,23 @@ public final class FleetViewModel {
 
         _ = childConversation.apply(frame)
         // The child's ctx readout moves at turn boundaries and compactions,
-        // like the root's (issue #51).
-        if let eventType = frame.sessionEventType,
-            eventType == "turn_end" || eventType == "agent_end" || eventType.contains("compaction")
-        {
-            Task { await loadChildContextStats(for: target) }
+        // like the root's (issue #51), with the same debounced, exact
+        // matching (issue #61).
+        if let eventType = frame.sessionEventType, Self.refetchesContextStats(eventType) {
+            scheduleChildContextStatsRefresh(for: target)
+        }
+    }
+
+    /// Debounced child context-stats fetch (issue #61), like the root's.
+    private func scheduleChildContextStatsRefresh(for target: ChildAttachTarget) {
+        childContextStatsRefreshTask?.cancel()
+        childContextStatsRefreshTask = Task { [weak self] in
+            let delayMs = UInt64(Self.contextStatsRefreshDelayMs) * 1_000_000
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: delayMs)
+            }
+            guard !Task.isCancelled else { return }
+            await self?.loadChildContextStats(for: target)
         }
     }
 
@@ -1393,7 +1439,9 @@ public final class FleetViewModel {
     private func scheduleChildReconnect(generation: UInt64, target: ChildAttachTarget, reason: String) {
         guard childAttachGeneration == generation, childTarget == target else { return }
         childConnectionState = .reconnecting(reason)
-        let delay = reconnectDelay
+        // Same exponential backoff as the root attachment (issue #61).
+        let delay = ReconnectBackoff.delay(base: reconnectDelay, attempt: childReconnectAttempts)
+        childReconnectAttempts += 1
         childAttachTask?.cancel()
         childAttachTask = Task { @MainActor [weak self] in
             if delay > 0 {
@@ -1413,10 +1461,12 @@ public final class FleetViewModel {
         childAttachGeneration += 1
         childAttachTask?.cancel()
         childAttachTask = nil
+        childContextStatsRefreshTask?.cancel()
+        childReconnectAttempts = 0
         let handle = childActiveHandle
         childActiveHandle = nil
         if let target = childTarget {
-            captureChildAnswerPreview(conversation: childConversation, nodeID: target.nodeID)
+            captureChildAnswerPreview(conversation: childConversation, rlmChildId: target.rlmChildId)
         }
         childTarget = nil
         if let handle {
@@ -1451,11 +1501,11 @@ public final class FleetViewModel {
     }
 
     /// Keep the child's last finalized assistant text as its answer preview
-    /// (issue #51), truncated to a sane length.
-    private func captureChildAnswerPreview(conversation: ConversationModel, nodeID: String) {
-        guard let node = selectedSubagentTree.flatMap({ $0.path(to: nodeID)?.last }),
-            let childId = node.rlmChildId
-        else { return }
+    /// (issue #51), truncated to a sane length. Keyed by the `rlmChildId`
+    /// captured at attach time, so the preview survives a roster refresh
+    /// that deletes the node (issue #61).
+    private func captureChildAnswerPreview(conversation: ConversationModel, rlmChildId: String?) {
+        guard let childId = rlmChildId, !childId.isEmpty else { return }
         for item in conversation.items.reversed() {
             if case let .assistant(assistant) = item, !assistant.isStreaming, !assistant.text.isEmpty {
                 childAnswerPreviews[childId] = String(
@@ -1520,9 +1570,10 @@ public final class FleetViewModel {
             tree.path(to: selectedID) == nil
         else { return }
 
-        // Where the child used to sit: its parent from the previous
-        // forest's path (root first). Without a previous path the root takes
-        // over silently.
+        // Where the child used to sit: its parent from the previous forest's
+        // path (root first), named in the notice (P10: the fallback is never
+        // silent when the child is known). Without a previous path the child
+        // cannot be named and the root takes over silently.
         var fallbackID: String? = tree.id
         var childName: String?
         if let entry = selectedEntry,
@@ -2099,6 +2150,7 @@ public final class FleetViewModel {
                 // (issue #38); absent in older snapshots.
                 self.availableThinkingLevels = Self.thinkingLevels(from: result.snapshot)
                 self.connectionState = .attached
+                self.reconnectAttempts = 0
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
                 self.markEntrySeen(SidebarEntryID(target.list, target.key))
                 result.handle.startDeliveringEvents()
@@ -2177,13 +2229,36 @@ public final class FleetViewModel {
             }
         }
         // The context size only moves at turn boundaries and compactions, so
-        // it is refetched exactly there — no polling loop (issue #42).
-        if let eventType = frame.sessionEventType,
-            eventType == "turn_end" || eventType == "agent_end" || eventType.contains("compaction")
-        {
-            let targetID = SidebarEntryID(target.list, target.key)
-            let activeId = target.activeSessionId
-            Task { await loadContextStats(for: targetID, activeSessionId: activeId) }
+        // it is refetched exactly there — no polling loop (issue #42). Only
+        // `compaction_*` events match the compaction trigger (a loose
+        // substring match could catch unrelated event types), and the fetch
+        // is debounced so a boundary's turn_end + agent_end pair costs one
+        // request (issue #61).
+        if let eventType = frame.sessionEventType, Self.refetchesContextStats(eventType) {
+            scheduleContextStatsRefresh(
+                for: SidebarEntryID(target.list, target.key),
+                activeSessionId: target.activeSessionId
+            )
+        }
+    }
+
+    /// Whether a session event of `eventType` moves the context size
+    /// (issue #42): turn boundaries and compactions.
+    static func refetchesContextStats(_ eventType: String) -> Bool {
+        eventType == "turn_end" || eventType == "agent_end" || eventType.hasPrefix("compaction")
+    }
+
+    /// Debounced `get_session_stats` fetch (issue #61). Cancelling and
+    /// rescheduling coalesces the turn_end + agent_end pair of one boundary.
+    private func scheduleContextStatsRefresh(for listID: SidebarEntryID, activeSessionId: String) {
+        contextStatsRefreshTask?.cancel()
+        contextStatsRefreshTask = Task { [weak self] in
+            let delayMs = UInt64(Self.contextStatsRefreshDelayMs) * 1_000_000
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: delayMs)
+            }
+            guard !Task.isCancelled else { return }
+            await self?.loadContextStats(for: listID, activeSessionId: activeSessionId)
         }
     }
 
@@ -2196,7 +2271,10 @@ public final class FleetViewModel {
     private func scheduleReconnect(generation: UInt64, target: AttachTarget, reason: String) {
         guard attachGeneration == generation, currentTarget == target else { return }
         connectionState = .reconnecting(reason)
-        let delay = reconnectDelay
+        // Exponential backoff while the daemon stays unreachable (issue #61):
+        // the delay doubles per consecutive failed attempt, capped.
+        let delay = ReconnectBackoff.delay(base: reconnectDelay, attempt: reconnectAttempts)
+        reconnectAttempts += 1
         attachTask?.cancel()
         attachTask = Task { @MainActor [weak self] in
             if delay > 0 {
@@ -2212,7 +2290,9 @@ public final class FleetViewModel {
         attachGeneration += 1
         attachTask?.cancel()
         attachTask = nil
+        contextStatsRefreshTask?.cancel()
         currentTarget = nil
+        reconnectAttempts = 0
         let handle = activeHandle
         activeHandle = nil
         if let handle {

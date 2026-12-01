@@ -144,7 +144,9 @@ private func row(_ fields: String) -> JSONValue {
 @Test func statusLineTokenUnits() {
     #expect(StatusLineFormat.tokenCount(858) == "858")
     #expect(StatusLineFormat.tokenCount(2_400) == "2.4k")
-    #expect(StatusLineFormat.tokenCount(9_999) == "10.0k")
+    // 9999 rounds up a full unit: integer form, never "10.0k" (issue #61).
+    #expect(StatusLineFormat.tokenCount(9_999) == "10k")
+    #expect(StatusLineFormat.tokenCount(9_949) == "9.9k")
     #expect(StatusLineFormat.tokenCount(257_000) == "257k")
     #expect(StatusLineFormat.tokenCount(4_511_168) == "4.5M")
     #expect(StatusLineFormat.tokenCount(12_345_678) == "12M")

@@ -906,3 +906,17 @@ private struct NoopSessionSender: SessionSender {
         lastActivityAt: stranger.lastActivityAt
     )) == nil)
 }
+
+// MARK: - Reconnect backoff (issue #61)
+
+@Test func reconnectBackoffDoublesPerAttemptAndCaps() {
+    #expect(ReconnectBackoff.delay(base: 1, attempt: 0) == 1)
+    #expect(ReconnectBackoff.delay(base: 1, attempt: 1) == 2)
+    #expect(ReconnectBackoff.delay(base: 1, attempt: 2) == 4)
+    #expect(ReconnectBackoff.delay(base: 1, attempt: 3) == 8)
+    // Capped at the maximum delay.
+    #expect(ReconnectBackoff.delay(base: 1, attempt: 10) == 30)
+    #expect(ReconnectBackoff.delay(base: 1, attempt: 100) == ReconnectBackoff.maxDelay)
+    // A non-positive base means no delay (tests use 0).
+    #expect(ReconnectBackoff.delay(base: 0, attempt: 5) == 0)
+}

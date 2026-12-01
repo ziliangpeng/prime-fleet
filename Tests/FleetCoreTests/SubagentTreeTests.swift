@@ -665,9 +665,16 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
     #expect(vm.selectedSubagentLineInfo?.runningCount == 0)
     #expect(vm.isSubagentPanelVisible == false)
 
-    // Opening the panel clears the dot and persists the open time.
+    // Flipping the flag alone does not clear the dot: a window narrower than
+    // the panel's minimum width never shows the panel (issue #61).
     vm.setSubagentPanelVisible(true)
     #expect(vm.isSubagentPanelVisible == true)
+    #expect(vm.hasUnopenedSubagentFailure("bot-alpha"))
+    #expect(StateStore(url: dir.appendingPathComponent("state.json")).load().subagentPanelOpenedAt["bot-alpha"] == nil)
+
+    // The panel appearing on screen (its `onAppear`) clears the dot and
+    // persists the open time.
+    vm.markSubagentPanelOpened()
     #expect(vm.hasUnopenedSubagentFailure("bot-alpha") == false)
     #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == false)
 
@@ -729,4 +736,23 @@ private struct FakeOfflineAttacher: SessionAttacher {
     ) async throws -> AttachResult {
         throw DaemonClient.ClientError.daemonRefusal("attach", "offline in test")
     }
+}
+
+@Test func layoutHidesTheFinishedFoldWhileFiltering() {
+    let tree = layoutTree()
+
+    // Unfiltered: the fold row is present.
+    let plain = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil)
+    #expect(plain.contains { if case .finishedFold = $0 { return true }; return false })
+
+    // While a filter is active the finished rows show unfolded and no fold
+    // row renders — it would show the unfiltered total while toggling it
+    // does nothing (issue #61).
+    let filtered = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil, filter: "NEW")
+    #expect(!filtered.contains { if case .finishedFold = $0 { return true }; return false })
+    #expect(filtered.compactMap(\.node?.id) == ["root-1", "sub-idle", "sub-run", "sub-err", "sub-new"])
+
+    // A filter matching nothing: no fold rows either.
+    let none = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil, filter: "banana")
+    #expect(!none.contains { if case .finishedFold = $0 { return true }; return false })
 }

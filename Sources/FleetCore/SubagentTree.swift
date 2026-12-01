@@ -397,7 +397,12 @@ public enum SubagentTreeLayout {
                 appendSubtree(of: child, to: &rows, expandedFolds: expandedFolds, selectedNodeID: selectedNodeID, filter: filter)
             }
         }
-        rows.append(.finishedFold(parentID: node.id, count: finished.count))
+        // While a filter is active the finished rows are already unfolded
+        // and the fold would show the unfiltered total while toggling it
+        // does nothing — so it is hidden (issue #61).
+        if needle.isEmpty {
+            rows.append(.finishedFold(parentID: node.id, count: finished.count))
+        }
     }
 
     private static func subtreeContains(_ node: SubagentNode, _ id: String?) -> Bool {

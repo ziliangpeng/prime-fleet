@@ -7,7 +7,8 @@ import SwiftUI
 /// error nodes always stay visible (red), finished nodes fold into
 /// "+ N finished" (newest first, with a filter field above 20 finished
 /// rows). The selected node is never folded away. Arrows move the tree
-/// selection, Return selects; the child conversation view is a later issue.
+/// selection, Return selects, and the selected child shows in the main pane
+/// (issue #51).
 struct SubagentPanelView: View {
     let viewModel: FleetViewModel
 
@@ -111,8 +112,8 @@ struct SubagentPanelView: View {
                 .listStyle(.plain)
                 // Issue #50: arrows move the tree selection (the List's
                 // native behavior once it has focus); Return selects. The
-                // child conversation view is a later issue, so Return keeps
-                // the current selection.
+                // selected child shows in the main pane (issue #51), so
+                // Return keeps the current selection.
                 .onKeyPress(.return) {
                     if let id = viewModel.selectedSubagentNode?.id {
                         viewModel.selectSubagentNode(id)
@@ -120,6 +121,12 @@ struct SubagentPanelView: View {
                     return .handled
                 }
             }
+        }
+        // The panel records the open time exactly when it appears on screen
+        // (issue #61): a window narrower than the minimum width never shows
+        // it, so the flag flip alone must not clear the red dot.
+        .onAppear {
+            viewModel.markSubagentPanelOpened()
         }
     }
 

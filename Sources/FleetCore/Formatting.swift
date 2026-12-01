@@ -49,14 +49,16 @@ public enum DurationFormat {
 }
 
 /// Compact token count label for compaction dividers (`157k tokens`, `1.2k tokens`).
+/// A value that rounds up to 10k uses the integer form (`9999` is `10k
+/// tokens`, never `10.0k tokens`; issue #61).
 public enum TokenCountFormat {
     public static func format(_ tokens: Int) -> String {
         if tokens < 1_000 {
             return "\(tokens) tokens"
         }
         if tokens < 10_000 {
-            let value = Double(tokens) / 1_000.0
-            return String(format: "%.1fk tokens", value)
+            let text = String(format: "%.1fk tokens", Double(tokens) / 1_000.0)
+            return text == "10.0k tokens" ? "10k tokens" : text
         }
         let roundedK = Int((Double(tokens) / 1_000.0).rounded())
         return "\(roundedK)k tokens"

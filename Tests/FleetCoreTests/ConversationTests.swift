@@ -669,3 +669,125 @@ final class FakeConversationDaemon: FakeSocketDaemon {
     }
     #expect(freshStart.text == "Fresh bot start")
 }
+
+// MARK: - Review cleanup (issue #61)
+
+@Test func toolResultMessageEndTwinDoesNotReapplyWithAnyCallId() throws {
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+
+    // message_start applies the tool result once...
+    let start = sessionEventFrame(
+        sequence: 1,
+        event: try json(#"{"type":"message_start","message":{"role":"toolResult","toolCallId":"tc-61a","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false}}"#)
+    )
+    let startApplied = model.apply(start)
+    #expect(startApplied)
+    // ...and its message_end twin is not re-applied just because the call id
+    // is present (issue #61): idempotent re-application was redundant work.
+    let end = sessionEventFrame(
+        sequence: 2,
+        event: try json(#"{"type":"message_end","message":{"role":"toolResult","toolCallId":"tc-61a","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false}}"#)
+    )
+    let endApplied = model.apply(end)
+    #expect(!endApplied)
+    guard case let .activityGroup(group) = model.items.last else {
+        Issue.record("expected one tool activity entry")
+        return
+    }
+    #expect(group.toolCount == 1)
+
+    // A message_end without a preceding message_start is still applied.
+    let orphanEnd = sessionEventFrame(
+        sequence: 3,
+        event: try json(#"{"type":"message_end","message":{"role":"toolResult","toolCallId":"tc-61b","toolName":"read","content":[{"type":"text","text":"data"}],"isError":false}}"#)
+    )
+    let orphanApplied = model.apply(orphanEnd)
+    #expect(orphanApplied)
+    // The orphan (no message_start) appends its own entry: two tools total.
+    guard case let .activityGroup(settled) = model.items.last else {
+        Issue.record("expected the orphan tool result entry")
+        return
+    }
+    #expect(settled.toolCount == 2)
+}
+
+@Test func interleavedNonAssistantMessagesDoNotDuplicateOnTheirEnds() throws {
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+
+    // A user message starts, then a custom message starts before the user
+    // one ends: interleaved frames of different roles (issue #61 — a single
+    // "last started role" slot used to make the earlier message_end re-apply
+    // its message).
+    _ = model.apply(sessionEventFrame(
+        sequence: 1,
+        event: try json(#"{"type":"message_start","message":{"role":"user","content":"Typed message"}}"#)
+    ))
+    _ = model.apply(sessionEventFrame(
+        sequence: 2,
+        event: try json(#"{"type":"message_start","message":{"role":"custom","customType":"agent_message","display":true,"content":"Notice one"}}"#)
+    ))
+    #expect(model.items.count == 2) // start prompt + one activity entry
+
+    // Both ends arrive, in reverse order: neither re-applies its message.
+    _ = model.apply(sessionEventFrame(
+        sequence: 3,
+        event: try json(#"{"type":"message_end","message":{"role":"custom","customType":"agent_message","display":true,"content":"Notice one"}}"#)
+    ))
+    _ = model.apply(sessionEventFrame(
+        sequence: 4,
+        event: try json(#"{"type":"message_end","message":{"role":"user","content":"Typed message"}}"#)
+    ))
+    #expect(model.items.count == 2)
+    guard case let .activityGroup(group) = model.items[1] else {
+        Issue.record("expected exactly one activity entry")
+        return
+    }
+    #expect(group.entries.count == 1)
+}
+
+@Test func userMessagesLiterallyStartingWithNoticePrefixesStayBubbles() throws {
+    let snapshot = makeSnapshot(messages: [
+        try json(#"{"role":"user","content":"You are fake bot alpha."}"#),
+        try json(#"{"role":"user","content":"[heartbeat] please summarize the queue"}"#),
+        try json(#"{"role":"user","content":"[bash-done pid:1 exit:0] is my own note"}"#),
+        try json(#"{"role":"user","content":"[agent-message from child] style header I typed"}"#),
+        // The fleet relay is the one bracketed shape that really arrives with
+        // role user, so it still collapses (docs/daemon-protocol.md).
+        try json(#"{"role":"user","content":"[fleet] from: bot-beta\nRelay ping"}"#),
+    ])
+    let model = ConversationModel(snapshot: snapshot)
+
+    // One start prompt + three user bubbles + one relay activity entry.
+    #expect(model.items.count == 5)
+    for (index, item) in model.items.enumerated() {
+        if index == 4 {
+            guard case .activityGroup = item else {
+                Issue.record("expected the fleet relay to collapse")
+                continue
+            }
+        } else if case .activityGroup = item {
+            Issue.record("bracketed user text must not become activity (issue #61)")
+        }
+    }
+}
+
+@Test func terminalNoticeWithoutChildIdRendersAsCollapsedSubagentEvent() throws {
+    let snapshot = makeSnapshot(messages: [
+        try json(#"{"role":"user","content":"Start prompt"}"#),
+        try json(#"""
+        {"role":"custom","customType":"rlm_child_terminal_notice","display":true,
+         "content":"child exited","details":{"kind":"completed","sessionName":"nameless-worker"}}
+        """#),
+    ])
+    let model = ConversationModel(snapshot: snapshot)
+
+    // Without details.childId the notice cannot anchor a spawn line, but it
+    // still renders as a collapsed subagent event instead of nothing (issue #61).
+    #expect(model.items.count == 2)
+    guard case let .activityGroup(group) = model.items[1] else {
+        Issue.record("expected a collapsed activity entry for the notice")
+        return
+    }
+    #expect(group.entries.count == 1)
+    #expect(group.entries[0].kind == .subagentReply)
+}
