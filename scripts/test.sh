@@ -19,6 +19,9 @@ normalize_filter() {
     value="${value#PrimeFleet.}"
     if [[ "$value" == */* ]]; then
         value="${value##*/}"
+    elif [[ "$value" == *Tests.* ]]; then
+        # <suite>.<test> (for example MarkdownTests.tableRows): keep the test name.
+        value="${value##*Tests.}"
     fi
     printf '%s' "$value"
 }
