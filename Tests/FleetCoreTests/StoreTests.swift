@@ -20,7 +20,6 @@ private func fullState() -> AppState {
     state.lastSentAt = ["bot-alpha": date("2026-02-01T00:00:00Z")]
     state.lastSeenAt = ["bot-beta": date("2026-02-02T00:00:00Z")]
     state.selected = "bot-alpha"
-    state.terminalCommand = "open -a Terminal {name}"
     state.wakePrompt = "Wake up."
     state.sessionsList = SidebarListState(
         pinned: ["fake-session-notes"],

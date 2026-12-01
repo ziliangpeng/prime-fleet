@@ -2,8 +2,7 @@ import FleetCore
 import SwiftUI
 
 /// Right pane: live conversation view and multi-line input bar for the selected
-/// sidebar row (bot or session; product.md P1, P5, P6, P7).
-/// (requirements/product.md P1, P5, P6, P7).
+/// sidebar row (bot or session; product.md P1, P5, P6).
 struct ConversationView: View {
     let viewModel: FleetViewModel
 
@@ -15,35 +14,9 @@ struct ConversationView: View {
                     isWorking: viewModel.isSelectedEntryWorking,
                     isWaking: viewModel.isWaking(entry.key),
                     connectionState: viewModel.connectionState,
-                    isDemoMode: viewModel.isDemoMode,
-                    onOpenInTerminal: {
-                        Task { await viewModel.openInTerminal(entry.key) }
-                    }
+                    isDemoMode: viewModel.isDemoMode
                 )
                 Divider()
-                if let terminalError = viewModel.terminalError {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                            .font(.caption)
-                        Text(terminalError)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .lineLimit(2)
-                        Spacer()
-                        Button {
-                            viewModel.clearTerminalError()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 6)
-                    .background(Color.red.opacity(0.08))
-                    Divider()
-                }
                 contentBody(for: entry)
                 Divider()
                 InputBarView(viewModel: viewModel, entry: entry)
@@ -157,7 +130,6 @@ private struct ConversationHeaderView: View {
     let isWaking: Bool
     let connectionState: ConversationConnectionState
     let isDemoMode: Bool
-    let onOpenInTerminal: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
@@ -179,11 +151,6 @@ private struct ConversationHeaderView: View {
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
                     .foregroundStyle(Color.accentColor)
             }
-            Button(action: onOpenInTerminal) {
-                Image(systemName: "terminal")
-            }
-            .buttonStyle(.borderless)
-            .help("Open in Terminal")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
