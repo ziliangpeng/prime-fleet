@@ -147,7 +147,9 @@ struct PrimeFleetApp: App {
 
 /// View › Show Subagents with `Cmd+Option+I` (issue #50): toggles the
 /// subagent tree panel. The menu key equivalent works while the composer
-/// has focus and never moves focus to the panel.
+/// has focus and never moves focus to the panel. View › Go to Parent
+/// Subagent with `Cmd+[` (issue #51) walks the breadcrumb of the child view
+/// one level up; a safe no-op at the root.
 private struct ViewCommands: Commands {
     let viewModel: FleetViewModel?
 
@@ -157,6 +159,15 @@ private struct ViewCommands: Commands {
                 viewModel?.toggleSubagentPanel()
             }
             .keyboardShortcut("i", modifiers: [.command, .option])
+
+            // Always enabled: the action is a safe no-op at the root, and a
+            // disabled-at-root item would leave the key equivalent stale in
+            // some states (the probe caught exactly that). Cmd+[ always
+            // walks one level up when a child is viewed.
+            Button("Go to Parent Subagent") {
+                viewModel?.goToParentSubagentNode()
+            }
+            .keyboardShortcut("[", modifiers: [.command])
         }
     }
 }

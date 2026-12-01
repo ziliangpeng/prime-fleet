@@ -1,0 +1,774 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// The subagent child view (issue #51, requirements/product.md P10): the main
+// pane follows the tree selection — attach to a loaded child only while it
+// is viewed, detach on leaving, read-only send guard, the summary page for
+// unloaded/finished children (roster rows + terminal-notice data, fm-031),
+// deletion fallback to the parent, Cmd+[, and the red-dot clearing.
+// All daemon interactions go through fakes; no real daemon is ever contacted.
+
+private func makeTempDir(_ prefix: String = "pf-child") -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    let payload = "{\"version\": 1, \"bots\": [\(botsJSON)]}"
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private func date(_ offset: TimeInterval, from base: Date = Date(timeIntervalSince1970: 1_700_000_000)) -> Date {
+    base.addingTimeInterval(offset)
+}
+
+private func waitUntil(
+    timeout: TimeInterval = 5,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return await condition()
+}
+
+// MARK: - Fakes
+
+private final class FakeChildLister: SessionLister, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [DaemonSessionInfo]
+
+    init(sessions: [DaemonSessionInfo]) {
+        self.sessions = sessions
+    }
+
+    func setSessions(_ sessions: [DaemonSessionInfo]) {
+        lock.withLock { self.sessions = sessions }
+    }
+
+    func listSessions() async throws -> [DaemonSessionInfo] {
+        lock.withLock { sessions }
+    }
+}
+
+private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private let onEvent: @Sendable (DaemonEventFrame) -> Void
+    private var started = false
+    private(set) var detached = false
+
+    init(onEvent: @escaping @Sendable (DaemonEventFrame) -> Void) {
+        self.onEvent = onEvent
+    }
+
+    func startDeliveringEvents() {
+        lock.withLock { started = true }
+    }
+
+    func detach() async {
+        lock.withLock { detached = true }
+    }
+
+    func isDetached() -> Bool {
+        lock.withLock { detached }
+    }
+
+    func push(_ frame: DaemonEventFrame) {
+        let ready = lock.withLock { started && !detached }
+        if ready { onEvent(frame) }
+    }
+}
+
+private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshots: [String: DaemonSnapshot]
+    private var handles: [String: FakeChildHandle] = [:]
+    private var attachedIds: [String] = []
+
+    init(snapshots: [String: DaemonSnapshot] = [:]) {
+        self.snapshots = snapshots
+    }
+
+    func setSnapshot(_ snapshot: DaemonSnapshot, for activeSessionId: String) {
+        lock.withLock { snapshots[activeSessionId] = snapshot }
+    }
+
+    func latestHandle(for activeSessionId: String) -> FakeChildHandle? {
+        lock.withLock { handles[activeSessionId] }
+    }
+
+    func recordedAttachedIds() -> [String] {
+        lock.withLock { attachedIds }
+    }
+
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let snapshot: DaemonSnapshot? = lock.withLock {
+            attachedIds.append(activeSessionId)
+            return snapshots[activeSessionId]
+        }
+        guard let snapshot else {
+            throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
+        }
+        let handle = FakeChildHandle(onEvent: onEvent)
+        lock.withLock { handles[activeSessionId] = handle }
+        return AttachResult(snapshot: snapshot, handle: handle)
+    }
+}
+
+private final class FakeChildSender: SessionSender, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sendCalls: [(activeSessionId: String, message: String)] = []
+
+    func recordedSends() -> [(activeSessionId: String, message: String)] {
+        lock.withLock { sendCalls }
+    }
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        lock.withLock { sendCalls.append((activeSessionId, message)) }
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        "woken-fake"
+    }
+}
+
+/// A status controller that only answers `get_session_stats`.
+private struct FakeChildStatusController: SessionStatusController {
+    let statsBySession: [String: ContextStats]
+
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel] { [] }
+    func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
+        AvailableModel(provider: provider, id: modelId)
+    }
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {}
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] { [] }
+    func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
+    func contextStats(activeSessionId: String) async throws -> ContextStats? {
+        statsBySession[activeSessionId]
+    }
+}
+
+// MARK: - Fixture rows
+
+private func rootRow(id: String = "root-1") -> DaemonSessionInfo {
+    DaemonSessionInfo(
+        activeSessionId: id,
+        sessionId: id,
+        name: "bot-alpha",
+        activity: "idle",
+        hasLiveWorker: true,
+        lastActivityAt: date(0),
+        rlmDepth: 0,
+        sessionFile: "/tmp/pf-child/\(id).jsonl"
+    )
+}
+
+private func childRow(
+    id: String,
+    parentFile: String,
+    depth: Int,
+    online: Bool,
+    firstMessage: String? = nil,
+    taskState: String? = nil
+) -> DaemonSessionInfo {
+    DaemonSessionInfo(
+        activeSessionId: id,
+        sessionId: id,
+        name: "\(id)-worker",
+        activity: "idle",
+        hasLiveWorker: online,
+        lastActivityAt: date(50),
+        rlmDepth: depth,
+        firstMessage: firstMessage,
+        sessionFile: "/tmp/pf-child/\(id).jsonl",
+        parentSessionPath: parentFile,
+        rlmChildId: id,
+        createdAt: date(10),
+        taskState: taskState,
+        status: SessionStatus(modelName: "demo-glm-5.3")
+    )
+}
+
+/// The default fake tree: root with a loaded child (sub-1), a loaded
+/// grandchild (sub-1-1), a finished child (sub-2) and a failed one (sub-err).
+private func defaultRows() -> [DaemonSessionInfo] {
+    [
+        rootRow(),
+        childRow(
+            id: "sub-1",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: true,
+            firstMessage: "Fake task for sub-1."
+        ),
+        childRow(
+            id: "sub-1-1",
+            parentFile: "/tmp/pf-child/sub-1.jsonl",
+            depth: 2,
+            online: true,
+            firstMessage: "Fake task for the grandchild."
+        ),
+        childRow(
+            id: "sub-2",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: false,
+            firstMessage: "Fake task for sub-2.",
+            taskState: "completed"
+        ),
+        childRow(
+            id: "sub-err",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: false,
+            firstMessage: "Fake task that failed.",
+            taskState: "error"
+        ),
+    ]
+}
+
+private func fakeSnapshot(sessionId: String, messages: [JSONValue] = []) -> DaemonSnapshot {
+    DaemonSnapshot(
+        activeSessionId: sessionId,
+        sessionFile: "/tmp/pf-child/\(sessionId).jsonl",
+        snapshot: .object([
+            "state": .object([
+                "status": .string("idle"),
+                "isStreaming": .bool(false),
+            ]),
+        ]),
+        messages: messages,
+        lastEventSequence: 1,
+        lastEventGeneration: "g1",
+        chunkCount: 1
+    )
+}
+
+private func assistantMessage(_ text: String) -> JSONValue {
+    .object([
+        "role": .string("assistant"),
+        "content": .array([
+            .object([
+                "type": .string("text"),
+                "text": .string(text),
+            ]),
+        ]),
+        "timestamp": .string("2026-01-01T00:00:00Z"),
+    ])
+}
+
+private func terminalNoticeMessage(childId: String, preview: String) -> JSONValue {
+    .object([
+        "role": .string("custom"),
+        "customType": .string("rlm_child_terminal_notice"),
+        "display": .bool(true),
+        "content": .string("[child-exited: completed child:\(childId)]"),
+        "details": .object([
+            "kind": .string("completed"),
+            "childId": .string(childId),
+            "sessionName": .string("\(childId)-worker"),
+            "lastAssistantTextPreview": .string(preview),
+        ]),
+        "timestamp": .string("2026-01-01T00:00:00Z"),
+    ])
+}
+
+private func sessionEventFrame(
+    sessionId: String,
+    sequence: Int,
+    event: JSONValue
+) -> DaemonEventFrame {
+    DaemonEventFrame(
+        type: "session_event",
+        value: .object([
+            "activeSessionId": .string(sessionId),
+            "event": event,
+            "meta": .object([
+                "sequence": .int(Int64(sequence)),
+                "cursor": .object([
+                    "generation": .string("g1"),
+                    "sequence": .int(Int64(sequence)),
+                ]),
+            ]),
+        ])
+    )
+}
+
+@MainActor
+private func makeViewModel(
+    dir: URL,
+    lister: FakeChildLister,
+    attacher: FakeChildAttacher,
+    sender: FakeChildSender = FakeChildSender(),
+    statusController: (any SessionStatusController)? = nil
+) -> FleetViewModel {
+    FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(
+            fleetFile: writeFleetJSON(
+                dir,
+                botsJSON: #"""
+                    {"name": "bot-alpha", "sessionId": "root-1", "status": "active"}
+                    """#
+            ),
+            lister: lister
+        ),
+        attacher: attacher,
+        sender: sender,
+        creator: DaemonSessionCreator(socketPath: "/tmp/pf-child-no-daemon.sock"),
+        statusController: statusController
+    )
+}
+
+// MARK: - Attach on select / detach on leave
+
+@Test @MainActor func selectingAChildAttachesOnlyWhileItIsViewed() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Child hello.")]),
+        "sub-1-1": fakeSnapshot(sessionId: "sub-1-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+
+    // Selecting the loaded child attaches to it (issue #51); the root keeps
+    // its own attachment (notices and unread keep flowing).
+    vm.selectSubagentNode("sub-1")
+    #expect(vm.isViewingSubagentChild)
+    #expect(vm.viewedSubagentChild?.id == "sub-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+    #expect(attacher.recordedAttachedIds().last == "sub-1")
+    #expect(await waitUntil { vm.childConversation.items.isEmpty == false })
+    #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
+
+    // Leaving the child view (back to the root) detaches the child only.
+    vm.selectSubagentNode(nil)
+    #expect(!vm.isViewingSubagentChild)
+    #expect(await waitUntil { attacher.latestHandle(for: "sub-1")?.isDetached() == true })
+    #expect(vm.childConnectionState == .none)
+    #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
+
+    // An unloaded child never attaches: the summary page takes over (fm-031).
+    let attachedCountBefore = attacher.recordedAttachedIds().count
+    vm.selectSubagentNode("sub-2")
+    #expect(vm.isViewingSubagentChild)
+    #expect(vm.childConnectionState == .none)
+    #expect(attacher.recordedAttachedIds().count == attachedCountBefore)
+    vm.stop()
+}
+
+@Test @MainActor func switchingSidebarRootsDetachesTheViewedChild() async throws {
+    let dir = makeTempDir()
+    let rows = defaultRows() + [
+        DaemonSessionInfo(
+            activeSessionId: "root-2",
+            sessionId: "root-2",
+            name: "bot-beta",
+            activity: "idle",
+            hasLiveWorker: true,
+            rlmDepth: 0,
+            sessionFile: "/tmp/pf-child/root-2.jsonl"
+        ),
+    ]
+    let lister = FakeChildLister(sessions: rows)
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+        "root-2": fakeSnapshot(sessionId: "root-2"),
+    ])
+    let fleetFile = writeFleetJSON(
+        dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "root-1", "status": "active"},
+            {"name": "bot-beta", "sessionId": "root-2", "status": "active"}
+            """#
+    )
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    vm.selectSubagentNode("sub-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+
+    // Selecting another root resets the tree selection (issue #50) and
+    // detaches the child (issue #51).
+    vm.select("bot-beta")
+    #expect(!vm.isViewingSubagentChild)
+    #expect(await waitUntil { attacher.latestHandle(for: "sub-1")?.isDetached() == true })
+    #expect(vm.childConnectionState == .none)
+    vm.stop()
+}
+
+// MARK: - Read-only guard
+
+@Test @MainActor func childViewIsReadOnlyAndNeverSends() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let sender = FakeChildSender()
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, sender: sender)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+
+    vm.setDraft("hello from the user", for: "bot-alpha")
+    #expect(vm.canSendCurrentDraft)
+
+    vm.selectSubagentNode("sub-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+    // The composer is read-only while a child is viewed (issue #51) — even a
+    // caller that bypasses the UI cannot send.
+    #expect(!vm.canSendCurrentDraft)
+    await vm.sendMessage(mode: .steer)
+    #expect(sender.recordedSends().isEmpty)
+    #expect(vm.pendingMessages(for: "bot-alpha").isEmpty)
+
+    // Back at the root, sending works again.
+    vm.selectSubagentNode(nil)
+    #expect(vm.canSendCurrentDraft)
+    await vm.sendMessage(mode: .steer)
+    #expect(sender.recordedSends().count == 1)
+    vm.stop()
+}
+
+// MARK: - Summary page data (roster row + terminal notice)
+
+@Test @MainActor func finishedChildSummaryUsesTaskAndNoticeAnswerPreview() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    // The root's history carries the terminal notice of the finished child.
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(
+            sessionId: "root-1",
+            messages: [terminalNoticeMessage(childId: "sub-2", preview: "Fake audit done, all mock data.")]
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+
+    // The notice was harvested from the root's attach snapshot (issue #51).
+    vm.selectSubagentNode("sub-2")
+    let node = vm.viewedSubagentChild
+    #expect(node?.taskText == "Fake task for sub-2.")
+    #expect(node?.outcome == .done)
+    #expect(node?.workerLoaded == false)
+    #expect(vm.subagentAnswerPreview(for: node!) == "Fake audit done, all mock data.")
+    #expect(vm.childConnectionState == .none)
+    vm.stop()
+}
+
+@Test @MainActor func liveTerminalNoticeUpdatesTheAnswerPreview() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    let rootHandle = attacher.latestHandle(for: "root-1")
+
+    // The daemon tells the parent a child terminated while we watch: the
+    // notice's preview becomes the child's summary answer (issue #51).
+    rootHandle?.push(
+        sessionEventFrame(
+            sessionId: "root-1",
+            sequence: 7,
+            event: .object([
+                "type": .string("message_end"),
+                "message": terminalNoticeMessage(
+                    childId: "sub-2",
+                    preview: "Finished live with a fake answer."
+                ),
+            ])
+        )
+    )
+    vm.selectSubagentNode("sub-2")
+    let node = vm.viewedSubagentChild
+    // The event is delivered on the main actor; give the run loop a beat.
+    #expect(
+        await waitUntil({ vm.subagentAnswerPreview(for: node!) == "Finished live with a fake answer." })
+    )
+    vm.stop()
+}
+
+@Test @MainActor func childFinishingWhileViewedKeepsItsAnswerPreview() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(
+            sessionId: "sub-1",
+            messages: [assistantMessage("The child's final fake answer.")]
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    vm.selectSubagentNode("sub-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+
+    // The worker goes away (passivated / finished): the roster refresh moves
+    // the view to the summary page, and the last assistant text the child
+    // produced is kept as its answer preview (issue #51).
+    var rows = defaultRows()
+    rows.removeAll { $0.activeSessionId == "sub-1" }
+    rows.append(
+        childRow(
+            id: "sub-1",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: false,
+            firstMessage: "Fake task for sub-1.",
+            taskState: "completed"
+        )
+    )
+    lister.setSessions(rows)
+    await vm.refreshNow()
+
+    #expect(vm.viewedSubagentChild?.id == "sub-1")
+    #expect(vm.viewedSubagentChild?.workerLoaded == false)
+    #expect(await waitUntil {
+        attacher.latestHandle(for: "sub-1")?.isDetached() == true
+    })
+    #expect(vm.childConnectionState == .none)
+    #expect(
+        vm.subagentAnswerPreview(for: vm.viewedSubagentChild!) == "The child's final fake answer."
+    )
+    vm.stop()
+}
+
+// MARK: - Deletion fallback and stable selection
+
+@Test @MainActor func deletedViewedChildFallsBackToItsParentWithANotice() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+        "sub-1-1": fakeSnapshot(sessionId: "sub-1-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    vm.selectSubagentNode("sub-1-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+
+    // The grandchild's row disappears: the view falls back to its parent
+    // (sub-1) and shows a notice (issue #51).
+    var rows = defaultRows()
+    rows.removeAll { $0.activeSessionId == "sub-1-1" }
+    lister.setSessions(rows)
+    await vm.refreshNow()
+
+    #expect(vm.selectedSubagentNode?.id == "sub-1")
+    #expect(vm.isViewingSubagentChild)
+    #expect(vm.childViewNotice != nil)
+    vm.clearChildViewNotice()
+    #expect(vm.childViewNotice == nil)
+
+    // The child row disappears too: the root takes over, silently (its
+    // parent is the root, which is always there).
+    rows.removeAll { $0.activeSessionId == "sub-1" }
+    lister.setSessions(rows)
+    await vm.refreshNow()
+    #expect(!vm.isViewingSubagentChild)
+    #expect(vm.selectedSubagentNode?.id == "root-1")
+    vm.stop()
+}
+
+@Test @MainActor func newChildrenNeverMoveTheTreeSelection() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    vm.selectSubagentNode("sub-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+
+    // A brand-new sibling appears: the selection stays where it was
+    // (issue #51).
+    var rows = defaultRows()
+    rows.append(
+        childRow(
+            id: "sub-new",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: true,
+            firstMessage: "A brand-new fake task."
+        )
+    )
+    lister.setSessions(rows)
+    await vm.refreshNow()
+
+    #expect(vm.selectedSubagentNode?.id == "sub-1")
+    #expect(vm.viewedSubagentPath.map(\.id) == ["root-1", "sub-1"])
+    vm.stop()
+}
+
+// MARK: - Cmd+[ (go to parent)
+
+@Test @MainActor func goToParentWalksTheBreadcrumbUpwards() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+        "sub-1-1": fakeSnapshot(sessionId: "sub-1-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+
+    // At the root Cmd+[ does nothing.
+    #expect(!vm.canGoToParentSubagentNode)
+    vm.goToParentSubagentNode()
+    #expect(vm.selectedSubagentNode?.id == "root-1")
+
+    // Grandchild -> child -> root, one level per press (issue #51).
+    vm.selectSubagentNode("sub-1-1")
+    #expect(vm.viewedSubagentPath.map(\.id) == ["root-1", "sub-1", "sub-1-1"])
+    #expect(vm.canGoToParentSubagentNode)
+    vm.goToParentSubagentNode()
+    #expect(vm.selectedSubagentNode?.id == "sub-1")
+    vm.goToParentSubagentNode()
+    #expect(vm.selectedSubagentNode?.id == "root-1")
+    #expect(!vm.isViewingSubagentChild)
+    vm.stop()
+}
+
+// MARK: - Failed child: red dot
+
+@Test @MainActor func openingAFailedChildClearsTheRedDot() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+
+    // The failed descendant is unseen: red dot on the row.
+    #expect(vm.hasUnopenedSubagentFailure("bot-alpha"))
+    #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == true)
+
+    // Opening the failed child clears it and persists the open time
+    // (issue #51), like opening the panel does.
+    vm.selectSubagentNode("sub-err")
+    #expect(vm.viewedSubagentChild?.outcome == .error)
+    #expect(vm.hasUnopenedSubagentFailure("bot-alpha") == false)
+    #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == false)
+    let saved = StateStore(url: dir.appendingPathComponent("state.json")).load()
+    #expect(saved.subagentPanelOpenedAt["bot-alpha"] != nil)
+    vm.stop()
+}
+
+// MARK: - Child transcript and ctx
+
+@Test @MainActor func childLiveEventsFeedTheChildConversationOnly() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    let rootItemsBefore = vm.conversation.items.count
+    vm.selectSubagentNode("sub-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+    let childHandle = attacher.latestHandle(for: "sub-1")
+
+    // A live event on the child lands in the child conversation, not the
+    // root's (issue #51).
+    childHandle?.push(
+        sessionEventFrame(
+            sessionId: "sub-1",
+            sequence: 4,
+            event: .object([
+                "type": .string("message_end"),
+                "message": assistantMessage("Live fake child reply."),
+            ])
+        )
+    )
+    #expect(await waitUntil {
+        vm.childConversation.items.contains { item in
+            if case let .assistant(assistant) = item {
+                return assistant.text == "Live fake child reply."
+            }
+            return false
+        }
+    })
+    #expect(vm.conversation.items.count == rootItemsBefore)
+    vm.stop()
+}
+
+@Test @MainActor func childContextStatsFollowTheViewedChild() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let statusController = FakeChildStatusController(statsBySession: [
+        "sub-1": ContextStats(contextTokens: 61_000, contextWindow: 300_000)
+    ])
+    let vm = makeViewModel(
+        dir: dir,
+        lister: lister,
+        attacher: attacher,
+        statusController: statusController
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(vm.childContextStats == nil)
+
+    // Attaching to the child fetches its ctx readout (issue #51).
+    vm.selectSubagentNode("sub-1")
+    #expect(await waitUntil { vm.childContextStats != nil })
+    #expect(vm.childContextStats?.percent == 20)
+
+    // Leaving the child view clears it.
+    vm.selectSubagentNode(nil)
+    #expect(await waitUntil { vm.childContextStats == nil })
+    vm.stop()
+}

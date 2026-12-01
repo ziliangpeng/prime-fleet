@@ -30,6 +30,13 @@
 ///
 /// Issue #49 adds the one-click path: `quickCreateSession` reuses the create
 /// flow with the home directory and no model, so "+" and Cmd+N need no sheet.
+///
+/// Issue #51 makes the main pane follow the subagent tree selection: a
+/// loaded child is attached read-only while (and only while) it is viewed
+/// (`childConversation`), an unloaded or finished child shows a summary
+/// page built from roster rows and the parent's child-terminal notices, and
+/// a deleted viewed child falls back to its parent with a notice. Nothing is
+/// ever sent to a child.
 import Foundation
 import Observation
 
@@ -102,6 +109,26 @@ public final class FleetViewModel {
     /// The tree node selected in the panel; `nil` means the root (issue #50).
     /// Reset to the root whenever the sidebar selection changes roots.
     public private(set) var selectedSubagentNodeID: String?
+
+    // MARK: - Subagent child view state (issue #51)
+
+    /// The viewed child's live transcript (issue #51): a second conversation
+    /// model, separate from the root's, loaded only while a loaded child is
+    /// viewed.
+    public private(set) var childConversation = ConversationModel()
+    /// Connection state of the viewed child's attachment (issue #51).
+    public private(set) var childConnectionState: ConversationConnectionState = .none
+    /// Context size vs window of the viewed child (`get_session_stats`,
+    /// issue #51); `nil` hides the child's ctx readout.
+    public private(set) var childContextStats: ContextStats?
+    /// Notice shown after the viewed child disappeared from the roster
+    /// (issue #51); dismissed by the user.
+    public private(set) var childViewNotice: String?
+    /// Final-answer previews of finished children (issue #51), keyed by the
+    /// child's `rlmChildId`: captured from the parent's
+    /// `rlm_child_terminal_notice` events and snapshots, and from the
+    /// child's own transcript when its worker stops while viewed.
+    private var childAnswerPreviews: [String: String] = [:]
 
     // MARK: - New-session sheet state (issue #27)
 
@@ -356,6 +383,7 @@ public final class FleetViewModel {
         isStarted = false
         refresher?.stop()
         refresher = nil
+        teardownChildAttachment(resetConversation: false)
         teardownAttachment(resetConversation: false)
     }
 
@@ -593,6 +621,9 @@ public final class FleetViewModel {
     }
 
     public var canSendCurrentDraft: Bool {
+        // The composer is read-only while a subagent child is viewed; the
+        // user talks to the parent (issue #51).
+        guard !isViewingSubagentChild else { return false }
         guard let key = selectedKey, entriesByList[visibleList]?[key] != nil else { return false }
         guard !isSending(key), !isWaking(key) else { return false }
         return !draft(for: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -613,6 +644,9 @@ public final class FleetViewModel {
     /// and updates Recent ordering. On failure, keeps the text in the draft and
     /// sets an error line without changing `lastSentAt`.
     public func sendMessage(for key: String, mode: SendMode = .steer) async {
+        // Read-only guard: nothing is ever sent to a subagent child
+        // (issue #51) — even if a caller bypasses the read-only composer.
+        guard !isViewingSubagentChild else { return }
         let list = visibleList
         let id = SidebarEntryID(list, key)
         guard let entry = entriesByList[list]?[key] else { return }
@@ -995,11 +1029,34 @@ public final class FleetViewModel {
         setSubagentPanelVisible(!isSubagentPanelVisible)
     }
 
-    /// Select a tree node in the panel (issue #50: only the tree selection
-    /// moves; the child conversation view is a later issue). `nil` selects
-    /// the root.
+    /// Select a tree node in the panel (issue #50). `nil` selects the root.
+    /// Issue #51: the main pane follows — selecting a child shows it there
+    /// (live read-only conversation when its worker is loaded, the summary
+    /// page otherwise); selecting the root returns to the root conversation.
+    /// Opening a failed child (or a subtree with a failure) clears the
+    /// root's red dot, like opening the panel.
     public func selectSubagentNode(_ id: String?) {
         selectedSubagentNodeID = id
+        markSubagentFailuresSeenIfViewingFailedChild()
+        syncChildAttachment()
+    }
+
+    /// Cmd+[ (issue #51): select the parent of the tree selection; a no-op
+    /// at the root. Selecting the root re-attaches the root conversation.
+    public func goToParentSubagentNode() {
+        let path = viewedSubagentPath
+        guard path.count >= 2 else { return }
+        selectSubagentNode(path[path.count - 2].id)
+    }
+
+    /// Whether `goToParentSubagentNode()` would do anything (issue #51).
+    public var canGoToParentSubagentNode: Bool {
+        viewedSubagentPath.count >= 2
+    }
+
+    /// Dismiss the deleted-child notice (issue #51).
+    public func clearChildViewNotice() {
+        childViewNotice = nil
     }
 
     /// The tree node the panel shows as selected: the chosen node, or the
@@ -1008,6 +1065,42 @@ public final class FleetViewModel {
         guard let tree = selectedSubagentTree else { return nil }
         guard let id = selectedSubagentNodeID, id != tree.id else { return tree }
         return findNode(id: id, in: tree) ?? tree
+    }
+
+    /// The subagent node the main pane shows (issue #51); `nil` when the
+    /// root conversation is shown (or the selected id matches no node).
+    public var viewedSubagentChild: SubagentNode? {
+        guard let tree = selectedSubagentTree,
+            let id = selectedSubagentNodeID,
+            id != tree.id
+        else { return nil }
+        return findNode(id: id, in: tree)
+    }
+
+    /// Whether the main pane currently shows a subagent child instead of the
+    /// selected root (issue #51). While this is true the composer is
+    /// read-only.
+    public var isViewingSubagentChild: Bool {
+        viewedSubagentChild != nil
+    }
+
+    /// The breadcrumb path to the viewed node, root first (issue #51):
+    /// `[root]` when the root itself is shown, `[root, child, grandchild]`
+    /// when a grandchild is viewed.
+    public var viewedSubagentPath: [SubagentNode] {
+        guard let tree = selectedSubagentTree else { return [] }
+        guard let id = selectedSubagentNodeID, let path = tree.path(to: id) else { return [tree] }
+        return path
+    }
+
+    /// The final-answer preview of a child (issue #51): the parent's
+    /// child-terminal notice when one was captured, else the roster row's
+    /// own preview field when a daemon reports one. `nil` hides the section.
+    public func subagentAnswerPreview(for node: SubagentNode) -> String? {
+        if let childId = node.rlmChildId, let preview = childAnswerPreviews[childId] {
+            return preview
+        }
+        return node.answerPreview
     }
 
     private func findNode(id: String, in node: SubagentNode) -> SubagentNode? {
@@ -1107,11 +1200,309 @@ public final class FleetViewModel {
         guard key != statusActionStateKey else { return }
         statusActionStateKey = key
         resetStatusActionState()
+        // The tree selection reset above leaves any child view, so the
+        // child attachment detaches (issue #51).
+        syncChildAttachment()
         // Selecting an online entry fetches its context size right away
         // (issue #42); the attach that follows refetches after the snapshot.
         if let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil {
             Task { await loadContextStats() }
         }
+    }
+
+    // MARK: - Subagent child view attachment (issue #51)
+
+    /// Length of a captured final-answer preview (issue #51).
+    private static let childAnswerPreviewLength = 280
+
+    /// The child the current attachment serves: its tree-node id (which is
+    /// the daemon row's live `activeSessionId` while the worker is loaded).
+    private struct ChildAttachTarget: Equatable {
+        let nodeID: String
+        let activeSessionId: String
+    }
+
+    private var childTarget: ChildAttachTarget?
+    private var childAttachGeneration: UInt64 = 0
+    private var childAttachTask: Task<Void, Never>?
+    private var childActiveHandle: (any AttachedSessionHandle)?
+    private var childContextStatsGeneration: UInt64 = 0
+
+    /// Issue #51: attach to the viewed child while — and only while — it is
+    /// viewed and its worker is loaded (same protocol as a root; the root's
+    /// own attachment stays as it is). An unloaded or finished child never
+    /// attaches: it shows the summary page (fm-031 — no wake, no load
+    /// button). Leaving the child view detaches.
+    private func syncChildAttachment() {
+        guard let child = viewedSubagentChild, child.workerLoaded else {
+            teardownChildAttachment()
+            return
+        }
+        let target = ChildAttachTarget(nodeID: child.id, activeSessionId: child.id)
+        if childTarget == target {
+            switch childConnectionState {
+            case .attaching, .attached, .reconnecting:
+                return
+            case .none, .offline, .error:
+                break
+            }
+        }
+        teardownChildAttachment(resetConversation: childTarget?.nodeID != target.nodeID)
+        childTarget = target
+        beginChildAttach(target: target, isReconnect: false)
+    }
+
+    private func beginChildAttach(target: ChildAttachTarget, isReconnect: Bool) {
+        childAttachGeneration += 1
+        let generation = childAttachGeneration
+        childAttachTask?.cancel()
+
+        if !isReconnect {
+            childConnectionState = .attaching
+        }
+
+        let cursor = isReconnect ? childConversation.resumeCursor : nil
+        let attacher = self.attacher
+
+        childAttachTask = Task { @MainActor [weak self] in
+            do {
+                let result = try await attacher.attach(
+                    activeSessionId: target.activeSessionId,
+                    resumeCursor: cursor,
+                    onEvent: { [weak self] frame in
+                        Task { @MainActor [weak self] in
+                            self?.handleChildLiveEvent(frame, generation: generation, target: target)
+                        }
+                    },
+                    onDisconnect: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            self?.handleChildDisconnect(generation: generation, target: target)
+                        }
+                    }
+                )
+
+                guard let self, self.childAttachGeneration == generation, !Task.isCancelled else {
+                    await result.handle.detach()
+                    return
+                }
+
+                self.childActiveHandle = result.handle
+                // A resume reconnect that replays no messages keeps what the
+                // previous attachment already rendered (mirrors the root path).
+                let keepExistingOnReplay = isReconnect
+                    && result.snapshot.activeSessionId == self.childConversation.activeSessionId
+                    && result.snapshot.messages.isEmpty
+                    && !self.childConversation.items.isEmpty
+                if !keepExistingOnReplay {
+                    self.childConversation.load(snapshot: result.snapshot)
+                }
+                self.childConnectionState = .attached
+                result.handle.startDeliveringEvents()
+                await self.loadChildContextStats(for: target)
+            } catch {
+                guard let self, self.childAttachGeneration == generation, !Task.isCancelled else {
+                    return
+                }
+                if isReconnect {
+                    self.scheduleChildReconnect(
+                        generation: generation,
+                        target: target,
+                        reason: String(describing: error)
+                    )
+                } else {
+                    self.childConnectionState = .error(String(describing: error))
+                }
+            }
+        }
+    }
+
+    private func handleChildLiveEvent(
+        _ frame: DaemonEventFrame,
+        generation: UInt64,
+        target: ChildAttachTarget
+    ) {
+        guard childAttachGeneration == generation, childTarget == target else { return }
+
+        if frame.type == "daemon_closing" {
+            handleChildDisconnect(generation: generation, target: target)
+            return
+        }
+
+        if frame.type == "session_closed" {
+            // The child's worker stopped (finished or was killed): keep its
+            // final answer as the summary preview, detach, and let the roster
+            // refresh switch the view to the summary page (issue #51).
+            captureChildAnswerPreview(conversation: childConversation, nodeID: target.nodeID)
+            teardownChildAttachment()
+            Task { [weak self] in
+                await self?.refreshNow()
+            }
+            return
+        }
+
+        _ = childConversation.apply(frame)
+        // The child's ctx readout moves at turn boundaries and compactions,
+        // like the root's (issue #51).
+        if let eventType = frame.sessionEventType,
+            eventType == "turn_end" || eventType == "agent_end" || eventType.contains("compaction")
+        {
+            Task { await loadChildContextStats(for: target) }
+        }
+    }
+
+    private func handleChildDisconnect(generation: UInt64, target: ChildAttachTarget) {
+        guard childAttachGeneration == generation, childTarget == target else { return }
+        childActiveHandle = nil
+        scheduleChildReconnect(generation: generation, target: target, reason: "Reconnecting to daemon…")
+    }
+
+    private func scheduleChildReconnect(generation: UInt64, target: ChildAttachTarget, reason: String) {
+        guard childAttachGeneration == generation, childTarget == target else { return }
+        childConnectionState = .reconnecting(reason)
+        let delay = reconnectDelay
+        childAttachTask?.cancel()
+        childAttachTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            guard let self, self.childAttachGeneration == generation, !Task.isCancelled else { return }
+            guard self.childTarget == target else { return }
+            self.beginChildAttach(target: target, isReconnect: true)
+        }
+    }
+
+    /// Detach from the viewed child (issue #51). Before dropping the
+    /// conversation, its last finalized assistant text is kept as the
+    /// child's answer preview, so the summary page of a child that finished
+    /// while viewed shows what it last said.
+    private func teardownChildAttachment(resetConversation: Bool = true) {
+        childAttachGeneration += 1
+        childAttachTask?.cancel()
+        childAttachTask = nil
+        let handle = childActiveHandle
+        childActiveHandle = nil
+        if let target = childTarget {
+            captureChildAnswerPreview(conversation: childConversation, nodeID: target.nodeID)
+        }
+        childTarget = nil
+        if let handle {
+            Task { await handle.detach() }
+        }
+        if resetConversation {
+            childConversation = ConversationModel()
+            childContextStatsGeneration &+= 1
+            childContextStats = nil
+        }
+        childConnectionState = .none
+    }
+
+    /// Fetch the viewed child's context size against its model's window
+    /// (`get_session_stats`, issue #51) — on attach and after the child's
+    /// turn boundaries; never on a timer. Failures just hide the readout.
+    private func loadChildContextStats(for target: ChildAttachTarget) async {
+        childContextStatsGeneration &+= 1
+        guard let statusController else {
+            childContextStats = nil
+            return
+        }
+        let generation = childContextStatsGeneration
+        do {
+            let stats = try await statusController.contextStats(activeSessionId: target.activeSessionId)
+            guard childContextStatsGeneration == generation, childTarget == target else { return }
+            childContextStats = stats
+        } catch {
+            guard childContextStatsGeneration == generation, childTarget == target else { return }
+            childContextStats = nil
+        }
+    }
+
+    /// Keep the child's last finalized assistant text as its answer preview
+    /// (issue #51), truncated to a sane length.
+    private func captureChildAnswerPreview(conversation: ConversationModel, nodeID: String) {
+        guard let node = selectedSubagentTree.flatMap({ $0.path(to: nodeID)?.last }),
+            let childId = node.rlmChildId
+        else { return }
+        for item in conversation.items.reversed() {
+            if case let .assistant(assistant) = item, !assistant.isStreaming, !assistant.text.isEmpty {
+                childAnswerPreviews[childId] = String(
+                    assistant.text.prefix(Self.childAnswerPreviewLength)
+                )
+                return
+            }
+        }
+    }
+
+    /// Issue #51: the daemon tells the parent when a child terminates with a
+    /// `rlm_child_terminal_notice` custom message carrying
+    /// `details.childId` and `details.lastAssistantTextPreview`. Captured
+    /// from the root's live events and attach snapshots, it is the summary
+    /// page's answer preview for children that finished unwatched.
+    private func captureChildTerminalNotice(_ frame: DaemonEventFrame) {
+        guard frame.type == "session_event" else { return }
+        guard let message = frame.value["event"]?["message"] else { return }
+        captureChildTerminalNotice(message: message)
+    }
+
+    private func captureChildTerminalNotice(message: JSONValue) {
+        guard message["role"]?.stringValue == "custom",
+            message["customType"]?.stringValue == "rlm_child_terminal_notice",
+            let details = message["details"],
+            let childId = details["childId"]?.stringValue,
+            let preview = details["lastAssistantTextPreview"]?.stringValue,
+            !preview.isEmpty
+        else { return }
+        childAnswerPreviews[childId] = preview
+    }
+
+    /// Issue #51: opening a failed child (or a subtree containing a failure)
+    /// clears the root's red dot, exactly like opening the panel: the root's
+    /// failures count as seen from now on.
+    private func markSubagentFailuresSeenIfViewingFailedChild() {
+        guard let child = viewedSubagentChild else { return }
+        guard child.outcome == .error || !child.errorDescendants.isEmpty else { return }
+        markSubagentFailuresSeen()
+    }
+
+    /// Record that the selected root's subagent failures are seen now
+    /// (issue #51; the same bookkeeping as opening the panel, issue #50).
+    private func markSubagentFailuresSeen() {
+        guard let key = selectedKey else { return }
+        let openedAt = now()
+        if state.subagentPanelOpenedAt[key] != openedAt {
+            state.subagentPanelOpenedAt[key] = openedAt
+            persistState()
+        }
+        recomputeSubagentFailureFlags()
+    }
+
+    /// Issue #51: a roster refresh can delete the viewed child (its row left
+    /// the list, or its parent linkage broke). The view then falls back to
+    /// the child's parent — the root when the parent is gone too — and shows
+    /// a notice. New children never move the selection.
+    private func reconcileViewedChildAfterRoster(previousForest: SubagentForest) {
+        guard let tree = selectedSubagentTree,
+            let selectedID = selectedSubagentNodeID,
+            selectedID != tree.id,
+            tree.path(to: selectedID) == nil
+        else { return }
+
+        // Where the child used to sit: its parent from the previous
+        // forest's path (root first). Without a previous path the root takes
+        // over silently.
+        var fallbackID: String? = tree.id
+        var childName: String?
+        if let entry = selectedEntry,
+            let previousTree = previousForest.tree(matching: SubagentForest.RootIdentity(entry: entry)),
+            let oldPath = previousTree.path(to: selectedID)
+        {
+            childName = oldPath.last?.name
+            fallbackID = oldPath.count >= 2 ? oldPath[oldPath.count - 2].id : tree.id
+        }
+        selectedSubagentNodeID = fallbackID == tree.id ? nil : fallbackID
+        if let childName {
+            childViewNotice = "\(childName) is no longer listed — showing its parent."
+        }
+        syncChildAttachment()
     }
 
     // MARK: - Creating a new session (issue #27, P9; #36)
@@ -1331,6 +1722,9 @@ public final class FleetViewModel {
         rosterFailure = snapshot.failure
 
         // The subagent trees follow the raw rows of every refresh (issue #50).
+        // The previous forest is kept for the viewed-child reconciliation
+        // below (issue #51).
+        let previousForest = subagentForest
         subagentForest = SubagentForest.build(rows: snapshot.rawSessions)
 
         var stateChanged = false
@@ -1431,6 +1825,12 @@ public final class FleetViewModel {
         // The red dots depend on the fresh rows AND the fresh sidebar entries
         // (issue #50), so they recompute last.
         recomputeSubagentFailureFlags()
+
+        // The child view follows the fresh tree: a deleted viewed child
+        // falls back to its parent, a finished one switches to the summary
+        // page, and the child attachment follows the worker axis (issue #51).
+        reconcileViewedChildAfterRoster(previousForest: previousForest)
+        syncChildAttachment()
 
         syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)
@@ -1655,6 +2055,12 @@ public final class FleetViewModel {
                 if !keepExistingOnReplay {
                     self.conversation.load(snapshot: result.snapshot)
                 }
+                // Children that finished before this attach left their
+                // terminal notices in the history: harvest their answer
+                // previews for the child summary pages (issue #51).
+                for message in result.snapshot.messages {
+                    self.captureChildTerminalNotice(message: message)
+                }
                 // The thinking-level menu needs the session's supported levels
                 // (issue #38); absent in older snapshots.
                 self.availableThinkingLevels = Self.thinkingLevels(from: result.snapshot)
@@ -1722,6 +2128,11 @@ public final class FleetViewModel {
             }
             return
         }
+
+        // A child's terminal notice carries its final answer preview for the
+        // child summary page (issue #51); the notice still renders in the
+        // root transcript as before.
+        captureChildTerminalNotice(frame)
 
         let changed = conversation.apply(frame)
         if changed {
@@ -1824,6 +2235,9 @@ public final class FleetViewModel {
             }
             activeHandle = result.handle
             conversation.load(snapshot: result.snapshot)
+            for message in result.snapshot.messages {
+                captureChildTerminalNotice(message: message)
+            }
             availableThinkingLevels = Self.thinkingLevels(from: result.snapshot)
             connectionState = .attached
             reconcilePendingMessages(for: id)

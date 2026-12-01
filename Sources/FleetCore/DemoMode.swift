@@ -1545,6 +1545,24 @@ public enum DemoFixtures {
                 "content": .string("Fake worker finished synthetic audit."),
                 "timestamp": .string(iso(t6)),
             ]),
+            // Issue #51: the daemon's child-terminal notice for the finished
+            // demo child — the source of the child summary page's final
+            // answer preview (fake data).
+            .object([
+                "role": .string("custom"),
+                "customType": .string("rlm_child_terminal_notice"),
+                "display": .bool(true),
+                "content": .string("[child-exited: completed child:audit-worker]"),
+                "details": .object([
+                    "kind": .string("completed"),
+                    "childId": .string("sub-2"),
+                    "sessionName": .string("audit-worker"),
+                    "lastAssistantTextPreview": .string(
+                        "Synthetic audit finished: 12 fake checks ran, 0 failed. All findings are mock data."
+                    ),
+                ]),
+                "timestamp": .string(iso(t6)),
+            ]),
             .object([
                 "role": .string("assistant"),
                 "content": .array([
@@ -1671,10 +1689,33 @@ public enum DemoFixtures {
                 activity: "working",
                 rlmDepth: 1,
                 lastActivityAt: now.addingTimeInterval(-90),
+                // Issue #51: a live child the demo can drill into — the
+                // read-only child conversation attaches to it.
+                firstMessage: "Collect fake release notes for the demo and list three highlights.",
+                messages: [
+                    .object([
+                        "role": .string("user"),
+                        "content": .string("Collect fake release notes for the demo and list three highlights."),
+                        "timestamp": .string(iso(now.addingTimeInterval(-600))),
+                    ]),
+                    .object([
+                        "role": .string("assistant"),
+                        "content": .array([
+                            .object([
+                                "type": .string("text"),
+                                "text": .string(
+                                    "Two fake highlights so far; the third is still being collected. All data is mock."
+                                ),
+                            ]),
+                        ]),
+                        "timestamp": .string(iso(now.addingTimeInterval(-120))),
+                    ]),
+                ],
                 status: SessionStatus(modelName: "demo-glm-5.3"),
                 parentSessionPath: "/tmp/pf-demo-sessions/fake-session-alpha.jsonl",
                 rlmChildId: "sub-1",
-                createdAt: now.addingTimeInterval(-600)
+                createdAt: now.addingTimeInterval(-600),
+                stats: ContextStats(contextTokens: 61_000, contextWindow: 300_000)
             ),
             DemoSession(
                 activeSessionId: "fake-sub-notes",
@@ -1682,10 +1723,12 @@ public enum DemoFixtures {
                 activity: "idle",
                 rlmDepth: 2,
                 lastActivityAt: now.addingTimeInterval(-45),
+                firstMessage: "Draft the fake release-notes bullet points.",
                 status: SessionStatus(modelName: "demo-glm-5.3"),
                 parentSessionPath: "/tmp/pf-demo-sessions/fake-sub-research.jsonl",
                 rlmChildId: "sub-1-1",
-                createdAt: now.addingTimeInterval(-120)
+                createdAt: now.addingTimeInterval(-120),
+                stats: ContextStats(contextTokens: 12_000, contextWindow: 300_000)
             ),
             DemoSession(
                 activeSessionId: "fake-sub-audit",
@@ -1694,6 +1737,10 @@ public enum DemoFixtures {
                 rlmDepth: 1,
                 online: false,
                 lastActivityAt: now.addingTimeInterval(-420),
+                // Issue #51: a finished child for the summary page (fm-031:
+                // no wake, no load button). Its final answer preview comes
+                // from the parent's terminal notice above.
+                firstMessage: "Run the synthetic audit and report the fake findings.",
                 status: SessionStatus(modelName: "demo-neon-4"),
                 parentSessionPath: "/tmp/pf-demo-sessions/fake-session-alpha.jsonl",
                 rlmChildId: "sub-2",
@@ -1707,6 +1754,9 @@ public enum DemoFixtures {
                 rlmDepth: 1,
                 online: false,
                 lastActivityAt: now.addingTimeInterval(-240),
+                // Issue #51: the failed child — its summary page shows the
+                // task and no captured answer.
+                firstMessage: "Clean up the fake scratch files and report.",
                 status: SessionStatus(modelName: "demo-neon-4"),
                 parentSessionPath: "/tmp/pf-demo-sessions/fake-session-alpha.jsonl",
                 rlmChildId: "sub-3",
