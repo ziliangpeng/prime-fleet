@@ -63,7 +63,6 @@ public final class FleetViewModel {
     public private(set) var wakeErrorByEntry: [SidebarEntryID: String] = [:]
     public private(set) var wakingEntries: Set<SidebarEntryID> = []
     public private(set) var sendingEntries: Set<SidebarEntryID> = []
-    public private(set) var terminalError: String?
     public let isDemoMode: Bool
 
     // MARK: - Status-line action state (issue #38)
@@ -124,9 +123,7 @@ public final class FleetViewModel {
     private let sender: any SessionSender
     private let creator: any SessionCreator
     private let statusController: (any SessionStatusController)?
-    private let terminalLauncher: any TerminalLaunching
     private let sessionPath: @Sendable (String) -> String
-    private let cliPath: String
     private let now: @Sendable () -> Date
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
@@ -176,11 +173,9 @@ public final class FleetViewModel {
         sender: any SessionSender = DaemonSessionSender(),
         creator: any SessionCreator = DaemonSessionCreator(),
         statusController: (any SessionStatusController)? = nil,
-        terminalLauncher: any TerminalLaunching = AppleScriptTerminalLauncher(),
         sessionPath: @escaping @Sendable (String) -> String = {
             AgentPaths.transcriptURL(sessionId: $0).path
         },
-        cliPath: String = DaemonDiscovery.cliPath,
         isDemoMode: Bool = false,
         foregroundInterval: TimeInterval = RosterRefresher.foregroundInterval,
         backgroundInterval: TimeInterval = RosterRefresher.backgroundInterval,
@@ -193,9 +188,7 @@ public final class FleetViewModel {
         self.sender = sender
         self.creator = creator
         self.statusController = statusController
-        self.terminalLauncher = terminalLauncher
         self.sessionPath = sessionPath
-        self.cliPath = cliPath
         self.isDemoMode = isDemoMode
         self.foregroundInterval = foregroundInterval
         self.backgroundInterval = backgroundInterval
@@ -207,8 +200,7 @@ public final class FleetViewModel {
     }
 
     /// Production factory wiring `FleetFile`, `DaemonSessionLister`, `DaemonSessionAttacher`,
-    /// `DaemonSessionSender`, `AppleScriptTerminalLauncher`, transcript-mtime fallback for
-    /// offline bots, and `StateStore`.
+    /// `DaemonSessionSender`, transcript-mtime fallback for offline bots, and `StateStore`.
     public static func makeProduction(
         agentDirectory: URL = AgentPaths.agentDirectory(),
         stateStore: StateStore = StateStore(),
@@ -242,9 +234,7 @@ public final class FleetViewModel {
             sender: sender,
             creator: creator,
             statusController: statusController,
-            terminalLauncher: AppleScriptTerminalLauncher(),
             sessionPath: resolveSessionPath,
-            cliPath: cliPath,
             isDemoMode: isDemoMode
         )
     }
@@ -525,7 +515,7 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: true)
     }
 
-    // MARK: - Input, sending, waking, Open in Terminal (P6, P7)
+    // MARK: - Input, sending, waking (P6)
 
     public func draft(for key: String) -> String {
         draftsByEntry[SidebarEntryID(visibleList, key)] ?? ""
@@ -582,10 +572,6 @@ public final class FleetViewModel {
     /// Dismiss the row's wake error (issue #48).
     public func clearWakeError(for key: String) {
         wakeErrorByEntry.removeValue(forKey: SidebarEntryID(visibleList, key))
-    }
-
-    public func clearTerminalError() {
-        terminalError = nil
     }
 
     public func isWaking(_ key: String) -> Bool {
@@ -767,23 +753,6 @@ public final class FleetViewModel {
         } catch {
             wakingEntries.remove(id)
             wakeErrorByEntry[id] = String(describing: error)
-        }
-    }
-
-    /// Build the configured (or default) terminal command for the visible-list
-    /// row `key` and open it in Terminal.app (P4, P7).
-    public func openInTerminal(_ key: String) async {
-        guard let entry = entriesByList[visibleList]?[key] else { return }
-        terminalError = nil
-        let command = TerminalCommandBuilder.buildCommand(
-            for: entry,
-            template: state.terminalCommand,
-            cliPath: cliPath
-        )
-        do {
-            try await terminalLauncher.launch(command: command)
-        } catch {
-            terminalError = String(describing: error)
         }
     }
 

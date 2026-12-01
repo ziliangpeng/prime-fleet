@@ -12,7 +12,7 @@ Dependency graph: (#1, #2) → (#3, #4, #5) → #6 → #7. #5 needs only #2.
 | 4 | FleetCore: conversation model from snapshot + events, Markdown blocks | 1, 2 |
 | 5 | FleetCore: ordering and persistence | 2 |
 | 6 | UI: sidebar and read-only conversation | 3, 4, 5 |
-| 7 | Send (follow-up/steer), wake offline bot, Open in Terminal | 6 |
+| 7 | Send (follow-up/steer), wake offline bot | 6 |
 
 The detailed Objective / Scope / Acceptance criteria live in each GitHub Issue.
 

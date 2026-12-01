@@ -102,9 +102,6 @@ struct SidebarView: View {
                                             viewModel.unpin(entry.key)
                                         }
                                         wakeMenuItem(for: entry, viewModel: viewModel)
-                                        Button("Open in Terminal") {
-                                            Task { await viewModel.openInTerminal(entry.key) }
-                                        }
                                     }
                                 }
                                 .onMove { source, destination in
@@ -140,9 +137,6 @@ struct SidebarView: View {
                                             viewModel.pin(entry.key)
                                         }
                                         wakeMenuItem(for: entry, viewModel: viewModel)
-                                        Button("Open in Terminal") {
-                                            Task { await viewModel.openInTerminal(entry.key) }
-                                        }
                                     }
                                 }
                             }

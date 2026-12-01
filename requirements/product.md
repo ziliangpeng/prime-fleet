@@ -64,7 +64,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
 - Pinned rows have a subtle light blue rounded background (light and dark mode) so Pinned stands out from
   Recent; the selection highlight takes precedence when a pinned row is selected. Recent rows have no row tint.
-- Context menu: Pin / Unpin, Open in Terminal.
+- Context menu: Pin / Unpin.
 - Shortcut: `Cmd+Shift+X` (and Sidebar → Pin / Unpin) toggles pin/unpin of the selected row.
 - Shortcuts: `Cmd+1`…`Cmd+9` (and Sidebar → Go to Bot/Session 1…9) select the N-th visible row in
   the sidebar (Pinned first, then Recent); numbers beyond the list length do nothing.
@@ -117,11 +117,11 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Sending to an offline bot wakes it automatically and shows `waking…` meanwhile.
 - Per-bot drafts are kept while the app runs.
 
-## P7. Open in Terminal — CONFIRMED
+## P7. Open in Terminal — REMOVED (#56)
 
-- Opens the bot in a terminal through a configurable command template with `{name}`, `{sessionId}`,
-  `{activeSessionId}`. The public default uses plain `prime-agent attach` / `prime-agent -r`.
-- The app coexists with terminal clients attached to the same session.
+Removed: unused by the owner, and its AppleScript Terminal.app launcher asks for macOS Automation
+permission, which is hard to grant on a managed machine. No replacement; the app still coexists with
+terminal clients attached to the same session (A3).
 
 ## P8. Out of scope for v1 — CONFIRMED
 

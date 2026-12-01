@@ -6,7 +6,7 @@ import Testing
 // input IME/Return/Option-Return key logic (Enter = steer, Option+Enter =
 // follow-up), composer key cues, pending message mode tags, send (idle /
 // busy follow-up / busy steer), pending bubble reconciliation, failure
-// handling, offline wake, per-bot drafts, and Open in Terminal.
+// handling, offline wake, and per-bot drafts.
 // All daemon interactions go through fakes; no real daemon is ever contacted.
 
 private func makeTempDir(_ prefix: String = "pf-send") -> URL {
@@ -191,28 +191,6 @@ private final class FakeSender: SessionSender, @unchecked Sendable {
         }
         if let error { throw error }
         return wokenId
-    }
-}
-
-private final class FakeTerminalLauncher: TerminalLaunching, @unchecked Sendable {
-    private let lock = NSLock()
-    private var commands: [String] = []
-    private var failure: Error?
-
-    func setFailure(_ error: Error?) {
-        lock.withLock { failure = error }
-    }
-
-    func launchedCommands() -> [String] {
-        lock.withLock { commands }
-    }
-
-    func launch(command: String) async throws {
-        let error: Error? = lock.withLock {
-            commands.append(command)
-            return failure
-        }
-        if let error { throw error }
     }
 }
 
@@ -728,61 +706,6 @@ private func userMessageEventFrame(
     #expect(vm.currentPendingMessages.isEmpty)
     #expect(vm.state.lastSentAt["bot-gamma"] == nil)
     #expect(vm.connectionState == .offline)
-}
-
-// MARK: - Open in Terminal wiring in FleetViewModel
-
-@Test @MainActor func openInTerminalUsesStateTemplateAndReportsErrors() async throws {
-    let dir = makeTempDir("pf-terminal")
-    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
-        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
-        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
-    """#)
-    let storeURL = dir.appendingPathComponent("state.json")
-    let store = StateStore(url: storeURL)
-    let lister = FakeLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "live-alpha-1", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true),
-    ])
-    let launcher = FakeTerminalLauncher()
-
-    let vm = FleetViewModel(
-        store: store,
-        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
-        attacher: FakeAttacher(snapshots: ["live-alpha-1": fakeSnapshot(sessionId: "live-alpha-1")]),
-        sender: FakeSender(),
-        terminalLauncher: launcher,
-        cliPath: "prime-agent"
-    )
-    await vm.refreshNow()
-
-    await vm.openInTerminal("bot-alpha")
-    await vm.openInTerminal("bot-gamma")
-    #expect(launcher.launchedCommands() == [
-        "prime-agent attach live-alpha-1",
-        "prime-agent -r fake-session-gamma",
-    ])
-    #expect(vm.terminalError == nil)
-
-    // Custom template from state.json.
-    try store.save(AppState(terminalCommand: "custom-term {name} {sessionId} {activeSessionId}"))
-    let vm2 = FleetViewModel(
-        store: store,
-        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
-        attacher: FakeAttacher(snapshots: ["live-alpha-1": fakeSnapshot(sessionId: "live-alpha-1")]),
-        sender: FakeSender(),
-        terminalLauncher: launcher,
-        cliPath: "prime-agent"
-    )
-    await vm2.refreshNow()
-    await vm2.openInTerminal("bot-alpha")
-    #expect(launcher.launchedCommands().last == "custom-term bot-alpha fake-session-alpha live-alpha-1")
-
-    // Failure surfaces in terminalError.
-    launcher.setFailure(TerminalLaunchError.osascriptFailed(1, "not authorized"))
-    await vm2.openInTerminal("bot-alpha")
-    #expect(vm2.terminalError?.contains("not authorized") == true)
-    vm2.clearTerminalError()
-    #expect(vm2.terminalError == nil)
 }
 
 // MARK: - End-to-end integration over fake Unix socket (DemoDaemonServer)

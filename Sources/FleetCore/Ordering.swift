@@ -137,7 +137,6 @@ public struct AppState: Equatable, Sendable {
     /// The selected bot (legacy bots-list field).
     public var selected: String?
     /// Settings editable in the state file; nil means the default.
-    public var terminalCommand: String?
     public var wakePrompt: String?
     /// Per-list state of the Sessions sidebar list (issue #24).
     public var sessionsList: SidebarListState
@@ -154,7 +153,6 @@ public struct AppState: Equatable, Sendable {
         lastSentAt: [String: Date] = [:],
         lastSeenAt: [String: Date] = [:],
         selected: String? = nil,
-        terminalCommand: String? = nil,
         wakePrompt: String? = nil,
         sessionsList: SidebarListState = SidebarListState(),
         sidebarList: SidebarListKind = .bots,
@@ -165,7 +163,6 @@ public struct AppState: Equatable, Sendable {
         self.lastSentAt = lastSentAt
         self.lastSeenAt = lastSeenAt
         self.selected = selected
-        self.terminalCommand = terminalCommand
         self.wakePrompt = wakePrompt
         self.sessionsList = sessionsList
         self.sidebarList = sidebarList
@@ -176,7 +173,7 @@ public struct AppState: Equatable, Sendable {
 extension AppState: Codable {
     enum CodingKeys: String, CodingKey {
         case version, pinned, lastSentAt, lastSeenAt, selected
-        case terminalCommand, wakePrompt
+        case wakePrompt
         case sessionsList = "sessions"
         case sidebarList
         case subagentPanelOpenedAt
@@ -190,7 +187,6 @@ extension AppState: Codable {
         lastSentAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSentAt) ?? [:]
         lastSeenAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSeenAt) ?? [:]
         selected = try c.decodeIfPresent(String.self, forKey: .selected)
-        terminalCommand = try c.decodeIfPresent(String.self, forKey: .terminalCommand)
         wakePrompt = try c.decodeIfPresent(String.self, forKey: .wakePrompt)
         sessionsList = try c.decodeIfPresent(SidebarListState.self, forKey: .sessionsList)
             ?? SidebarListState()
