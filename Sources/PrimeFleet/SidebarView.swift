@@ -75,7 +75,16 @@ struct SidebarView: View {
                                         isUnread: viewModel.isUnread(entry.key),
                                         now: context.date,
                                         shortcutNumber: commandKeyMonitor.isCommandHeld
-                                            ? viewModel.shortcutNumber(for: entry) : nil
+                                            ? viewModel.shortcutNumber(for: entry) : nil,
+                                        isWaking: viewModel.isWaking(entry.key),
+                                        wakeError: viewModel.wakeError(for: entry.key),
+                                        isSelected: viewModel.selectedKey == entry.key,
+                                        onWake: {
+                                            Task { await viewModel.wake(entry.key) }
+                                        },
+                                        onDismissWakeError: {
+                                            viewModel.clearWakeError(for: entry.key)
+                                        }
                                     )
                                     .tag(entry.key)
                                     .listRowBackground(
@@ -85,6 +94,7 @@ struct SidebarView: View {
                                         Button("Unpin") {
                                             viewModel.unpin(entry.key)
                                         }
+                                        wakeMenuItem(for: entry, viewModel: viewModel)
                                         Button("Open in Terminal") {
                                             Task { await viewModel.openInTerminal(entry.key) }
                                         }
@@ -105,13 +115,23 @@ struct SidebarView: View {
                                         isUnread: viewModel.isUnread(entry.key),
                                         now: context.date,
                                         shortcutNumber: commandKeyMonitor.isCommandHeld
-                                            ? viewModel.shortcutNumber(for: entry) : nil
+                                            ? viewModel.shortcutNumber(for: entry) : nil,
+                                        isWaking: viewModel.isWaking(entry.key),
+                                        wakeError: viewModel.wakeError(for: entry.key),
+                                        isSelected: viewModel.selectedKey == entry.key,
+                                        onWake: {
+                                            Task { await viewModel.wake(entry.key) }
+                                        },
+                                        onDismissWakeError: {
+                                            viewModel.clearWakeError(for: entry.key)
+                                        }
                                     )
                                     .tag(entry.key)
                                     .contextMenu {
                                         Button("Pin") {
                                             viewModel.pin(entry.key)
                                         }
+                                        wakeMenuItem(for: entry, viewModel: viewModel)
                                         Button("Open in Terminal") {
                                             Task { await viewModel.openInTerminal(entry.key) }
                                         }
@@ -196,6 +216,18 @@ struct SidebarView: View {
         case .cliNotFound: return "prime-agent CLI not found — set PRIME_FLEET_CLI"
         }
     }
+
+    /// The "Wake" context-menu item of an offline row (issue #48); online rows
+    /// show no wake action.
+    @ViewBuilder
+    private func wakeMenuItem(for entry: SidebarEntry, viewModel: FleetViewModel) -> some View {
+        if !entry.isOnline {
+            Button("Wake") {
+                Task { await viewModel.wake(entry.key) }
+            }
+            .disabled(viewModel.isWaking(entry.key))
+        }
+    }
 }
 
 private struct SidebarRowView: View {
@@ -206,6 +238,21 @@ private struct SidebarRowView: View {
     /// The Cmd+1…9 shortcut number to badge the row with while Command is held,
     /// or `nil` (not held, or beyond the ninth visible row) (P4).
     let shortcutNumber: Int?
+    /// True while this row's worker is being started through the daemon: the
+    /// wake button becomes a spinner and a second wake is ignored (#48).
+    let isWaking: Bool
+    /// Error of this row's last failed wake; shown as a dismissible inline
+    /// icon with the error as its tooltip (#48).
+    let wakeError: String?
+    /// Whether this row is the visible list's selection: offline rows show the
+    /// wake button on hover and while selected (#48).
+    let isSelected: Bool
+    /// Wake this row's session through the daemon (the wake button, #48).
+    let onWake: () -> Void
+    /// Dismiss this row's wake error (#48).
+    let onDismissWakeError: () -> Void
+
+    @State private var isHovering = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -253,9 +300,50 @@ private struct SidebarRowView: View {
                     )
                     .accessibilityLabel("Shortcut Command \(shortcutNumber)")
             }
+
+            // Offline rows only: wake the session without sending anything (#48).
+            if !entry.isOnline {
+                wakeControl
+            }
         }
         .padding(.vertical, 2)
         .opacity(entry.isOnline ? 1.0 : 0.5)
+        .onHover { isHovering = $0 }
+    }
+
+    /// The trailing wake control of an offline row (#48): a spinner while
+    /// waking, a dismissible error icon after a failed wake, otherwise a small
+    /// power button visible on hover and while the row is selected.
+    @ViewBuilder
+    private var wakeControl: some View {
+        if isWaking {
+            ProgressView()
+                .controlSize(.mini)
+                .help("Waking…")
+                .accessibilityLabel("Waking")
+        } else if let wakeError {
+            Button {
+                onDismissWakeError()
+            } label: {
+                Image(systemName: "exclamationmark.triangle")
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .foregroundStyle(.orange)
+            .help("Wake failed: \(wakeError) (click to dismiss)")
+            .accessibilityLabel("Wake failed")
+        } else if isHovering || isSelected {
+            Button {
+                onWake()
+            } label: {
+                Image(systemName: "power")
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .foregroundStyle(.secondary)
+            .help("Wake this session through the daemon")
+            .accessibilityLabel("Wake")
+        }
     }
 }
 

@@ -50,6 +50,14 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   list has keyboard focus; in the composer, arrows keep moving the text cursor. Up/Down in the
   sidebar keep normal row selection.
 - Status dot: online (green), offline (hollow grey; the whole row greyed out).
+- Offline rows (both lists) show a small wake button (power symbol, secondary colour) at the
+  trailing edge, visible on hover and while the row is selected; online rows show none. Clicking it
+  wakes the row through the daemon (the same wake the send path uses: `openSavedSession` for bots,
+  `create` with the list row's `sessionFile` for sessions) without sending anything and without
+  changing the selection. While waking the button is a small spinner and a second wake is ignored;
+  a failure shows the error on the row (tooltip/inline icon, dismissible); the row turns online on
+  the roster refresh triggered right after a successful wake. The row's context menu has a matching
+  "Wake" item. Waking the selected row attaches to it as after a send-wake (P6).
 - Bot name.
 - Right side: a spinner and `working` while the bot is running a turn; otherwise the relative time of last
   activity (`2m`, `1h`, `3d`).
