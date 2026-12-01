@@ -79,7 +79,7 @@ For the rare case of a different folder or model, Option-click the "+" button or
 `Cmd+Shift+N`: the New Session sheet lets you pick the working directory (default: your home
 directory) and an optional `provider/model`. A failed quick create opens the sheet with the error.
 The two shortcuts are matched with exact modifiers (a local key event monitor ahead of the menu's
-own key-equivalent matching), and the app has no File > New Window item — `Cmd+N` always means
-New Session.
+own key-equivalent matching — any other Command combination with N, like `Cmd+Option+N`, does
+nothing), and the app has no File > New Window item — `Cmd+N` always means New Session.
 
 Package layout: `Sources/FleetCore` (logic, unit-tested), `Sources/PrimeFleet` (SwiftUI app).

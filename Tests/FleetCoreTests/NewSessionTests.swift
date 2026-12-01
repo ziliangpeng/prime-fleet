@@ -490,6 +490,55 @@ private func makeViewModel(
         commandPressed: true, shiftPressed: false, optionPressed: false,
         controlPressed: false, isRepeat: true
     ) == .none)
+
+    // The monitor is the single owner of the N+Command keys: EVERY such event
+    // is swallowed (repeats included), because AppKit's menu key-equivalent
+    // matching ignores Option and would fire the Cmd+N menu item for them.
+    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: true))
+    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: false) == false)
+    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: 46, commandPressed: true) == false)
+}
+
+@Test func newSessionKeyLogicSwallowsEveryCommandNCombination() {
+    // All five modifier combinations on the N key with Command held are
+    // claimed by the monitor, whatever `action` decides for them.
+    let n = NewSessionKeyLogic.nKeyCode
+    let combos: [(
+        shift: Bool, option: Bool, control: Bool,
+        action: NewSessionKeyAction, swallow: Bool
+    )] = [
+        // Cmd: quick create, swallowed and handled.
+        (false, false, false, .quickCreate, true),
+        // Cmd+Shift: options sheet, swallowed and handled.
+        (true, false, false, .presentOptions, true),
+        // Cmd+Option / Cmd+Ctrl / Cmd+Shift+Option: not shortcuts, but still
+        // swallowed so the lenient menu matching cannot fire the Cmd+N item.
+        (false, true, false, .none, true),
+        (false, false, true, .none, true),
+        (true, true, false, .none, true),
+    ]
+    for combo in combos {
+        let action = NewSessionKeyLogic.action(
+            charactersIgnoringModifiers: "n", keyCode: n,
+            commandPressed: true, shiftPressed: combo.shift,
+            optionPressed: combo.option, controlPressed: combo.control,
+            isRepeat: false
+        )
+        #expect(action == combo.action)
+        #expect(
+            NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: true)
+                == combo.swallow
+        )
+    }
+
+    // A key repeat of Cmd+N is swallowed too (single owner) but triggers
+    // nothing — holding the shortcut never creates a second session.
+    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: true))
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: true, shiftPressed: false, optionPressed: false,
+        controlPressed: false, isRepeat: true
+    ) == .none)
 }
 
 // MARK: - Quick create: "+" / Cmd+N without the sheet (issue #49)
@@ -527,7 +576,7 @@ private func makeViewModel(
     vm.setVisibleList(.bots)
 
     let ok = await vm.quickCreateSession()
-    #expect(ok)
+    #expect(ok == .created)
 
     // One create with the home cwd and no model (daemon/CLI default).
     let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -559,14 +608,16 @@ private func makeViewModel(
     await vm.refreshNow()
 
     // A second trigger while the first create is in flight is ignored: one
-    // create, no error, the UI keeps its first selection.
+    // create, no error, the UI keeps its first selection. The outcome is
+    // `inFlight`, not `failed` — only a refusal may pop the options sheet.
     let first = Task { await vm.quickCreateSession() }
     let sawCreating = await waitUntil { vm.isCreatingSession }
     #expect(sawCreating)
     let second = await vm.quickCreateSession()
-    #expect(second == false)
+    #expect(second == .inFlight)
+    #expect(second != .failed)
 
-    #expect(await first.value == true)
+    #expect(await first.value == .created)
     #expect(creator.recordedCalls().count == 1)
     #expect(vm.selectedKey == "fake-session-new-1")
     #expect(!vm.isCreatingSession)
@@ -590,7 +641,7 @@ private func makeViewModel(
     // A failed quick create reports the error (the UI opens the sheet with
     // it) and changes nothing: no selection jump, no attach, no focus request.
     let ok = await vm.quickCreateSession()
-    #expect(ok == false)
+    #expect(ok == .failed)
     #expect(vm.createSessionError?.contains("daemon busy") == true)
     #expect(!vm.isCreatingSession)
     #expect(vm.visibleList == .sessions)
@@ -606,7 +657,7 @@ private func makeViewModel(
         ])
     }
     let again = await vm.quickCreateSession()
-    #expect(again)
+    #expect(again == .created)
     // The refused attempt already consumed the fake's first id, so the
     // successful retry is the second create.
     #expect(vm.selectedKey == "fake-session-new-2")

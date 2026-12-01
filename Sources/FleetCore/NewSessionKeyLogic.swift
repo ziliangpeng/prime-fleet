@@ -1,12 +1,12 @@
 /// Pure decision logic for the New Session keyboard shortcuts (issue #49,
 /// product.md P9): Cmd+N quick-creates, Cmd+Shift+N opens the options sheet.
-/// Matching is exact — any other modifier combination (or a key repeat) is
-/// left to AppKit's normal behavior. SwiftUI's own `keyboardShortcut`
-/// resolution is lenient about extra modifiers and picks the first item that
-/// matches the bare key ("first match wins", including the macOS main menu),
-/// so a Cmd+Shift+N event can fire the Cmd+N item; the app therefore routes
-/// these two shortcuts through a local NSEvent monitor backed by this logic
-/// and swallows the event before any menu matching.
+/// The local NSEvent monitor backed by this logic is the single owner of the
+/// N+Command keys: it swallows every key event for the N key with Command
+/// held (any extra modifier, key repeats included) before AppKit's menu
+/// key-equivalent matching, which is lenient about extra modifiers and
+/// ignores Option — passing a Cmd+Option+N event on lets the Cmd+N menu item
+/// fire (a real unwanted create). `action` decides what the swallowed event
+/// does; `shouldSwallow` decides which events are ours at all.
 import Foundation
 
 public enum NewSessionKeyAction: Equatable, Sendable {
@@ -42,5 +42,16 @@ public enum NewSessionKeyLogic {
             return .presentOptions
         }
         return .none
+    }
+
+    /// Whether the key monitor should swallow this key event before AppKit
+    /// sees it: every event for the N key with Command held belongs to the
+    /// New Session shortcuts — Cmd+N, Cmd+Shift+N and every other Command
+    /// combination, key repeats included. AppKit's menu key-equivalent
+    /// matching ignores Option and is lenient about extra modifiers, so any
+    /// event passed on here can fire the Cmd+N menu item (for example
+    /// Cmd+Option+N, which must never create a session).
+    public static func shouldSwallow(keyCode: UInt16, commandPressed: Bool) -> Bool {
+        keyCode == Self.nKeyCode && commandPressed
     }
 }

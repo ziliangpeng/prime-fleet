@@ -1,13 +1,14 @@
 import AppKit
 import FleetCore
 
-/// Intercepts Cmd+N and Cmd+Shift+N anywhere in the app (issue #49, P9) and
-/// swallows them before any menu key-equivalent matching. A local `NSEvent`
-/// monitor for `.keyDown` sees each key event before `sendEvent` dispatches
-/// it, so the exact-modifier decision in `NewSessionKeyLogic` wins over
-/// SwiftUI's `keyboardShortcut` resolution (lenient about extra modifiers,
-/// "first match wins", which can fire the Cmd+N menu item for Cmd+Shift+N).
-/// Same pattern as `ListToggleKeyMonitor`.
+/// Intercepts the New Session shortcuts anywhere in the app (issue #49, P9)
+/// and is their single owner: every N-key event with Command held is
+/// swallowed here — Cmd+N and Cmd+Shift+N perform their action, every other
+/// combination (Cmd+Option+N, Cmd+Ctrl+N, key repeats, ...) does nothing —
+/// so AppKit's menu key-equivalent matching, which ignores Option and is
+/// lenient about extra modifiers, can never fire a menu item for them. A
+/// local `NSEvent` monitor for `.keyDown` sees each key event before
+/// `sendEvent` dispatches it. Same pattern as `ListToggleKeyMonitor`.
 @MainActor
 final class NewSessionKeyMonitor {
     private let tokens = MonitorTokens()
@@ -23,16 +24,22 @@ final class NewSessionKeyMonitor {
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let commandPressed = flags.contains(.command)
+            // Single owner of the New Session keys: every N+Command event is
+            // claimed and swallowed here, so no menu item can fire for it.
+            guard NewSessionKeyLogic.shouldSwallow(
+                keyCode: event.keyCode,
+                commandPressed: commandPressed
+            ) else { return event }
             let action = NewSessionKeyLogic.action(
                 charactersIgnoringModifiers: event.charactersIgnoringModifiers,
                 keyCode: event.keyCode,
-                commandPressed: flags.contains(.command),
+                commandPressed: commandPressed,
                 shiftPressed: flags.contains(.shift),
                 optionPressed: flags.contains(.option),
                 controlPressed: flags.contains(.control),
                 isRepeat: event.isARepeat
             )
-            guard action != .none else { return event }
             // While the options sheet is up, neither shortcut does anything
             // (no quick create behind a modal sheet); the event is still
             // swallowed so the lenient menu matching cannot fire either.
@@ -45,6 +52,8 @@ final class NewSessionKeyMonitor {
             case .presentOptions:
                 MainActor.assumeIsolated { presentOptions() }
             case .none:
+                // An extra modifier or a key repeat: swallowed, nothing
+                // happens (the menu must not fire either).
                 break
             }
             return nil

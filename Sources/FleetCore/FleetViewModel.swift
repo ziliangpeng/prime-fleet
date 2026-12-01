@@ -1115,18 +1115,30 @@ public final class FleetViewModel {
         return true
     }
 
+    /// Outcome of `quickCreateSession`: what happened, so a double trigger
+    /// (`inFlight`) is not confused with a refusal (`failed`).
+    public enum QuickCreateOutcome: Equatable, Sendable {
+        /// The session was created, selected and attached.
+        case created
+        /// A create was already in flight; nothing happened, nothing changed.
+        case inFlight
+        /// The daemon refused; `createSessionError` holds the reason.
+        case failed
+    }
+
     /// Issue #49: the one-click New Session path — "+" and Cmd+N create right
     /// away in the home directory with the daemon/CLI default model, without
     /// the sheet. Same flow as a sheet create (refresh, provisional row,
-    /// select, attach, focus). A create already in flight is ignored (returns
-    /// false without touching `createSessionError`); on failure the error
-    /// lands in `createSessionError` for the caller to surface — the UI opens
-    /// the sheet, which shows it inline (P9).
+    /// select, attach, focus). The outcome distinguishes a refusal (the error
+    /// lands in `createSessionError`; the UI opens the sheet, which shows it
+    /// inline, P9) from a create already in flight (nothing happened, nothing
+    /// changed — a raced double trigger must not be mistaken for a failure
+    /// and pop the sheet).
     @discardableResult
-    public func quickCreateSession() async -> Bool {
-        guard !isCreatingSession else { return false }
+    public func quickCreateSession() async -> QuickCreateOutcome {
+        guard !isCreatingSession else { return .inFlight }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return await createSession(cwd: home, modelSpec: nil)
+        return await createSession(cwd: home, modelSpec: nil) ? .created : .failed
     }
 
     /// The Sessions-list row key of a just-created session: the durable

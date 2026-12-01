@@ -206,10 +206,11 @@ struct SidebarView: View {
 
     /// Whether the click that triggered the current button action had the
     /// Option key held (issue #49). `NSApp.currentEvent` is the click during a
-    /// button action; fall back to the live modifier state.
+    /// button action; fall back to the live modifier state. Any other
+    /// modifiers held alongside Option still count as an Option click.
     private var isOptionClick: Bool {
         let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
-        return flags.intersection(.deviceIndependentFlagsMask) == .option
+        return flags.intersection(.deviceIndependentFlagsMask).contains(.option)
     }
 
     private var pinnedRowTint: Color {
