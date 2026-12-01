@@ -283,7 +283,9 @@ public extension AppState {
 /// Pure ordering function (P3), shared by both lists (#24): Pinned in user
 /// order, then Recent by last send, then by last activity.
 public func orderSidebar(_ entries: [SidebarEntry], state: SidebarListState) -> SidebarSections {
-    let byKey = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
+    // First-wins on duplicate keys (a roster glitch): trapping here would
+    // take the whole sidebar down.
+    let byKey = Dictionary(entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
     let pinned = state.pinned.compactMap { byKey[$0] }
     let pinnedKeys = Set(state.pinned)
     let rest = entries.filter { !pinnedKeys.contains($0.key) }

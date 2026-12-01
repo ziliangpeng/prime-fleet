@@ -395,6 +395,10 @@ public struct SnapshotAssembler: Sendable {
     private var expectedSnapshotId: String?
     private var bufferedFrames: [DaemonEventFrame] = []
     private var chunksByIndex: [Int: [JSONValue]] = [:]
+    /// Chunks that carry no `index`, kept in arrival order (frames on one
+    /// socket always arrive in order). Counting them into `chunksByIndex`
+    /// could collide with an explicitly indexed chunk.
+    private var unindexedChunks: [[JSONValue]] = []
     private var beginHeader: JSONValue?
     private var endFrame: DaemonEventFrame?
     private var failureReason: String?
@@ -443,9 +447,12 @@ public struct SnapshotAssembler: Sendable {
         case "session_snapshot_begin":
             beginHeader = frame.value["snapshot"]
         case "session_snapshot_chunk":
-            let index = Int(frame.value["index"]?.intValue ?? Int64(chunksByIndex.count))
             let messages = frame.value["messages"]?.arrayValue ?? []
-            chunksByIndex[index] = messages
+            if let rawIndex = frame.value["index"]?.intValue {
+                chunksByIndex[Int(rawIndex)] = messages
+            } else {
+                unindexedChunks.append(messages)
+            }
         case "session_snapshot_end":
             endFrame = frame
         case "session_snapshot_failed":
@@ -471,11 +478,15 @@ public struct SnapshotAssembler: Sendable {
                 return .waitingForStream
             }
             let orderedMessages = chunksByIndex.keys.sorted().flatMap { chunksByIndex[$0] ?? [] }
+                + unindexedChunks.flatMap { $0 }
             let lastSeq = (end.value["lastEventSequence"] ?? data["lastEventSequence"])?
                 .intValue.map(UInt64.init)
             let lastGen = (end.value["lastEventCursor"]?["generation"]
                 ?? data["lastEventCursor"]?["generation"])?.stringValue
-            let chunkCount = Int(end.value["chunkCount"]?.intValue ?? Int64(chunksByIndex.count))
+            let chunkCount = Int(
+                end.value["chunkCount"]?.intValue
+                    ?? Int64(chunksByIndex.count + unindexedChunks.count)
+            )
             return .completed(
                 DaemonSnapshot(
                     activeSessionId: sessionId,

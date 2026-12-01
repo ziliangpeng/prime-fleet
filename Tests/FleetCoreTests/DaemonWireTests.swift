@@ -214,6 +214,39 @@ import Testing
     #expect(snapshot.resumeCursor == ResumeCursor(activeSessionId: "bot-alpha", generation: "g1", sequence: 10))
 }
 
+@Test func snapshotAssemblerKeepsUnindexedChunksInArrivalOrder() throws {
+    // A daemon may send chunk frames without an `index`; counting them into
+    // the index map could collide with an explicitly indexed chunk.
+    var assembler = SnapshotAssembler(activeSessionId: "bot-gamma")
+    let attachData = try JSONValue.fromString(
+        #"{"activeSessionId": "bot-gamma", "snapshotStream": {"id": "bot-gamma-g1-5"}}"#
+    )
+    _ = assembler.applyAttachResponse(attachData)
+
+    let lines = [
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-gamma","snapshotId":"bot-gamma-g1-5","index":0,"messages":[{"role":"user","content":"Hello from a fake bot."}]}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-gamma","snapshotId":"bot-gamma-g1-5","messages":[{"role":"assistant","content":[{"type":"text","text":"One"}]}]}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-gamma","snapshotId":"bot-gamma-g1-5","messages":[{"role":"assistant","content":[{"type":"text","text":"Two"}]}]}"#,
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-gamma","snapshotId":"bot-gamma-g1-5","chunkCount":3}"#,
+    ]
+    for line in lines {
+        guard case let .event(frame) = DaemonLine.decode(line: line) else {
+            Issue.record("failed to decode fixture frame")
+            return
+        }
+        _ = assembler.applyEvent(frame)
+    }
+    guard case let .completed(snapshot) = assembler.currentState() else {
+        Issue.record("expected completed snapshot")
+        return
+    }
+    #expect(snapshot.chunkCount == 3)
+    #expect(snapshot.messages.count == 3)
+    #expect(snapshot.messages[0]["content"]?.stringValue == "Hello from a fake bot.")
+    #expect(snapshot.messages[1]["content"]?.arrayValue?.first?["text"]?.stringValue == "One")
+    #expect(snapshot.messages[2]["content"]?.arrayValue?.first?["text"]?.stringValue == "Two")
+}
+
 @Test func snapshotAssemblerHandlesInlineAndFailedSnapshots() throws {
     var inline = SnapshotAssembler(activeSessionId: "bot-beta")
     let inlineData = try JSONValue.fromString(#"""

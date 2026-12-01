@@ -90,6 +90,25 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
 
 // MARK: - merge
 
+@Test func unreadableFleetFileThrowsInsteadOfLoadingEmpty() throws {
+    // A fleet.json that exists but cannot be read (permissions) is an error,
+    // not an empty fleet: the caller keeps its last good roster (A4).
+    let dir = tempDir()
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try! fleetJSON(#"{\"name\": \"bot-alpha\", \"sessionId\": \"fake-session-alpha\", \"status\": \"active\"}"#)
+        .data(using: .utf8)!.write(to: url)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+
+    do {
+        _ = try FleetFile(url: url).load()
+        Issue.record("expected unreadable error")
+    } catch let error as FleetFileError {
+        #expect(String(describing: error).contains("unreadable"))
+    }
+}
+
 @Test func mergeShowsOnlyActiveBots() {
     let entries = [
         FleetEntry(name: "bot-alpha", sessionId: "fake-session-alpha", status: "active"),
@@ -165,6 +184,34 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
     let (bots, _) = mergeRoster(entries: entries, sessions: sessions)
     #expect(bots[0].isOnline)
     #expect(bots[0].activeSessionId == "fake-session-alpha")
+}
+
+@Test func mergePrefersALiveRowOverASavedRowWithTheSameId() {
+    // If the daemon ever lists both a saved and a live row for one session,
+    // the live worker must win no matter which row comes first, so the bot
+    // does not show offline.
+    let entries = [
+        FleetEntry(name: "bot-alpha", sessionId: "fake-session-alpha", status: "active"),
+    ]
+    let savedFirst = [
+        DaemonSessionInfo(
+            activeSessionId: "fake-saved-1",
+            sessionId: "fake-session-alpha",
+            lifecycle: "saved",
+            lastActivityAt: date("2026-01-01T00:00:00Z")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "fake-live-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: date("2026-01-02T00:00:00Z")
+        ),
+    ]
+    let (bots, _) = mergeRoster(entries: entries, sessions: savedFirst)
+    #expect(bots[0].isOnline)
+    #expect(bots[0].activeSessionId == "fake-live-1")
+    #expect(bots[0].lastActivityAt == date("2026-01-02T00:00:00Z"))
 }
 
 @Test func mergeProducesRenamesFromPreviousNames() {
@@ -289,6 +336,8 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
     }
     #expect(reason.contains("prime-agent CLI not found"))
     #expect(reason.contains("PRIME_FLEET_CLI"))
+    // The full failure text says "CLI not found" exactly once.
+    #expect(snapshot.failure?.description.components(separatedBy: "prime-agent CLI not found").count == 2)
     #expect(snapshot.bots == goodBots)
 
     // Recovery returns to a clean snapshot.

@@ -28,6 +28,26 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
     #expect(names(sections.pinned) == ["bot-gamma", "bot-alpha"])
 }
 
+@Test func duplicateKeysDoNotTrap() {
+    // A roster glitch that yields two rows with one key must not crash the
+    // sidebar (`Dictionary(uniqueKeysWithValues:)` would trap).
+    let bots = [
+        bot("bot-alpha", date("2026-01-02T00:00:00Z")),
+        bot("bot-alpha", date("2026-01-01T00:00:00Z")),
+        bot("bot-beta", date("2026-01-03T00:00:00Z")),
+    ]
+    let sections = orderSidebar(bots, state: SidebarListState())
+    // No trap; Recent keeps every row (the key map is only for Pinned).
+    #expect(names(sections.recent) == ["bot-beta", "bot-alpha", "bot-alpha"])
+
+    // A pinned duplicate key maps to exactly one row (first wins).
+    var state = SidebarListState()
+    state.pin("bot-alpha")
+    let pinned = orderSidebar(bots, state: state)
+    #expect(names(pinned.pinned) == ["bot-alpha"])
+    #expect(names(pinned.recent) == ["bot-beta"])
+}
+
 @Test func pinnedNameWithoutActiveBotIsNotShown() {
     let bots = [bot("bot-alpha", nil)]
     var state = AppState()

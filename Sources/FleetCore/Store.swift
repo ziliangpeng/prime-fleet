@@ -42,10 +42,27 @@ public struct StateStore: Sendable {
     }
 
     public func save(_ state: AppState) throws {
+        preserveFutureVersionFile()
         let data = try StateStore.encoder.encode(state)
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
+    }
+
+    /// A state file written by a newer Prime Fleet loads as empty state; this
+    /// version must not then silently overwrite it. Before saving, an existing
+    /// future-version file is moved aside (next to the target) so the newer
+    /// app (or the user) still has it. A failed move never blocks the save.
+    private func preserveFutureVersionFile() {
+        struct VersionProbe: Decodable {
+            let version: Int
+        }
+        guard let data = try? Data(contentsOf: url),
+            let probe = try? JSONDecoder().decode(VersionProbe.self, from: data),
+            probe.version > AppState.currentVersion
+        else { return }
+        let backup = url.appendingPathExtension("v\(probe.version)")
+        try? FileManager.default.moveItem(at: url, to: backup)
     }
 
     private static var encoder: JSONEncoder {
@@ -57,7 +74,19 @@ public struct StateStore: Sendable {
 
     private static var decoder: JSONDecoder {
         let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
+        // Plain ISO 8601 rejects fractional seconds, which a hand-edited file
+        // (or another tool) may carry; accept both instead of resetting to empty.
+        d.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let raw = try container.decode(String.self)
+            guard let date = RosterDates.parse(raw) else {
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "expected an ISO 8601 date, got \(raw)"
+                )
+            }
+            return date
+        }
         return d
     }
 }

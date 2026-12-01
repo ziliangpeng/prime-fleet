@@ -147,6 +147,61 @@ final class FakeDaemonServer: FakeSocketDaemon {
     #expect(sent.allSatisfy { $0["protocol"]?["version"]?.intValue == 7 })
 }
 
+@Test func clientRefusesASecondConnectAfterDisconnect() async throws {
+    // One connect per instance: reconnecting a disconnected client could
+    // leave two reader threads on one socket stealing frames from each other.
+    let server = try FakeDaemonServer()
+    defer { server.stop() }
+
+    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client")
+    try client.connect(timeout: 5)
+    _ = try await client.listSessions()
+    client.disconnect()
+
+    do {
+        try client.connect(timeout: 5)
+        Issue.record("expected reusedClient error")
+    } catch let error as DaemonClient.ClientError {
+        guard case .reusedClient = error else {
+            Issue.record("unexpected error: \(error)")
+            return
+        }
+    } catch {
+        Issue.record("unexpected error: \(error)")
+    }
+
+    // A failed handshake leaves no reader thread, so the same instance may
+    // attempt a fresh connect (the guard must not fire): it fails with
+    // handshakeTimeout again, not reusedClient.
+    let silent = try SilentDaemon()
+    defer { silent.stop() }
+    let failed = DaemonClient(socketPath: silent.socketPath, clientId: "test-client")
+    for _ in 0..<2 {
+        do {
+            try failed.connect(timeout: 0.3)
+            Issue.record("expected handshakeTimeout error")
+        } catch let error as DaemonClient.ClientError {
+            guard case .handshakeTimeout = error else {
+                Issue.record("unexpected error: \(error)")
+                return
+            }
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+    }
+}
+
+/// A fake daemon that accepts a connection but never greets, so the client's
+/// handshake times out. (Subclassed separately per connect because
+/// `FakeSocketDaemon` accepts one client for its whole lifetime.)
+final class SilentDaemon: FakeSocketDaemon, @unchecked Sendable {
+    init() throws {
+        try super.init(pathPrefix: "pf-silent")
+    }
+
+    override func helloLine() -> String { "" }
+}
+
 @Test func discoveryReadsFakeCliStatusReport() throws {
     let fixtureCLI = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent() // FleetCoreTests
