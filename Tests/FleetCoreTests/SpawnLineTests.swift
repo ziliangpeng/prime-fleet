@@ -157,6 +157,30 @@ private func spawnLine(_ item: ConversationItem) -> SpawnLineItem? {
     #expect(spawnLine(model.items[1])?.rlmChildId == "sub-2")
 }
 
+@Test func reEmittedUpdateForOneChildNeverRewritesAnotherChildsLine() {
+    var model = ConversationModel(snapshot: makeSnapshot())
+    #expect(applyChildUpdate(&model, sequence: 2, childId: "sub-1", name: "worker-one"))
+    #expect(applyChildUpdate(&model, sequence: 3, childId: "sub-2", name: "worker-two"))
+    #expect(model.items.count == 2)
+
+    // A re-emitted update for the second child renames only its own line;
+    // the first child keeps both its id and its name.
+    #expect(applyChildUpdate(&model, sequence: 4, childId: "sub-2", name: "worker-two-renamed"))
+    let lines = model.items.compactMap(spawnLine)
+    #expect(lines.count == 2)
+    #expect(lines[0].id == "spawn-sub-1")
+    #expect(lines[0].rlmChildId == "sub-1")
+    #expect(lines[0].name == "worker-one")
+    #expect(lines[1].id == "spawn-sub-2")
+    #expect(lines[1].rlmChildId == "sub-2")
+    #expect(lines[1].name == "worker-two-renamed")
+    #expect(model.items.count == 2)
+
+    // A re-emit with an unchanged name reports no visible change.
+    #expect(!applyChildUpdate(&model, sequence: 5, childId: "sub-2", name: "worker-two-renamed"))
+    #expect(model.items.count == 2)
+}
+
 @Test func terminalNoticeInHistoryAnchorsTheLineInsteadOfAnActivityEntry() throws {
     let snapshot = makeSnapshot(messages: [
         try json(#"{"role":"user","content":"Fake start prompt.","timestamp":"2026-01-01T00:00:00Z"}"#),

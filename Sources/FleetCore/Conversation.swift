@@ -887,13 +887,19 @@ public struct ConversationModel: Equatable, Sendable {
     private mutating func appendOrUpdateSpawnLine(childId: String, name: String) -> Bool {
         guard !childId.isEmpty else { return false }
         guard !spawnedChildIds.contains(childId) else {
+            // A re-emitted update refreshes only the line of the same child:
+            // match on `rlmChildId`, never on the name, so with several
+            // children one child's update never rewrites another's line. An
+            // unchanged name means no visible change.
             for index in committedRecords.indices {
-                if case let .spawnLine(item) = committedRecords[index], item.name != name {
-                    committedRecords[index] = .spawnLine(
-                        SpawnLineItem(id: item.id, rlmChildId: childId, name: name)
-                    )
-                    return true
-                }
+                guard case let .spawnLine(item) = committedRecords[index],
+                    item.rlmChildId == childId
+                else { continue }
+                guard item.name != name else { return false }
+                committedRecords[index] = .spawnLine(
+                    SpawnLineItem(id: item.id, rlmChildId: item.rlmChildId, name: name)
+                )
+                return true
             }
             return false
         }
