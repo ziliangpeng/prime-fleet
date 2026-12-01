@@ -129,6 +129,34 @@ private func guiEnvironment(home: URL) -> [String: String] {
     }
 }
 
+@Test func relativeCLIOverrideResolvesAgainstTheHomeDirectory() throws {
+    // A `$PRIME_FLEET_CLI` value with a separator but no leading slash must
+    // not resolve against the process working directory (arbitrary for an
+    // app launched from Finder); it resolves against the home directory.
+    let home = makeTempHome()
+    let bin = home.appendingPathComponent("tools", isDirectory: true)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    let cli = bin.appendingPathComponent("fake-agent")
+    try Data("#!/bin/bash\necho '[]'\n".utf8).write(to: cli)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+
+    let resolved = DaemonDiscovery.resolveCLI(
+        cliPath: "tools/fake-agent",
+        homeDirectory: home,
+        environment: guiEnvironment(home: home)
+    )
+    #expect(resolved == cli.path)
+
+    // Nothing at that home-relative path: not found.
+    #expect(
+        DaemonDiscovery.resolveCLI(
+            cliPath: "nowhere/fake-agent",
+            homeDirectory: home,
+            environment: guiEnvironment(home: home)
+        ) == nil
+    )
+}
+
 @Test func nonExecutableCLIPathIsReportedAsNotFound() throws {
     let home = makeTempHome()
     let missing = home.appendingPathComponent("nowhere/prime-agent").path

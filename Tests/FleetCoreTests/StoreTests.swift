@@ -54,12 +54,60 @@ private func fullState() -> AppState {
     }
 }
 
-@Test func futureVersionLoadsAsEmptyState() throws {
+@Test func futureVersionLoadsAsEmptyStateAndIsNotOverwritten() throws {
     let store = StateStore(url: temporaryStateURL())
     try FileManager.default.createDirectory(at: store.url.deletingLastPathComponent(),
                                             withIntermediateDirectories: true)
     try "{\"version\": 99, \"pinned\": [\"bot-alpha\"]}".data(using: .utf8)!.write(to: store.url)
     #expect(store.load() == AppState())
+
+    // Saving the (empty) migrated state must not destroy the newer file:
+    // it is moved aside so the newer app still finds its data.
+    try store.save(fullState())
+    let backup = store.url.appendingPathExtension("v99")
+    #expect(FileManager.default.fileExists(atPath: backup.path))
+    #expect(try String(contentsOf: backup, encoding: .utf8).contains("\"version\": 99"))
+    #expect(store.load() == fullState())
+}
+
+@Test func repeatedFutureVersionSavesReplaceTheStaleBackup() throws {
+    // Version ping-pong (#60): a future-version app runs again and rewrites
+    // state.json with the same future version. Its newest data must replace
+    // the stale v<N> backup instead of staying in state.json, where this
+    // version's next save would silently overwrite it.
+    let store = StateStore(url: temporaryStateURL())
+    try FileManager.default.createDirectory(at: store.url.deletingLastPathComponent(),
+                                            withIntermediateDirectories: true)
+    try "{\"version\": 99, \"pinned\": [\"bot-alpha\"]}".data(using: .utf8)!.write(to: store.url)
+    try store.save(fullState())
+    let backup = store.url.appendingPathExtension("v99")
+    let firstBackup = try String(contentsOf: backup, encoding: .utf8)
+    #expect(firstBackup.contains("bot-alpha"))
+    #expect(!firstBackup.contains("bot-future"))
+
+    // The future-version app runs again and writes newer data.
+    try "{\"version\": 99, \"pinned\": [\"bot-alpha\", \"bot-future\"]}".data(using: .utf8)!.write(to: store.url)
+    try store.save(fullState())
+    #expect(try String(contentsOf: backup, encoding: .utf8).contains("bot-future"))
+    #expect(store.load() == fullState())
+
+    // Exactly one backup per version sits next to the state file.
+    let dir = try FileManager.default.contentsOfDirectory(atPath: store.url.deletingLastPathComponent().path)
+    #expect(dir.filter { $0.hasPrefix("state.json.v") }.count == 1)
+}
+
+@Test func fractionalSecondDatesLoadInsteadOfResetting() throws {
+    // A hand-edited state file may carry fractional seconds; plain ISO 8601
+    // decoding would reject it and silently reset all state to empty.
+    let store = StateStore(url: temporaryStateURL())
+    try FileManager.default.createDirectory(at: store.url.deletingLastPathComponent(),
+                                            withIntermediateDirectories: true)
+    let edited = #"{"version": 1, "pinned": ["bot-alpha"], "lastSentAt": {"bot-alpha": "2026-02-01T00:00:00.123456Z"}}"#
+    try edited.data(using: .utf8)!.write(to: store.url)
+
+    let loaded = store.load()
+    #expect(loaded.pinned == ["bot-alpha"])
+    #expect(loaded.lastSentAt["bot-alpha"] == RosterDates.parse("2026-02-01T00:00:00.123456Z"))
 }
 
 @Test func saveCreatesDirectoriesWritesValidJSONAndLeavesNoTempFiles() throws {

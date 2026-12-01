@@ -100,6 +100,11 @@ class FakeSocketDaemon: @unchecked Sendable {
     /// One received JSONL line. The default ignores it.
     func handle(line: String, fd: Int32) {}
 
+    /// Called once after the greeting, before the serve loop starts reading.
+    /// Override to stall the daemon (sleep before reading) so concurrent
+    /// client writes block on a full socket buffer mid-message (#60).
+    func afterGreeting(fd: Int32) {}
+
     /// Write the whole text to the fd, retrying short writes.
     func writeAll(_ fd: Int32, _ text: String) {
         let data = Data(text.utf8)
@@ -158,6 +163,7 @@ class FakeSocketDaemon: @unchecked Sendable {
         defer { close(clientFD) }
 
         writeAll(clientFD, helloLine())
+        afterGreeting(fd: clientFD)
 
         var buffer = [UInt8]()
         var chunk = [UInt8](repeating: 0, count: 4096)

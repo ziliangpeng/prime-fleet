@@ -2,6 +2,12 @@
 # Build a release PrimeFleet.app (ad-hoc signed). --install copies it to ~/Applications.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+for arg in "$@"; do
+    if [[ "$arg" != "--install" ]]; then
+        echo "usage: $0 [--install]   (unknown argument: $arg)" >&2
+        exit 2
+    fi
+done
 DEST="${1:-}"
 
 swift build -c release

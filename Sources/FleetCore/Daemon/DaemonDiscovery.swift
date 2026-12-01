@@ -75,15 +75,20 @@ public enum DaemonDiscovery {
 
     /// Resolve the CLI to an absolute executable path. A `cliPath` containing
     /// a path separator (`$PRIME_FLEET_CLI` overrides, fake CLIs) is used
-    /// verbatim when it is executable; a bare name is searched in the
-    /// extended PATH. Nil when nothing executable is found.
+    /// verbatim when it is executable — a relative such path is resolved
+    /// against the home directory, not the process working directory, which
+    /// is arbitrary for an app launched from Finder or the Dock; a bare name
+    /// is searched in the extended PATH. Nil when nothing executable is found.
     public static func resolveCLI(
         cliPath: String = DaemonDiscovery.cliPath,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
         if cliPath.contains("/") {
-            return FileManager.default.isExecutableFile(atPath: cliPath) ? cliPath : nil
+            let candidate = cliPath.hasPrefix("/")
+                ? cliPath
+                : homeDirectory.appendingPathComponent(cliPath).path
+            return FileManager.default.isExecutableFile(atPath: candidate) ? candidate : nil
         }
         for directory in searchDirectories(homeDirectory: homeDirectory, environment: environment) {
             let candidate = directory + "/" + cliPath
@@ -147,10 +152,26 @@ public enum DaemonDiscovery {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
-        try process.run()
-        let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        // Both pipes are drained concurrently (readability handlers installed
+        // right after `run` returns, before either pipe's buffer can fill):
+        // reading one pipe to EOF before the other can deadlock against a
+        // child that fills the other pipe's buffer.
+        let stdoutReader = PipeReader(handle: stdoutPipe.fileHandleForReading)
+        let stderrReader = PipeReader(handle: stderrPipe.fileHandleForReading)
+        do {
+            try process.run()
+        } catch {
+            stdoutReader.cancel()
+            stderrReader.cancel()
+            throw DiscoveryError.cliFailed("could not run \(executable): \(error.localizedDescription)")
+        }
+        let eof = DispatchGroup()
+        stdoutReader.start(eofGroup: eof)
+        stderrReader.start(eofGroup: eof)
         process.waitUntilExit()
+        eof.wait()
+        let data = stdoutReader.data
+        let errData = stderrReader.data
         guard process.terminationStatus == 0 else {
             let combined = data.isEmpty ? errData : data
             throw DiscoveryError.cliFailed(
@@ -171,5 +192,51 @@ public enum DaemonDiscovery {
         } catch {
             throw DiscoveryError.badReport("not valid JSON")
         }
+    }
+}
+
+/// Drains one pipe on a background queue while the child process runs, so
+/// two pipes can be read at once without either filling up. `start` installs
+/// the readability handler (EOF signals the group); `cancel` drops it for a
+/// child that never ran.
+private final class PipeReader: @unchecked Sendable {
+    private let handle: FileHandle
+    private let lock = NSLock()
+    private var collected = Data()
+    private var installed = false
+
+    init(handle: FileHandle) {
+        self.handle = handle
+    }
+
+    var data: Data {
+        lock.withLock { collected }
+    }
+
+    func start(eofGroup: DispatchGroup) {
+        lock.withLock {
+            guard !installed else { return }
+            installed = true
+        }
+        eofGroup.enter()
+        handle.readabilityHandler = { [weak self] handle in
+            guard let self else { return }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                // EOF: the child exited and closed its end.
+                handle.readabilityHandler = nil
+                eofGroup.leave()
+            } else {
+                self.lock.withLock { self.collected.append(chunk) }
+            }
+        }
+    }
+
+    func cancel() {
+        lock.withLock {
+            guard installed else { return }
+            installed = false
+        }
+        handle.readabilityHandler = nil
     }
 }

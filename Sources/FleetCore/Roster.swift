@@ -135,7 +135,7 @@ public struct DaemonSessionInfo: Equatable, Sendable {
 }
 
 /// ISO-8601 timestamps as the daemon writes them, with or without
-/// fractional seconds.
+/// fractional seconds. Shared with `StateStore` (state.json dates).
 enum RosterDates {
     /// ISO8601DateFormatter is not Sendable, so formatters are created per
     /// call; parsing happens a handful of times per refresh, not in hot loops.
@@ -177,7 +177,10 @@ public struct DaemonSessionLister: SessionLister {
     public func listSessions() async throws -> [DaemonSessionInfo] {
         let path = try socketPath ?? DaemonDiscovery.socketPath(cliPath: cliPath)
         let client = DaemonClient(socketPath: path, clientId: "prime-fleet-roster")
-        try client.connect(timeout: DaemonClient.handshakeTimeout)
+        // The handshake gets the same budget as the list command: this is a
+        // one-shot connection per refresh, so a daemon that never greets must
+        // fail within the refresh's own timeout, not the 15 s UI handshake.
+        try client.connect(timeout: listTimeout)
         defer { client.disconnect() }
         // `all` so saved and draft sessions are included too: the Sessions
         // sidebar list needs them (#24). Online-ness is derived per row from
@@ -198,14 +201,24 @@ public func mergeRoster(
     offlineLastActivity: (String) -> Date? = { _ in nil }
 ) -> (bots: [SidebarEntry], renames: [Rename]) {
     // Index every session under both of its ids so a bot's `fleet.json`
-    // session id finds it whichever shape the lister reported.
+    // session id finds it whichever shape the lister reported. When two rows
+    // share an id, a live worker wins over a saved (passivated) one, so a bot
+    // never shows offline just because the daemon also listed its saved row
+    // first.
     var bySessionId: [String: DaemonSessionInfo] = [:]
-    for session in sessions {
-        if bySessionId[session.activeSessionId] == nil {
-            bySessionId[session.activeSessionId] = session
+    func index(_ session: DaemonSessionInfo, under key: String) {
+        if let existing = bySessionId[key] {
+            if session.hasLiveWorker && !existing.hasLiveWorker {
+                bySessionId[key] = session
+            }
+        } else {
+            bySessionId[key] = session
         }
-        if let durable = session.sessionId, bySessionId[durable] == nil {
-            bySessionId[durable] = session
+    }
+    for session in sessions {
+        index(session, under: session.activeSessionId)
+        if let durable = session.sessionId {
+            index(session, under: durable)
         }
     }
 
@@ -316,7 +329,10 @@ public enum RosterFailure: Equatable, Sendable, CustomStringConvertible {
         case let .daemonUnreachable(reason):
             return "daemon unreachable: \(reason)"
         case let .cliNotFound(reason):
-            return "prime-agent CLI not found: \(reason)"
+            // The reason already carries the full "prime-agent CLI not found
+            // (…) — set PRIME_FLEET_CLI …" text; prefixing it here would say
+            // it twice.
+            return reason
         }
     }
 }
@@ -424,28 +440,25 @@ public final class RosterRefresher: @unchecked Sendable {
         self.onUpdate = onUpdate
     }
 
-    /// Start the loop; idempotent. The first refresh runs immediately.
+    /// Start the loop; idempotent. The first refresh runs immediately. The
+    /// task is created and stored inside one lock section, so a `stop` that
+    /// interleaves a `start` can never leave an untracked (uncancellable)
+    /// loop task running.
     public func start() {
-        let alreadyRunning = lock.withLock { loopTask != nil }
-        guard !alreadyRunning else { return }
-        let task = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                let snapshot = await self.refresh()
-                self.onUpdate(snapshot)
-                let wait = self.interval()
-                do {
-                    try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-                } catch {
-                    return
-                }
-            }
-        }
         lock.withLock {
-            if loopTask == nil {
-                loopTask = task
-            } else {
-                task.cancel()
+            guard loopTask == nil else { return }
+            loopTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let self else { return }
+                    let snapshot = await self.refresh()
+                    self.onUpdate(snapshot)
+                    let wait = self.interval()
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                    } catch {
+                        return
+                    }
+                }
             }
         }
     }

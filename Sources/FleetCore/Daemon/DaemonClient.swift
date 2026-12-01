@@ -13,6 +13,7 @@ import Darwin
 public final class DaemonClient: @unchecked Sendable {
     public enum ClientError: Error, CustomStringConvertible, Sendable {
         case connectFailed(String)
+        case reusedClient
         case handshakeTimeout
         case connectionClosed
         case unknownProtocol(String)
@@ -25,6 +26,8 @@ public final class DaemonClient: @unchecked Sendable {
             switch self {
             case let .connectFailed(socket):
                 return "failed to connect to the Prime Agent daemon socket \(socket)"
+            case .reusedClient:
+                return "this DaemonClient has already connected once; create a new instance to reconnect"
             case .handshakeTimeout:
                 return "timed out waiting for the daemon handshake"
             case .connectionClosed:
@@ -57,12 +60,21 @@ public final class DaemonClient: @unchecked Sendable {
     private let clientId: String
     private var nextRequestId = 0
     private let queue = DispatchQueue(label: "fleet.daemon-client")
+    /// Serializes `writeAll` calls only. The main queue must never host a
+    /// stalled write (it also runs event dispatch), so writes get their own
+    /// queue: two concurrent requests on one client write whole lines one
+    /// after the other instead of interleaving bytes on the socket (#60).
+    private let writeQueue = DispatchQueue(label: "fleet.daemon-client.write")
     private var pending: [String: PendingSlot] = [:]
     private var eventSink: ((DaemonEventFrame) -> Void)?
     private var disconnectSink: (() -> Void)?
     private var eventTaps: [UUID: (DaemonEventFrame) -> Void] = [:]
     private var socketFD: Int32 = -1
     private var closed = false
+    /// Set once a reader thread has been spawned for this instance. A second
+    /// `connect` would spawn a second reader thread; two threads reading one
+    /// socket steal frames from each other, so reuse is refused instead.
+    private var readerStarted = false
     /// Persistent unread byte buffer owned exclusively by the single reader
     /// path (`connect` before spawning the reader thread, then `readLoop`).
     private var readBuffer: [UInt8] = []
@@ -89,11 +101,19 @@ public final class DaemonClient: @unchecked Sendable {
     /// Connect and complete the `daemon_hello` handshake. `onEvent` receives
     /// every non-response frame while the client stays connected, and
     /// `onDisconnect` runs if the connection closes unexpectedly.
+    ///
+    /// One connect per instance: `disconnect` does not wait for the reader
+    /// thread to drain, so reconnecting the same instance could leave two
+    /// readers on one socket. Create a new `DaemonClient` to reconnect (every
+    /// caller already does).
     public func connect(
         timeout: TimeInterval = DaemonClient.handshakeTimeout,
         onEvent: ((DaemonEventFrame) -> Void)? = nil,
         onDisconnect: (() -> Void)? = nil
     ) throws {
+        if queue.sync(execute: { readerStarted }) {
+            throw ClientError.reusedClient
+        }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw ClientError.connectFailed(socketPath)
@@ -165,7 +185,18 @@ public final class DaemonClient: @unchecked Sendable {
             negotiatedProtocolVersion = negotiated
         }
 
-        // Reader thread: dispatch frames for the rest of the connection.
+        // Reader thread: dispatch frames for the rest of the connection. The
+        // flag is claimed under the lock so a concurrent second `connect`
+        // cannot spawn two readers either.
+        let spawnReader = queue.sync { () -> Bool in
+            if readerStarted { return false }
+            readerStarted = true
+            return true
+        }
+        guard spawnReader else {
+            disconnect()
+            throw ClientError.reusedClient
+        }
         let thread = Thread { [weak self] in
             self?.readLoop()
         }
@@ -433,15 +464,27 @@ public final class DaemonClient: @unchecked Sendable {
         frame.append(0x0A)
 
         let slot = PendingSlot()
-        try queue.sync {
+        // Only the slot registration runs on the serial queue; the write
+        // itself runs on the dedicated write queue, so a stalled daemon (a
+        // socket whose buffer is full) cannot also block event dispatch and
+        // every other caller of the queue, while whole lines still reach the
+        // socket one at a time (#60).
+        let fd = try queue.sync { () -> Int32 in
             guard !closed, socketFD >= 0 else {
                 throw ClientError.connectionClosed
             }
             pending[id] = slot
-            if !writeAll(fd: socketFD, data: frame) {
-                _ = pending.removeValue(forKey: id)
-                throw ClientError.connectionClosed
+            return socketFD
+        }
+        if !writeQueue.sync(execute: { writeAll(fd: fd, data: frame) }) {
+            _ = queue.sync { () -> Bool in
+                if pending[id] === slot {
+                    pending.removeValue(forKey: id)
+                    return true
+                }
+                return false
             }
+            throw ClientError.connectionClosed
         }
 
         let deadline = Date().addingTimeInterval(timeout)

@@ -6,15 +6,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [[ "$(xcode-select -p)" == "/Library/Developer/CommandLineTools" ]]; then
-    FW="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
-    LIB="/Library/Developer/CommandLineTools/Library/Developer/usr/lib"
-    exec swift test \
-        -Xswiftc -F"$FW" \
-        -Xlinker -F"$FW" \
-        -Xlinker -rpath -Xlinker "$FW" \
-        -Xlinker -rpath -Xlinker "$LIB" \
-        "$@"
-else
+# Full Xcode is selected when the developer directory ends in Contents/Developer;
+# anything else is Command Line Tools (wherever it is installed) and needs the
+# extra framework paths — an exact path match would miss a relocated CLT.
+DEV_DIR="$(xcode-select -p)"
+if [[ "$DEV_DIR" == */Contents/Developer ]]; then
     exec swift test "$@"
 fi
+FW="$DEV_DIR/Library/Developer/Frameworks"
+LIB="$DEV_DIR/Library/Developer/usr/lib"
+exec swift test \
+    -Xswiftc -F"$FW" \
+    -Xlinker -F"$FW" \
+    -Xlinker -rpath -Xlinker "$FW" \
+    -Xlinker -rpath -Xlinker "$LIB" \
+    "$@"

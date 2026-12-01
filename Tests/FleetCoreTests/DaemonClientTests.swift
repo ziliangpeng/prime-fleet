@@ -147,6 +147,125 @@ final class FakeDaemonServer: FakeSocketDaemon {
     #expect(sent.allSatisfy { $0["protocol"]?["version"]?.intValue == 7 })
 }
 
+@Test func clientRefusesASecondConnectAfterDisconnect() async throws {
+    // One connect per instance: reconnecting a disconnected client could
+    // leave two reader threads on one socket stealing frames from each other.
+    let server = try FakeDaemonServer()
+    defer { server.stop() }
+
+    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client")
+    try client.connect(timeout: 5)
+    _ = try await client.listSessions()
+    client.disconnect()
+
+    do {
+        try client.connect(timeout: 5)
+        Issue.record("expected reusedClient error")
+    } catch let error as DaemonClient.ClientError {
+        guard case .reusedClient = error else {
+            Issue.record("unexpected error: \(error)")
+            return
+        }
+    } catch {
+        Issue.record("unexpected error: \(error)")
+    }
+
+    // A failed handshake leaves no reader thread, so the same instance may
+    // attempt a fresh connect (the guard must not fire): it fails with
+    // handshakeTimeout again, not reusedClient.
+    let silent = try SilentDaemon()
+    defer { silent.stop() }
+    let failed = DaemonClient(socketPath: silent.socketPath, clientId: "test-client")
+    for _ in 0..<2 {
+        do {
+            try failed.connect(timeout: 0.3)
+            Issue.record("expected handshakeTimeout error")
+        } catch let error as DaemonClient.ClientError {
+            guard case .handshakeTimeout = error else {
+                Issue.record("unexpected error: \(error)")
+                return
+            }
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+    }
+}
+
+/// A fake daemon that accepts a connection but never greets, so the client's
+/// handshake times out. (Subclassed separately per connect because
+/// `FakeSocketDaemon` accepts one client for its whole lifetime.)
+final class SilentDaemon: FakeSocketDaemon, @unchecked Sendable {
+    init() throws {
+        try super.init(pathPrefix: "pf-silent")
+    }
+
+    override func helloLine() -> String { "" }
+}
+
+/// A fake daemon that greets, then stalls before reading anything, so
+/// concurrent client writes block on the full socket buffer mid-message —
+/// the reviewer's interleaving repro for #60. It answers only lines that
+/// parse as complete `prompt` envelopes; interleaved bytes corrupt a line,
+/// its envelope never parses, and the waiting request times out.
+final class StalledReadDaemon: FakeSocketDaemon, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [JSONValue] = []
+
+    init() throws {
+        try super.init(pathPrefix: "pf-stall")
+    }
+
+    override func afterGreeting(fd: Int32) {
+        // Long enough for two concurrent prompts to reach their writes and
+        // fill the socket buffer, short enough to keep the test fast.
+        Thread.sleep(forTimeInterval: 0.5)
+    }
+
+    override func handle(line: String, fd: Int32) {
+        guard let data = line.data(using: .utf8),
+            let envelope = try? JSONDecoder().decode(JSONValue.self, from: data),
+            let id = envelope["id"]?.stringValue,
+            envelope["command"]?["type"]?.stringValue == "prompt",
+            let message = envelope["command"]?["message"]?.stringValue,
+            !message.isEmpty
+        else { return }
+        lock.withLock { recorded.append(envelope) }
+        writeAll(fd, #"{"type":"response","id":"\#(id)","command":"prompt","success":true,"data":{"queued":false}}"# + "\n")
+    }
+
+    func envelopes() -> [JSONValue] {
+        lock.withLock { recorded }
+    }
+}
+
+@Test func concurrentRequestsOnOneClientDoNotInterleaveWrites() async throws {
+    // Regression test for #60: `writeAll` used to run outside any serial
+    // queue, so two concurrent requests on one client interleaved bytes on
+    // the socket and corrupted both JSONL lines. Writes now go through a
+    // dedicated serial write queue, so each frame is written whole.
+    let server = try StalledReadDaemon()
+    defer { server.stop() }
+
+    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client")
+    try client.connect(timeout: 5)
+    defer { client.disconnect() }
+
+    // ~300 KB messages, far over the socket's send buffer, so each frame
+    // needs many write() calls; any interleaving corrupts both lines and
+    // both prompts below throw (no parseable envelope, no response).
+    let filler = String(repeating: "a", count: 300_000)
+    async let first = try await client.prompt(
+        activeSessionId: "fake-1", message: "first-\(filler)", timeout: 10)
+    async let second = try await client.prompt(
+        activeSessionId: "fake-1", message: "second-\(filler)", timeout: 10)
+    _ = try await (first, second)
+
+    let messages = server.envelopes().compactMap { $0["command"]?["message"]?.stringValue }
+    #expect(messages.count == 2)
+    #expect(messages.contains { $0.hasPrefix("first-") && $0.count == 300_006 })
+    #expect(messages.contains { $0.hasPrefix("second-") && $0.count == 300_007 })
+}
+
 @Test func discoveryReadsFakeCliStatusReport() throws {
     let fixtureCLI = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent() // FleetCoreTests

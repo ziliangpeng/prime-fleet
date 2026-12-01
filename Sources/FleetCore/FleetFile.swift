@@ -59,14 +59,13 @@ public struct FleetFile: Sendable {
     }
 
     /// The parsed entries, in file order. A missing file is an empty fleet
-    /// (no bots configured); a corrupt file throws `FleetFileError.unreadable`
-    /// so the caller can keep its last good roster (A4).
+    /// (no bots configured); a file that exists but cannot be read or parsed
+    /// throws `FleetFileError.unreadable` so the caller can keep its last
+    /// good roster instead of silently showing an empty fleet (A4).
     public func load() throws -> [FleetEntry] {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch {
-            return []
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        guard let data = try? Data(contentsOf: url) else {
+            throw FleetFileError.unreadable("cannot read the file (permissions?)")
         }
         let value: JSONValue
         do {

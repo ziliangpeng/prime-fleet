@@ -132,6 +132,29 @@ final class FakeListDaemon: FakeSocketDaemon {
     #expect(sessions[1].lastActivityAt == RosterDates.parse("2026-01-02T03:04:05Z"))
 }
 
+@Test func daemonSessionListerHandshakeHonorsItsOwnTimeout() async throws {
+    // The lister is a one-shot connection per refresh: a daemon that accepts
+    // but never greets must fail within `listTimeout`, not the 15 s timeout
+    // the UI handshake uses.
+    let silent = try SilentDaemon()
+    defer { silent.stop() }
+
+    let lister = DaemonSessionLister(socketPath: silent.socketPath, listTimeout: 0.5)
+    let start = Date()
+    do {
+        _ = try await lister.listSessions()
+        Issue.record("expected handshakeTimeout error")
+    } catch let error as DaemonClient.ClientError {
+        guard case .handshakeTimeout = error else {
+            Issue.record("unexpected error: \(error)")
+            return
+        }
+    } catch {
+        Issue.record("unexpected error: \(error)")
+    }
+    #expect(Date().timeIntervalSince(start) < 5)
+}
+
 @Test func daemonSessionListerReportsUnreachableSocket() async {
     // A path with no listener: discovery is skipped, connect must fail.
     let lister = DaemonSessionLister(socketPath: "/tmp/pf-roster-no-such-\(UUID().uuidString.prefix(8)).sock")
