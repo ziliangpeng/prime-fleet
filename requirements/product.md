@@ -164,8 +164,10 @@ Developer ID signing.
 - A right-side panel shows the subagent tree of the current top-level session (the sidebar's
   selected row). It opens from the status line's `⑂` item or `Cmd+Option+I` (View › Show Subagents)
   and stays independent from what the main pane shows; opening it never takes focus from the input
-  box. It is a trailing panel column (~260 pt), hidden below a minimum window width
-  (~900 pt). Its visibility survives sidebar switches; there is no Esc-to-close.
+  box. It is a trailing panel column, user-resizable by dragging its leading edge
+  (default ~260 pt, range ~200–480 pt; the chosen width persists in `state.json`),
+  hidden below a minimum window width (~900 pt). Its visibility survives sidebar
+  switches; there is no Esc-to-close.
 - The tree is built from the daemon roster only (`list --all`): a child row links to its parent by
   `parentSessionPath` matching the parent row's `sessionFile`, exactly one `rlmDepth` below it;
   `rlmChildId` rides along. It works while the root and the children are offline; no session files
