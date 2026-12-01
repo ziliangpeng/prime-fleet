@@ -43,10 +43,10 @@ private func makeTempDir(_ prefix: String) -> URL {
 @Test func maxWidthCapsToWhatTheWindowCanFit() {
     // A wide window: room for the absolute maximum.
     #expect(SubagentPanelWidth.maxWidth(windowWidth: 1400) == 480)
-    // 1020 pt window: 1020 - 596 (split minimum + handle) = 424 pt of room.
-    #expect(SubagentPanelWidth.maxWidth(windowWidth: 1020) == 424)
-    // 900 pt window (the panel's minimum window): 304 pt of room.
-    #expect(SubagentPanelWidth.maxWidth(windowWidth: 900) == 304)
+    // 1020 pt window: 1020 - 601 (split minimum + handle) = 419 pt of room.
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 1020) == 419)
+    // 900 pt window (the panel's minimum window): 299 pt of room.
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 900) == 299)
     // A window too narrow to leave room even for the minimum panel still
     // reports the minimum (the panel is hidden below 900 pt anyway).
     #expect(SubagentPanelWidth.maxWidth(windowWidth: 700) == 200)
@@ -54,15 +54,15 @@ private func makeTempDir(_ prefix: String) -> URL {
 
 @Test func effectiveCapsAStoredWidthToWhatTheWindowFits() {
     #expect(SubagentPanelWidth.effective(480, windowWidth: 1400) == 480)
-    #expect(SubagentPanelWidth.effective(480, windowWidth: 1020) == 424)
-    #expect(SubagentPanelWidth.effective(480, windowWidth: 900) == 304)
+    #expect(SubagentPanelWidth.effective(480, windowWidth: 1020) == 419)
+    #expect(SubagentPanelWidth.effective(480, windowWidth: 900) == 299)
     // A stored width that fits the window is rendered unchanged; the
     // default too.
-    #expect(SubagentPanelWidth.effective(300, windowWidth: 900) == 300)
+    #expect(SubagentPanelWidth.effective(280, windowWidth: 900) == 280)
     #expect(SubagentPanelWidth.effective(nil, windowWidth: 900) == 260)
     // A hand-edited out-of-range value is capped by both the range and the
     // window's room.
-    #expect(SubagentPanelWidth.effective(5000, windowWidth: 900) == 304)
+    #expect(SubagentPanelWidth.effective(5000, windowWidth: 900) == 299)
 }
 
 // MARK: - state.json decoding

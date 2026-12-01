@@ -57,6 +57,9 @@ public enum MarkdownBlock: Equatable, Sendable {
     case table(MarkdownTable)
     /// A `> quoted` block; the inner content is parsed recursively (issue #11).
     case blockquote([MarkdownBlock])
+    /// A standalone `---` / `***` / `___` thematic break, rendered as a
+    /// horizontal rule (issue #73).
+    case thematicBreak
 }
 
 /// Boxed memoized inline render (issue #71): `AttributedString` is not a
@@ -126,6 +129,16 @@ public enum MarkdownParser {
                 continue
             }
 
+            // A standalone thematic break (issue #73). Checked after the
+            // heading branch and outside the paragraph branch: a `---` line
+            // attached to a paragraph above is a setext underline and is
+            // consumed there, never here.
+            if isThematicBreakLine(line) {
+                blocks.append(.thematicBreak)
+                i += 1
+                continue
+            }
+
             if let table = parseTable(lines: lines, start: i) {
                 blocks.append(.table(table.table))
                 i = table.nextIndex
@@ -148,6 +161,10 @@ public enum MarkdownParser {
                         break
                     }
                     if let item = parseBulletItem(next) {
+                        // A bullet dedented below the list's base indent
+                        // starts a new list instead of joining this one at
+                        // depth 0 (issue #73).
+                        if item.indent < baseIndent { break }
                         items.append(MarkdownBulletItem(
                             depth: nestingDepth(indent: item.indent, baseIndent: baseIndent),
                             text: item.item.text
@@ -182,6 +199,9 @@ public enum MarkdownParser {
                         break
                     }
                     if let item = parseNumberedItem(next) {
+                        // Same rule as bullets (issue #73): a dedented item
+                        // starts a new list, it does not join at depth 0.
+                        if item.indent < baseIndent { break }
                         items.append(MarkdownListItem(
                             number: item.item.number,
                             depth: nestingDepth(indent: item.indent, baseIndent: baseIndent),
@@ -373,6 +393,29 @@ public enum MarkdownParser {
             }
         }
         return (level: level, text: text)
+    }
+
+    /// A standalone thematic break (issue #73): three or more `-`, `_` or
+    /// `*` characters, optionally separated by spaces, indented at most
+    /// three spaces (CommonMark). A `---` line directly under a paragraph is
+    /// a setext underline, not a break; the paragraph branch claims it
+    /// before this classifier runs.
+    private static func isThematicBreakLine(_ line: String) -> Bool {
+        let (indent, rest) = stripLeadingSpaces(line, maxCount: 3)
+        guard indent <= 3, let first = rest.first,
+            first == "-" || first == "_" || first == "*"
+        else { return false }
+        var count = 0
+        for ch in rest {
+            if ch == first {
+                count += 1
+            } else if ch == " " || ch == "\t" {
+                continue
+            } else {
+                return false
+            }
+        }
+        return count >= 3
     }
 
     /// A setext heading underline: a line of only `=` (level 1) or `-`

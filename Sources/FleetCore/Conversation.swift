@@ -413,6 +413,10 @@ public struct ConversationModel: Equatable, Sendable {
             if hadStreaming {
                 rebuildItems()
             }
+            // A throttled streaming delta can still be waiting for its
+            // re-projection; the session is over, so nothing will flush it
+            // (issue #73). Reset the flag, not just the visible state.
+            streamingRebuildPending = false
             return hadStreaming || wasWorking
         }
 
@@ -1333,14 +1337,19 @@ public struct ConversationModel: Equatable, Sendable {
 
     private mutating func applyToolExecutionUpdate(toolCallId: String, output: String) -> Bool {
         guard let index = findToolRecordIndex(toolCallId: toolCallId),
-            case var .activity(record) = committedRecords[index]
+            case let .activity(existing) = committedRecords[index]
         else { return false }
+        var record = existing
         if !output.isEmpty {
             let bounded = ActivityRecord.bounded(output, maxDetailLength: maxActivityDetailLength)
             record.outputText = bounded.text
             record.outputTextCapped = bounded.capped
         }
         record.isRunning = true
+        // A repeated update with identical output changes nothing visible
+        // (issue #73): report no change so the caller skips the rebuild and
+        // the render revision stays put.
+        guard record != existing else { return false }
         committedRecords[index] = .activity(record)
         invalidateCachedActivityEntry(at: index)
         return true

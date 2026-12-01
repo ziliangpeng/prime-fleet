@@ -4,10 +4,12 @@
 # All arguments are forwarded to `swift test`. Subset selection: `--filter`
 # takes a bare suite or test name, or a regex fragment, e.g.
 # `--filter MarkdownTests`, `--filter statusLineTokenUnits`,
-# `--filter 'tableRows.*escaped'`. The XCTest-style `<target>.<suite>`,
-# `<suite>/<test>` and `<suite>.<test>` forms silently match NO Swift Testing
-# test on this toolchain (issues #61, #11), so they are normalized to the name
-# the matcher accepts (the suite name resp. the test name).
+# `--filter 'tableRows.*Escaped'` (the matcher is case-sensitive; the
+# lowercase `escaped` spelling matches no test). The XCTest-style
+# `<target>.<suite>`, `<suite>/<test>` and `<suite>.<test>` forms silently
+# match NO Swift Testing test on this toolchain (issues #61, #11), so they
+# are normalized to the name the matcher accepts (the suite name resp. the
+# test name).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,6 +24,12 @@ normalize_filter() {
     elif [[ "$value" == *Tests.* ]]; then
         # <suite>.<test> (for example MarkdownTests.tableRows): keep the test name.
         value="${value##*Tests.}"
+    fi
+    # A bare `Suite/` (trailing slash, no test name) would normalize to the
+    # empty string, which `swift test --filter` rejects; fall back to the
+    # suite name (issue #73).
+    if [[ -z "$value" ]]; then
+        value="${1%/}"
     fi
     printf '%s' "$value"
 }

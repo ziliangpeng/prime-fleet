@@ -104,20 +104,27 @@ private struct SubagentPanelResizeHandle: View {
 
     /// The committed width captured at the drag's start.
     @State private var startWidth: Double?
+    /// Whether the resize cursor is currently pushed (issue #73).
+    @State private var isCursorPushed = false
+
+    /// The hit strip's width. The visible line stays a hairline `Divider`;
+    /// a wider invisible strip is easier to land the pointer on (issue #73).
+    private static let hitWidth: CGFloat = 14
 
     var body: some View {
         ZStack {
             Divider()
             Rectangle()
                 .fill(.clear)
-                .frame(width: 9)
+                .frame(width: Self.hitWidth)
                 .contentShape(Rectangle())
         }
-        .frame(width: 9)
+        .frame(width: Self.hitWidth)
         .help("Drag to resize the subagents panel")
         .onHover { hovering in
             // push/pop keeps the system's cursor stack balanced, so the
             // arrow comes back when the pointer leaves the strip.
+            isCursorPushed = hovering
             hovering ? NSCursor.resizeLeftRight.push() : NSCursor.pop()
         }
         .gesture(
@@ -138,8 +145,15 @@ private struct SubagentPanelResizeHandle: View {
         // a drag runs (window narrowed below 900 pt, panel toggled off), so
         // the gesture never gets its end event: drop the anchor here or the
         // next drag would start from the stale one (PR #68 review).
+        // If the strip disappears while hovered, `onHover(false)` never
+        // fires and the pushed resize cursor would linger: pop it here
+        // (issue #73).
         .onDisappear {
             startWidth = nil
+            if isCursorPushed {
+                NSCursor.pop()
+                isCursorPushed = false
+            }
         }
     }
 }

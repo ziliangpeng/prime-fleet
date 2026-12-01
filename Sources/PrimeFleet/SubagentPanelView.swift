@@ -100,27 +100,7 @@ struct SubagentPanelView: View {
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 List(selection: selectionBinding) {
                     ForEach(rows) { row in
-                        if let node = row.node {
-                            SubagentTreeRowView(
-                                row: row,
-                                now: context.date,
-                                onToggleFold: toggleFold
-                            )
-                            // Only node rows select; fold rows toggle. The
-                            // tag must be the plain node id (String), not an
-                            // optional: a List bound to `String?` matches row
-                            // tags against the non-optional wrapped type, so
-                            // optional tags never match and clicks select
-                            // nothing (issue #67; the sidebar's rows tag the
-                            // plain String key and work).
-                            .tag(node.id)
-                        } else {
-                            SubagentTreeRowView(
-                                row: row,
-                                now: context.date,
-                                onToggleFold: toggleFold
-                            )
-                        }
+                        treeRow(row, now: context.date)
                     }
                 }
                 .listStyle(.plain)
@@ -149,6 +129,26 @@ struct SubagentPanelView: View {
             expandedFolds.remove(parentID)
         } else {
             expandedFolds.insert(parentID)
+        }
+    }
+
+    /// One tree row (issue #70): the row view is built once; only node rows
+    /// carry a selection tag. The tag must be the plain node id (String),
+    /// not an optional: a List bound to `String?` matches row tags against
+    /// the non-optional wrapped type, so optional tags never match and
+    /// clicks select nothing (issue #67; the sidebar's rows tag the plain
+    /// String key and work).
+    @ViewBuilder
+    private func treeRow(_ row: SubagentTreeRow, now: Date) -> some View {
+        let content = SubagentTreeRowView(
+            row: row,
+            now: now,
+            onToggleFold: toggleFold
+        )
+        if let node = row.node {
+            content.tag(node.id)
+        } else {
+            content
         }
     }
 }

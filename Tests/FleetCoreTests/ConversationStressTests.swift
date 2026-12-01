@@ -130,10 +130,12 @@ private func messageUpdateEvent(_ text: String) -> [String: JSONValue] {
 
 @Test func giantToolOutputsStayCappedAndFast() throws {
     var model = ConversationModel(snapshot: stressSnapshot(turns: 800))
-    let giantOutput = String(repeating: "x", count: 100_000)
 
     let start = Date()
     for i in 0..<300 {
+        // Issue #73: every update carries a unique string. One shared
+        // string hides the real retention cost behind copy-on-write.
+        let giantOutput = String(repeating: "x", count: 99_000) + " unique #\(i) tail"
         _ = model.apply(
             stressEventFrame(
                 [
@@ -340,4 +342,86 @@ private func messageUpdateEvent(_ text: String) -> [String: JSONValue] {
         return false
     }
     #expect(stillThere, "the memoized projection must not serve a stale entry")
+}
+
+@Test func sessionClosedAfterThrottledDeltaClearsPendingRebuild() throws {
+    // Issue #73: the session_closed path used to leave `streamingRebuildPending`
+    // set after a throttled delta (it self-heals on the next flush, but a stale
+    // flag keeps the view model's flush timer alive for a dead session).
+    final class Clock: @unchecked Sendable {
+        var now = Date(timeIntervalSince1970: 1_000)
+    }
+    let clock = Clock()
+    var model = ConversationModel(
+        snapshot: stressSnapshot(turns: 1),
+        clock: { clock.now }
+    )
+    // First delta renders; the next one, inside the render interval, is
+    // throttled.
+    _ = model.apply(stressEventFrame(messageUpdateEvent("delta one"), sequence: 5_001))
+    clock.now = clock.now.addingTimeInterval(0.04)
+    _ = model.apply(stressEventFrame(messageUpdateEvent("delta two"), sequence: 5_002))
+    #expect(model.isStreamingRebuildPending)
+
+    let closed = DaemonEventFrame(
+        type: "session_closed",
+        value: .object([
+            "type": .string("session_closed"),
+            "activeSessionId": .string("fake-stress-1"),
+            "reason": .string("killed"),
+        ])
+    )
+    let closedApplied = model.apply(closed)
+    #expect(closedApplied)
+    #expect(!model.isWorking)
+    // The pending re-projection is cleared with the stream, so a later flush
+    // is a no-op and does not bump the render revision.
+    #expect(!model.isStreamingRebuildPending)
+    let revision = model.itemsRevision
+    let flushed = model.flushPendingStreamingUpdate()
+    #expect(!flushed)
+    #expect(model.itemsRevision == revision)
+    guard case let .assistant(final)? = model.items.last else {
+        Issue.record("expected a finalized assistant item")
+        return
+    }
+    #expect(!final.isStreaming)
+}
+
+@Test func repeatedToolExecutionUpdateWithIdenticalOutputReportsNoChange() throws {
+    // Issue #73: a repeated `tool_execution_update` whose output did not
+    // change reported a change, rebuilding items and bumping the render
+    // revision for a frame with no visible difference.
+    var model = ConversationModel(snapshot: stressSnapshot(turns: 800))
+    let partial: [String: JSONValue] = [
+        "type": .string("tool_execution_update"),
+        "toolCallId": .string("tc-42"),
+        "partialResult": .object([
+            "content": .array([
+                .object(["type": .string("text"), "text": .string("same partial output every time")])
+            ]),
+        ]),
+    ]
+    let baseline = model.itemsRevision
+
+    // The first update flips the record to running: a real change.
+    let firstApplied = model.apply(stressEventFrame(partial, sequence: 5_001))
+    #expect(firstApplied)
+    #expect(model.itemsRevision == baseline + 1)
+
+    // The identical repeat changes nothing visible: no rebuild, no bump.
+    let repeatApplied = model.apply(stressEventFrame(partial, sequence: 5_002))
+    #expect(!repeatApplied)
+    #expect(model.itemsRevision == baseline + 1)
+
+    // A genuinely different output still applies.
+    var changed = partial
+    changed["partialResult"] = .object([
+        "content": .array([
+            .object(["type": .string("text"), "text": .string("a different partial output")])
+        ]),
+    ])
+    let changedApplied = model.apply(stressEventFrame(changed, sequence: 5_003))
+    #expect(changedApplied)
+    #expect(model.itemsRevision == baseline + 2)
 }
