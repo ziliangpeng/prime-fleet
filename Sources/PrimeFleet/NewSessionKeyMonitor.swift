@@ -1,0 +1,69 @@
+import AppKit
+import FleetCore
+
+/// Intercepts Cmd+N and Cmd+Shift+N anywhere in the app (issue #49, P9) and
+/// swallows them before any menu key-equivalent matching. A local `NSEvent`
+/// monitor for `.keyDown` sees each key event before `sendEvent` dispatches
+/// it, so the exact-modifier decision in `NewSessionKeyLogic` wins over
+/// SwiftUI's `keyboardShortcut` resolution (lenient about extra modifiers,
+/// "first match wins", which can fire the Cmd+N menu item for Cmd+Shift+N).
+/// Same pattern as `ListToggleKeyMonitor`.
+@MainActor
+final class NewSessionKeyMonitor {
+    private let tokens = MonitorTokens()
+
+    private final class MonitorTokens: @unchecked Sendable {
+        var eventMonitor: Any?
+    }
+
+    init(
+        quickCreate: @escaping () -> Void,
+        presentOptions: @escaping () -> Void,
+        isOptionsSheetPresented: @escaping () -> Bool
+    ) {
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let action = NewSessionKeyLogic.action(
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                keyCode: event.keyCode,
+                commandPressed: flags.contains(.command),
+                shiftPressed: flags.contains(.shift),
+                optionPressed: flags.contains(.option),
+                controlPressed: flags.contains(.control),
+                isRepeat: event.isARepeat
+            )
+            guard action != .none else { return event }
+            // While the options sheet is up, neither shortcut does anything
+            // (no quick create behind a modal sheet); the event is still
+            // swallowed so the lenient menu matching cannot fire either.
+            if MainActor.assumeIsolated({ isOptionsSheetPresented() }) {
+                return nil
+            }
+            switch action {
+            case .quickCreate:
+                MainActor.assumeIsolated { quickCreate() }
+            case .presentOptions:
+                MainActor.assumeIsolated { presentOptions() }
+            case .none:
+                break
+            }
+            return nil
+        }
+        tokens.eventMonitor = monitor
+    }
+
+    func stop() {
+        if let eventMonitor = tokens.eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            tokens.eventMonitor = nil
+        }
+    }
+
+    deinit {
+        // Safe from any thread once the monitor is no longer needed; matches
+        // the ListToggleKeyMonitor pattern.
+        if let eventMonitor = tokens.eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+        }
+    }
+}

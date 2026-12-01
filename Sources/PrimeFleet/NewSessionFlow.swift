@@ -14,6 +14,21 @@ final class NewSessionFlow {
     func present() {
         isPresented = true
     }
+
+    /// Issue #49: the shared one-click New Session path — create right away
+    /// in the home directory with the daemon default model, without the
+    /// sheet. A create already in flight is ignored (a double trigger never
+    /// creates two sessions); a failed create opens this sheet so the error
+    /// shows inline (P9) and the user can retry with options. Used by the
+    /// sidebar's "+", the Sidebar menu and the Cmd+N key monitor.
+    func quickCreate(viewModel: FleetViewModel) {
+        guard !viewModel.isCreatingSession else { return }
+        Task { @MainActor in
+            if await viewModel.quickCreateSession() == false {
+                isPresented = true
+            }
+        }
+    }
 }
 
 /// The New Session sheet (product.md P9): working directory (default: the

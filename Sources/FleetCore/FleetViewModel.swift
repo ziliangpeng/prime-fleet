@@ -27,6 +27,9 @@
 /// `wake(entry:)` used by both: sending to an offline row (P6) and the
 /// sidebar's wake button, which starts a row's worker without sending
 /// anything and without changing the selection.
+///
+/// Issue #49 adds the one-click path: `quickCreateSession` reuses the create
+/// flow with the home directory and no model, so "+" and Cmd+N need no sheet.
 import Foundation
 import Observation
 
@@ -1110,6 +1113,20 @@ public final class FleetViewModel {
         select(key)
         inputFocusRequestID &+= 1
         return true
+    }
+
+    /// Issue #49: the one-click New Session path — "+" and Cmd+N create right
+    /// away in the home directory with the daemon/CLI default model, without
+    /// the sheet. Same flow as a sheet create (refresh, provisional row,
+    /// select, attach, focus). A create already in flight is ignored (returns
+    /// false without touching `createSessionError`); on failure the error
+    /// lands in `createSessionError` for the caller to surface — the UI opens
+    /// the sheet, which shows it inline (P9).
+    @discardableResult
+    public func quickCreateSession() async -> Bool {
+        guard !isCreatingSession else { return false }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return await createSession(cwd: home, modelSpec: nil)
     }
 
     /// The Sessions-list row key of a just-created session: the durable
