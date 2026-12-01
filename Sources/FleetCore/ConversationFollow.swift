@@ -130,4 +130,14 @@ public struct ConversationFollowState: Equatable, Sendable {
         isFollowing = true
         hasNewMessages = false
     }
+
+    /// Whether a transcript change touched the tail — a new item was
+    /// appended, or the last item changed (streamed output, a finished
+    /// activity group) — as opposed to an edit somewhere in history (#62).
+    /// Only a tail change counts as new content for the "New messages"
+    /// button; a mid-history edit leaves the reading position and the button
+    /// alone.
+    public static func tailContentChanged<Item: Equatable>(old: [Item], new: [Item]) -> Bool {
+        new.count > old.count || new.last != old.last
+    }
 }

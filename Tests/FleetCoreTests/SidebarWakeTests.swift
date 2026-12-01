@@ -431,6 +431,60 @@ private func fakeSnapshot(
     ])
 }
 
+@Test @MainActor func wakeOverlayBridgesALaggingRosterBeyondTheOldFiveSecondGrace() async throws {
+    // #62: the daemon accepted the wake but its `list` keeps reporting the
+    // row offline (lagging). The overlay must bridge that for a while — the
+    // old 5 s grace let a slow listing flip the row back offline briefly.
+    let dir = makeTempDir()
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+        """#)
+    // The lister always reports the bot offline.
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "fake-session-gamma",
+            sessionId: "fake-session-gamma",
+            activity: "idle",
+            hasLiveWorker: false
+        ),
+    ])
+    let sender = FakeSender()
+    sender.setWokenId("woken-gamma-9")
+
+    final class MutableClock: @unchecked Sendable {
+        var date = Date(timeIntervalSince1970: 1_700_000_000)
+    }
+    let clock = MutableClock()
+
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeAttacher(snapshots: ["woken-gamma-9": fakeSnapshot(sessionId: "woken-gamma-9")]),
+        sender: sender,
+        sessionPath: { AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path },
+        now: { clock.date }
+    )
+    await vm.refreshNow()
+
+    await vm.wake("bot-gamma")
+    #expect(vm.recentEntries.first { $0.key == "bot-gamma" }?.isOnline == true)
+
+    // Ten seconds of roster lag: still online (the old grace was 5 s).
+    clock.date = clock.date.addingTimeInterval(10)
+    await vm.refreshNow()
+    #expect(vm.recentEntries.first { $0.key == "bot-gamma" }?.isOnline == true)
+
+    // Twenty-nine seconds: the last bridged refresh.
+    clock.date = clock.date.addingTimeInterval(19)
+    await vm.refreshNow()
+    #expect(vm.recentEntries.first { $0.key == "bot-gamma" }?.isOnline == true)
+
+    // Past the 30 s grace the row admits the roster's verdict: offline.
+    clock.date = clock.date.addingTimeInterval(2)
+    await vm.refreshNow()
+    #expect(vm.recentEntries.first { $0.key == "bot-gamma" }?.isOnline == false)
+}
+
 // MARK: - End-to-end over the fake Unix socket
 
 @Test @MainActor func wakeButtonOverFakeSocketWakesSavedSessionRow() async throws {

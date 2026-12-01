@@ -209,3 +209,20 @@ import Testing
     #expect(ConversationFollowState.bottomDistance(contentBounds: doc, visibleBounds: nonFlippedAtBottom, isFlipped: false) == 0)
     #expect(ConversationFollowState.bottomDistance(contentBounds: doc, visibleBounds: nonFlippedScrolledUp, isFlipped: false) == 500)
 }
+
+@Test func tailContentChangeDetection() {
+    // #62: only a tail change (new item, or changed last item) counts as new
+    // content for the "New messages" button; a mid-history edit does not.
+    let a = ["one", "two", "three"]
+    #expect(ConversationFollowState.tailContentChanged(old: [], new: ["one"]))
+    #expect(ConversationFollowState.tailContentChanged(old: a, new: a + ["four"]))
+    #expect(ConversationFollowState.tailContentChanged(old: a, new: ["one", "two", "THREE"]))
+    // Same items: nothing changed at all.
+    #expect(!ConversationFollowState.tailContentChanged(old: a, new: a))
+    // An edit in the middle (tail identical): not new content at the bottom.
+    #expect(!ConversationFollowState.tailContentChanged(old: a, new: ["ONE", "two", "three"]))
+    // Shrinking while keeping the tail (rare): not new content either.
+    #expect(!ConversationFollowState.tailContentChanged(old: a, new: ["two", "three"]))
+    // Empty to empty: no.
+    #expect(!ConversationFollowState.tailContentChanged(old: [String](), new: [String]()))
+}

@@ -29,11 +29,11 @@ final class NewSessionKeyMonitor {
             // claimed and swallowed here, so no menu item can fire for it.
             guard NewSessionKeyLogic.shouldSwallow(
                 keyCode: event.keyCode,
-                commandPressed: commandPressed
+                commandPressed: commandPressed,
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers
             ) else { return event }
             let action = NewSessionKeyLogic.action(
                 charactersIgnoringModifiers: event.charactersIgnoringModifiers,
-                keyCode: event.keyCode,
                 commandPressed: commandPressed,
                 shiftPressed: flags.contains(.shift),
                 optionPressed: flags.contains(.option),
