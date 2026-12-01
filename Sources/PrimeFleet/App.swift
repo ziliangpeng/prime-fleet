@@ -250,8 +250,10 @@ private struct SidebarMenuItems: View {
 
         Divider()
 
+        // Issue #11: each item names the row it selects, so the menu (and its
+        // shortcuts) say what "Go to Bot 2" actually goes to.
         ForEach(Self.sidebarSlots, id: \.position) { slot in
-            Button("Go to \(rowNoun) \(slot.position)") {
+            Button(viewModel?.goToMenuTitle(position: slot.position) ?? "Go to \(rowNoun) \(slot.position)") {
                 viewModel?.select(atSidebarIndex: slot.position - 1)
             }
             .keyboardShortcut(slot.key, modifiers: .command)

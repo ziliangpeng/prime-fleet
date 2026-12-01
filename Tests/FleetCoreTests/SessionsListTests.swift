@@ -573,7 +573,7 @@ private func makeViewModel(
     let keys = Set(vm.visibleEntries.map(\.key))
     #expect(keys.contains("fake-session-research"))
     #expect(keys.contains("fake-session-unnamed"))
-    #expect(keys.contains("fake-session-saved_notes") || keys.contains("fake-session-saved-notes"))
+    #expect(keys.contains("fake-session-saved-notes"))
     #expect(keys.contains("fake-session-draft-plan"))
     // Active bots and the subagent never appear in the Sessions list.
     #expect(!keys.contains("fake-session-alpha"))

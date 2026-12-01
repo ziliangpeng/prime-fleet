@@ -61,20 +61,22 @@ attached to the same session. Rendering rules for event types follow product P5.
 `state.json` (atomic writes; missing or corrupt file → empty state, no crash):
 
 ```json
-{ "version": 1,
-  "pinned": ["bot-alpha", "bot-beta"],
-  "lastSentAt": { "bot-alpha": "2026-01-01T00:00:00Z" },
-  "lastSeenAt": { "bot-beta": "2026-01-01T00:00:00Z" },
-  "selected": "bot-alpha",
+{ "version": 2,
   "wakePrompt": null,
+  "bots": { "pinned": ["bot-alpha", "bot-beta"],
+            "lastSentAt": { "bot-alpha": "2026-01-01T00:00:00Z" },
+            "lastSeenAt": { "bot-beta": "2026-01-01T00:00:00Z" },
+            "selected": "bot-alpha" },
   "sessions": { "pinned": ["session-42"], "lastSentAt": {}, "lastSeenAt": {}, "selected": "session-42" },
   "sidebarList": "bots" }
 ```
 
-The flat `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields are the Bots list (keyed by bot
-name); the `sessions` object holds the same records for the Sessions list (keyed by session id),
-and `sidebarList` remembers which list is visible. New fields are optional with defaults, so
-state files written before the Sessions list existed keep working.
+Both sidebar lists are stored the same way (issue #11): a `bots` object keyed by bot name and a
+`sessions` object keyed by session id, and `sidebarList` remembers which list is visible. New
+fields are optional with defaults, so state files written before the Sessions list existed keep
+working. Version 1 files carried the Bots list in flat top-level
+`pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields; they are still read (never losing data from
+an existing file) and the first save rewrites them in the unified object form.
 
 Records of retired bots are kept. If a roster entry lists `previousNames`, records under an old name move
 to the new name.

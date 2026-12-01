@@ -121,7 +121,7 @@ private func sessionEventFrame(
         msg.blocks == [
             .heading(level: 1, text: "Status"),
             .paragraph("All **systems** ok."),
-            .bulletList(["item one", "item two"]),
+            .bulletList([MarkdownBulletItem(text: "item one"), MarkdownBulletItem(text: "item two")]),
             .codeBlock(language: "bash", code: "echo ok"),
         ]
     )
@@ -603,7 +603,7 @@ final class FakeConversationDaemon: FakeSocketDaemon {
     }
     #expect(start.text == "Fake start prompt")
     #expect(!reply.isStreaming)
-    #expect(reply.blocks == [.paragraph("Working complete."), .bulletList(["done"])])
+    #expect(reply.blocks == [.paragraph("Working complete."), .bulletList([MarkdownBulletItem(text: "done")])])
     #expect(model.resumeCursor == ResumeCursor(activeSessionId: "fake-bot-1", generation: "g1", sequence: 5))
 }
 

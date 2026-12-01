@@ -143,6 +143,63 @@ private func fullState() -> AppState {
     #expect(loaded.sidebarList == .bots)
 }
 
+@Test func legacyFlatBotsFieldsMigrateIntoTheBotsObjectWithoutDataLoss() throws {
+    // A version 1 file (issue #11): the Bots list in flat top-level fields,
+    // the Sessions list already in its object. Everything must survive the
+    // load, and the first save must rewrite it in the unified form.
+    let store = StateStore(url: temporaryStateURL())
+    try FileManager.default.createDirectory(
+        at: store.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let legacy = #"""
+        {"version": 1,
+        "pinned": ["bot-beta", "bot-alpha"],
+        "lastSentAt": {"bot-alpha": "2026-02-01T00:00:00Z"},
+        "lastSeenAt": {"bot-beta": "2026-02-02T00:00:00Z"},
+        "selected": "bot-alpha",
+        "wakePrompt": "Wake up.",
+        "sessions": {"pinned": ["fake-session-notes"], "lastSentAt": {"fake-session-notes": "2026-02-03T00:00:00Z"}, "lastSeenAt": {}, "selected": "fake-session-notes"},
+        "sidebarList": "sessions"}
+        """#
+    try legacy.data(using: .utf8)!.write(to: store.url)
+
+    let loaded = store.load()
+    #expect(loaded.pinned == ["bot-beta", "bot-alpha"])
+    #expect(loaded.lastSentAt["bot-alpha"] == date("2026-02-01T00:00:00Z"))
+    #expect(loaded.lastSeenAt["bot-beta"] == date("2026-02-02T00:00:00Z"))
+    #expect(loaded.selected == "bot-alpha")
+    #expect(loaded.wakePrompt == "Wake up.")
+    #expect(loaded.sessionsList.pinned == ["fake-session-notes"])
+    #expect(loaded.sidebarList == .sessions)
+
+    // Saving rewrites the file in the unified form: a `bots` object, no
+    // top-level flat Bots fields, and the current state version.
+    try store.save(loaded)
+    let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any]
+    #expect(saved?["version"] as? Int == AppState.currentVersion)
+    #expect(saved?["bots"] is [String: Any])
+    #expect(saved?["pinned"] == nil)
+    #expect(saved?["lastSentAt"] == nil)
+    let bots = saved?["bots"] as? [String: Any]
+    #expect(bots?["pinned"] as? [String] == ["bot-beta", "bot-alpha"])
+
+    // Round trip: the migrated file loads back with the same records (the
+    // version alone moves from 1 to the current one).
+    var migrated = loaded
+    migrated.version = AppState.currentVersion
+    #expect(store.load() == migrated)
+}
+
+@Test func versionOneFileWithoutFlatFieldsStillLoads() throws {
+    // Version 1 without any Bots records at all (fresh install upgraded).
+    let store = StateStore(url: temporaryStateURL())
+    try FileManager.default.createDirectory(
+        at: store.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try #"{"version": 1, "sidebarList": "bots"}"#.data(using: .utf8)!.write(to: store.url)
+    let loaded = store.load()
+    #expect(loaded.pinned == [])
+    #expect(loaded.sessionsList == SidebarListState())
+}
+
 @Test func recordsOfRetiredBotsAreKeptAcrossSaveAndLoad() throws {
     let store = StateStore(url: temporaryStateURL())
     var state = fullState()

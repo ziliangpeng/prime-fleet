@@ -515,6 +515,11 @@ public final class DaemonClient: @unchecked Sendable {
 
     /// Close the socket. The daemon keeps running; attached sessions keep
     /// running (closing a client detaches it, it does not stop the worker).
+    ///
+    /// Accepted tradeoff (issue #63): this closes the fd while a `writeAll`
+    /// on the write queue may still be blocked on it. That write then fails
+    /// and its caller surfaces `connectionClosed`; no caller waits for writes
+    /// to drain before disconnecting.
     public func disconnect() {
         queue.sync {
             if closed { return }
@@ -571,6 +576,11 @@ public final class DaemonClient: @unchecked Sendable {
                     if let sink = eventSink { list.append(sink) }
                     return list
                 }
+                // Handlers run on this reader thread, so a client request
+                // issued from inside one blocks frame dispatch until its
+                // response arrives — and if the socket write stalls, until
+                // the stall clears. Accepted tradeoff (issue #63): no caller
+                // issues requests from inside an event handler.
                 for handler in handlers {
                     handler(frame)
                 }

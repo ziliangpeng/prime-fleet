@@ -1,13 +1,28 @@
 /// Block-level Markdown parser and inline AttributedString rendering (requirements/product.md P5).
 import Foundation
 
-/// One item in a numbered Markdown list, preserving its source number.
-public struct MarkdownListItem: Equatable, Sendable {
-    public let number: Int
+/// One item in a bullet Markdown list, with its nesting depth (issue #11:
+/// 0 for top-level items, 1+ for indented sub-items).
+public struct MarkdownBulletItem: Equatable, Sendable {
+    public let depth: Int
     public let text: String
 
-    public init(number: Int, text: String) {
+    public init(depth: Int = 0, text: String) {
+        self.depth = depth
+        self.text = text
+    }
+}
+
+/// One item in a numbered Markdown list, preserving its source number and
+/// nesting depth (issue #11).
+public struct MarkdownListItem: Equatable, Sendable {
+    public let number: Int
+    public let depth: Int
+    public let text: String
+
+    public init(number: Int, depth: Int = 0, text: String) {
         self.number = number
+        self.depth = depth
         self.text = text
     }
 }
@@ -35,17 +50,20 @@ public struct MarkdownTable: Equatable, Sendable {
 /// Block-level Markdown elements rendered in assistant messages (product.md P5).
 public enum MarkdownBlock: Equatable, Sendable {
     case paragraph(String)
-    case bulletList([String])
+    case bulletList([MarkdownBulletItem])
     case numberedList([MarkdownListItem])
     case heading(level: Int, text: String)
     case codeBlock(language: String?, code: String)
     case table(MarkdownTable)
+    /// A `> quoted` block; the inner content is parsed recursively (issue #11).
+    case blockquote([MarkdownBlock])
 }
 
 /// Lightweight block-level Markdown parser with Foundation inline rendering.
 public enum MarkdownParser {
-    /// Parse Markdown text into ordered blocks: headings, paragraphs, bullet lists,
-    /// numbered lists, fenced code blocks, and pipe tables.
+    /// Parse Markdown text into ordered blocks: headings, paragraphs, bullet
+    /// and numbered lists (with nesting, issue #11), fenced and indented code
+    /// blocks, pipe tables, blockquotes, and setext headings.
     public static func parse(_ markdown: String) -> [MarkdownBlock] {
         let normalized = markdown
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -89,8 +107,15 @@ public enum MarkdownParser {
                 continue
             }
 
+            if let quoted = parseBlockquote(lines: lines, start: i) {
+                blocks.append(.blockquote(parse(quoted.content)))
+                i = quoted.nextIndex
+                continue
+            }
+
             if let firstBullet = parseBulletItem(line) {
-                var items = [firstBullet]
+                var items = [firstBullet.item]
+                let baseIndent = firstBullet.indent
                 i += 1
                 while i < lines.count {
                     let next = lines[i]
@@ -98,14 +123,21 @@ public enum MarkdownParser {
                         break
                     }
                     if let item = parseBulletItem(next) {
-                        items.append(item)
+                        items.append(MarkdownBulletItem(
+                            depth: nestingDepth(indent: item.indent, baseIndent: baseIndent),
+                            text: item.item.text
+                        ))
                         i += 1
                     } else if isListContinuation(next),
                         parseFenceOpen(next) == nil,
                         parseHeading(next) == nil,
                         parseNumberedItem(next) == nil
                     {
-                        items[items.count - 1] += "\n" + next.trimmingCharacters(in: .whitespaces)
+                        let last = items[items.count - 1]
+                        items[items.count - 1] = MarkdownBulletItem(
+                            depth: last.depth,
+                            text: last.text + "\n" + next.trimmingCharacters(in: .whitespaces)
+                        )
                         i += 1
                     } else {
                         break
@@ -116,7 +148,8 @@ public enum MarkdownParser {
             }
 
             if let firstNumbered = parseNumberedItem(line) {
-                var items = [firstNumbered]
+                var items = [firstNumbered.item]
+                let baseIndent = firstNumbered.indent
                 i += 1
                 while i < lines.count {
                     let next = lines[i]
@@ -124,7 +157,11 @@ public enum MarkdownParser {
                         break
                     }
                     if let item = parseNumberedItem(next) {
-                        items.append(item)
+                        items.append(MarkdownListItem(
+                            number: item.item.number,
+                            depth: nestingDepth(indent: item.indent, baseIndent: baseIndent),
+                            text: item.item.text
+                        ))
                         i += 1
                     } else if isListContinuation(next),
                         parseFenceOpen(next) == nil,
@@ -134,6 +171,7 @@ public enum MarkdownParser {
                         let last = items[items.count - 1]
                         items[items.count - 1] = MarkdownListItem(
                             number: last.number,
+                            depth: last.depth,
                             text: last.text + "\n" + next.trimmingCharacters(in: .whitespaces)
                         )
                         i += 1
@@ -143,6 +181,35 @@ public enum MarkdownParser {
                 }
                 blocks.append(.numberedList(items))
                 continue
+            }
+
+            // An indented code block (4+ spaces) only starts outside lists and
+            // paragraphs (CommonMark: it cannot interrupt a paragraph), which
+            // the branches above have already consumed.
+            if leadingIndent(line) >= 4 {
+                var codeLines: [String] = []
+                var j = i
+                while j < lines.count {
+                    let next = lines[j]
+                    if next.trimmingCharacters(in: .whitespaces).isEmpty {
+                        // A blank line inside: only continues the block when
+                        // another indented line follows.
+                        if j + 1 < lines.count, leadingIndent(lines[j + 1]) >= 4 {
+                            codeLines.append("")
+                            j += 1
+                            continue
+                        }
+                        break
+                    }
+                    guard leadingIndent(next) >= 4 else { break }
+                    codeLines.append(String(next.dropFirst(4)))
+                    j += 1
+                }
+                if !codeLines.isEmpty {
+                    blocks.append(.codeBlock(language: nil, code: codeLines.joined(separator: "\n")))
+                    i = j
+                    continue
+                }
             }
 
             var paragraphLines = [line]
@@ -161,6 +228,18 @@ public enum MarkdownParser {
             let text = paragraphLines
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .joined(separator: "\n")
+            // A setext underline directly after the paragraph turns it into a
+            // heading (issue #11): `=` → level 1, `-` → level 2. A `-` line
+            // after a `|`-bearing paragraph never reaches here — the table
+            // branch above already claimed it as a separator.
+            if i < lines.count,
+                let level = setextUnderlineLevel(lines[i]),
+                !text.isEmpty
+            {
+                blocks.append(.heading(level: level, text: text))
+                i += 1
+                continue
+            }
             blocks.append(.paragraph(text))
         }
 
@@ -185,6 +264,8 @@ public enum MarkdownParser {
         if parseBulletItem(line) != nil { return true }
         if parseNumberedItem(line) != nil { return true }
         if parseTable(lines: lines, start: index) != nil { return true }
+        if isBlockquoteLine(line) { return true }
+        if setextUnderlineLevel(line) != nil { return true }
         return false
     }
 
@@ -257,7 +338,47 @@ public enum MarkdownParser {
         return (level: level, text: text)
     }
 
-    private static func parseBulletItem(_ line: String) -> String? {
+    /// A setext heading underline: a line of only `=` (level 1) or `-`
+    /// (level 2) characters (issue #11).
+    private static func setextUnderlineLevel(_ line: String) -> Int? {
+        let (indent, rest) = stripLeadingSpaces(line, maxCount: 3)
+        guard indent <= 3, let first = rest.first, first == "=" || first == "-" else {
+            return nil
+        }
+        let trimmed = rest.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0 == first }) else { return nil }
+        return first == "=" ? 1 : 2
+    }
+
+    /// Whether the line opens a `>` blockquote (issue #11).
+    private static func isBlockquoteLine(_ line: String) -> Bool {
+        let (indent, rest) = stripLeadingSpaces(line, maxCount: 3)
+        return indent <= 3 && rest.first == ">"
+    }
+
+    /// Collect one blockquote: consecutive `>`-prefixed lines with the marker
+    /// stripped. Returns the inner content for recursive parsing.
+    private static func parseBlockquote(
+        lines: [String],
+        start: Int
+    ) -> (content: String, nextIndex: Int)? {
+        guard isBlockquoteLine(lines[start]) else { return nil }
+        var inner: [String] = []
+        var i = start
+        while i < lines.count, isBlockquoteLine(lines[i]) {
+            let (_, rest) = stripLeadingSpaces(lines[i], maxCount: 3)
+            var content = rest.dropFirst()
+            if content.first == " " || content.first == "\t" {
+                content = content.dropFirst()
+            }
+            inner.append(String(content))
+            i += 1
+        }
+        return (inner.joined(separator: "\n"), i)
+    }
+
+    private static func parseBulletItem(_ line: String) -> (indent: Int, item: MarkdownBulletItem)? {
+        let indent = leadingIndent(line)
         let rest = line.drop(while: { $0 == " " || $0 == "\t" })
         guard let marker = rest.first, marker == "-" || marker == "*" || marker == "+" else {
             return nil
@@ -267,10 +388,11 @@ public enum MarkdownParser {
             return nil
         }
         let content = String(afterMarker.dropFirst()).trimmingCharacters(in: .whitespaces)
-        return content
+        return (indent, MarkdownBulletItem(depth: 0, text: content))
     }
 
-    private static func parseNumberedItem(_ line: String) -> MarkdownListItem? {
+    private static func parseNumberedItem(_ line: String) -> (indent: Int, item: MarkdownListItem)? {
+        let indent = leadingIndent(line)
         let rest = line.drop(while: { $0 == " " || $0 == "\t" })
         var idx = rest.startIndex
         while idx < rest.endIndex, rest[idx].isASCII && rest[idx].isNumber {
@@ -285,7 +407,23 @@ public enum MarkdownParser {
         else { return nil }
         guard let number = Int(rest[..<idx]) else { return nil }
         let text = String(rest[rest.index(after: afterDelim)...]).trimmingCharacters(in: .whitespaces)
-        return MarkdownListItem(number: number, text: text)
+        return (indent, MarkdownListItem(number: number, text: text))
+    }
+
+    /// Nesting depth of a list item indented `indent` spaces inside a list
+    /// whose first item sits at `baseIndent` (issue #11): one level per two
+    /// spaces of extra indent (a tab counts as four), clamped at the bottom.
+    private static func nestingDepth(indent: Int, baseIndent: Int) -> Int {
+        max(0, (indent - baseIndent) / 2)
+    }
+
+    /// Leading indentation of a line: spaces count one, a tab four.
+    private static func leadingIndent(_ line: String) -> Int {
+        var count = 0
+        for ch in line {
+            if ch == " " { count += 1 } else if ch == "\t" { count += 4 } else { break }
+        }
+        return count
     }
 
     private static func isListContinuation(_ line: String) -> Bool {

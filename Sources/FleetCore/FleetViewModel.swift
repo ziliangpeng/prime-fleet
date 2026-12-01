@@ -200,6 +200,9 @@ public final class FleetViewModel {
     /// that still list the row offline (list lag). Long enough to bridge a
     /// few slow refresh cycles (#62); the row drops back to offline only if
     /// the roster keeps denying it for this long.
+    ///
+    /// Accepted tradeoff (issue #66): a wake whose worker dies immediately
+    /// still shows online for up to this long.
     private static let wakeOverlayGrace: TimeInterval = 30
 
     private var recentlyWoken: [SidebarEntryID: RecentlyWoken] = [:]
@@ -363,6 +366,18 @@ public final class FleetViewModel {
             index < 9
         else { return nil }
         return index + 1
+    }
+
+    /// Title of the Sidebar menu's "Go to Bot/Session N" item (issue #11):
+    /// names the target row so the user can see what the shortcut selects.
+    /// Without a row at that position (the item is disabled anyway) it stays
+    /// positional.
+    public func goToMenuTitle(position: Int) -> String {
+        let noun = visibleList.rowNoun
+        guard let entry = entry(atSidebarIndex: position - 1) else {
+            return "Go to \(noun) \(position)"
+        }
+        return "Go to \(noun) \(position) — \(entry.displayName)"
     }
 
     /// Whether the visible list's selected row is pinned (P3, P4).
@@ -1732,6 +1747,10 @@ public final class FleetViewModel {
     /// list yet (#36) and return its key. The row is online with the live id
     /// from the create response, so it can be selected and attached at once;
     /// the roster's real row replaces it on a later refresh.
+    ///
+    /// Accepted tradeoff (issue #66): if the roster already lists a row under
+    /// this key (a raced refresh the matcher missed), the provisional row
+    /// overwrites it until the next refresh restores the roster's version.
     private func registerProvisionalSession(_ created: CreatedSession) -> String {
         let key = created.sessionId ?? created.activeSessionId
         let entry = SidebarEntry(
@@ -2482,6 +2501,11 @@ public final class FleetViewModel {
     /// (or it was observed working and has gone idle since, which means the
     /// turn it was running ended).
     private func reconcileDetachedPendingMessages() {
+        // Accepted tradeoff (issue #66): a send whose connection died before
+        // its response — so no error surfaced either — keeps its pending
+        // bubble until unrelated activity moves the row's lastActivityAt (or
+        // the roster shows it working and going idle). There is no event that
+        // says "dropped on the floor".
         for (id, pendings) in pendingMessagesByEntry where loadedTarget != id {
             guard let entry = entriesByList[id.list]?[id.key],
                 entry.isOnline, !entry.isWorking

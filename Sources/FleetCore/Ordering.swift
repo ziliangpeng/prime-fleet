@@ -120,12 +120,13 @@ extension SidebarListState: Codable {
     }
 }
 
-/// Persisted app state (architecture.md A6). The Bots list keeps the legacy
-/// flat fields (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`) so existing
-/// state files keep working; the Sessions list (issue #24) and the visible
-/// list choice live in new fields with defaults.
+/// Persisted app state (architecture.md A6). Both sidebar lists are stored
+/// as `SidebarListState` objects (`bots` and `sessions`); the flat
+/// `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields of version 1 files
+/// are still read (as the Bots list) but no longer written — the first save
+/// migrates them into the `bots` object (issue #11).
 public struct AppState: Equatable, Sendable {
-    public static let currentVersion = 1
+    public static let currentVersion = 2
 
     public var version: Int
     /// Pinned bots in the user's display order (legacy bots-list field).
@@ -148,7 +149,7 @@ public struct AppState: Equatable, Sendable {
     public var subagentPanelOpenedAt: [String: Date]
 
     public init(
-        version: Int = 1,
+        version: Int = currentVersion,
         pinned: [String] = [],
         lastSentAt: [String: Date] = [:],
         lastSeenAt: [String: Date] = [:],
@@ -172,32 +173,62 @@ public struct AppState: Equatable, Sendable {
 
 extension AppState: Codable {
     enum CodingKeys: String, CodingKey {
-        case version, pinned, lastSentAt, lastSeenAt, selected
+        // Legacy flat Bots-list fields (version 1): read-only, never written.
+        case pinned, lastSentAt, lastSeenAt, selected
         case wakePrompt
+        case botsList = "bots"
         case sessionsList = "sessions"
         case sidebarList
         case subagentPanelOpenedAt
+        case version
     }
 
-    /// Tolerates missing keys (the file is user-editable) but stays strict about wrong types.
+    /// Tolerates missing keys (the file is user-editable) but stays strict
+    /// about wrong types. Version 1 files carry the Bots list in the flat
+    /// fields; version 2 carries both lists as objects. Reading accepts
+    /// either, writing emits only the object form (issue #11).
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        pinned = try c.decodeIfPresent([String].self, forKey: .pinned) ?? []
-        lastSentAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSentAt) ?? [:]
-        lastSeenAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSeenAt) ?? [:]
-        selected = try c.decodeIfPresent(String.self, forKey: .selected)
+        if let bots = try c.decodeIfPresent(SidebarListState.self, forKey: .botsList) {
+            pinned = bots.pinned
+            lastSentAt = bots.lastSentAt
+            lastSeenAt = bots.lastSeenAt
+            selected = bots.selected
+        } else {
+            // Legacy flat Bots-list fields (state version 1).
+            pinned = try c.decodeIfPresent([String].self, forKey: .pinned) ?? []
+            lastSentAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSentAt) ?? [:]
+            lastSeenAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSeenAt) ?? [:]
+            selected = try c.decodeIfPresent(String.self, forKey: .selected)
+        }
         wakePrompt = try c.decodeIfPresent(String.self, forKey: .wakePrompt)
         sessionsList = try c.decodeIfPresent(SidebarListState.self, forKey: .sessionsList)
             ?? SidebarListState()
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
         subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
     }
+
+    /// Writes only the unified form (issue #11): both lists as objects, the
+    /// legacy flat fields never serialized again.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(Self.currentVersion, forKey: .version)
+        try c.encodeIfPresent(wakePrompt, forKey: .wakePrompt)
+        try c.encode(
+            SidebarListState(pinned: pinned, lastSentAt: lastSentAt, lastSeenAt: lastSeenAt, selected: selected),
+            forKey: .botsList
+        )
+        try c.encode(sessionsList, forKey: .sessionsList)
+        try c.encode(sidebarList, forKey: .sidebarList)
+        try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
+    }
 }
 
 public extension AppState {
-    /// The persisted state of one sidebar list. The Bots list is stored in the
-    /// legacy flat fields; the Sessions list in `sessionsList`.
+    /// The persisted state of one sidebar list. In the file both lists are
+    /// stored as objects (`bots`, `sessions`); in memory the Bots list keeps
+    /// the legacy flat properties as its storage (issue #11).
     func listState(_ list: SidebarListKind) -> SidebarListState {
         switch list {
         case .bots:

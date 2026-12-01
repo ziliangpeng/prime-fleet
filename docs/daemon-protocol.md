@@ -204,6 +204,55 @@ payload shape. All three were verified live:
 message (custom message with an agent header), and 0.10.2 rejects its
 `--follow-up`/`--steer` flags.
 
+## Custom messages in the transcript
+
+Besides `user` / `assistant` / `toolResult` messages, a snapshot or a
+`message_start` / `message_end` event can deliver a **custom message**:
+`role: "custom"` with a `customType`, an optional `display` flag, a `content`
+string and a `details` object. A client hides the bookkeeping ones and
+collapses the rest into activity entries. The shapes Prime Fleet classifies
+(all values below are fake):
+
+- A heartbeat firing arrives as a heartbeat prompt:
+
+  ```json
+  {"role": "custom", "customType": "heartbeat_prompt", "display": true,
+   "content": "Check queue status", "timestamp": "2026-01-02T03:04:05Z"}
+  ```
+
+  `customType` `"heartbeat"` is the older spelling. Both render as one
+  collapsed `heartbeat` activity entry.
+
+- Messages from other agents (`agent_message`) carry the sender in `details`:
+
+  ```json
+  {"role": "custom", "customType": "agent_message", "display": true,
+   "content": "[agent-message from child worker]\nWorker done.",
+   "details": {"senderRole": "child"}, "timestamp": "2026-01-02T03:04:05Z"}
+  ```
+
+  `details.senderRole` (or `fromRole` / `role`) `"child"` — or a content
+  prefix like `[agent-message from child` / `[subagent` — marks it as a
+  **subagent reply**; anything else is an agent message. A relayed agent
+  message can also arrive with `role: "user"` and a `[fleet] from:` content
+  prefix; that prefix (and only it) is classified on plain user text.
+- A finished background shell reports itself as:
+
+  ```json
+  {"role": "custom", "customType": "async_bash_completion", "display": true,
+   "content": "Background build finished with exit code 0.",
+   "timestamp": "2026-01-02T03:04:05Z"}
+  ```
+
+- A subagent's terminal notice (`rlm_child_terminal_notice`) is described
+  above: in the snapshot history and as a live `message_end` event, with
+  `details.childId`, `details.kind`, `details.sessionName` and
+  `details.lastAssistantTextPreview`.
+
+Unknown `customType` values render as a collapsed entry labelled with the
+type, and `display: false` (plus a few hidden bookkeeping types) never shows
+at all — so a newer daemon's new custom messages degrade gracefully.
+
 ## Lifecycle behaviour that matters to a client
 
 - Closing the client socket only detaches: the session worker keeps running
