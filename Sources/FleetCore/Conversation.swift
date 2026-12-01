@@ -6,6 +6,23 @@ public enum ConversationLimits {
     /// Maximum character length kept in an expanded activity entry's full detail
     /// before truncation (product.md P5).
     public static let maxActivityDetailLength = 20_000
+
+    /// Maximum character length of an assistant message rendered while it is
+    /// still streaming (issue #71): the daemon sends full-message deltas, so
+    /// re-rendering the whole partial text per delta re-typesets a growing
+    /// message every frame (O(text^2) per message, which pegged the main
+    /// thread on long replies). While streaming, only the tail of a very long
+    /// partial is rendered; the complete text renders once at `message_end`.
+    public static let maxStreamingTextLength = 3_000
+
+    /// Minimum wall time between re-projections while streaming deltas arrive
+    /// (issue #71): each `message_update` carries the full partial text, so
+    /// rendering every delta re-typesets the message per frame; renders are
+    /// rate-capped, and the newest partial is flushed by the
+    /// next rebuild or by `flushPendingStreamingUpdate()` (scheduled by the
+    /// view model), so the visible tail lags the stream by at most one
+    /// interval.
+    public static let streamingRenderInterval: TimeInterval = 0.15
 }
 
 /// A plain-text user message (either the collapsed session start prompt or a normal bubble).
@@ -258,12 +275,32 @@ public enum ConversationItem: Equatable, Sendable, Identifiable {
 public struct ConversationModel: Equatable, Sendable {
     public private(set) var activeSessionId: String?
     public private(set) var items: [ConversationItem] = []
+    /// Monotonic revision of `items`, bumped on every re-projection
+    /// (issue #71). Views observe this instead of comparing whole `items`
+    /// arrays, which costs a full item-by-item diff of a multi-thousand-item
+    /// transcript per change. Excluded from `==`: it is history, not content.
+    public private(set) var itemsRevision: UInt64 = 0
     public private(set) var isWorking: Bool = false
     public private(set) var lastEventSequence: UInt64?
     public private(set) var lastEventGeneration: String?
     public let maxActivityDetailLength: Int
 
     private var committedRecords: [Record] = []
+    /// Wall clock for the streaming render throttle (injectable for tests).
+    private let clock: @Sendable () -> Date
+    /// When the last streaming delta was re-projected (issue #71).
+    private var lastStreamingRenderAt: Date?
+    /// A streaming delta was accepted but not yet re-projected (throttled);
+    /// `flushPendingStreamingUpdate()` renders it.
+    private var streamingRebuildPending = false
+    /// Memoized `ActivityEntry` projections, parallel to `committedRecords`
+    /// (issue #71): re-projecting every record re-trims and re-truncates its
+    /// stored detail text, which is O(total transcript bytes) per frame on
+    /// long sessions. Records are only appended or updated in place (every
+    /// mutation site is in this type), so an index-keyed cache stays valid:
+    /// appends extend it with empty slots, an in-place update resets its
+    /// slot, `load` clears it. `nil` means "not yet computed".
+    private var activityEntryCache: [ActivityEntry?] = []
     private var streamingAssistant: StreamingAssistantState?
     private var hasSeenStartPrompt: Bool = false
     /// Non-assistant roles whose `message_start` already applied the message,
@@ -296,15 +333,39 @@ public struct ConversationModel: Equatable, Sendable {
         return nil
     }
 
-    public init(maxActivityDetailLength: Int = ConversationLimits.maxActivityDetailLength) {
+    public init(
+        maxActivityDetailLength: Int = ConversationLimits.maxActivityDetailLength,
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.maxActivityDetailLength = max(1, maxActivityDetailLength)
+        self.clock = clock
+    }
+
+    /// Equality covers the content and cursors, not the memoization cache or
+    /// `itemsRevision` (issue #71): those are render history, and two models
+    /// that arrived at the same state through different frame counts are
+    /// equal.
+    public static func == (lhs: ConversationModel, rhs: ConversationModel) -> Bool {
+        lhs.activeSessionId == rhs.activeSessionId
+            && lhs.items == rhs.items
+            && lhs.isWorking == rhs.isWorking
+            && lhs.lastEventSequence == rhs.lastEventSequence
+            && lhs.lastEventGeneration == rhs.lastEventGeneration
+            && lhs.maxActivityDetailLength == rhs.maxActivityDetailLength
+            && lhs.committedRecords == rhs.committedRecords
+            && lhs.streamingAssistant == rhs.streamingAssistant
+            && lhs.hasSeenStartPrompt == rhs.hasSeenStartPrompt
+            && lhs.pendingNonAssistantEnds == rhs.pendingNonAssistantEnds
+            && lhs.nextIdCounter == rhs.nextIdCounter
     }
 
     public init(
         snapshot: DaemonSnapshot,
-        maxActivityDetailLength: Int = ConversationLimits.maxActivityDetailLength
+        maxActivityDetailLength: Int = ConversationLimits.maxActivityDetailLength,
+        clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.maxActivityDetailLength = max(1, maxActivityDetailLength)
+        self.clock = clock
         load(snapshot: snapshot)
     }
 
@@ -312,7 +373,10 @@ public struct ConversationModel: Equatable, Sendable {
     public mutating func load(snapshot: DaemonSnapshot) {
         activeSessionId = snapshot.activeSessionId
         committedRecords = []
+        activityEntryCache = []
         streamingAssistant = nil
+        lastStreamingRenderAt = nil
+        streamingRebuildPending = false
         hasSeenStartPrompt = false
         pendingNonAssistantEnds = [:]
         nextIdCounter = 0
@@ -328,7 +392,10 @@ public struct ConversationModel: Equatable, Sendable {
 
     /// Apply one live daemon frame (typically `type == "session_event"`).
     /// Frames for other sessions, duplicate sequence numbers, and unknown event types
-    /// are ignored. Returns `true` when visible items or `isWorking` changed.
+    /// are ignored. Returns `true` when the model state changed the caller
+    /// reacts to (a record or the streaming state changed, `isWorking`
+    /// flipped); a throttled streaming delta reports true while its
+    /// re-projection waits for the next rebuild or a scheduled flush.
     @discardableResult
     public mutating func apply(_ frame: DaemonEventFrame) -> Bool {
         if let expected = activeSessionId,
@@ -363,13 +430,52 @@ public struct ConversationModel: Equatable, Sendable {
             return false
         }
 
-        let previousItems = items
         let previousWorking = isWorking
+        let isStreamingDelta = eventType == "message_update"
         let handled = applySessionEvent(type: eventType, event: event)
         if handled {
-            rebuildItems()
+            // Issue #71: streaming deltas are re-projected at most once per
+            // `ConversationLimits.streamingRenderInterval` (each delta carries
+            // the full partial text, so rendering every one re-typesets the
+            // message); a throttled delta is flushed by the next rebuild or
+            // by `flushPendingStreamingUpdate()`. Every other event rebuilds
+            // immediately.
+            if isStreamingDelta, let lastRender = lastStreamingRenderAt,
+                clock().timeIntervalSince(lastRender) < ConversationLimits.streamingRenderInterval
+            {
+                streamingRebuildPending = true
+            } else {
+                rebuildItems()
+                lastStreamingRenderAt = isStreamingDelta ? clock() : nil
+                streamingRebuildPending = false
+            }
         }
-        return items != previousItems || isWorking != previousWorking
+        // Issue #71: the previous `items != previousItems` was a full diff of
+        // the whole transcript per frame; the event handlers already report
+        // whether they changed a record or the streaming state, so `handled`
+        // carries that instead (an event that deduped into a no-op, like a
+        // repeated spawn-line notice, reports no change, exactly as the array
+        // diff did).
+        return handled || isWorking != previousWorking
+    }
+
+    /// Whether a streaming delta was accepted but not yet re-projected
+    /// (issue #71): the view model schedules `flushPendingStreamingUpdate()`
+    /// while this is true, so the visible tail lags the stream by at most one
+    /// render interval.
+    public var isStreamingRebuildPending: Bool {
+        streamingRebuildPending
+    }
+
+    /// Re-project now when a streaming delta was throttled (issue #71).
+    /// Returns whether a rebuild ran.
+    @discardableResult
+    public mutating func flushPendingStreamingUpdate() -> Bool {
+        guard streamingRebuildPending else { return false }
+        streamingRebuildPending = false
+        rebuildItems()
+        lastStreamingRenderAt = clock()
+        return true
     }
 
     // MARK: - Internal record storage
@@ -381,26 +487,78 @@ public struct ConversationModel: Equatable, Sendable {
         var title: String
         var inputText: String?
         var outputText: String?
+        /// Whether `inputText` / `outputText` was capped at store time
+        /// (issue #71): the entry then renders as truncated, exactly as the
+        /// full text did before store-side capping.
+        var inputTextCapped: Bool
+        var outputTextCapped: Bool
         var isError: Bool
         var isRunning: Bool
         var timestamp: Date?
         var duration: TimeInterval?
 
+        init(
+            id: String,
+            toolCallId: String? = nil,
+            kind: ActivityEntry.Kind,
+            title: String,
+            inputText: String?,
+            outputText: String?,
+            isError: Bool,
+            isRunning: Bool,
+            timestamp: Date?,
+            duration: TimeInterval?,
+            maxDetailLength: Int
+        ) {
+            self.id = id
+            self.toolCallId = toolCallId
+            self.kind = kind
+            self.title = title
+            let boundedInput = Self.bounded(inputText, maxDetailLength: maxDetailLength)
+            self.inputText = boundedInput.text
+            self.inputTextCapped = boundedInput.capped
+            let boundedOutput = Self.bounded(outputText, maxDetailLength: maxDetailLength)
+            self.outputText = boundedOutput.text
+            self.outputTextCapped = boundedOutput.capped
+            self.isError = isError
+            self.isRunning = isRunning
+            self.timestamp = timestamp
+            self.duration = duration
+        }
+
         func toEntry(maxDetailLength: Int) -> ActivityEntry {
-            let combined = Self.composeDetail(input: inputText, output: outputText)
-            let (detail, truncated) = Self.truncate(combined, maxLength: maxDetailLength)
+            var combined = Self.composeDetail(input: inputText, output: outputText)
+            var truncated = inputTextCapped || outputTextCapped
+            if combined.count > maxDetailLength {
+                combined = String(combined.prefix(maxDetailLength))
+                truncated = true
+            }
+            if truncated {
+                combined += "\n… (truncated)"
+            }
             return ActivityEntry(
                 id: id,
                 toolCallId: toolCallId,
                 kind: kind,
                 title: title,
-                detail: detail,
+                detail: combined,
                 isTruncated: truncated,
                 isError: isError,
                 isRunning: isRunning,
                 timestamp: timestamp,
                 duration: duration
             )
+        }
+
+        /// Bound one stored detail text to `maxDetailLength` (issue #71): the
+        /// visible detail is truncated to the same cap at display time, so
+        /// retaining more only grows memory over hours of tool output.
+        static func bounded(
+            _ text: String?,
+            maxDetailLength: Int
+        ) -> (text: String?, capped: Bool) {
+            guard let text, text.count > maxDetailLength else { return (text, false) }
+            return (String(text.prefix(maxDetailLength)), true)
         }
 
         private static func composeDetail(input: String?, output: String?) -> String {
@@ -420,13 +578,6 @@ public struct ConversationModel: Equatable, Sendable {
             }
         }
 
-        private static func truncate(_ text: String, maxLength: Int) -> (String, Bool) {
-            guard text.count > maxLength else {
-                return (text, false)
-            }
-            let prefix = String(text.prefix(maxLength))
-            return (prefix + "\n… (truncated)", true)
-        }
     }
 
     private enum Record: Equatable, Sendable {
@@ -543,9 +694,9 @@ public struct ConversationModel: Equatable, Sendable {
             }
             if Self.isKnownNonAssistantRole(role) {
                 finalizeStreamingAssistant()
-                appendTranscriptMessage(message)
+                let applied = appendTranscriptMessage(message)
                 pendingNonAssistantEnds[role, default: 0] += 1
-                return true
+                return applied
             }
             return false
 
@@ -591,8 +742,7 @@ public struct ConversationModel: Equatable, Sendable {
                     return false
                 }
                 finalizeStreamingAssistant()
-                appendTranscriptMessage(message)
-                return true
+                return appendTranscriptMessage(message)
             }
             return false
 
@@ -726,20 +876,25 @@ public struct ConversationModel: Equatable, Sendable {
         }
     }
 
-    private mutating func appendTranscriptMessage(_ message: JSONValue) {
+    /// Returns whether the message added or changed anything visible (issue
+    /// #71: `apply` reports this instead of diffing whole item arrays).
+    @discardableResult
+    private mutating func appendTranscriptMessage(_ message: JSONValue) -> Bool {
         if let role = message["role"]?.stringValue {
             switch role {
             case "user":
-                appendUserMessage(message)
+                return appendUserMessage(message)
             case "assistant":
                 let baseId = nextId("assistant")
                 committedRecords.append(
                     contentsOf: expandAssistantMessage(message, baseId: baseId, isStreaming: false)
                 )
+                return true
             case "toolResult":
                 applyToolResultMessage(message)
+                return true
             case "custom":
-                appendCustomMessage(message)
+                return appendCustomMessage(message)
             case "compactionSummary":
                 committedRecords.append(
                     .compaction(
@@ -751,60 +906,65 @@ public struct ConversationModel: Equatable, Sendable {
                         )
                     )
                 )
+                return true
             case "bashExecution":
                 appendBashExecutionMessage(message)
+                return true
             case "branchSummary":
                 let summary = message["summary"]?.stringValue ?? ""
-                if !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    committedRecords.append(
-                        .activity(
-                            ActivityRecord(
-                                id: nextId("activity"),
-                                toolCallId: nil,
-                                kind: .other("branch summary"),
-                                title: oneLineTitle(prefix: "branch summary", body: summary),
-                                inputText: summary,
-                                outputText: nil,
-                                isError: false,
-                                isRunning: false,
-                                timestamp: parseTimestamp(message["timestamp"]),
-                                duration: nil
-                            )
+                guard !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return false
+                }
+                committedRecords.append(
+                    .activity(
+                        ActivityRecord(
+                            id: nextId("activity"),
+                            toolCallId: nil,
+                            kind: .other("branch summary"),
+                            title: oneLineTitle(prefix: "branch summary", body: summary),
+                            inputText: summary,
+                            outputText: nil,
+                            isError: false,
+                            isRunning: false,
+                            timestamp: parseTimestamp(message["timestamp"]),
+                            duration: nil,
+                            maxDetailLength: maxActivityDetailLength
                         )
                     )
-                }
+                )
+                return true
             default:
                 // Unknown roles are skipped cleanly.
-                break
+                return false
             }
-            return
         }
 
         // Also tolerate JSONL compaction entries (`{"type": "compaction", ...}`).
-        if message["type"]?.stringValue == "compaction" {
-            committedRecords.append(
-                .compaction(
-                    CompactionItem(
-                        id: nextId("compaction"),
-                        tokensBefore: message["tokensBefore"]?.intValue.map(Int.init),
-                        summary: message["summary"]?.stringValue,
-                        timestamp: parseTimestamp(message["timestamp"])
-                    )
+        guard message["type"]?.stringValue == "compaction" else { return false }
+        committedRecords.append(
+            .compaction(
+                CompactionItem(
+                    id: nextId("compaction"),
+                    tokensBefore: message["tokensBefore"]?.intValue.map(Int.init),
+                    summary: message["summary"]?.stringValue,
+                    timestamp: parseTimestamp(message["timestamp"])
                 )
             )
-        }
+        )
+        return true
     }
 
-    private mutating func appendUserMessage(_ message: JSONValue) {
-        guard let text = extractUserDisplayText(message) else { return }
+    @discardableResult
+    private mutating func appendUserMessage(_ message: JSONValue) -> Bool {
+        guard let text = extractUserDisplayText(message) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
 
         let timestamp = parseTimestamp(message["timestamp"])
 
         // Harness-injected invisible bookkeeping.
         if trimmed.hasPrefix("[harness-digest]") {
-            return
+            return false
         }
 
         // Relayed agent/heartbeat/bash-completion notices delivered with role: "user".
@@ -822,11 +982,12 @@ public struct ConversationModel: Equatable, Sendable {
                         isError: false,
                         isRunning: false,
                         timestamp: timestamp,
-                        duration: nil
+                        duration: nil,
+                        maxDetailLength: maxActivityDetailLength
                     )
                 )
             )
-            return
+            return true
         }
 
         let item = UserMessageItem(id: nextId("user"), text: text, timestamp: timestamp)
@@ -836,18 +997,20 @@ public struct ConversationModel: Equatable, Sendable {
         } else {
             committedRecords.append(.user(item))
         }
+        return true
     }
 
-    private mutating func appendCustomMessage(_ message: JSONValue) {
+    @discardableResult
+    private mutating func appendCustomMessage(_ message: JSONValue) -> Bool {
         let customType = message["customType"]?.stringValue ?? "custom"
         let display = message["display"]?.boolValue
 
         // Hidden bookkeeping custom messages are never shown.
         if display == false {
-            return
+            return false
         }
         if display == nil && Self.hiddenCustomTypes.contains(customType) {
-            return
+            return false
         }
 
         let contentText = extractContentText(message["content"])
@@ -865,8 +1028,7 @@ public struct ConversationModel: Equatable, Sendable {
             !childId.isEmpty
         {
             let name = details?["sessionName"]?.stringValue ?? childId
-            appendOrUpdateSpawnLine(childId: childId, name: name)
-            return
+            return appendOrUpdateSpawnLine(childId: childId, name: name)
         }
 
         let kind = classifyCustomActivity(customType: customType, content: contentText, details: details)
@@ -885,10 +1047,12 @@ public struct ConversationModel: Equatable, Sendable {
                     isError: false,
                     isRunning: false,
                     timestamp: timestamp,
-                    duration: nil
+                    duration: nil,
+                    maxDetailLength: maxActivityDetailLength
                 )
             )
         )
+        return true
     }
 
     /// Issue #52: add the spawn line of `childId` — one line per child, at
@@ -937,7 +1101,8 @@ public struct ConversationModel: Equatable, Sendable {
                     isError: isError,
                     isRunning: false,
                     timestamp: timestamp,
-                    duration: nil
+                    duration: nil,
+                    maxDetailLength: maxActivityDetailLength
                 )
             )
         )
@@ -961,13 +1126,23 @@ public struct ConversationModel: Equatable, Sendable {
                 .joined(separator: "\n")
             pendingTextChunks = []
             guard !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            // Issue #71: while streaming, a very long partial renders only
+            // its tail (`ConversationLimits.maxStreamingTextLength`); the
+            // elided head returns when the message ends.
+            let renderedText: String
+            if isStreaming, joined.count > ConversationLimits.maxStreamingTextLength {
+                let kept = String(joined.suffix(ConversationLimits.maxStreamingTextLength))
+                renderedText = "… earlier streaming output elided\n\n" + kept
+            } else {
+                renderedText = joined
+            }
             let id = "\(baseId)-text-\(textIndex)"
             textIndex += 1
             result.append(
                 .assistant(
                     AssistantMessageItem(
                         id: id,
-                        text: joined,
+                        text: renderedText,
                         isStreaming: isStreaming,
                         timestamp: timestamp
                     )
@@ -1015,7 +1190,8 @@ public struct ConversationModel: Equatable, Sendable {
                                     isError: false,
                                     isRunning: isStreaming,
                                     timestamp: timestamp,
-                                    duration: nil
+                                    duration: nil,
+                                    maxDetailLength: maxActivityDetailLength
                                 )
                             )
                         )
@@ -1045,7 +1221,8 @@ public struct ConversationModel: Equatable, Sendable {
                                 isError: false,
                                 isRunning: false,
                                 timestamp: timestamp,
-                                duration: nil
+                                duration: nil,
+                                maxDetailLength: maxActivityDetailLength
                             )
                         )
                     )
@@ -1122,13 +1299,16 @@ public struct ConversationModel: Equatable, Sendable {
                 record.kind = .toolCall(name: resolvedName)
             }
             if record.inputText?.isEmpty != false, let inputText, !inputText.isEmpty {
-                record.inputText = inputText
+                let bounded = ActivityRecord.bounded(inputText, maxDetailLength: maxActivityDetailLength)
+                record.inputText = bounded.text
+                record.inputTextCapped = bounded.capped
                 record.title = oneLineTitle(prefix: resolvedName, body: preview)
             }
             if record.timestamp == nil {
                 record.timestamp = timestamp
             }
             committedRecords[index] = .activity(record)
+            invalidateCachedActivityEntry(at: index)
             return
         }
 
@@ -1144,7 +1324,8 @@ public struct ConversationModel: Equatable, Sendable {
                     isError: false,
                     isRunning: true,
                     timestamp: timestamp,
-                    duration: nil
+                    duration: nil,
+                    maxDetailLength: maxActivityDetailLength
                 )
             )
         )
@@ -1155,10 +1336,13 @@ public struct ConversationModel: Equatable, Sendable {
             case var .activity(record) = committedRecords[index]
         else { return false }
         if !output.isEmpty {
-            record.outputText = output
+            let bounded = ActivityRecord.bounded(output, maxDetailLength: maxActivityDetailLength)
+            record.outputText = bounded.text
+            record.outputTextCapped = bounded.capped
         }
         record.isRunning = true
         committedRecords[index] = .activity(record)
+        invalidateCachedActivityEntry(at: index)
         return true
     }
 
@@ -1176,12 +1360,15 @@ public struct ConversationModel: Equatable, Sendable {
             record.isRunning = false
             record.isError = isError
             if !output.isEmpty {
-                record.outputText = output
+                let bounded = ActivityRecord.bounded(output, maxDetailLength: maxActivityDetailLength)
+                record.outputText = bounded.text
+                record.outputTextCapped = bounded.capped
             }
             if let start = record.timestamp, let end = timestamp, end >= start {
                 record.duration = end.timeIntervalSince(start)
             }
             committedRecords[index] = .activity(record)
+            invalidateCachedActivityEntry(at: index)
             return
         }
 
@@ -1197,7 +1384,8 @@ public struct ConversationModel: Equatable, Sendable {
                     isError: isError,
                     isRunning: false,
                     timestamp: timestamp,
-                    duration: nil
+                    duration: nil,
+                    maxDetailLength: maxActivityDetailLength
                 )
             )
         )
@@ -1220,7 +1408,32 @@ public struct ConversationModel: Equatable, Sendable {
 
     // MARK: - Grouping into visible ConversationItems
 
+    /// Drop the memoized projection of the record at `index` (its stored
+    /// text or state changed in place), keeping the cache aligned with
+    /// `committedRecords` (issue #71).
+    private mutating func invalidateCachedActivityEntry(at index: Int) {
+        if activityEntryCache.count < committedRecords.count {
+            activityEntryCache.append(
+                contentsOf: Array(repeating: nil, count: committedRecords.count - activityEntryCache.count)
+            )
+        }
+        if activityEntryCache.indices.contains(index) {
+            activityEntryCache[index] = nil
+        }
+    }
+
     private mutating func rebuildItems() {
+        let committedCount = committedRecords.count
+        // Align the memoization cache with the committed records: appends
+        // since the last rebuild extend it with empty slots; `load` already
+        // cleared it (issue #71).
+        if activityEntryCache.count < committedCount {
+            activityEntryCache.append(
+                contentsOf: Array(repeating: nil, count: committedCount - activityEntryCache.count)
+            )
+        } else if activityEntryCache.count > committedCount {
+            activityEntryCache.removeLast(activityEntryCache.count - committedCount)
+        }
         var allRecords = committedRecords
         if let streaming = streamingAssistant {
             allRecords.append(
@@ -1238,17 +1451,20 @@ public struct ConversationModel: Equatable, Sendable {
         // live `rlm_child_update` has nothing after it (issue #52: it goes to
         // the end of the conversation), so it is deferred past the group
         // instead of splitting it in two (issue #61).
+        // One reverse pass instead of a scan per spawn line (issue #71: the
+        // per-line scan was O(spawn lines x records) per frame).
         var flushingSpawnLineIndices = Set<Int>()
-        for (index, record) in allRecords.enumerated() {
-            guard case .spawnLine = record else { continue }
-            let followedByVisibleMessage = allRecords[(index + 1)...].contains { record in
-                switch record {
-                case .startPrompt, .user, .assistant, .compaction, .error: return true
-                case .activity, .spawnLine: return false
+        var visibleMessageFollows = false
+        for index in allRecords.indices.reversed() {
+            switch allRecords[index] {
+            case .startPrompt, .user, .assistant, .compaction, .error:
+                visibleMessageFollows = true
+            case .spawnLine:
+                if visibleMessageFollows {
+                    flushingSpawnLineIndices.insert(index)
                 }
-            }
-            if followedByVisibleMessage {
-                flushingSpawnLineIndices.insert(index)
+            case .activity:
+                break
             }
         }
 
@@ -1271,7 +1487,20 @@ public struct ConversationModel: Equatable, Sendable {
         for (index, record) in allRecords.enumerated() {
             switch record {
             case let .activity(activity):
-                pendingActivities.append(activity.toEntry(maxDetailLength: maxActivityDetailLength))
+                // Memoized projection (issue #71): records that did not
+                // change since their entry was computed are reused instead of
+                // re-trimming and re-truncating their detail text. Records
+                // past the committed ones belong to the streaming message and
+                // are re-projected every time (they are few and always new).
+                if index < committedCount, let cached = activityEntryCache[index] {
+                    pendingActivities.append(cached)
+                } else {
+                    let entry = activity.toEntry(maxDetailLength: maxActivityDetailLength)
+                    if index < committedCount {
+                        activityEntryCache[index] = entry
+                    }
+                    pendingActivities.append(entry)
+                }
             case let .startPrompt(item):
                 flushActivities()
                 projected.append(.startPrompt(item))
@@ -1298,6 +1527,7 @@ public struct ConversationModel: Equatable, Sendable {
         }
         flushActivities()
         items = projected
+        itemsRevision &+= 1
     }
 
     // MARK: - Classification & extraction helpers

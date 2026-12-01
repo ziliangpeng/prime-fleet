@@ -59,8 +59,33 @@ public enum MarkdownBlock: Equatable, Sendable {
     case blockquote([MarkdownBlock])
 }
 
+/// Boxed memoized inline render (issue #71): `AttributedString` is not a
+/// class, so `NSCache` stores it boxed.
+private final class InlineRenderBox: @unchecked Sendable {
+    let value: AttributedString
+    init(value: AttributedString) {
+        self.value = value
+    }
+}
+
+/// Thread-safe holder of the memoized inline renders (issue #71): `NSCache`
+/// is documented thread-safe but not `Sendable`, so the holder vouches for it.
+private final class InlineRenderCache: @unchecked Sendable {
+    private let cache = NSCache<NSString, InlineRenderBox>()
+
+    func value(for text: String) -> AttributedString? {
+        cache.object(forKey: text as NSString)?.value
+    }
+
+    func store(_ value: AttributedString, for text: String) {
+        cache.setObject(InlineRenderBox(value: value), forKey: text as NSString)
+    }
+}
+
 /// Lightweight block-level Markdown parser with Foundation inline rendering.
 public enum MarkdownParser {
+    /// Memoized inline renders (issue #71), shared process-wide.
+    private static let inlineRenderCache = InlineRenderCache()
     /// Parse Markdown text into ordered blocks: headings, paragraphs, bullet
     /// and numbered lists (with nesting, issue #11), fenced and indented code
     /// blocks, pipe tables, blockquotes, and setext headings.
@@ -248,11 +273,23 @@ public enum MarkdownParser {
 
     /// Render inline Markdown (bold, italic, inline code, links) via Foundation's
     /// `AttributedString`, falling back to plain text on malformed input.
+    ///
+    /// Issue #71: memoized per source text. Streaming re-renders re-created
+    /// the `AttributedString` of every unchanged block per frame (and
+    /// re-typeset it); a cached render hands back the same value, so SwiftUI
+    /// sees equal `Text` content and skips unchanged blocks entirely. The
+    /// cache is an `NSCache`: it evicts under memory pressure on its own, so
+    /// hours of streaming do not grow it unboundedly.
     public static func inlineAttributedString(_ text: String) -> AttributedString {
+        if let cached = inlineRenderCache.value(for: text) {
+            return cached
+        }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        let value = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        inlineRenderCache.store(value, for: text)
+        return value
     }
 
     // MARK: - Line classifiers

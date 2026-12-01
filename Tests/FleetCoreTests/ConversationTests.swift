@@ -374,6 +374,9 @@ private func sessionEventFrame(
         event: try json(#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Thinking done."},{"type":"text","text":"Hello **world**"},{"type":"toolCall","id":"tc-live","name":"","arguments":{}}]}}"#)
     ))
     #expect(delta2Applied)
+    // The streaming render throttle may have deferred this delta (issue #71);
+    // the scheduled flush renders the newest partial.
+    _ = model.flushPendingStreamingUpdate()
     #expect(model.items.count == 3)
     guard case let .activityGroup(thinkGroup) = model.items[1],
         case let .assistant(delta2) = model.items[2]
@@ -645,6 +648,9 @@ final class FakeConversationDaemon: FakeSocketDaemon {
     ))
     #expect(update1)
     #expect(update2)
+    // The streaming render throttle may have deferred this delta (issue #71);
+    // the scheduled flush renders the newest partial.
+    _ = model.flushPendingStreamingUpdate()
     #expect(model.items.count == 3)
     guard case let .assistant(streaming) = model.items[2] else {
         Issue.record("expected streaming assistant item")

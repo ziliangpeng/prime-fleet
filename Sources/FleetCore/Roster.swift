@@ -137,13 +137,32 @@ public struct DaemonSessionInfo: Equatable, Sendable {
 /// ISO-8601 timestamps as the daemon writes them, with or without
 /// fractional seconds. Shared with `StateStore` (state.json dates).
 enum RosterDates {
-    /// ISO8601DateFormatter is not Sendable, so formatters are created per
-    /// call; parsing happens a handful of times per refresh, not in hot loops.
+    /// Issue #71: a fresh formatter pair was created per timestamp — two ICU
+    /// formatters per roster row per refresh — which showed up as constant
+    /// background CPU on long runs. The pair is cached; access is serialized
+    /// behind a lock because ISO8601DateFormatter is not Sendable and its
+    /// thread safety is not documented.
+    private static let lock = NSLock()
+    private static let formatters: ISO8601Formatters = ISO8601Formatters()
+
     static func parse(_ string: String) -> Date? {
+        lock.withLock {
+            if let date = formatters.fractional.date(from: string) { return date }
+            return formatters.plain.date(from: string)
+        }
+    }
+}
+
+/// The cached formatter pair behind `RosterDates` (issue #71).
+private final class ISO8601Formatters: @unchecked Sendable {
+    let fractional: ISO8601DateFormatter
+    let plain: ISO8601DateFormatter
+
+    init() {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: string) { return date }
-        return ISO8601DateFormatter().date(from: string)
+        self.fractional = fractional
+        self.plain = ISO8601DateFormatter()
     }
 }
 
@@ -175,12 +194,30 @@ public struct DaemonSessionLister: SessionLister {
     }
 
     public func listSessions() async throws -> [DaemonSessionInfo] {
-        let path = try socketPath ?? DaemonDiscovery.socketPath(cliPath: cliPath)
-        let client = DaemonClient(socketPath: path, clientId: "prime-fleet-roster")
-        // The handshake gets the same budget as the list command: this is a
-        // one-shot connection per refresh, so a daemon that never greets must
-        // fail within the refresh's own timeout, not the 15 s UI handshake.
-        try client.connect(timeout: listTimeout)
+        // Issue #71: discovery runs `prime-agent status --json` and blocks in
+        // `waitUntilExit()`, and the client handshake blocks its thread; both
+        // ran on the Swift cooperative pool, stalling other async work every
+        // refresh. They run on the global dispatch queue instead — the same
+        // pattern the attacher, sender, creator and status controller use.
+        let cliPath = self.cliPath
+        let explicitSocketPath = self.socketPath
+        let listTimeout = self.listTimeout
+        let client: DaemonClient = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let path = try explicitSocketPath ?? DaemonDiscovery.socketPath(cliPath: cliPath)
+                    let client = DaemonClient(socketPath: path, clientId: "prime-fleet-roster")
+                    // The handshake gets the same budget as the list command:
+                    // this is a one-shot connection per refresh, so a daemon
+                    // that never greets must fail within the refresh's own
+                    // timeout, not the 15 s UI handshake.
+                    try client.connect(timeout: listTimeout)
+                    continuation.resume(returning: client)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
         defer { client.disconnect() }
         // `all` so saved and draft sessions are included too: the Sessions
         // sidebar list needs them (#24). Online-ness is derived per row from

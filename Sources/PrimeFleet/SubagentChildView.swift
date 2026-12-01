@@ -74,6 +74,7 @@ struct SubagentChildView: View {
                 entryName: node.name,
                 sessionId: node.id,
                 items: viewModel.childConversation.items,
+                itemsRevision: viewModel.childConversation.itemsRevision,
                 pendingMessages: [],
                 isWorking: viewModel.childConversation.isWorking,
                 isWaking: false,

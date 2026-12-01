@@ -83,6 +83,7 @@ struct ConversationView: View {
                     entryName: entry.displayName,
                     sessionId: entry.sessionId,
                     items: items,
+                    itemsRevision: viewModel.conversation.itemsRevision,
                     pendingMessages: pending,
                     isWorking: viewModel.isSelectedEntryWorking,
                     isWaking: isWaking,
@@ -199,6 +200,10 @@ struct ConversationTranscriptList: View {
     let entryName: String
     let sessionId: String
     let items: [ConversationItem]
+    /// Monotonic revision of `items` (issue #71): observed instead of the
+    /// whole array, so a change costs one integer compare, not a full
+    /// item-by-item diff of a multi-thousand-item transcript.
+    var itemsRevision: UInt64 = 0
     let pendingMessages: [PendingMessage]
     let isWorking: Bool
     let isWaking: Bool
@@ -211,7 +216,31 @@ struct ConversationTranscriptList: View {
     /// Pure follow/at-bottom state (see `ConversationFollowState`).
     @State private var follow = ConversationFollowState()
 
+    /// Issue #71: only the last `windowSize` items are mounted in the lazy
+    /// stack; a multi-thousand-item session otherwise keeps SwiftUI's lazy
+    /// layout working over the whole transcript on every change. The window
+    /// is anchored to the bottom; "Show earlier messages" grows it. Ids stay
+    /// stable, so growing the window prepends rows without moving anything
+    /// already on screen.
+    @State private var windowSize = TranscriptWindow.initialSize
+
+    /// Tail snapshot of the previously observed revision (issue #71): whether
+    /// the last change touched the tail is decided from this O(1) snapshot
+    /// instead of diffing whole item arrays (#62 semantics preserved).
+    @State private var previousTailItem: ConversationItem?
+    @State private var previousItemCount = 0
+
     private let bottomID = "conversation-bottom-anchor"
+
+    private var windowedItems: ArraySlice<ConversationItem> {
+        TranscriptWindow.windowedItems(items, windowSize: windowSize)
+    }
+
+    /// Snapshot the current tail as the baseline for the next revision.
+    private func recordTailBaseline() {
+        previousTailItem = items.last
+        previousItemCount = items.count
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -224,7 +253,22 @@ struct ConversationTranscriptList: View {
                             .padding(.top, 24)
                     }
 
-                    ForEach(items) { item in
+                    // Issue #71: the head of a very long transcript stays in
+                    // the model but is not mounted; the button grows the
+                    // window (ids stay stable, so nothing on screen moves).
+                    if TranscriptWindow.hiddenCount(itemCount: items.count, windowSize: windowSize) > 0 {
+                        ShowEarlierMessagesButton(
+                            hiddenCount: TranscriptWindow.hiddenCount(
+                                itemCount: items.count,
+                                windowSize: windowSize
+                            )
+                        ) {
+                            windowSize = TranscriptWindow.grown(from: windowSize)
+                        }
+                        .padding(.bottom, 6)
+                    }
+
+                    ForEach(windowedItems) { item in
                         ConversationItemRow(
                             item: item,
                             spawnLineStatus: spawnLineStatus,
@@ -272,21 +316,25 @@ struct ConversationTranscriptList: View {
             .onAppear {
                 follow.resume()
                 scrollToBottom(proxy)
+                recordTailBaseline()
             }
             .onChange(of: sessionId) { _, _ in
                 // Selecting another bot/session jumps to the bottom as before.
                 follow.resume()
                 scrollToBottom(proxy)
+                recordTailBaseline()
             }
-            .onChange(of: items) { oldItems, newItems in
-                // While following, any change keeps the view pinned to the
-                // bottom. While the user reads history, only content that
-                // changed the tail (a new item, or new output in the last
-                // one) raises the "New messages" button — a mid-history item
-                // edit does not (#62).
-                if ConversationFollowState.tailContentChanged(old: oldItems, new: newItems)
-                    || follow.isFollowing
-                {
+            .onChange(of: itemsRevision) { _, _ in
+                // Issue #71: the revision replaces the whole-array `items`
+                // compare (a full item-by-item diff per change). While
+                // following, any change keeps the view pinned to the bottom.
+                // While the user reads history, only content that changed the
+                // tail (a new item, or new output in the last one) raises the
+                // "New messages" button — a mid-history item edit does not
+                // (#62); that decision uses the O(1) tail snapshot.
+                let tailChanged = items.count != previousItemCount || items.last != previousTailItem
+                recordTailBaseline()
+                if tailChanged || follow.isFollowing {
                     if follow.contentArrived() {
                         scrollToBottom(proxy)
                     }
@@ -345,6 +393,29 @@ struct ConversationTranscriptList: View {
             .padding(.bottom, 12)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         }
+    }
+}
+
+/// Issue #71: grows the transcript's render window. Shown while earlier
+/// items exist above the window.
+private struct ShowEarlierMessagesButton: View {
+    let hiddenCount: Int
+    let onShow: () -> Void
+
+    var body: some View {
+        Button(action: onShow) {
+            Label(
+                "Show earlier messages (\(hiddenCount) hidden)",
+                systemImage: "chevron.up.2"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .help("Load older messages into the transcript")
     }
 }
 
