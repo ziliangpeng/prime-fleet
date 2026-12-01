@@ -229,3 +229,44 @@ import Testing
     let rendered = MarkdownParser.inlineAttributedString(raw)
     #expect(!String(rendered.characters).isEmpty)
 }
+
+@Test func tableRowsEndingInAnEscapedPipe() throws {
+    // In the Swift literals below, \\| is the two characters backslash+pipe
+    // and \\\\| is backslash+backslash+pipe (which escapes the backslash, so
+    // the trailing pipe is a real cell delimiter).
+    let md = """
+    | A | B \\\\|
+    | --- | --- |
+    | plain | end |
+    | a | b\\\\|
+    """
+    let blocks = MarkdownParser.parse(md)
+    guard case let .table(table) = blocks.first else {
+        Issue.record("expected a table: a row ending in an escaped backslash + real delimiter must not keep the delimiter as an extra cell (issue #61)")
+        return
+    }
+    // Like inline Markdown, an escaped backslash pair stays as-is in this
+    // parser (\\ stays \\); only \\| collapses to a literal pipe.
+    #expect(table.headers == ["A", "B \\\\"])
+    #expect(table.rows == [
+        ["plain", "end"],
+        ["a", "b\\\\"],
+    ])
+}
+
+@Test func tableRowEndingInAnEscapedPipeKeepsItAsContent() throws {
+    // \\| below is backslash+pipe: an escaped pipe, literal cell content.
+    let md = """
+    | A | B |
+    | --- | --- |
+    | a | b\\|
+    """
+    let blocks = MarkdownParser.parse(md)
+    guard case let .table(table) = blocks.first else {
+        Issue.record("expected a table")
+        return
+    }
+    // An odd backslash count escapes the pipe itself: the trailing pipe is
+    // literal content in the last cell (GFM), never a spurious extra cell.
+    #expect(table.rows == [["a", "b|"]])
+}

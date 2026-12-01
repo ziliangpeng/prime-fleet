@@ -336,12 +336,27 @@ public enum MarkdownParser {
         return (MarkdownTable(headers: headers, alignments: alignments, rows: rows), i)
     }
 
+    /// Whether the line's final `|` is a cell delimiter: it is one unless the
+    /// backslashes right before it escape it (an odd count — `b\\|` keeps a
+    /// literal pipe as content; an even count, like `b \\|`, escapes the
+    /// backslash itself, so the pipe still delimits; issue #61).
+    private static func hasTrailingCellDelimiter(_ text: String) -> Bool {
+        guard text.hasSuffix("|") else { return false }
+        var backslashes = 0
+        var idx = text.index(before: text.endIndex)
+        while idx > text.startIndex, text[text.index(before: idx)] == "\\" {
+            backslashes += 1
+            idx = text.index(before: idx)
+        }
+        return backslashes % 2 == 0
+    }
+
     private static func splitTableCells(_ line: String) -> [String] {
         var trimmed = line.trimmingCharacters(in: .whitespaces)
         if trimmed.hasPrefix("|") {
             trimmed.removeFirst()
         }
-        if trimmed.hasSuffix("|") && !trimmed.hasSuffix("\\|") {
+        if hasTrailingCellDelimiter(trimmed) {
             trimmed.removeLast()
         }
 

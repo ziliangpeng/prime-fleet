@@ -476,3 +476,73 @@ private func makeViewModel(
     #expect(vm.selectedSubagentNodeID == before)
     vm.stop()
 }
+
+// MARK: - Projection: the line never splits a live group (issue #61)
+
+private func bashExecutionMessage(_ command: String, output: String) -> JSONValue {
+    .object([
+        "role": .string("bashExecution"),
+        "command": .string(command),
+        "output": .string(output),
+        "exitCode": .int(0),
+        "timestamp": .string("2026-01-01T00:00:00Z"),
+    ])
+}
+
+@Test func liveSpawnLineDoesNotSplitTheOpenActivityGroup() throws {
+    let snapshot = makeSnapshot(messages: [
+        try json(#"{"role":"user","content":"Fake start prompt.","timestamp":"2026-01-01T00:00:00Z"}"#),
+        assistantMessage("Working on it."),
+        bashExecutionMessage("ls", output: "files"),
+    ])
+    var model = ConversationModel(snapshot: snapshot)
+
+    // A child spawns while tool activity is still open (a second tool after
+    // the spawn keeps the group alive).
+    #expect(applyChildUpdate(&model, sequence: 2, childId: "sub-1", name: "fake-worker"))
+    _ = model.apply(sessionEventFrame(
+        sequence: 3,
+        event: .object([
+            "type": .string("message_end"),
+            "message": bashExecutionMessage("du", output: "42"),
+        ])
+    ))
+
+    // One activity group (both tool events) with the spawn line at the end,
+    // not group / line / group (issue #61).
+    #expect(model.items.count == 4)
+    guard case let .activityGroup(group) = model.items[2] else {
+        Issue.record("expected one unsplit activity group")
+        return
+    }
+    #expect(group.toolCount == 2)
+    guard case let .spawnLine(line) = model.items[3] else {
+        Issue.record("expected the spawn line after the group")
+        return
+    }
+    #expect(line.rlmChildId == "sub-1")
+}
+
+@Test func historyAnchoredNoticeKeepsItsPlaceBetweenActivities() throws {
+    let snapshot = makeSnapshot(messages: [
+        try json(#"{"role":"user","content":"Fake start prompt.","timestamp":"2026-01-01T00:00:00Z"}"#),
+        assistantMessage("Spawning a worker."),
+        bashExecutionMessage("ls", output: "files"),
+        terminalNoticeMessage(childId: "sub-9", name: "finished-worker"),
+        bashExecutionMessage("du", output: "42"),
+        assistantMessage("The worker finished."),
+    ])
+    let model = ConversationModel(snapshot: snapshot)
+
+    // A notice anchored in the history (a visible message follows it) keeps
+    // its place between the activities around it.
+    #expect(model.items.count == 6)
+    guard case .activityGroup = model.items[2],
+        case .spawnLine = model.items[3],
+        case .activityGroup = model.items[4],
+        case .assistant = model.items[5]
+    else {
+        Issue.record("expected group / spawn line / group / assistant, got \(model.items)")
+        return
+    }
+}

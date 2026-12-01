@@ -176,12 +176,11 @@ struct StatusLineView: View {
         }
         // A row without list-row status fields can still carry a context
         // item, and the subagent tree readout is roster-driven, not
-        // status-driven (issue #50).
+        // status-driven (issue #50). `entry.status` is nil here, so there is
+        // no legacy `hasRunningSubagents` fallback either (issue #61).
         var fallback: [StatusLineItem] = []
         if let subagents = viewModel.selectedSubagentLineInfo {
             fallback.append(.subagents(subagents))
-        } else if entry.status?.hasRunningSubagents == true {
-            fallback.append(.subagents(nil))
         }
         if entry.isOnline, let context = viewModel.contextStats {
             fallback.append(.context(context))
@@ -189,8 +188,9 @@ struct StatusLineView: View {
         return fallback
     }
 
-    /// The context item's tooltip: the cumulative usage (issue #42).
-    var contextTooltip: String {
+    /// The context item's tooltip: the cumulative usage (issue #42). Built
+    /// only where the context item renders (issue #61).
+    private func contextTooltip() -> String {
         if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
             return "Context usage · cumulative \(usage)"
         }
@@ -362,7 +362,7 @@ struct StatusLineView: View {
         case let .context(stats):
             Text(item.text)
                 .foregroundStyle(stats.isWarning ? Color.orange : Color.secondary)
-                .help(contextTooltip)
+                .help(contextTooltip())
 
         default:
             Text(item.text)

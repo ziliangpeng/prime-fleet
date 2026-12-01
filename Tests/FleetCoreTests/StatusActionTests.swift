@@ -1105,8 +1105,56 @@ private func sessionEventFrame(_ type: String, activeSessionId: String) -> Daemo
     // Streaming deltas and other events do not: no polling loop.
     attacher.handle()?.sendEvent(sessionEventFrame("message_update", activeSessionId: "live-alpha-1"))
     attacher.handle()?.sendEvent(sessionEventFrame("message_end", activeSessionId: "live-alpha-1"))
-    try? await Task.sleep(nanoseconds: 200_000_000)
+    try? await Task.sleep(nanoseconds: 400_000_000)
     #expect(status.statsFetchCount() == afterAttach + 4)
+    vm.stop()
+}
+
+@Test @MainActor func contextStatsRefetchMatchesCompactionEventsExactly() {
+    // Turn boundaries and compaction_* events refetch (issue #42); the
+    // compaction match is a prefix, not a loose substring (issue #61).
+    #expect(FleetViewModel.refetchesContextStats("turn_end"))
+    #expect(FleetViewModel.refetchesContextStats("agent_end"))
+    #expect(FleetViewModel.refetchesContextStats("compaction_start"))
+    #expect(FleetViewModel.refetchesContextStats("compaction_end"))
+    #expect(!FleetViewModel.refetchesContextStats("post_compaction_merge"))
+    #expect(!FleetViewModel.refetchesContextStats("message_end"))
+}
+
+@Test @MainActor func contextStatsTurnEndAndAgentEndPairFetchesOnce() async throws {
+    let dir = makeTempDir("pf-vm-ctx-pair")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.configure(stats: ContextStats(contextTokens: 90_000, contextWindow: 300_000))
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)
+    ])
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: attacher,
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    let afterAttach = status.statsFetchCount()
+
+    // A turn boundary reports turn_end and agent_end back to back; the
+    // debounced fetch serves the pair with one request (issue #61).
+    attacher.handle()?.sendEvent(sessionEventFrame("turn_end", activeSessionId: "live-alpha-1"))
+    attacher.handle()?.sendEvent(sessionEventFrame("agent_end", activeSessionId: "live-alpha-1"))
+    _ = await waitUntil { status.statsFetchCount() == afterAttach + 1 }
+    try? await Task.sleep(nanoseconds: 400_000_000)
+    #expect(status.statsFetchCount() == afterAttach + 1)
     vm.stop()
 }
 

@@ -284,19 +284,23 @@ public enum StatusLineFormat {
         return nil
     }
 
-    /// Compact token count: `858`, `2.4k`, `257k`, `4.5M`, `12M`.
+    /// Compact token count: `858`, `2.4k`, `257k`, `4.5M`, `12M`. A value
+    /// that rounds up to the next unit uses the integer form (`9999` is
+    /// `10k`, never `10.0k`; issue #61).
     static func tokenCount(_ tokens: Int) -> String {
         if tokens < 1_000 {
             return "\(tokens)"
         }
         if tokens < 10_000 {
-            return String(format: "%.1fk", Double(tokens) / 1_000)
+            let text = String(format: "%.1fk", Double(tokens) / 1_000)
+            return text == "10.0k" ? "10k" : text
         }
         if tokens < 1_000_000 {
             return "\(Int((Double(tokens) / 1_000).rounded()))k"
         }
         if tokens < 10_000_000 {
-            return String(format: "%.1fM", Double(tokens) / 1_000_000)
+            let text = String(format: "%.1fM", Double(tokens) / 1_000_000)
+            return text == "10.0M" ? "10M" : text
         }
         return "\(Int((Double(tokens) / 1_000_000).rounded()))M"
     }

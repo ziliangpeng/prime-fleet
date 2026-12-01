@@ -599,13 +599,15 @@ private func makeViewModel(
     vm.clearChildViewNotice()
     #expect(vm.childViewNotice == nil)
 
-    // The child row disappears too: the root takes over, silently (its
-    // parent is the root, which is always there).
+    // The child row disappears too: the root takes over WITH a notice naming
+    // the child (P10: the fallback is never silent when the child is known;
+    // issue #61 fixed the comment that claimed otherwise).
     rows.removeAll { $0.activeSessionId == "sub-1" }
     lister.setSessions(rows)
     await vm.refreshNow()
     #expect(!vm.isViewingSubagentChild)
     #expect(vm.selectedSubagentNode?.id == "root-1")
+    #expect(vm.childViewNotice != nil)
     vm.stop()
 }
 
@@ -770,5 +772,56 @@ private func makeViewModel(
     // Leaving the child view clears it.
     vm.selectSubagentNode(nil)
     #expect(await waitUntil { vm.childContextStats == nil })
+    vm.stop()
+}
+
+@Test @MainActor func answerPreviewIsCapturedWhenTheViewedChildIsDeleted() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(
+            sessionId: "sub-1",
+            messages: [assistantMessage("Final answer from the fake worker.")]
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    vm.selectSubagentNode("sub-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+
+    // The child's row disappears while it is viewed: the answer preview is
+    // captured by the rlmChildId from the attach target, not from the
+    // (already gone) tree node (issue #61).
+    var rows = defaultRows()
+    rows.removeAll { $0.activeSessionId == "sub-1" }
+    lister.setSessions(rows)
+    await vm.refreshNow()
+    #expect(!vm.isViewingSubagentChild)
+
+    // When the child is listed again (finished, worker unloaded), its summary
+    // page shows the captured preview.
+    rows = defaultRows().filter { $0.activeSessionId != "sub-1" }
+    rows.append(
+        childRow(
+            id: "sub-1",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: false,
+            firstMessage: "Fake task for sub-1.",
+            taskState: "completed"
+        )
+    )
+    lister.setSessions(rows)
+    await vm.refreshNow()
+    vm.selectSubagentNode("sub-1")
+    guard let child = vm.viewedSubagentChild else {
+        Issue.record("expected the re-listed child to be viewable")
+        vm.stop()
+        return
+    }
+    #expect(!child.workerLoaded)
+    #expect(vm.subagentAnswerPreview(for: child)?.contains("Final answer from the fake worker.") == true)
     vm.stop()
 }

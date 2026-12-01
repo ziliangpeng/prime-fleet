@@ -266,12 +266,12 @@ public struct ConversationModel: Equatable, Sendable {
     private var committedRecords: [Record] = []
     private var streamingAssistant: StreamingAssistantState?
     private var hasSeenStartPrompt: Bool = false
-    private var lastStartedNonAssistantRole: String?
+    /// Non-assistant roles whose `message_start` already applied the message,
+    /// as counts per role (not one slot): interleaved or reordered frames of
+    /// different roles cannot make a `message_end` re-apply a message, and a
+    /// `message_end` without a preceding start still applies (issue #61).
+    private var pendingNonAssistantEnds: [String: Int] = [:]
     private var nextIdCounter: Int = 0
-    /// Child ids that already have a spawn line (issue #52): one line per
-    /// child, whether it was anchored by a live `rlm_child_update` event or
-    /// by an `rlm_child_terminal_notice` message in the history.
-    private var spawnedChildIds: Set<String> = []
 
     /// Cursor for reconnecting with `DaemonClient.attach(activeSessionId:resumeCursor:)`.
     public var resumeCursor: ResumeCursor? {
@@ -314,9 +314,8 @@ public struct ConversationModel: Equatable, Sendable {
         committedRecords = []
         streamingAssistant = nil
         hasSeenStartPrompt = false
-        lastStartedNonAssistantRole = nil
+        pendingNonAssistantEnds = [:]
         nextIdCounter = 0
-        spawnedChildIds = []
         lastEventSequence = snapshot.lastEventSequence
         lastEventGeneration = snapshot.lastEventGeneration
         isWorking = snapshotIndicatesWorking(snapshot.snapshot)
@@ -473,6 +472,21 @@ public struct ConversationModel: Equatable, Sendable {
         return "\(prefix)-\(nextIdCounter)"
     }
 
+    /// Consume one pending `message_end` expectation of `role`. Returns true
+    /// when a `message_start` of the same role already applied the message,
+    /// so the end must not apply it again (issue #61).
+    private mutating func consumeNonAssistantEnd(role: String) -> Bool {
+        guard let pending = pendingNonAssistantEnds[role], pending > 0 else {
+            return false
+        }
+        if pending == 1 {
+            pendingNonAssistantEnds.removeValue(forKey: role)
+        } else {
+            pendingNonAssistantEnds[role] = pending - 1
+        }
+        return true
+    }
+
     // MARK: - Live event handling
 
     private mutating func applySessionEvent(type: String, event: JSONValue) -> Bool {
@@ -515,7 +529,6 @@ public struct ConversationModel: Equatable, Sendable {
         case "message_start":
             guard let message = event["message"] else { return false }
             let role = message["role"]?.stringValue ?? ""
-            lastStartedNonAssistantRole = nil
             if role == "assistant" {
                 finalizeStreamingAssistant()
                 streamingAssistant = StreamingAssistantState(baseId: nextId("assistant"), message: message)
@@ -525,16 +538,13 @@ public struct ConversationModel: Equatable, Sendable {
             if role == "toolResult" {
                 finalizeStreamingAssistant()
                 applyToolResultMessage(message)
-                let callId = message["toolCallId"]?.stringValue ?? ""
-                if callId.isEmpty {
-                    lastStartedNonAssistantRole = role
-                }
+                pendingNonAssistantEnds[role, default: 0] += 1
                 return true
             }
             if Self.isKnownNonAssistantRole(role) {
                 finalizeStreamingAssistant()
                 appendTranscriptMessage(message)
-                lastStartedNonAssistantRole = role
+                pendingNonAssistantEnds[role, default: 0] += 1
                 return true
             }
             return false
@@ -568,17 +578,16 @@ public struct ConversationModel: Equatable, Sendable {
                 return true
             }
             if role == "toolResult" {
-                let callId = message["toolCallId"]?.stringValue ?? ""
-                if callId.isEmpty, lastStartedNonAssistantRole == role {
-                    lastStartedNonAssistantRole = nil
+                // A `message_start` for the same message already applied it
+                // (issue #61); without one, the end is the only carrier.
+                if consumeNonAssistantEnd(role: role) {
                     return false
                 }
                 applyToolResultMessage(message)
                 return true
             }
             if Self.isKnownNonAssistantRole(role) {
-                if lastStartedNonAssistantRole == role {
-                    lastStartedNonAssistantRole = nil
+                if consumeNonAssistantEnd(role: role) {
                     return false
                 }
                 finalizeStreamingAssistant()
@@ -848,12 +857,15 @@ public struct ConversationModel: Equatable, Sendable {
         // Issue #52: the child-terminal notice anchors the spawn line of a
         // finished child at its place in the history (and, live, replaces
         // the running child's line added by `rlm_child_update`); the notice
-        // message itself renders as no separate activity entry.
-        if customType == "rlm_child_terminal_notice" {
-            if let childId = details?["childId"]?.stringValue {
-                let name = details?["sessionName"]?.stringValue ?? childId
-                appendOrUpdateSpawnLine(childId: childId, name: name)
-            }
+        // message itself renders as no separate activity entry. A notice
+        // without a child id cannot anchor a line and renders as a collapsed
+        // subagent event instead of nothing (issue #61).
+        if customType == "rlm_child_terminal_notice",
+            let childId = details?["childId"]?.stringValue,
+            !childId.isEmpty
+        {
+            let name = details?["sessionName"]?.stringValue ?? childId
+            appendOrUpdateSpawnLine(childId: childId, name: name)
             return
         }
 
@@ -882,28 +894,24 @@ public struct ConversationModel: Equatable, Sendable {
     /// Issue #52: add the spawn line of `childId` — one line per child, at
     /// the end of the conversation — or refresh the name of the existing
     /// line (a re-emitted update or a late terminal notice). Returns whether
-    /// anything changed.
+    /// anything changed. The committed lines themselves are the dedupe state
+    /// (issue #61): a child id whose line is missing is simply (re-)appended
+    /// instead of silently dropped.
     @discardableResult
     private mutating func appendOrUpdateSpawnLine(childId: String, name: String) -> Bool {
         guard !childId.isEmpty else { return false }
-        guard !spawnedChildIds.contains(childId) else {
-            // A re-emitted update refreshes only the line of the same child:
-            // match on `rlmChildId`, never on the name, so with several
-            // children one child's update never rewrites another's line. An
-            // unchanged name means no visible change.
-            for index in committedRecords.indices {
-                guard case let .spawnLine(item) = committedRecords[index],
-                    item.rlmChildId == childId
-                else { continue }
-                guard item.name != name else { return false }
-                committedRecords[index] = .spawnLine(
-                    SpawnLineItem(id: item.id, rlmChildId: item.rlmChildId, name: name)
-                )
-                return true
-            }
-            return false
+        // Match on `rlmChildId`, never on the name, so with several children
+        // one child's update never rewrites another's line.
+        for index in committedRecords.indices {
+            guard case let .spawnLine(item) = committedRecords[index],
+                item.rlmChildId == childId
+            else { continue }
+            guard item.name != name else { return false }
+            committedRecords[index] = .spawnLine(
+                SpawnLineItem(id: item.id, rlmChildId: item.rlmChildId, name: name)
+            )
+            return true
         }
-        spawnedChildIds.insert(childId)
         committedRecords.append(
             .spawnLine(SpawnLineItem(id: "spawn-\(childId)", rlmChildId: childId, name: name))
         )
@@ -1224,17 +1232,43 @@ public struct ConversationModel: Equatable, Sendable {
             )
         }
 
-        var projected: [ConversationItem] = []
-        var pendingActivities: [ActivityEntry] = []
-
-        func flushActivities() {
-            guard !pendingActivities.isEmpty else { return }
-            let groupId = "group-\(pendingActivities[0].id)"
-            projected.append(.activityGroup(ActivityGroup(id: groupId, entries: pendingActivities)))
-            pendingActivities = []
+        // A spawn line flushes the pending activity group only when a visible
+        // message follows it in the records: a notice anchored in the history
+        // keeps its place between the activities around it. The line of a
+        // live `rlm_child_update` has nothing after it (issue #52: it goes to
+        // the end of the conversation), so it is deferred past the group
+        // instead of splitting it in two (issue #61).
+        var flushingSpawnLineIndices = Set<Int>()
+        for (index, record) in allRecords.enumerated() {
+            guard case .spawnLine = record else { continue }
+            let followedByVisibleMessage = allRecords[(index + 1)...].contains { record in
+                switch record {
+                case .startPrompt, .user, .assistant, .compaction, .error: return true
+                case .activity, .spawnLine: return false
+                }
+            }
+            if followedByVisibleMessage {
+                flushingSpawnLineIndices.insert(index)
+            }
         }
 
-        for record in allRecords {
+        var projected: [ConversationItem] = []
+        var pendingActivities: [ActivityEntry] = []
+        var deferredSpawnLines: [SpawnLineItem] = []
+
+        func flushActivities() {
+            if !pendingActivities.isEmpty {
+                let groupId = "group-\(pendingActivities[0].id)"
+                projected.append(.activityGroup(ActivityGroup(id: groupId, entries: pendingActivities)))
+                pendingActivities = []
+            }
+            for line in deferredSpawnLines {
+                projected.append(.spawnLine(line))
+            }
+            deferredSpawnLines = []
+        }
+
+        for (index, record) in allRecords.enumerated() {
             switch record {
             case let .activity(activity):
                 pendingActivities.append(activity.toEntry(maxDetailLength: maxActivityDetailLength))
@@ -1254,8 +1288,12 @@ public struct ConversationModel: Equatable, Sendable {
                 flushActivities()
                 projected.append(.error(item))
             case let .spawnLine(item):
-                flushActivities()
-                projected.append(.spawnLine(item))
+                if flushingSpawnLineIndices.contains(index) {
+                    flushActivities()
+                    projected.append(.spawnLine(item))
+                } else {
+                    deferredSpawnLines.append(item)
+                }
             }
         }
         flushActivities()
@@ -1283,18 +1321,15 @@ public struct ConversationModel: Equatable, Sendable {
         return false
     }
 
+    /// Only the fleet relay prefix is classified here. Heartbeat prompts,
+    /// async-bash completions and agent messages arrive as custom messages
+    /// (role `custom` with a `customType`), never as plain user text — see
+    /// `classifyCustomActivity`. Classifying those prefixes on role `user`
+    /// would swallow a genuine user message that literally starts with them
+    /// (issue #61).
     private func classifyBracketedUserActivity(_ text: String) -> ActivityEntry.Kind? {
-        if text.hasPrefix("[agent-message from child") || text.hasPrefix("[subagent") {
-            return .subagentReply
-        }
-        if text.hasPrefix("[agent-message") || text.hasPrefix("[fleet] from:") {
+        if text.hasPrefix("[fleet] from:") {
             return .agentMessage
-        }
-        if text.hasPrefix("[heartbeat") {
-            return .heartbeat
-        }
-        if text.hasPrefix("[bash-done") {
-            return .other("async bash")
         }
         return nil
     }
@@ -1307,7 +1342,7 @@ public struct ConversationModel: Equatable, Sendable {
         switch customType {
         case "heartbeat_prompt", "heartbeat":
             return .heartbeat
-        case "subagent_result", "rlm_child_result", "rlm_child_status":
+        case "subagent_result", "rlm_child_result", "rlm_child_status", "rlm_child_terminal_notice":
             return .subagentReply
         case "agent_message":
             let senderRole = details?["senderRole"]?.stringValue

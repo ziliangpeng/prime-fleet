@@ -25,5 +25,7 @@ import Testing
 @Test func tokenCountFormatsCompactLabels() {
     #expect(TokenCountFormat.format(450) == "450 tokens")
     #expect(TokenCountFormat.format(1_234) == "1.2k tokens")
+    // 9999 rounds up a full unit: integer form, never "10.0k tokens" (issue #61).
+    #expect(TokenCountFormat.format(9_999) == "10k tokens")
     #expect(TokenCountFormat.format(157_000) == "157k tokens")
 }
