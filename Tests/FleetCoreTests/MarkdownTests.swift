@@ -293,8 +293,9 @@ import Testing
     #expect(MarkdownParser.parse("    ---") == [.codeBlock(language: nil, code: "---")])
 
     // Between paragraphs it separates them; directly under text it stays a
-    // setext underline (level 2), and `***` under text stays paragraph text
-    // (a thematic break cannot interrupt a paragraph, CommonMark).
+    // setext underline (level 2), and `***` under text stays paragraph text.
+    // (In CommonMark a thematic break can interrupt a paragraph; our parser
+    // simplifies and keeps `***` on a text line as plain paragraph text.)
     #expect(
         MarkdownParser.parse("Above\n\n---\n\nBelow") == [
             .paragraph("Above"), .thematicBreak, .paragraph("Below"),

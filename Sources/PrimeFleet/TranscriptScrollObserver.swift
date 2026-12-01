@@ -291,7 +291,6 @@ struct TranscriptScrollObserver: NSViewRepresentable {
             }
 
             let beforeOriginY = scrollView.contentView.bounds.origin.y
-            let beforeDistance = bottomDistance(of: scrollView)
             DispatchQueue.main.async { [weak self, weak scrollView] in
                 guard let self, let scrollView else { return }
                 let afterOriginY = scrollView.contentView.bounds.origin.y
@@ -300,9 +299,17 @@ struct TranscriptScrollObserver: NSViewRepresentable {
                 else {
                     return
                 }
-                let isFlipped = scrollView.documentView?.isFlipped ?? true
-                let movedUp = self.didMoveUp(from: beforeOriginY, to: afterOriginY, isFlipped: isFlipped)
-                    || (beforeDistance.map { afterDistance > $0 } ?? false)
+                // Direction only (issue #77): during a downward keyboard
+                // scroll (End, Page Down) lazy rows keep mounting below the
+                // viewport, so the bottom distance can grow across the step
+                // even though the user scrolled toward the bottom. That
+                // growth is new content arriving, not the user moving up,
+                // and must not stop following again.
+                let movedUp = ConversationFollowState.keyboardScrollMovedUp(
+                    beforeOriginY: beforeOriginY,
+                    afterOriginY: afterOriginY,
+                    isFlipped: scrollView.documentView?.isFlipped ?? true
+                )
                 self.lastKnownOriginY = afterOriginY
                 self.onUserScroll(afterDistance, movedUp)
             }
