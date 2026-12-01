@@ -57,6 +57,9 @@ carries a small `steer`/`follow-up` tag until the daemon delivers it.
   New Session sheet is open.
 - `Cmd+Shift+N` — the New Session sheet with folder and model options (also Option-click the "+"
   button, and the **Sidebar** menu's "New Session with Options…").
+- `Cmd+Option+I` — Show Subagents (also the **View** menu and the status line's `⑂` item): the
+  right-side panel with the selected session's subagent tree. It hides below a ~900 pt window
+  width; arrows move the tree selection and Return selects.
 - Hold `Cmd` — the first 9 visible rows show their `Cmd+N` shortcut number.
 
 Offline rows (both lists) show a small wake button on hover (and while selected) that starts the

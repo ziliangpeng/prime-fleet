@@ -140,6 +140,23 @@ struct PrimeFleetApp: App {
             // Session.
             CommandGroup(replacing: .newItem) {}
             SidebarCommands(runtime: runtime)
+            ViewCommands(viewModel: runtime.viewModel)
+        }
+    }
+}
+
+/// View › Show Subagents with `Cmd+Option+I` (issue #50): toggles the
+/// subagent tree panel. The menu key equivalent works while the composer
+/// has focus and never moves focus to the panel.
+private struct ViewCommands: Commands {
+    let viewModel: FleetViewModel?
+
+    var body: some Commands {
+        CommandMenu("View") {
+            Button("Show Subagents") {
+                viewModel?.toggleSubagentPanel()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .option])
         }
     }
 }

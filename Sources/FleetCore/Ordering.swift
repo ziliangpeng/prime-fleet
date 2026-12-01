@@ -143,6 +143,10 @@ public struct AppState: Equatable, Sendable {
     public var sessionsList: SidebarListState
     /// Which sidebar list is visible; persisted so the choice survives restarts (#24).
     public var sidebarList: SidebarListKind
+    /// When the subagent tree panel was last opened per sidebar key
+    /// (bot name / session id; issue #50): a failure older than this is
+    /// "seen", so the row's red dot is cleared.
+    public var subagentPanelOpenedAt: [String: Date]
 
     public init(
         version: Int = 1,
@@ -153,7 +157,8 @@ public struct AppState: Equatable, Sendable {
         terminalCommand: String? = nil,
         wakePrompt: String? = nil,
         sessionsList: SidebarListState = SidebarListState(),
-        sidebarList: SidebarListKind = .bots
+        sidebarList: SidebarListKind = .bots,
+        subagentPanelOpenedAt: [String: Date] = [:]
     ) {
         self.version = version
         self.pinned = pinned
@@ -164,6 +169,7 @@ public struct AppState: Equatable, Sendable {
         self.wakePrompt = wakePrompt
         self.sessionsList = sessionsList
         self.sidebarList = sidebarList
+        self.subagentPanelOpenedAt = subagentPanelOpenedAt
     }
 }
 
@@ -173,6 +179,7 @@ extension AppState: Codable {
         case terminalCommand, wakePrompt
         case sessionsList = "sessions"
         case sidebarList
+        case subagentPanelOpenedAt
     }
 
     /// Tolerates missing keys (the file is user-editable) but stays strict about wrong types.
@@ -188,6 +195,7 @@ extension AppState: Codable {
         sessionsList = try c.decodeIfPresent(SidebarListState.self, forKey: .sessionsList)
             ?? SidebarListState()
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
+        subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
     }
 }
 

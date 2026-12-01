@@ -89,14 +89,20 @@ public final class FleetViewModel {
     /// True while the ⏱ popover is shown: a `heartbeats_changed` broadcast
     /// then refetches the list (issue #38).
     public private(set) var isHeartbeatPopoverOpen: Bool = false
-    /// Subagents shown in the ⑂ popover (`get_rlm_children`).
-    public private(set) var subagentChildren: [SubagentChild] = []
-    public private(set) var isFetchingSubagents: Bool = false
-    public private(set) var subagentsError: String?
     /// Context size vs window of the selected entry (`get_session_stats`,
     /// issue #42); `nil` hides the status line's context item (older daemons,
     /// offline entries, or a failed query).
     public private(set) var contextStats: ContextStats?
+
+    // MARK: - Subagent tree panel state (issue #50)
+
+    /// Whether the subagent tree panel is shown. Per window (this view model
+    /// is per window): it survives sidebar switches and app restarts do not
+    /// persist it (issue #50).
+    public private(set) var isSubagentPanelVisible: Bool = false
+    /// The tree node selected in the panel; `nil` means the root (issue #50).
+    /// Reset to the root whenever the sidebar selection changes roots.
+    public private(set) var selectedSubagentNodeID: String?
 
     // MARK: - New-session sheet state (issue #27)
 
@@ -128,6 +134,11 @@ public final class FleetViewModel {
     private let activityFlag = ActiveFlag(isActive: true)
 
     private var refresher: RosterRefresher?
+    /// Every root's subagent tree of the last roster snapshot (issue #50).
+    private var subagentForest: SubagentForest = .empty
+    /// Sidebar keys whose root has a failed descendant the user has not
+    /// seen yet (the red dot, issue #50).
+    private var subagentFailureKeys: Set<String> = []
     private var entriesByList: [SidebarListKind: [String: SidebarEntry]] = [:]
     private var sectionsByList: [SidebarListKind: SidebarSections] = [:]
     private var selectedKeys: [SidebarListKind: String] = [:]
@@ -961,28 +972,100 @@ public final class FleetViewModel {
         }
     }
 
-    /// Fetch the selected entry's running subagents (`get_rlm_children`) for
-    /// the ⑂ popover.
-    public func loadSubagents() async {
-        guard let statusController,
-            let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId
-        else {
-            subagentChildren = []
-            return
+    // MARK: - Subagent tree panel (issue #50)
+
+    /// The selected sidebar row's subagent tree, built from the last roster
+    /// snapshot's raw rows; `nil` when the roster has no root row for it.
+    /// Works while the root and its children are offline (roster rows only;
+    /// no session files are read).
+    public var selectedSubagentTree: SubagentNode? {
+        guard let entry = selectedEntry else { return nil }
+        return subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry))
+    }
+
+    /// The status line's ⑂ readout for the selected row (issue #50): `nil`
+    /// when the root never had children (the item then falls back to
+    /// `hasRunningSubagents`).
+    public var selectedSubagentLineInfo: SubagentLineInfo? {
+        guard let entry = selectedEntry else { return nil }
+        return subagentLineInfo(for: entry)
+    }
+
+    /// The ⑂ readout of one sidebar row (issue #50).
+    public func subagentLineInfo(for entry: SidebarEntry) -> SubagentLineInfo? {
+        guard let tree = subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry)),
+            tree.hasDescendants
+        else { return nil }
+        return SubagentLineInfo(tree: tree, panelOpenedAt: state.subagentPanelOpenedAt[entry.key])
+    }
+
+    /// Whether `key`'s row carries the red dot: a failed descendant the user
+    /// has not seen yet (issue #50).
+    public func hasUnopenedSubagentFailure(_ key: String) -> Bool {
+        subagentFailureKeys.contains(key)
+    }
+
+    /// Show or hide the subagent tree panel (issue #50). Opening it for the
+    /// selected root marks that root's failures as seen (the red dot
+    /// clears) and persists the open time.
+    public func setSubagentPanelVisible(_ visible: Bool) {
+        isSubagentPanelVisible = visible
+        guard visible, let key = selectedKey else { return }
+        let openedAt = now()
+        if state.subagentPanelOpenedAt[key] != openedAt {
+            state.subagentPanelOpenedAt[key] = openedAt
+            persistState()
         }
-        isFetchingSubagents = true
-        defer { isFetchingSubagents = false }
-        do {
-            let children = try await statusController.subagents(activeSessionId: activeId)
-            if selectedEntry?.listID == entry.listID {
-                subagentChildren = children
-                subagentsError = nil
-            }
-        } catch {
-            if selectedEntry?.listID == entry.listID {
-                subagentsError = String(describing: error)
+        recomputeSubagentFailureFlags()
+    }
+
+    /// Toggle the panel (the status line's ⑂, `Cmd+Option+I`, View › Show
+    /// Subagents; issue #50). Opening never moves focus — the caller only
+    /// flips this flag.
+    public func toggleSubagentPanel() {
+        setSubagentPanelVisible(!isSubagentPanelVisible)
+    }
+
+    /// Select a tree node in the panel (issue #50: only the tree selection
+    /// moves; the child conversation view is a later issue). `nil` selects
+    /// the root.
+    public func selectSubagentNode(_ id: String?) {
+        selectedSubagentNodeID = id
+    }
+
+    /// The tree node the panel shows as selected: the chosen node, or the
+    /// root when none was chosen (issue #50).
+    public var selectedSubagentNode: SubagentNode? {
+        guard let tree = selectedSubagentTree else { return nil }
+        guard let id = selectedSubagentNodeID, id != tree.id else { return tree }
+        return findNode(id: id, in: tree) ?? tree
+    }
+
+    private func findNode(id: String, in node: SubagentNode) -> SubagentNode? {
+        if node.id == id { return node }
+        for child in node.childNodes {
+            if let match = findNode(id: id, in: child) { return match }
+        }
+        return nil
+    }
+
+    /// Refresh the red-dot set from the last forest and the persisted open
+    /// times (issue #50); called after each roster snapshot and whenever a
+    /// panel open marks a root's failures seen.
+    private func recomputeSubagentFailureFlags() {
+        var keys: Set<String> = []
+        for list in [SidebarListKind.bots, .sessions] {
+            for entry in (entriesByList[list] ?? [:]).values {
+                let tree = subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry))
+                if SubagentAttention.needsAttention(
+                    tree: tree,
+                    panelOpenedAt: state.subagentPanelOpenedAt[entry.key]
+                ) {
+                    keys.insert(entry.key)
+                }
             }
         }
+        subagentFailureKeys = keys
     }
 
     /// Monotonic counter invalidating stale in-flight `get_session_stats`
@@ -1040,8 +1123,9 @@ public final class FleetViewModel {
         availableThinkingLevels = []
         heartbeatJobs = []
         heartbeatError = nil
-        subagentChildren = []
-        subagentsError = nil
+        // The tree selection follows the root: switching roots resets it
+        // (issue #50).
+        selectedSubagentNodeID = nil
         contextStatsGeneration &+= 1
         contextStats = nil
     }
@@ -1277,6 +1361,9 @@ public final class FleetViewModel {
         hasLoadedRoster = true
         rosterFailure = snapshot.failure
 
+        // The subagent trees follow the raw rows of every refresh (issue #50).
+        subagentForest = SubagentForest.build(rows: snapshot.rawSessions)
+
         var stateChanged = false
 
         if !snapshot.renames.isEmpty {
@@ -1371,6 +1458,10 @@ public final class FleetViewModel {
         if stateChanged {
             persistState()
         }
+
+        // The red dots depend on the fresh rows AND the fresh sidebar entries
+        // (issue #50), so they recompute last.
+        recomputeSubagentFailureFlags()
 
         syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)

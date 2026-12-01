@@ -488,7 +488,7 @@ private func makeStatusViewModel(
     #expect(items.first == .model("demo-opus-5.5"))
     #expect(items.contains(.thinking("off")))
     #expect(items.contains(.activity("running bash")))
-    #expect(items.contains(.subagents))
+    #expect(items.contains(.subagents(nil)))
     #expect(items.contains(.cron))
     // The plain line is still the item texts joined.
     #expect(
@@ -705,9 +705,7 @@ private func makeStatusViewModel(
     vm.requestThinkingChange(to: .high)
     #expect(vm.pendingThinkingChange == nil)
     await vm.loadHeartbeats()
-    await vm.loadSubagents()
     #expect(status.heartbeatFetchCount() == 0)
-    #expect(status.subagentFetchCount() == 0)
     vm.stop()
 }
 
@@ -775,9 +773,9 @@ private func makeStatusViewModel(
     vm.stop()
 }
 
-// MARK: - View-model: heartbeat and subagent popovers
+// MARK: - View-model: heartbeat popover
 
-@Test @MainActor func popoversFetchOnOpenAndHeartbeatsRefetchOnChangeBroadcast() async throws {
+@Test @MainActor func heartbeatPopoverFetchesOnOpenAndRefetchesOnChangeBroadcast() async throws {
     let dir = makeTempDir("pf-vm-popovers")
     let lister = CountingLister(sessions: [
         DaemonSessionInfo(
@@ -845,11 +843,6 @@ private func makeStatusViewModel(
     try? await Task.sleep(nanoseconds: 150_000_000)
     #expect(status.heartbeatFetchCount() == closedCount)
 
-    // Subagents popover: fetch on open.
-    await vm.loadSubagents()
-    #expect(vm.subagentChildren.count == 1)
-    #expect(vm.subagentChildren.first?.sessionName == "research-worker")
-    #expect(vm.subagentChildren.first?.durationMs == 84_000)
     vm.stop()
 }
 
@@ -1021,14 +1014,6 @@ private func makeStatusViewModel(
     #expect(refetched)
     // The refetch keeps the list mounted (no reset while the popover is open).
     #expect(vm.heartbeatJobs.count == 2)
-
-    // 4. Subagents popover for bot-alpha's fake children.
-    vm.select("bot-alpha")
-    let reattached = await waitUntil { vm.connectionState == .attached }
-    #expect(reattached)
-    await vm.loadSubagents()
-    #expect(vm.subagentChildren.count == 2)
-    #expect(vm.subagentChildren.first?.sessionName == "research-worker")
 
     vm.stop()
 }

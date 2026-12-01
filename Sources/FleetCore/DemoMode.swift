@@ -35,6 +35,16 @@ public struct DemoSession: Sendable {
     public var heartbeats: [HeartbeatJob]
     /// Fake subagents served by `get_rlm_children` (issue #38).
     public var children: [SubagentChild]
+    /// The parent session's file path (`parentSessionPath`); set on fake
+    /// subagent rows so the roster links them into a tree (issue #50).
+    public var parentSessionPath: String?
+    /// The child id within its parent (`rlmChildId`; issue #50).
+    public var rlmChildId: String?
+    /// When the session was created (`created`; the tree's spawn order, #50).
+    public var createdAt: Date?
+    /// The task outcome the daemon reports (`taskState`: "error",
+    /// "completed", "cancelled"; issue #50).
+    public var taskState: String?
     /// Thinking levels echoed into the attach snapshot's `state`
     /// (issue #38); nil means the snapshot omits the field.
     public var availableThinkingLevels: [String]?
@@ -58,6 +68,10 @@ public struct DemoSession: Sendable {
         status: SessionStatus? = nil,
         heartbeats: [HeartbeatJob] = [],
         children: [SubagentChild] = [],
+        parentSessionPath: String? = nil,
+        rlmChildId: String? = nil,
+        createdAt: Date? = nil,
+        taskState: String? = nil,
         availableThinkingLevels: [String]? = nil,
         stats: ContextStats? = nil
     ) {
@@ -75,6 +89,10 @@ public struct DemoSession: Sendable {
         self.status = status
         self.heartbeats = heartbeats
         self.children = children
+        self.parentSessionPath = parentSessionPath
+        self.rlmChildId = rlmChildId
+        self.createdAt = createdAt
+        self.taskState = taskState
         self.availableThinkingLevels = availableThinkingLevels
         self.stats = stats
     }
@@ -516,6 +534,18 @@ public final class DemoDaemonServer: @unchecked Sendable {
                         "firstMessage": .string(session.firstMessage),
                         "sessionFile": .string(session.sessionFile),
                     ]
+                    if let parentPath = session.parentSessionPath {
+                        row["parentSessionPath"] = .string(parentPath)
+                    }
+                    if let childId = session.rlmChildId {
+                        row["rlmChildId"] = .string(childId)
+                    }
+                    if let createdAt = session.createdAt {
+                        row["created"] = .string(isoString(createdAt))
+                    }
+                    if let taskState = session.taskState {
+                        row["taskState"] = .string(taskState)
+                    }
                     if session.online {
                         row["workerState"] = .string("running")
                         row["runtimeKind"] = .string(session.rlmDepth == 0 ? "top-level" : "subagent")
@@ -1630,6 +1660,58 @@ public enum DemoFixtures {
                 ],
                 availableThinkingLevels: ["off", "low", "high"],
                 stats: ContextStats(contextTokens: 90_000, contextWindow: 300_000)
+            ),
+            // Fake subagent tree under bot-alpha (issue #50): a running
+            // child with an idle grandchild, a finished child (folded into
+            // "+ N finished") and a failed one (red, red dot on the row
+            // until the panel is opened).
+            DemoSession(
+                activeSessionId: "fake-sub-research",
+                sessionName: "research-worker",
+                activity: "working",
+                rlmDepth: 1,
+                lastActivityAt: now.addingTimeInterval(-90),
+                status: SessionStatus(modelName: "demo-glm-5.3"),
+                parentSessionPath: "/tmp/pf-demo-sessions/fake-session-alpha.jsonl",
+                rlmChildId: "sub-1",
+                createdAt: now.addingTimeInterval(-600)
+            ),
+            DemoSession(
+                activeSessionId: "fake-sub-notes",
+                sessionName: "notes-worker",
+                activity: "idle",
+                rlmDepth: 2,
+                lastActivityAt: now.addingTimeInterval(-45),
+                status: SessionStatus(modelName: "demo-glm-5.3"),
+                parentSessionPath: "/tmp/pf-demo-sessions/fake-sub-research.jsonl",
+                rlmChildId: "sub-1-1",
+                createdAt: now.addingTimeInterval(-120)
+            ),
+            DemoSession(
+                activeSessionId: "fake-sub-audit",
+                sessionName: "audit-worker",
+                activity: "idle",
+                rlmDepth: 1,
+                online: false,
+                lastActivityAt: now.addingTimeInterval(-420),
+                status: SessionStatus(modelName: "demo-neon-4"),
+                parentSessionPath: "/tmp/pf-demo-sessions/fake-session-alpha.jsonl",
+                rlmChildId: "sub-2",
+                createdAt: now.addingTimeInterval(-500),
+                taskState: "completed"
+            ),
+            DemoSession(
+                activeSessionId: "fake-sub-cleanup",
+                sessionName: "cleanup-worker",
+                activity: "idle",
+                rlmDepth: 1,
+                online: false,
+                lastActivityAt: now.addingTimeInterval(-240),
+                status: SessionStatus(modelName: "demo-neon-4"),
+                parentSessionPath: "/tmp/pf-demo-sessions/fake-session-alpha.jsonl",
+                rlmChildId: "sub-3",
+                createdAt: now.addingTimeInterval(-300),
+                taskState: "error"
             ),
             DemoSession(
                 activeSessionId: "fake-session-beta",

@@ -143,8 +143,11 @@ public enum StatusLineItem: Equatable, Sendable {
     case thinking(String)
     /// The most specific current activity detail.
     case activity(String)
-    /// Running subagents; opens the subagents popover (issue #38).
-    case subagents
+    /// Running subagents (issue #38); issue #50 turns it into the subagent
+    /// tree panel's entry point: with a tree readout it shows `⑂ N` (N =
+    /// running descendants) and toggles the panel, without one it keeps the
+    /// legacy `⑂ subagents` label from `hasRunningSubagents`.
+    case subagents(SubagentLineInfo?)
     /// Registered cron (heartbeats); opens the heartbeats popover (issue #38).
     case cron
     case queued(Int)
@@ -160,7 +163,11 @@ public enum StatusLineItem: Equatable, Sendable {
         case let .model(name): return name
         case let .thinking(level): return "thinking \(level)"
         case let .activity(detail): return detail
-        case .subagents: return "⑂ subagents"
+        case let .subagents(info):
+            if let info {
+                return "⑂ \(info.runningCount)"
+            }
+            return "⑂ subagents"
         case .cron: return "⏱ cron"
         case let .queued(count): return "\(count) queued"
         case let .steering(count): return "\(count) steering"
@@ -180,17 +187,21 @@ public enum StatusLineFormat {
     public static func line(
         _ status: SessionStatus,
         context: ContextStats? = nil,
+        subagents: SubagentLineInfo? = nil,
         isOnline: Bool
     ) -> String {
-        items(status, context: context, isOnline: isOnline).map(\.text).joined(separator: " · ")
+        items(status, context: context, subagents: subagents, isOnline: isOnline)
+            .map(\.text).joined(separator: " · ")
     }
 
     /// The status line's items in display order (issue #32; issue #38 makes
     /// the model, thinking, subagents and cron items interactive; issue #42
-    /// adds the context item when a `get_session_stats` response provided it).
+    /// adds the context item when a `get_session_stats` response provided it;
+    /// issue #50 lets the roster's subagent tree drive the ⑂ item).
     public static func items(
         _ status: SessionStatus,
         context: ContextStats? = nil,
+        subagents: SubagentLineInfo? = nil,
         isOnline: Bool
     ) -> [StatusLineItem] {
         var items: [StatusLineItem] = []
@@ -198,6 +209,11 @@ public enum StatusLineFormat {
             items.append(.model(modelName))
         }
         guard isOnline else {
+            // The subagent tree is roster-driven and works while the root is
+            // offline (issue #50), so its entry point stays visible.
+            if let subagents {
+                items.append(.subagents(subagents))
+            }
             return items
         }
         if let thinking = status.thinkingLevel, !thinking.isEmpty {
@@ -206,8 +222,10 @@ public enum StatusLineFormat {
         if let activity = activityDetail(status) {
             items.append(.activity(activity))
         }
-        if status.hasRunningSubagents {
-            items.append(.subagents)
+        if let subagents {
+            items.append(.subagents(subagents))
+        } else if status.hasRunningSubagents {
+            items.append(.subagents(nil))
         }
         if status.hasRegisteredCronJob {
             items.append(.cron)

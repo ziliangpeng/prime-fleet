@@ -19,8 +19,25 @@ public struct DaemonSessionInfo: Equatable, Sendable {
     public let rlmDepth: Int
     /// The session's first user message; display-name source when unnamed (#24).
     public let firstMessage: String?
-    /// The saved session file path, used to wake the session offline (#24).
+    /// The saved session file path, used to wake the session offline (#24)
+    /// and to link a subagent row to its parent (#50: the child's
+    /// `parentSessionPath` matches the parent row's `sessionFile`).
     public let sessionFile: String?
+    /// The parent session's file path (`parentSessionPath`); present on
+    /// subagent rows, `nil` on root rows (issue #50).
+    public let parentSessionPath: String?
+    /// The child id within its parent (`rlmChildId`); unique per parent, so
+    /// it never keys nodes daemon-wide (issue #50).
+    public let rlmChildId: String?
+    /// When the session was created (`created`); the subagent tree's spawn
+    /// order (issue #50).
+    public let createdAt: Date?
+    /// The subagent task's outcome as the daemon reports it (`taskState`:
+    /// "error", "completed"); `nil` when the row carries none (issue #50).
+    public let taskState: String?
+    /// An exceptional worker state (`statusLabel`: "failed", "queued",
+    /// "recovering"); `nil` on ordinary rows (issue #50).
+    public let statusLabel: String?
     /// True while the daemon reports a live worker for this session
     /// (`workerState` present). With `list all` the roster includes saved
     /// (passivated) sessions too, so presence alone no longer means online.
@@ -42,6 +59,11 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         rlmDepth: Int = 0,
         firstMessage: String? = nil,
         sessionFile: String? = nil,
+        parentSessionPath: String? = nil,
+        rlmChildId: String? = nil,
+        createdAt: Date? = nil,
+        taskState: String? = nil,
+        statusLabel: String? = nil,
         status: SessionStatus? = nil
     ) {
         self.activeSessionId = activeSessionId
@@ -54,6 +76,11 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         self.rlmDepth = rlmDepth
         self.firstMessage = firstMessage
         self.sessionFile = sessionFile
+        self.parentSessionPath = parentSessionPath
+        self.rlmChildId = rlmChildId
+        self.createdAt = createdAt
+        self.taskState = taskState
+        self.statusLabel = statusLabel
         self.hasLiveWorker = hasLiveWorker
         self.status = status
     }
@@ -68,6 +95,13 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         let clients = value["attachedClients"]?.intValue ?? 0
         let depth = value["rlmDepth"]?.intValue ?? 0
         let hasWorker = value["workerState"]?.stringValue != nil
+        let parentSessionPath = value["parentSessionPath"]?.stringValue
+        let rlmChildId = value["rlmChildId"]?.stringValue
+        let createdAt = value["created"]?.stringValue.flatMap(RosterDates.parse)
+        let taskState = value["taskState"]?.stringValue
+        let statusLabel = value["statusLabel"]?.stringValue
+        let firstMessage = value["firstMessage"]?.stringValue
+        let sessionFile = value["sessionFile"]?.stringValue
         self.init(
             activeSessionId: id,
             sessionId: durable,
@@ -78,8 +112,13 @@ public struct DaemonSessionInfo: Equatable, Sendable {
             hasLiveWorker: hasWorker,
             lastActivityAt: activityAt ?? modifiedAt,
             rlmDepth: Int(depth),
-            firstMessage: value["firstMessage"]?.stringValue,
-            sessionFile: value["sessionFile"]?.stringValue,
+            firstMessage: firstMessage,
+            sessionFile: sessionFile,
+            parentSessionPath: parentSessionPath,
+            rlmChildId: rlmChildId,
+            createdAt: createdAt,
+            taskState: taskState,
+            statusLabel: statusLabel,
             status: SessionStatus(value: value)
         )
     }
@@ -227,6 +266,9 @@ public struct RosterSnapshot: Equatable, Sendable {
     public let bots: [SidebarEntry]
     /// Non-bot root sessions for the Sessions sidebar list (#24).
     public let sessions: [SidebarEntry]
+    /// The daemon's raw `list` rows, subagents included: the source of the
+    /// subagent tree panel (issue #50). Empty on the failure fallbacks.
+    public let rawSessions: [DaemonSessionInfo]
     /// Renames the current roster implies (A6); the caller migrates its
     /// state records with `AppState.applyRenames`.
     public let renames: [Rename]
@@ -236,12 +278,14 @@ public struct RosterSnapshot: Equatable, Sendable {
     public init(
         bots: [SidebarEntry],
         sessions: [SidebarEntry] = [],
+        rawSessions: [DaemonSessionInfo] = [],
         renames: [Rename],
         fetchedAt: Date,
         failure: RosterFailure? = nil
     ) {
         self.bots = bots
         self.sessions = sessions
+        self.rawSessions = rawSessions
         self.renames = renames
         self.fetchedAt = fetchedAt
         self.failure = failure
@@ -281,6 +325,7 @@ public final class RosterService: @unchecked Sendable {
     private let lock = NSLock()
     private var lastGoodBots: [SidebarEntry] = []
     private var lastGoodSessions: [SidebarEntry] = []
+    private var lastGoodRawSessions: [DaemonSessionInfo] = []
     private var lastGoodRenames: [Rename] = []
 
     public init(
@@ -319,23 +364,26 @@ public final class RosterService: @unchecked Sendable {
         lock.withLock {
             lastGoodBots = merged.bots
             lastGoodSessions = sessionEntries
+            lastGoodRawSessions = sessions
             lastGoodRenames = merged.renames
         }
         return RosterSnapshot(
             bots: merged.bots,
             sessions: sessionEntries,
+            rawSessions: sessions,
             renames: merged.renames,
             fetchedAt: Date()
         )
     }
 
     private func keepLastGood(_ failure: RosterFailure) -> RosterSnapshot {
-        let (bots, sessions, renames) = lock.withLock {
-            (lastGoodBots, lastGoodSessions, lastGoodRenames)
+        let (bots, sessions, rawSessions, renames) = lock.withLock {
+            (lastGoodBots, lastGoodSessions, lastGoodRawSessions, lastGoodRenames)
         }
         return RosterSnapshot(
             bots: bots,
             sessions: sessions,
+            rawSessions: rawSessions,
             renames: renames,
             fetchedAt: Date(),
             failure: failure
