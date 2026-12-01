@@ -277,7 +277,8 @@ private struct SidebarRowView: View {
     /// Whether this row is the visible list's selection: offline rows show the
     /// wake button on hover and while selected (#48).
     let isSelected: Bool
-    /// Wake this row's session through the daemon (the wake button, #48).
+    /// Wake this row's session through the daemon (the wake button and the
+    /// double-click, #48/#75).
     let onWake: () -> Void
     /// Dismiss this row's wake error (#48).
     let onDismissWakeError: () -> Void
@@ -349,6 +350,23 @@ private struct SidebarRowView: View {
         .padding(.vertical, 2)
         .opacity(entry.isOnline ? 1.0 : 0.5)
         .onHover { isHovering = $0 }
+        // Issue #75: double-clicking the row wakes an offline bot or session
+        // through the daemon — the same action as the ⏻ button, without
+        // aiming at the small trailing control. A SwiftUI gesture cannot see
+        // the clicks here (the AppKit-backed List runs its own mouse handling
+        // for selection and swallows the events before SwiftUI's gesture
+        // recognizers), so a local interposer view checks the NSEvent's
+        // clickCount instead. It never swallows: every click is forwarded
+        // unchanged, so single-click selection stays immediate, and keyboard
+        // selection, the context menu and drag-reorder keep working. A live
+        // row ignores the double-click (it is already running; the selection
+        // from the first click is all the user gets).
+        .background(
+            DoubleClickCatcher {
+                guard !entry.isOnline else { return }
+                onWake()
+            }
+        )
     }
 
     /// The trailing wake control of an offline row (#48): a spinner while
@@ -402,6 +420,37 @@ struct StatusDotView: View {
                 .stroke(Color.secondary, lineWidth: 1.5)
                 .frame(width: 8, height: 8)
                 .accessibilityLabel("Offline")
+        }
+    }
+}
+
+/// A background interposer that reports double-clicks on its row to
+/// `onDoubleClick` (issue #75). Only `mouseDown` is overridden, and only to
+/// count clicks; every event is forwarded unchanged (`super` passes it along
+/// the responder chain to the List), so the row's normal behavior —
+/// selection, drag, hover — is untouched. No global monitors, no AX, no
+/// permission prompts.
+private struct DoubleClickCatcher: NSViewRepresentable {
+    let onDoubleClick: () -> Void
+
+    func makeNSView(context: Context) -> CatcherView {
+        let view = CatcherView()
+        view.onDoubleClick = onDoubleClick
+        return view
+    }
+
+    func updateNSView(_ view: CatcherView, context: Context) {
+        view.onDoubleClick = onDoubleClick
+    }
+
+    final class CatcherView: NSView {
+        var onDoubleClick: (() -> Void)?
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount >= 2 {
+                onDoubleClick?()
+            }
+            super.mouseDown(with: event)
         }
     }
 }
