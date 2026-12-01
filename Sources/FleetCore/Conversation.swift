@@ -204,7 +204,26 @@ public struct ErrorItem: Equatable, Sendable, Identifiable {
     }
 }
 
-/// One visible item in the conversation pane (product.md P5).
+/// One subagent spawn line in the parent's conversation (issue #52):
+/// `⑂ name · status · Open ›`. The line carries only the child's identity;
+/// the status is resolved from the tree model by `rlmChildId` (one source)
+/// and never stored here, and there is no live duration.
+public struct SpawnLineItem: Equatable, Sendable, Identifiable {
+    public let id: String
+    /// The child id within its parent (`rlmChildId`); dedupes the line.
+    public let rlmChildId: String
+    /// The child's display name.
+    public let name: String
+
+    public init(id: String, rlmChildId: String, name: String) {
+        self.id = id
+        self.rlmChildId = rlmChildId
+        self.name = name
+    }
+}
+
+/// One visible item in the conversation pane (product.md P5; the spawn
+/// line is issue #52, product.md P10).
 public enum ConversationItem: Equatable, Sendable, Identifiable {
     /// First user message of the session, collapsed into `▸ session start prompt`.
     case startPrompt(UserMessageItem)
@@ -218,6 +237,8 @@ public enum ConversationItem: Equatable, Sendable, Identifiable {
     case compaction(CompactionItem)
     /// Short red error/abort line.
     case error(ErrorItem)
+    /// Subagent spawn line, `⑂ name · status · Open ›` (issue #52).
+    case spawnLine(SpawnLineItem)
 
     public var id: String {
         switch self {
@@ -227,6 +248,7 @@ public enum ConversationItem: Equatable, Sendable, Identifiable {
         case let .activityGroup(group): return group.id
         case let .compaction(item): return item.id
         case let .error(item): return item.id
+        case let .spawnLine(item): return item.id
         }
     }
 }
@@ -246,6 +268,10 @@ public struct ConversationModel: Equatable, Sendable {
     private var hasSeenStartPrompt: Bool = false
     private var lastStartedNonAssistantRole: String?
     private var nextIdCounter: Int = 0
+    /// Child ids that already have a spawn line (issue #52): one line per
+    /// child, whether it was anchored by a live `rlm_child_update` event or
+    /// by an `rlm_child_terminal_notice` message in the history.
+    private var spawnedChildIds: Set<String> = []
 
     /// Cursor for reconnecting with `DaemonClient.attach(activeSessionId:resumeCursor:)`.
     public var resumeCursor: ResumeCursor? {
@@ -290,6 +316,7 @@ public struct ConversationModel: Equatable, Sendable {
         hasSeenStartPrompt = false
         lastStartedNonAssistantRole = nil
         nextIdCounter = 0
+        spawnedChildIds = []
         lastEventSequence = snapshot.lastEventSequence
         lastEventGeneration = snapshot.lastEventGeneration
         isWorking = snapshotIndicatesWorking(snapshot.snapshot)
@@ -410,6 +437,7 @@ public struct ConversationModel: Equatable, Sendable {
         case activity(ActivityRecord)
         case compaction(CompactionItem)
         case error(ErrorItem)
+        case spawnLine(SpawnLineItem)
     }
 
     private struct StreamingAssistantState: Equatable, Sendable {
@@ -558,6 +586,18 @@ public struct ConversationModel: Equatable, Sendable {
                 return true
             }
             return false
+
+        case "rlm_child_update":
+            // Issue #52: live-only event (never in the attach snapshot) —
+            // one line per child at the end of the conversation. The
+            // payload's own status is ignored: the tree model is the one
+            // source of the line's status.
+            guard let child = event["child"],
+                let childId = child["id"]?.stringValue,
+                !childId.isEmpty
+            else { return false }
+            let name = child["sessionName"]?.stringValue ?? childId
+            return appendOrUpdateSpawnLine(childId: childId, name: name)
 
         case "tool_execution_start":
             finalizeStreamingAssistant()
@@ -804,6 +844,19 @@ public struct ConversationModel: Equatable, Sendable {
         let contentText = extractContentText(message["content"])
         let details = message["details"]
         let timestamp = parseTimestamp(message["timestamp"])
+
+        // Issue #52: the child-terminal notice anchors the spawn line of a
+        // finished child at its place in the history (and, live, replaces
+        // the running child's line added by `rlm_child_update`); the notice
+        // message itself renders as no separate activity entry.
+        if customType == "rlm_child_terminal_notice" {
+            if let childId = details?["childId"]?.stringValue {
+                let name = details?["sessionName"]?.stringValue ?? childId
+                appendOrUpdateSpawnLine(childId: childId, name: name)
+            }
+            return
+        }
+
         let kind = classifyCustomActivity(customType: customType, content: contentText, details: details)
         let prefix = labelForKind(kind)
         let body = contentText.isEmpty ? formatJSONPreview(details) : contentText
@@ -824,6 +877,37 @@ public struct ConversationModel: Equatable, Sendable {
                 )
             )
         )
+    }
+
+    /// Issue #52: add the spawn line of `childId` — one line per child, at
+    /// the end of the conversation — or refresh the name of the existing
+    /// line (a re-emitted update or a late terminal notice). Returns whether
+    /// anything changed.
+    @discardableResult
+    private mutating func appendOrUpdateSpawnLine(childId: String, name: String) -> Bool {
+        guard !childId.isEmpty else { return false }
+        guard !spawnedChildIds.contains(childId) else {
+            // A re-emitted update refreshes only the line of the same child:
+            // match on `rlmChildId`, never on the name, so with several
+            // children one child's update never rewrites another's line. An
+            // unchanged name means no visible change.
+            for index in committedRecords.indices {
+                guard case let .spawnLine(item) = committedRecords[index],
+                    item.rlmChildId == childId
+                else { continue }
+                guard item.name != name else { return false }
+                committedRecords[index] = .spawnLine(
+                    SpawnLineItem(id: item.id, rlmChildId: item.rlmChildId, name: name)
+                )
+                return true
+            }
+            return false
+        }
+        spawnedChildIds.insert(childId)
+        committedRecords.append(
+            .spawnLine(SpawnLineItem(id: "spawn-\(childId)", rlmChildId: childId, name: name))
+        )
+        return true
     }
 
     private mutating func appendBashExecutionMessage(_ message: JSONValue) {
@@ -1169,6 +1253,9 @@ public struct ConversationModel: Equatable, Sendable {
             case let .error(item):
                 flushActivities()
                 projected.append(.error(item))
+            case let .spawnLine(item):
+                flushActivities()
+                projected.append(.spawnLine(item))
             }
         }
         flushActivities()

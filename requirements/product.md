@@ -195,5 +195,12 @@ Developer ID signing.
 - The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = running
   descendants (highlighted when N > 0, dim otherwise), its tooltip lists the running names, and a
   red tint marks a failed descendant the user has not yet seen.
+- The parent's conversation shows one clickable spawn line where a subagent was spawned:
+  `⑂ name · status · Open ›` (issue #52). Live `rlm_child_update` session events add the line at
+  the end of the conversation (the event never appears in the attach snapshot); for finished
+  children the parent's `rlm_child_terminal_notice` message anchors the line in the history.
+  One line per child (`rlmChildId`), no live duration; the status comes from the tree model (one
+  source). `Open ›` selects the child in the tree — the same action as clicking its tree row,
+  opening the child view — and the panel's visibility is unchanged.
 - The parent's sidebar row carries a red dot while a failed descendant is unopened; opening the
   panel clears it (the last open time per root persists in `state.json`).
