@@ -237,73 +237,101 @@ struct StatusLineView: View {
     }
 
     var body: some View {
-        if !items.isEmpty || viewModel.statusActionError != nil {
-            VStack(alignment: .leading, spacing: 3) {
-                if let error = viewModel.statusActionError {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "exclamationmark.circle.fill")
+        // Issue #76: the line always renders now — the clock menu at its end
+        // switches the transcript's timestamp display and must stay reachable
+        // even when an entry has no status items at all (offline rows).
+        VStack(alignment: .leading, spacing: 3) {
+            if let error = viewModel.statusActionError {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.caption2)
+                    Text(error)
+                        .font(.caption2)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Button {
+                        viewModel.clearStatusActionError()
+                    } label: {
+                        Image(systemName: "xmark")
                             .font(.caption2)
-                        Text(error)
-                            .font(.caption2)
-                            .lineLimit(2)
-                        Spacer(minLength: 8)
-                        Button {
-                            viewModel.clearStatusActionError()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2)
-                        }
-                        .buttonStyle(.plain)
                     }
-                    .foregroundStyle(.red)
+                    .buttonStyle(.plain)
                 }
+                .foregroundStyle(.red)
+            }
 
-                HStack(spacing: 8) {
-                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                        itemView(for: item)
-                    }
-                    Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    itemView(for: item)
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .help(lineUsageTooltip)
-                .task(id: statusLoadKey) {
-                    if entry.isOnline {
-                        await viewModel.loadAvailableModels()
-                    }
+                Spacer(minLength: 0)
+                timestampModeMenu
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .help(lineUsageTooltip)
+            .task(id: statusLoadKey) {
+                if entry.isOnline {
+                    await viewModel.loadAvailableModels()
                 }
-                .confirmationDialog(
-                    modelConfirmationTitle,
-                    isPresented: Binding(
-                        get: { viewModel.pendingModelSwitch != nil },
-                        set: { if !$0 { viewModel.cancelModelSwitch() } }
-                    ),
-                    titleVisibility: .visible
-                ) {
-                    Button("Switch model") {
-                        Task { await viewModel.confirmModelSwitch() }
-                    }
-                    Button("Cancel", role: .cancel) {
-                        viewModel.cancelModelSwitch()
-                    }
+            }
+            .confirmationDialog(
+                modelConfirmationTitle,
+                isPresented: Binding(
+                    get: { viewModel.pendingModelSwitch != nil },
+                    set: { if !$0 { viewModel.cancelModelSwitch() } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Switch model") {
+                    Task { await viewModel.confirmModelSwitch() }
                 }
-                .confirmationDialog(
-                    thinkingConfirmationTitle,
-                    isPresented: Binding(
-                        get: { viewModel.pendingThinkingChange != nil },
-                        set: { if !$0 { viewModel.cancelThinkingChange() } }
-                    ),
-                    titleVisibility: .visible
-                ) {
-                    Button("Switch thinking level") {
-                        Task { await viewModel.confirmThinkingChange() }
-                    }
-                    Button("Cancel", role: .cancel) {
-                        viewModel.cancelThinkingChange()
-                    }
+                Button("Cancel", role: .cancel) {
+                    viewModel.cancelModelSwitch()
+                }
+            }
+            .confirmationDialog(
+                thinkingConfirmationTitle,
+                isPresented: Binding(
+                    get: { viewModel.pendingThinkingChange != nil },
+                    set: { if !$0 { viewModel.cancelThinkingChange() } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Switch thinking level") {
+                    Task { await viewModel.confirmThinkingChange() }
+                }
+                Button("Cancel", role: .cancel) {
+                    viewModel.cancelThinkingChange()
                 }
             }
         }
+    }
+
+    /// The tiny clock menu at the end of the status line (issue #76): picks
+    /// how the transcript shows timestamps — Gaps (default) or Every item —
+    /// with a checkmark on the current mode; persisted in `state.json`.
+    private var timestampModeMenu: some View {
+        Menu {
+            ForEach(TranscriptTimestampMode.allCases, id: \.self) { mode in
+                Button {
+                    viewModel.setTimestampMode(mode)
+                } label: {
+                    if mode == viewModel.timestampMode {
+                        Label(mode.title, systemImage: "checkmark")
+                    } else {
+                        Text(mode.title)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "clock")
+                .font(.caption2)
+        }
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .foregroundStyle(.secondary)
+        .help("Timestamp display: \(viewModel.timestampMode.title) — \(viewModel.timestampMode.summary)")
     }
 
     /// Refetch the model list when the selected row or its live session changes.

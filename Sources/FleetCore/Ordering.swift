@@ -222,16 +222,11 @@ extension AppState: Codable {
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
         subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
         subagentPanelWidth = try c.decodeIfPresent(Double.self, forKey: .subagentPanelWidth)
-        // Issue #76: tolerant decode — a missing key or an unknown value
-        // (hand-edited file) falls back to the default instead of failing
-        // the whole state file.
-        if let raw = try c.decodeIfPresent(String.self, forKey: .timestampMode),
-            let mode = TranscriptTimestampMode(rawValue: raw)
-        {
-            timestampMode = mode
-        } else {
-            timestampMode = .gaps
-        }
+        // Issue #76: tolerant decode — a missing key, an unknown value or a
+        // wrong type (hand-edited file) all fall back to the default instead
+        // of failing the whole state file.
+        let rawMode = (try? c.decodeIfPresent(String.self, forKey: .timestampMode)) ?? nil
+        timestampMode = rawMode.flatMap(TranscriptTimestampMode.init(rawValue:)) ?? .gaps
     }
 
     /// Writes only the unified form (issue #11): both lists as objects, the
