@@ -51,8 +51,12 @@ carries a small `steer`/`follow-up` tag until the daemon delivers it.
 - `Cmd+Shift+X` — Pin / Unpin the selected row (also in the **Sidebar** menu).
 - `Cmd+1`…`Cmd+9` — Go to the N-th row of the visible list, Pinned first then Recent (also in the
   **Sidebar** menu).
-- `Cmd+N` — New Session (also the "+" button in the sidebar header while Sessions is visible, and
-  the **Sidebar** menu).
+- `Cmd+N` — create a new session right away in your home folder with the daemon's default model
+  (also the "+" button in the sidebar header while Sessions is visible, and the **Sidebar** menu).
+  The shortcut is matched exactly, so it works from the Bots list too and does nothing while the
+  New Session sheet is open.
+- `Cmd+Shift+N` — the New Session sheet with folder and model options (also Option-click the "+"
+  button, and the **Sidebar** menu's "New Session with Options…").
 - Hold `Cmd` — the first 9 visible rows show their `Cmd+N` shortcut number.
 
 Offline rows (both lists) show a small wake button on hover (and while selected) that starts the
@@ -66,9 +70,16 @@ persisted in `state.json` (bots keyed by name, sessions keyed by session id).
 ## Creating a session
 
 While the Sessions list is visible, the "+" button in the sidebar header (or the Sidebar menu's
-"New Session", `Cmd+N`) starts a new root Prime Agent session through the daemon — like running
-`prime-agent` in a terminal. Pick a working directory (default: your home directory) and an
-optional `provider/model`; the new session appears in the list, is selected and attached, and the
-input bar is ready for its first message. It is a normal non-bot session (never a fleet bot).
+"New Session", `Cmd+N`) starts a new root Prime Agent session through the daemon right away — like
+running `prime-agent` in a terminal: the working directory is your home folder and the model is the
+daemon/CLI default. The new session appears in the list, is selected and attached, and the input bar
+is ready for its first message. It is a normal non-bot session (never a fleet bot).
+
+For the rare case of a different folder or model, Option-click the "+" button or press
+`Cmd+Shift+N`: the New Session sheet lets you pick the working directory (default: your home
+directory) and an optional `provider/model`. A failed quick create opens the sheet with the error.
+The two shortcuts are matched with exact modifiers (a local key event monitor ahead of the menu's
+own key-equivalent matching — any other Command combination with N, like `Cmd+Option+N`, does
+nothing), and the app has no File > New Window item — `Cmd+N` always means New Session.
 
 Package layout: `Sources/FleetCore` (logic, unit-tested), `Sources/PrimeFleet` (SwiftUI app).

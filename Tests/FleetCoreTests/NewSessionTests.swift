@@ -434,6 +434,236 @@ private func makeViewModel(
     #expect(vm.createSessionError == nil)
 }
 
+// MARK: - New Session shortcut key logic (issue #49)
+
+@Test func newSessionKeyLogicMatchesExactModifiersOnly() {
+    let n = NewSessionKeyLogic.nKeyCode
+
+    // Cmd+N quick-creates; Cmd+Shift+N opens the sheet.
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: true, shiftPressed: false, optionPressed: false,
+        controlPressed: false, isRepeat: false
+    ) == .quickCreate)
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: true, shiftPressed: true, optionPressed: false,
+        controlPressed: false, isRepeat: false
+    ) == .presentOptions)
+    // Any extra modifier is not a New Session shortcut: left to AppKit.
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: true, shiftPressed: false, optionPressed: true,
+        controlPressed: false, isRepeat: false
+    ) == .none)
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: true, shiftPressed: false, optionPressed: false,
+        controlPressed: true, isRepeat: false
+    ) == .none)
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: true, shiftPressed: true, optionPressed: true,
+        controlPressed: false, isRepeat: false
+    ) == .none)
+
+    // No modifiers, Shift only, or another key: not ours.
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: false, shiftPressed: false, optionPressed: false,
+        controlPressed: false, isRepeat: false
+    ) == .none)
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: false, shiftPressed: true, optionPressed: false,
+        controlPressed: false, isRepeat: false
+    ) == .none)
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "m", keyCode: 46,
+        commandPressed: true, shiftPressed: false, optionPressed: false,
+        controlPressed: false, isRepeat: false
+    ) == .none)
+
+    // Key repeats never trigger a second create.
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: true, shiftPressed: false, optionPressed: false,
+        controlPressed: false, isRepeat: true
+    ) == .none)
+
+    // The monitor is the single owner of the N+Command keys: EVERY such event
+    // is swallowed (repeats included), because AppKit's menu key-equivalent
+    // matching ignores Option and would fire the Cmd+N menu item for them.
+    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: true))
+    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: false) == false)
+    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: 46, commandPressed: true) == false)
+}
+
+@Test func newSessionKeyLogicSwallowsEveryCommandNCombination() {
+    // All five modifier combinations on the N key with Command held are
+    // claimed by the monitor, whatever `action` decides for them.
+    let n = NewSessionKeyLogic.nKeyCode
+    let combos: [(
+        shift: Bool, option: Bool, control: Bool,
+        action: NewSessionKeyAction, swallow: Bool
+    )] = [
+        // Cmd: quick create, swallowed and handled.
+        (false, false, false, .quickCreate, true),
+        // Cmd+Shift: options sheet, swallowed and handled.
+        (true, false, false, .presentOptions, true),
+        // Cmd+Option / Cmd+Ctrl / Cmd+Shift+Option: not shortcuts, but still
+        // swallowed so the lenient menu matching cannot fire the Cmd+N item.
+        (false, true, false, .none, true),
+        (false, false, true, .none, true),
+        (true, true, false, .none, true),
+    ]
+    for combo in combos {
+        let action = NewSessionKeyLogic.action(
+            charactersIgnoringModifiers: "n", keyCode: n,
+            commandPressed: true, shiftPressed: combo.shift,
+            optionPressed: combo.option, controlPressed: combo.control,
+            isRepeat: false
+        )
+        #expect(action == combo.action)
+        #expect(
+            NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: true)
+                == combo.swallow
+        )
+    }
+
+    // A key repeat of Cmd+N is swallowed too (single owner) but triggers
+    // nothing — holding the shortcut never creates a second session.
+    #expect(NewSessionKeyLogic.shouldSwallow(keyCode: n, commandPressed: true))
+    #expect(NewSessionKeyLogic.action(
+        charactersIgnoringModifiers: "n", keyCode: n,
+        commandPressed: true, shiftPressed: false, optionPressed: false,
+        controlPressed: false, isRepeat: true
+    ) == .none)
+}
+
+// MARK: - Quick create: "+" / Cmd+N without the sheet (issue #49)
+
+@Test @MainActor func quickCreateUsesHomeCwdAndDefaultModel() async throws {
+    let dir = makeTempDir()
+    let existingSession = listRow("research-live", durableId: "fake-session-research")
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true
+        ),
+        existingSession,
+    ])
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+    creator.setDelay(nanoseconds: 0) { created in
+        lister.setSessions([
+            DaemonSessionInfo(
+                activeSessionId: "live-alpha",
+                sessionId: "fake-session-alpha",
+                activity: "idle",
+                hasLiveWorker: true
+            ),
+            existingSession,
+            listRow(created.activeSessionId, durableId: created.sessionId, lifecycle: "draft"),
+        ])
+    }
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+    // The quick path also works from the Bots list: it switches to Sessions.
+    vm.setVisibleList(.bots)
+
+    let ok = await vm.quickCreateSession()
+    #expect(ok == .created)
+
+    // One create with the home cwd and no model (daemon/CLI default).
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    #expect(creator.recordedCalls() == [FakeCreator.Call(cwd: home, provider: nil, model: nil)])
+
+    // Selected, attached, focused — same flow as a sheet create.
+    #expect(vm.visibleList == .sessions)
+    #expect(vm.selectedKey == "fake-session-new-1")
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+    #expect(attacher.recordedAttachedIds().contains("new-live-1"))
+    #expect(vm.inputFocusRequestID == 1)
+    #expect(!vm.isCreatingSession)
+    #expect(vm.createSessionError == nil)
+}
+
+@Test @MainActor func quickCreateIgnoresSecondTriggerWhileCreating() async throws {
+    let dir = makeTempDir()
+    let lister = FakeLister(sessions: [])
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+    creator.setDelay(nanoseconds: 150_000_000) { created in
+        lister.setSessions([
+            listRow(created.activeSessionId, durableId: created.sessionId, lifecycle: "draft"),
+        ])
+    }
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+
+    // A second trigger while the first create is in flight is ignored: one
+    // create, no error, the UI keeps its first selection. The outcome is
+    // `inFlight`, not `failed` — only a refusal may pop the options sheet.
+    let first = Task { await vm.quickCreateSession() }
+    let sawCreating = await waitUntil { vm.isCreatingSession }
+    #expect(sawCreating)
+    let second = await vm.quickCreateSession()
+    #expect(second == .inFlight)
+    #expect(second != .failed)
+
+    #expect(await first.value == .created)
+    #expect(creator.recordedCalls().count == 1)
+    #expect(vm.selectedKey == "fake-session-new-1")
+    #expect(!vm.isCreatingSession)
+    #expect(vm.createSessionError == nil)
+}
+
+@Test @MainActor func quickCreateFailureSurfacesErrorForTheSheet() async throws {
+    let dir = makeTempDir()
+    let lister = FakeLister(sessions: [
+        listRow("research-live", durableId: "fake-session-research"),
+    ])
+    let attacher = FakeAttacher()
+    let creator = FakeCreator()
+    creator.setFailure(DaemonClient.ClientError.daemonRefusal("create", "daemon busy"))
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("fake-session-research")
+
+    // A failed quick create reports the error (the UI opens the sheet with
+    // it) and changes nothing: no selection jump, no attach, no focus request.
+    let ok = await vm.quickCreateSession()
+    #expect(ok == .failed)
+    #expect(vm.createSessionError?.contains("daemon busy") == true)
+    #expect(!vm.isCreatingSession)
+    #expect(vm.visibleList == .sessions)
+    #expect(vm.selectedKey == "fake-session-research")
+    #expect(vm.inputFocusRequestID == 0)
+
+    // And a later quick create succeeds from the same state.
+    creator.setFailure(nil)
+    creator.setDelay(nanoseconds: 0) { created in
+        lister.setSessions([
+            listRow("research-live", durableId: "fake-session-research"),
+            listRow(created.activeSessionId, durableId: created.sessionId, lifecycle: "draft"),
+        ])
+    }
+    let again = await vm.quickCreateSession()
+    #expect(again == .created)
+    // The refused attempt already consumed the fake's first id, so the
+    // successful retry is the second create.
+    #expect(vm.selectedKey == "fake-session-new-2")
+    #expect(vm.createSessionError == nil)
+}
+
 // MARK: - Roster lag after create (issue #36)
 
 @Test @MainActor func createSessionWithLaggingRosterUsesProvisionalRowAndMergesOnce() async throws {

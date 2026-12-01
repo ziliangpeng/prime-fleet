@@ -12,6 +12,7 @@ final class AppRuntime {
     private let demoEnvironment: DemoEnvironment?
     private var observers: [NSObjectProtocol] = []
     private var listToggleMonitor: ListToggleKeyMonitor?
+    private var newSessionKeyMonitor: NewSessionKeyMonitor?
 
     init() {
         let args = ProcessInfo.processInfo.arguments
@@ -46,6 +47,19 @@ final class AppRuntime {
         self.listToggleMonitor = ListToggleKeyMonitor {
             vm.toggleVisibleList()
         }
+        // Cmd+N quick-creates and Cmd+Shift+N opens the options sheet
+        // (issue #49); exact modifier matching, ahead of menu key equivalents.
+        self.newSessionKeyMonitor = NewSessionKeyMonitor(
+            quickCreate: { [weak self] in
+                self?.quickCreateNewSession()
+            },
+            presentOptions: { [weak self] in
+                self?.newSessionFlow.present()
+            },
+            isOptionsSheetPresented: { [weak self] in
+                self?.newSessionFlow.isPresented ?? false
+            }
+        )
         let center = NotificationCenter.default
         let demo = self.demoEnvironment
         observers.append(
@@ -76,6 +90,7 @@ final class AppRuntime {
                     vm.stop()
                     demo?.stop()
                     self.listToggleMonitor?.stop()
+                    self.newSessionKeyMonitor?.stop()
                 }
             }
         )
@@ -85,6 +100,14 @@ final class AppRuntime {
         guard let viewModel else { return }
         viewModel.setAppActive(NSApp?.isActive ?? true)
         viewModel.start()
+    }
+
+    /// Issue #49: the menu/monitor entry point for New Session — create right
+    /// away in the home directory with the daemon default model; on failure
+    /// the options sheet opens with the error inline (P9).
+    func quickCreateNewSession() {
+        guard let viewModel else { return }
+        newSessionFlow.quickCreate(viewModel: viewModel)
     }
 }
 
@@ -110,21 +133,23 @@ struct PrimeFleetApp: App {
         }
         .defaultSize(width: 1020, height: 680)
         .commands {
-            SidebarCommands(
-                viewModel: runtime.viewModel,
-                newSessionFlow: runtime.newSessionFlow
-            )
+            // Issue #49: the default File > New Window item also claims Cmd+N,
+            // and the first menu match wins — Cmd+N would open a duplicate
+            // window instead of quick-creating. The app is one window (P1),
+            // so the item is removed and Cmd+N stays with Sidebar > New
+            // Session.
+            CommandGroup(replacing: .newItem) {}
+            SidebarCommands(runtime: runtime)
         }
     }
 }
 
 private struct SidebarCommands: Commands {
-    let viewModel: FleetViewModel?
-    let newSessionFlow: NewSessionFlow
+    let runtime: AppRuntime
 
     var body: some Commands {
         CommandMenu("Sidebar") {
-            SidebarMenuItems(viewModel: viewModel, newSessionFlow: newSessionFlow)
+            SidebarMenuItems(viewModel: runtime.viewModel, newSessionFlow: runtime.newSessionFlow)
         }
     }
 }
@@ -158,12 +183,23 @@ private struct SidebarMenuItems: View {
 
         Divider()
 
-        // Issue #27: new root session via the daemon; the sheet closes over
-        // whatever list is visible and switches to Sessions on success.
+        // Issue #49: Cmd+N creates right away in the home directory with the
+        // daemon default model; the sheet (issue #27) stays available behind
+        // Option-click on "+" and Cmd+Shift+N. The keyboard events themselves
+        // are routed through NewSessionKeyMonitor (exact modifiers, ahead of
+        // menu matching); the shortcuts shown here remain the menu's own
+        // labels and mouse fallback.
         Button("New Session") {
-            newSessionFlow.present()
+            if let viewModel {
+                newSessionFlow.quickCreate(viewModel: viewModel)
+            }
         }
         .keyboardShortcut("n", modifiers: .command)
+
+        Button("New Session with Options…") {
+            newSessionFlow.present()
+        }
+        .keyboardShortcut("n", modifiers: [.command, .shift])
 
         Divider()
 

@@ -132,18 +132,28 @@ previous sessions of a reborn bot; images and attachments;
 search; settings UI (settings are edited in the state file); menu bar icon; login item;
 Developer ID signing.
 
-## P9. New session — CONFIRMED (issue #27)
+## P9. New session — CONFIRMED (issues #27, #49)
 
 - A small "+" button in the sidebar header, next to the Bots | Sessions control, shown only while
-  the Sessions list is visible; also a Sidebar menu item "New Session" with `Cmd+N`.
-- It opens a small sheet with the working directory (default: the home directory; text field plus
-  a folder picker) and an optional model as `provider/model` (empty means the daemon/CLI default).
-  Create / Cancel.
+  the Sessions list is visible; also Sidebar menu items "New Session" with `Cmd+N` and
+  "New Session with Options…" with `Cmd+Shift+N`. All of them also work from the Bots list and
+  switch to Sessions (as the conversation pane follows the new row). The two keyboard shortcuts
+  are matched exactly (a local key monitor owns every N+Command key event ahead of menu matching,
+  so `Cmd+Shift+N` can never fire the `Cmd+N` item and other combinations like `Cmd+Option+N` do
+  nothing) and do nothing while the options sheet is open; the app has no File > New Window item,
+  so `Cmd+N` belongs to New Session alone.
+- "+" and `Cmd+N` create immediately, without the sheet: the working directory is the home
+  directory and the model is the daemon/CLI default (issue #49).
+- Option-click on "+" and `Cmd+Shift+N` open the sheet (issue #27): working directory (default:
+  the home directory; text field plus a folder picker) and an optional model as `provider/model`
+  (empty means the daemon/CLI default). Create / Cancel.
+- The "+" tooltip says both: "New session (⌥-click for options)".
 - Create sends the daemon `create` command without a sessionPath (docs/daemon-protocol.md); on
-  success the new session appears in the Sessions list at once (immediate roster refresh), is
-  selected and attached, and the input bar is focused. The first message is typed by the user as
-  usual (P6).
+  success the new session appears in the Sessions list at once (immediate roster refresh; a
+  provisional row stands in if the roster lags), is selected and attached, and the input bar is
+  focused. The first message is typed by the user as usual (P6).
 - Errors (daemon unreachable, create rejected, malformed model) show inline in the sheet, which
   stays open; a create already in flight disables Create, so a double-click never creates two
-  sessions.
+  sessions; a second quick trigger while a create is in flight does nothing (no second create, no
+  sheet). A failed quick create opens the sheet with the error.
 - The new session is a normal non-bot session; it is not added to `fleet.json`.

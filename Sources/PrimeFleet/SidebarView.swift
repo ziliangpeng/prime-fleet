@@ -1,3 +1,4 @@
+import AppKit
 import FleetCore
 import SwiftUI
 
@@ -40,17 +41,22 @@ struct SidebarView: View {
                 .labelsHidden()
                 .help("Ctrl+Tab switches between Bots and Sessions")
 
-                // Issue #27: create a new root session through the daemon;
-                // only offered where the result is shown.
+                // Issue #49: a plain click creates right away in the home
+                // directory; Option-click keeps the sheet (issue #27). Only
+                // offered where the result is shown.
                 if viewModel.visibleList == .sessions {
                     Button {
-                        newSessionFlow.present()
+                        if isOptionClick {
+                            newSessionFlow.present()
+                        } else {
+                            newSessionFlow.quickCreate(viewModel: viewModel)
+                        }
                     } label: {
                         Image(systemName: "plus")
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
-                    .help("New Session (Cmd+N)")
+                    .help("New session (⌥-click for options)")
                 }
             }
             .padding(.horizontal, 10)
@@ -196,6 +202,15 @@ struct SidebarView: View {
                 description: Text("Root Prime Agent sessions that are not bots appear here.")
             )
         }
+    }
+
+    /// Whether the click that triggered the current button action had the
+    /// Option key held (issue #49). `NSApp.currentEvent` is the click during a
+    /// button action; fall back to the live modifier state. Any other
+    /// modifiers held alongside Option still count as an Option click.
+    private var isOptionClick: Bool {
+        let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+        return flags.intersection(.deviceIndependentFlagsMask).contains(.option)
     }
 
     private var pinnedRowTint: Color {
