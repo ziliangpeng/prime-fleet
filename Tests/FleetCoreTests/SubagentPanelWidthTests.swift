@@ -1,0 +1,141 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// Subagent panel resizing (issue #64): the panel width persists in state.json
+// with tolerant decoding (default 260, missing key on older files), and raw
+// values clamp into the 200-480 pt range. All view-model tests use the demo
+// fake Unix-socket daemon; the real daemon is never contacted.
+
+private func temporaryStateURL() -> URL {
+    FileManager.default.temporaryDirectory
+        .appendingPathComponent("prime-fleet-tests-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("state.json")
+}
+
+private func makeTempDir(_ prefix: String) -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+// MARK: - Range rules
+
+@Test func normalizedClampsIntoAllowedRange() {
+    #expect(SubagentPanelWidth.normalized(100) == 200)
+    #expect(SubagentPanelWidth.normalized(199.4) == 200)
+    #expect(SubagentPanelWidth.normalized(300) == 300)
+    #expect(SubagentPanelWidth.normalized(480.6) == 480)
+    #expect(SubagentPanelWidth.normalized(1000) == 480)
+}
+
+@Test func effectiveUsesDefaultForMissingStoredValue() {
+    #expect(SubagentPanelWidth.effective(nil) == 260)
+    #expect(SubagentPanelWidth.effective(50) == 200)
+    #expect(SubagentPanelWidth.effective(320) == 320)
+}
+
+// MARK: - state.json decoding
+
+@Test func missingKeyDecodesAsNilSoOlderFilesKeepWorking() throws {
+    let store = StateStore(url: temporaryStateURL())
+    try FileManager.default.createDirectory(
+        at: store.url.deletingLastPathComponent(), withIntermediateDirectories: true
+    )
+    // A pre-#64 state file: no subagentPanelWidth key.
+    try #"{"version": 1, "pinned": ["bot-alpha"]}"#.data(using: .utf8)!.write(to: store.url)
+    let loaded = store.load()
+    #expect(loaded.subagentPanelWidth == nil)
+}
+
+@Test func storedWidthRoundTripsThroughStateStore() throws {
+    let store = StateStore(url: temporaryStateURL())
+    var state = AppState()
+    state.subagentPanelWidth = 340
+    try store.save(state)
+    #expect(store.load().subagentPanelWidth == 340)
+    #expect(store.load() == state)
+}
+
+// MARK: - View model
+
+@Test @MainActor func defaultWidthThenSetPersistsAcrossRestart() async throws {
+    let dir = makeTempDir("pf-panel-width")
+    let demo = try DemoEnvironment(
+        agentDirectory: dir,
+        stateURL: dir.appendingPathComponent("state.json"),
+        resetFleetFile: true,
+        enablePeriodicDemoEvents: false
+    )
+    defer { demo.stop() }
+
+    // No stored width -> the default.
+    let vm = demo.makeViewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    #expect(vm.subagentPanelWidth == 260)
+
+    // A drag that lands in range commits the exact whole-point value.
+    vm.setSubagentPanelWidth(325.7)
+    #expect(vm.subagentPanelWidth == 326)
+    vm.stop()
+
+    // A fresh view model on the same state file keeps the chosen width.
+    let vm2 = demo.makeViewModel()
+    defer { vm2.stop() }
+    #expect(vm2.subagentPanelWidth == 326)
+}
+
+@Test @MainActor func setClampsOutOfRangeValuesAndSkipsNoOpWrites() async throws {
+    let dir = makeTempDir("pf-panel-clamp")
+    let demo = try DemoEnvironment(
+        agentDirectory: dir,
+        stateURL: dir.appendingPathComponent("state.json"),
+        resetFleetFile: true,
+        enablePeriodicDemoEvents: false
+    )
+    defer { demo.stop() }
+
+    let vm = demo.makeViewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+
+    vm.setSubagentPanelWidth(80)
+    #expect(vm.subagentPanelWidth == 200)
+    vm.setSubagentPanelWidth(900)
+    #expect(vm.subagentPanelWidth == 480)
+
+    // No-op values do not mark the state dirty: the state file still holds
+    // the last written value.
+    vm.setSubagentPanelWidth(480)
+    vm.setSubagentPanelWidth(481)
+    let stored = try JSONSerialization.jsonObject(
+        with: Data(contentsOf: dir.appendingPathComponent("state.json"))
+    ) as? [String: Any]
+    #expect((stored?["subagentPanelWidth"] as? Double) == 480)
+}
+
+@Test @MainActor func handEditedOutOfRangeStoredWidthIsClampedAtLoad() async throws {
+    let dir = makeTempDir("pf-panel-hand-edit")
+    let demo = try DemoEnvironment(
+        agentDirectory: dir,
+        stateURL: dir.appendingPathComponent("state.json"),
+        resetFleetFile: true,
+        enablePeriodicDemoEvents: false
+    )
+    defer { demo.stop() }
+
+    // A hand-edited state file with an out-of-range width loads clamped,
+    // like every other tolerant field (A6: user-editable file, no crash).
+    let stateURL = dir.appendingPathComponent("state.json")
+    try FileManager.default.createDirectory(
+        at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true
+    )
+    try #"{"version": 1, "subagentPanelWidth": 5000}"#.data(using: .utf8)!.write(to: stateURL)
+
+    let vm = demo.makeViewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    #expect(vm.subagentPanelWidth == 480)
+}

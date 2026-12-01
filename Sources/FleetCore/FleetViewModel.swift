@@ -122,6 +122,11 @@ public final class FleetViewModel {
     /// is per window): it survives sidebar switches and app restarts do not
     /// persist it (issue #50).
     public private(set) var isSubagentPanelVisible: Bool = false
+    /// The subagent panel's width in points (issue #64): the user's chosen
+    /// width, clamped into `SubagentPanelWidth`'s range; the default while
+    /// the user never dragged the handle. Persisted in
+    /// `state.subagentPanelWidth`, unlike visibility (per-window).
+    public private(set) var subagentPanelWidth: Double
     /// The tree node selected in the panel; `nil` means the root (issue #50).
     /// Reset to the root whenever the sidebar selection changes roots.
     public private(set) var selectedSubagentNodeID: String?
@@ -253,6 +258,7 @@ public final class FleetViewModel {
         let loaded = store.load()
         self.state = loaded
         self.visibleList = loaded.sidebarList
+        self.subagentPanelWidth = SubagentPanelWidth.effective(loaded.subagentPanelWidth)
     }
 
     /// Production factory wiring `FleetFile`, `DaemonSessionLister`, `DaemonSessionAttacher`,
@@ -1080,6 +1086,19 @@ public final class FleetViewModel {
     /// dot and persists the open time.
     public func markSubagentPanelOpened() {
         markSubagentFailuresSeen()
+    }
+
+    /// Set the subagent panel's width (issue #64): clamped into
+    /// `SubagentPanelWidth`'s range, rounded to whole points, persisted in
+    /// `state.json`. The resize handle calls this once, when a drag ends —
+    /// a drag shows its live width in the window without writing state.
+    /// No-op when the normalized value does not change.
+    public func setSubagentPanelWidth(_ width: Double) {
+        let normalized = SubagentPanelWidth.normalized(width)
+        guard normalized != subagentPanelWidth else { return }
+        subagentPanelWidth = normalized
+        state.subagentPanelWidth = normalized
+        persistState()
     }
 
     /// Toggle the panel (the status line's ⑂, `Cmd+Option+I`, View › Show

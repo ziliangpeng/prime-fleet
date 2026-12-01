@@ -147,6 +147,11 @@ public struct AppState: Equatable, Sendable {
     /// (bot name / session id; issue #50): a failure older than this is
     /// "seen", so the row's red dot is cleared.
     public var subagentPanelOpenedAt: [String: Date]
+    /// The subagent panel's user-chosen width in points (issue #64); nil
+    /// means the default width (never dragged, or a state file from before
+    /// the panel was resizable). The raw value is stored; readers clamp it
+    /// into `SubagentPanelWidth`'s range.
+    public var subagentPanelWidth: Double?
 
     public init(
         version: Int = currentVersion,
@@ -157,7 +162,8 @@ public struct AppState: Equatable, Sendable {
         wakePrompt: String? = nil,
         sessionsList: SidebarListState = SidebarListState(),
         sidebarList: SidebarListKind = .bots,
-        subagentPanelOpenedAt: [String: Date] = [:]
+        subagentPanelOpenedAt: [String: Date] = [:],
+        subagentPanelWidth: Double? = nil
     ) {
         self.version = version
         self.pinned = pinned
@@ -168,6 +174,7 @@ public struct AppState: Equatable, Sendable {
         self.sessionsList = sessionsList
         self.sidebarList = sidebarList
         self.subagentPanelOpenedAt = subagentPanelOpenedAt
+        self.subagentPanelWidth = subagentPanelWidth
     }
 }
 
@@ -181,6 +188,7 @@ extension AppState: Codable {
         case sidebarList
         case subagentPanelOpenedAt
         case version
+        case subagentPanelWidth
     }
 
     /// Tolerates missing keys (the file is user-editable) but stays strict
@@ -207,6 +215,7 @@ extension AppState: Codable {
             ?? SidebarListState()
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
         subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
+        subagentPanelWidth = try c.decodeIfPresent(Double.self, forKey: .subagentPanelWidth)
     }
 
     /// Writes only the unified form (issue #11): both lists as objects, the
@@ -222,6 +231,7 @@ extension AppState: Codable {
         try c.encode(sessionsList, forKey: .sessionsList)
         try c.encode(sidebarList, forKey: .sidebarList)
         try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
+        try c.encodeIfPresent(subagentPanelWidth, forKey: .subagentPanelWidth)
     }
 }
 
