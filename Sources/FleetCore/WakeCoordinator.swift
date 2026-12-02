@@ -88,11 +88,6 @@ public final class WakeCoordinator {
         wakeErrorByEntry[id]
     }
 
-    /// Dismiss the row's wake error (issue #48).
-    public func clearWakeError(for id: SidebarEntryID) {
-        wakeErrorByEntry.removeValue(forKey: id)
-    }
-
     // MARK: - Selection dwell (issue #83)
 
     /// True while the user has been staying on this offline row and its wake
@@ -195,7 +190,7 @@ public final class WakeCoordinator {
         wakingEntries.remove(id)
     }
 
-    /// Record a failed wake's dismissible error on the row.
+    /// Record a failed wake's error on the row (shown with Retry).
     public func recordFailure(_ id: SidebarEntryID, message: String) {
         wakeErrorByEntry[id] = message
     }

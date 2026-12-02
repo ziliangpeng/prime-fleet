@@ -151,11 +151,6 @@ private func waitBriefly(
     // Retrying clears the error before the new attempt.
     #expect(coordinator.beginWake(id))
     #expect(coordinator.wakeError(for: id) == nil)
-
-    // A dismiss also clears it.
-    coordinator.recordFailure(id, message: "still failing")
-    coordinator.clearWakeError(for: id)
-    #expect(coordinator.wakeError(for: id) == nil)
 }
 
 @Test @MainActor func wakeOpensTheEntrySavedSessionPathOrDerivedTranscriptPath() async throws {
