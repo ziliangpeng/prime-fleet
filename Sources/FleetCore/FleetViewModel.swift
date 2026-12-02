@@ -28,6 +28,10 @@
 /// sidebar's wake button, which starts a row's worker without sending
 /// anything and without changing the selection.
 ///
+/// Issue #82 moves that wake state and logic into `WakeCoordinator`
+/// (waking rows, wake errors, post-wake overlay); the view model keeps thin
+/// forwards (`wake(_:)`, `isWaking`, `wakeError`).
+///
 /// Issue #49 adds the one-click path: `quickCreateSession` reuses the create
 /// flow with the home directory and no model, so "+" and Cmd+N need no sheet.
 ///
@@ -81,10 +85,6 @@ public final class FleetViewModel {
     public private(set) var draftsByEntry: [SidebarEntryID: String] = [:]
     public private(set) var pendingMessagesByEntry: [SidebarEntryID: [PendingMessage]] = [:]
     public private(set) var sendErrorByEntry: [SidebarEntryID: String] = [:]
-    /// Error of the last failed wake of a row (the wake button's dismissible
-    /// error icon, issue #48).
-    public private(set) var wakeErrorByEntry: [SidebarEntryID: String] = [:]
-    public private(set) var wakingEntries: Set<SidebarEntryID> = []
     public private(set) var sendingEntries: Set<SidebarEntryID> = []
     public let isDemoMode: Bool
 
@@ -176,7 +176,9 @@ public final class FleetViewModel {
     private let sender: any SessionSender
     private let creator: any SessionCreator
     private let statusController: (any SessionStatusController)?
-    private let sessionPath: @Sendable (String) -> String
+    /// Wake state and logic shared by the wake button and send-on-offline
+    /// (issue #82): waking rows, wake errors, post-wake overlay.
+    private let wakeCoordinator: WakeCoordinator
     private let now: @Sendable () -> Date
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
@@ -203,23 +205,6 @@ public final class FleetViewModel {
     private var unreadByList: [SidebarListKind: Set<String>] = [:]
     private var baselineActivityAt: [SidebarEntryID: Date] = [:]
     private var previousWorking: [SidebarEntryID: Bool] = [:]
-
-    private struct RecentlyWoken {
-        let sessionId: String
-        let activeSessionId: String
-        let wokenAt: Date
-    }
-
-    /// How long a successful wake's online overlay survives roster refreshes
-    /// that still list the row offline (list lag). Long enough to bridge a
-    /// few slow refresh cycles (#62); the row drops back to offline only if
-    /// the roster keeps denying it for this long.
-    ///
-    /// Accepted tradeoff (issue #66): a wake whose worker dies immediately
-    /// still shows online for up to this long.
-    private static let wakeOverlayGrace: TimeInterval = 30
-
-    private var recentlyWoken: [SidebarEntryID: RecentlyWoken] = [:]
 
     private struct AttachTarget: Equatable {
         let list: SidebarListKind
@@ -258,7 +243,11 @@ public final class FleetViewModel {
         self.sender = sender
         self.creator = creator
         self.statusController = statusController
-        self.sessionPath = sessionPath
+        self.wakeCoordinator = WakeCoordinator(
+            openSavedSession: { try await sender.openSavedSession(sessionPath: $0) },
+            sessionPath: sessionPath,
+            now: now
+        )
         self.isDemoMode = isDemoMode
         self.foregroundInterval = foregroundInterval
         self.backgroundInterval = backgroundInterval
@@ -651,16 +640,16 @@ public final class FleetViewModel {
     /// Error of the visible-list row `key`'s last failed wake; shown as a
     /// dismissible icon on the row (issue #48).
     public func wakeError(for key: String) -> String? {
-        wakeErrorByEntry[SidebarEntryID(visibleList, key)]
+        wakeCoordinator.wakeError(for: SidebarEntryID(visibleList, key))
     }
 
     /// Dismiss the row's wake error (issue #48).
     public func clearWakeError(for key: String) {
-        wakeErrorByEntry.removeValue(forKey: SidebarEntryID(visibleList, key))
+        wakeCoordinator.clearWakeError(for: SidebarEntryID(visibleList, key))
     }
 
     public func isWaking(_ key: String) -> Bool {
-        wakingEntries.contains(SidebarEntryID(visibleList, key))
+        wakeCoordinator.isWaking(SidebarEntryID(visibleList, key))
     }
 
     public func isSending(_ key: String) -> Bool {
@@ -716,7 +705,7 @@ public final class FleetViewModel {
         let list = visibleList
         let id = SidebarEntryID(list, key)
         guard let entry = entriesByList[list]?[key] else { return }
-        guard !sendingEntries.contains(id), !wakingEntries.contains(id) else { return }
+        guard !sendingEntries.contains(id), !wakeCoordinator.isWaking(id) else { return }
 
         let originalDraft = draft(for: key)
         let messageText = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -742,7 +731,7 @@ public final class FleetViewModel {
                 activeSessionId = liveId
             } else {
                 didWake = true
-                wakingEntries.insert(id)
+                wakeCoordinator.markWaking(id)
                 // One wake implementation for both paths (#48): open the saved
                 // session, mark the row online, and attach when it is selected
                 // (so history loads first, giving an exact baseline for
@@ -767,7 +756,7 @@ public final class FleetViewModel {
                 mode: mode
             )
 
-            wakingEntries.remove(id)
+            wakeCoordinator.endWake(id)
             sendingEntries.remove(id)
 
             let sentAt = now()
@@ -785,7 +774,7 @@ public final class FleetViewModel {
                 }
             }
         } catch {
-            wakingEntries.remove(id)
+            wakeCoordinator.endWake(id)
             sendingEntries.remove(id)
             removePendingMessage(id: pending.id, for: id)
             if draftsByEntry[id]?.isEmpty ?? true {
@@ -807,15 +796,10 @@ public final class FleetViewModel {
     private func wake(entry: SidebarEntry) async throws -> String {
         let list = entry.kind
         let key = entry.key
-        let id = entry.listID
-        let path = entry.savedSessionPath ?? sessionPath(entry.sessionId)
-        let wokenId = try await sender.openSavedSession(sessionPath: path)
-        let wokenAt = now()
-        recentlyWoken[id] = RecentlyWoken(
-            sessionId: entry.sessionId,
-            activeSessionId: wokenId,
-            wokenAt: wokenAt
-        )
+        // The coordinator opens the saved session and records the roster
+        // overlay state; the view model applies it to its fresh row and
+        // attaches when the row is selected.
+        let wokenId = try await wakeCoordinator.wake(entry: entry)
         // Re-read the row instead of writing the captured entry back: a
         // roster refresh may have updated it while the open was in flight,
         // and overlaying onto the fresh row keeps those fields (#62).
@@ -824,7 +808,7 @@ public final class FleetViewModel {
             activeSessionId: wokenId,
             isOnline: true,
             isWorking: false,
-            lastActivityAt: current.lastActivityAt ?? wokenAt
+            lastActivityAt: current.lastActivityAt ?? now()
         )
         recomputeSections(list)
         if selectedKeys[list] == key {
@@ -849,18 +833,16 @@ public final class FleetViewModel {
         let list = visibleList
         let id = SidebarEntryID(list, key)
         guard let entry = entriesByList[list]?[key], !entry.isOnline else { return }
-        guard !wakingEntries.contains(id), !sendingEntries.contains(id) else { return }
-        wakingEntries.insert(id)
-        wakeErrorByEntry.removeValue(forKey: id)
+        guard !sendingEntries.contains(id), wakeCoordinator.beginWake(id) else { return }
         do {
             _ = try await wake(entry: entry)
-            wakingEntries.remove(id)
+            wakeCoordinator.endWake(id)
             Task { [weak self] in
                 await self?.refreshNow()
             }
         } catch {
-            wakingEntries.remove(id)
-            wakeErrorByEntry[id] = String(describing: error)
+            wakeCoordinator.endWake(id)
+            wakeCoordinator.recordFailure(id, message: String(describing: error))
         }
     }
 
@@ -1912,18 +1894,10 @@ public final class FleetViewModel {
         if let sendErr = sendErrorByEntry.removeValue(forKey: old), sendErrorByEntry[new] == nil {
             sendErrorByEntry[new] = sendErr
         }
-        if let wakeErr = wakeErrorByEntry.removeValue(forKey: old), wakeErrorByEntry[new] == nil {
-            wakeErrorByEntry[new] = wakeErr
-        }
-        if wakingEntries.remove(old) != nil {
-            wakingEntries.insert(new)
-        }
         if sendingEntries.remove(old) != nil {
             sendingEntries.insert(new)
         }
-        if let woken = recentlyWoken.removeValue(forKey: old), recentlyWoken[new] == nil {
-            recentlyWoken[new] = woken
-        }
+        wakeCoordinator.rekey(from: old, to: new)
     }
 
     // MARK: - Roster application
@@ -1978,31 +1952,22 @@ public final class FleetViewModel {
                 {
                     sendErrorByEntry[SidebarEntryID(.bots, rename.to)] = sendErr
                 }
-                if let wakeErr = wakeErrorByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    wakeErrorByEntry[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    wakeErrorByEntry[SidebarEntryID(.bots, rename.to)] = wakeErr
-                }
-                if wakingEntries.remove(SidebarEntryID(.bots, rename.from)) != nil {
-                    wakingEntries.insert(SidebarEntryID(.bots, rename.to))
-                }
                 if sendingEntries.remove(SidebarEntryID(.bots, rename.from)) != nil {
                     sendingEntries.insert(SidebarEntryID(.bots, rename.to))
                 }
-                if let woken = recentlyWoken.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    recentlyWoken[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    recentlyWoken[SidebarEntryID(.bots, rename.to)] = woken
-                }
+                wakeCoordinator.rekey(
+                    from: SidebarEntryID(.bots, rename.from),
+                    to: SidebarEntryID(.bots, rename.to)
+                )
             }
         }
 
-        entriesByList[.bots] = applyingWakeOverlay(
+        entriesByList[.bots] = applyingRosterRows(
             list: .bots,
             previous: entriesByList[.bots] ?? [:],
             next: Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.key, $0) })
         )
-        entriesByList[.sessions] = applyingWakeOverlay(
+        entriesByList[.sessions] = applyingRosterRows(
             list: .sessions,
             previous: entriesByList[.sessions] ?? [:],
             next: Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.key, $0) })
@@ -2053,41 +2018,21 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: false)
     }
 
-    /// Overlays a just-woken row's live state until the next roster refresh
-    /// confirms it, and drops per-row runtime state when a rebirth changed the
-    /// session id (P2).
-    private func applyingWakeOverlay(
+    /// Applies a fresh roster snapshot's rows to one list: pending bubbles
+    /// die with the session they were sent to (rebirth, P2), and a just-woken
+    /// row's live state overlays until the refresh confirms it (#62).
+    private func applyingRosterRows(
         list: SidebarListKind,
         previous: [String: SidebarEntry],
         next: [String: SidebarEntry]
     ) -> [String: SidebarEntry] {
-        var result = next
-        let currentTime = now()
-        for (key, entry) in result {
-            let id = SidebarEntryID(list, key)
+        var rows = next
+        for (key, entry) in rows {
             if let old = previous[key], old.sessionId != entry.sessionId {
-                pendingMessagesByEntry.removeValue(forKey: id)
-                recentlyWoken.removeValue(forKey: id)
-            }
-            if let woken = recentlyWoken[id] {
-                if entry.isOnline {
-                    recentlyWoken.removeValue(forKey: id)
-                } else if entry.sessionId == woken.sessionId
-                    && (wakingEntries.contains(id)
-                        || currentTime.timeIntervalSince(woken.wokenAt) < Self.wakeOverlayGrace)
-                {
-                    result[key] = entry.withLiveState(
-                        activeSessionId: woken.activeSessionId,
-                        isOnline: true,
-                        isWorking: entry.isWorking,
-                        lastActivityAt: entry.lastActivityAt ?? woken.wokenAt
-                    )
-                } else if !wakingEntries.contains(id) {
-                    recentlyWoken.removeValue(forKey: id)
-                }
+                pendingMessagesByEntry.removeValue(forKey: SidebarEntryID(list, key))
             }
         }
-        return result
+        return wakeCoordinator.applyingOverlay(list: list, previous: previous, next: rows)
     }
 
     /// Restores or repairs one list's selection. Returns true when persisted
