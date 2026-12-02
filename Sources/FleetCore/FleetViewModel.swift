@@ -100,10 +100,9 @@ public final class FleetViewModel {
     public private(set) var isFetchingModels: Bool = false
     /// Error of the last `get_available_models` fetch; shown inline.
     public private(set) var modelsError: String?
-    /// A model switch awaiting the user's confirmation; `nil` when none.
+    /// A model switch awaiting the context-window warning's confirmation
+    /// (issue #89); `nil` when none.
     public private(set) var pendingModelSwitch: PendingModelSwitch?
-    /// A thinking-level change awaiting the user's confirmation.
-    public private(set) var pendingThinkingChange: PendingThinkingChange?
     /// Error of the last `set_model` / `set_thinking_level`; shown inline.
     public private(set) var statusActionError: String?
     /// Thinking levels the selected session's snapshot reported
@@ -874,8 +873,10 @@ public final class FleetViewModel {
 
     // MARK: - Status-line actions (issue #38)
 
-    /// A model switch awaiting confirmation ("Switch <name> from <old> to
-    /// <new>?"). No `set_model` is sent until the user confirms.
+    /// A model switch awaiting confirmation (issue #89). Only staged when the
+    /// target model's context window is smaller than the session's current
+    /// context: the warning dialog shows both sizes, and no `set_model` is
+    /// sent until the user confirms. Every other switch sends immediately.
     public struct PendingModelSwitch: Equatable, Sendable {
         /// The entry's display name (bot or session).
         public let entryName: String
@@ -883,24 +884,23 @@ public final class FleetViewModel {
         public let fromModelName: String?
         /// The model the user picked.
         public let toModel: AvailableModel
+        /// The session's current context size in tokens, when known.
+        public let contextTokens: Int?
+        /// The target model's context window in tokens, when known.
+        public let targetContextWindow: Int?
 
-        public init(entryName: String, fromModelName: String?, toModel: AvailableModel) {
+        public init(
+            entryName: String,
+            fromModelName: String?,
+            toModel: AvailableModel,
+            contextTokens: Int? = nil,
+            targetContextWindow: Int? = nil
+        ) {
             self.entryName = entryName
             self.fromModelName = fromModelName
             self.toModel = toModel
-        }
-    }
-
-    /// A thinking-level change awaiting confirmation.
-    public struct PendingThinkingChange: Equatable, Sendable {
-        public let entryName: String
-        public let fromLevel: String?
-        public let toLevel: String
-
-        public init(entryName: String, fromLevel: String?, toLevel: String) {
-            self.entryName = entryName
-            self.fromLevel = fromLevel
-            self.toLevel = toLevel
+            self.contextTokens = contextTokens
+            self.targetContextWindow = targetContextWindow
         }
     }
 
@@ -938,15 +938,29 @@ public final class FleetViewModel {
         }
     }
 
-    /// Record the user's model choice; shows the confirmation dialog. The
-    /// command is only sent by `confirmModelSwitch(_:)`.
-    public func requestModelSwitch(to model: AvailableModel) {
+    /// The user picked a model from the menu (issue #89). The `set_model`
+    /// command is sent immediately — unless the target model's context window
+    /// is known and smaller than the session's current context size
+    /// (`contextStats`), in which case the warning dialog is staged as
+    /// `pendingModelSwitch` and nothing is sent until confirmed. Unknown
+    /// window or unknown context size never blocks the switch.
+    public func switchModel(to model: AvailableModel) async {
         guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return }
-        pendingModelSwitch = PendingModelSwitch(
-            entryName: entry.displayName,
-            fromModelName: entry.status?.modelName,
-            toModel: model
-        )
+        if let window = model.contextWindow,
+            let tokens = contextStats?.contextTokens,
+            window > 0,
+            tokens > window
+        {
+            pendingModelSwitch = PendingModelSwitch(
+                entryName: entry.displayName,
+                fromModelName: entry.status?.modelName,
+                toModel: model,
+                contextTokens: tokens,
+                targetContextWindow: window
+            )
+            return
+        }
+        await performModelSwitch(model)
     }
 
     /// Send the confirmed `set_model` and refresh the roster (the daemon sends
@@ -959,33 +973,43 @@ public final class FleetViewModel {
     /// afterwards would find it already cancelled and silently send nothing
     /// (that race is why the switch "did nothing"). `nil` sends nothing.
     public func confirmModelSwitch(_ pending: PendingModelSwitch?) async {
-        guard let statusController,
-            let pending,
+        guard let pending,
             let entry = selectedEntry,
             entry.isOnline,
-            let activeId = entry.activeSessionId
+            entry.activeSessionId != nil
         else {
             pendingModelSwitch = nil
             return
         }
         pendingModelSwitch = nil
+        await performModelSwitch(pending.toModel)
+    }
+
+    /// Dismiss the context-window warning without sending anything.
+    public func cancelModelSwitch() {
+        pendingModelSwitch = nil
+    }
+
+    /// Send `set_model` for the selected entry, then refresh the roster and
+    /// the context stats (the window may have changed).
+    private func performModelSwitch(_ model: AvailableModel) async {
+        guard let statusController,
+            let entry = selectedEntry,
+            entry.isOnline,
+            let activeId = entry.activeSessionId
+        else { return }
         statusActionError = nil
         do {
             _ = try await statusController.setModel(
                 activeSessionId: activeId,
-                provider: pending.toModel.provider,
-                modelId: pending.toModel.id
+                provider: model.provider,
+                modelId: model.id
             )
             await refreshNow()
             await loadContextStats()
         } catch {
             statusActionError = String(describing: error)
         }
-    }
-
-    /// Dismiss the model confirmation without sending anything.
-    public func cancelModelSwitch() {
-        pendingModelSwitch = nil
     }
 
     /// Marks the model menu's current-model checkmark: the roster row's
@@ -1000,48 +1024,26 @@ public final class FleetViewModel {
         return model.id == id
     }
 
-    /// Record the user's thinking-level choice; shows the confirmation dialog.
-    /// The command is only sent by `confirmThinkingChange(_:)`.
-    public func requestThinkingChange(to level: ThinkingLevel) {
-        guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return }
-        pendingThinkingChange = PendingThinkingChange(
-            entryName: entry.displayName,
-            fromLevel: entry.status?.thinkingLevel,
-            toLevel: level.rawValue
-        )
-    }
-
-    /// Send the confirmed `set_thinking_level` and refresh the roster. Like
-    /// `confirmModelSwitch(_:)`, the caller passes the pending change it
-    /// captured synchronously at tap time (the dialog's dismissal cancels
-    /// `pendingThinkingChange` before a deferred Task could read it); `nil`
-    /// sends nothing.
-    public func confirmThinkingChange(_ pending: PendingThinkingChange?) async {
+    /// The user picked a thinking level from the menu (issue #89): the
+    /// `set_thinking_level` command is sent immediately — the change is
+    /// non-destructive, so there is no confirmation dialog — and the roster
+    /// refreshes after success (the daemon sends no session event).
+    public func setThinkingLevel(to level: ThinkingLevel) async {
         guard let statusController,
-            let pending,
             let entry = selectedEntry,
             entry.isOnline,
             let activeId = entry.activeSessionId
-        else {
-            pendingThinkingChange = nil
-            return
-        }
-        pendingThinkingChange = nil
+        else { return }
         statusActionError = nil
         do {
             try await statusController.setThinkingLevel(
                 activeSessionId: activeId,
-                level: pending.toLevel
+                level: level.rawValue
             )
             await refreshNow()
         } catch {
             statusActionError = String(describing: error)
         }
-    }
-
-    /// Dismiss the thinking confirmation without sending anything.
-    public func cancelThinkingChange() {
-        pendingThinkingChange = nil
     }
 
     public func clearStatusActionError() {
@@ -1341,16 +1343,15 @@ public final class FleetViewModel {
         }
     }
 
-    /// Reset the per-entry status-line state (menus, popovers, pending
-    /// confirmations) when the selected row changes, so data from one entry
-    /// never leaks into another's status line.
+    /// Reset the per-entry status-line state (menus, popovers, a pending
+    /// context-window warning) when the selected row changes, so data from
+    /// one entry never leaks into another's status line.
     private func resetStatusActionState() {
         isHeartbeatPopoverOpen = false
         availableModels = []
         modelsError = nil
         statusActionError = nil
         pendingModelSwitch = nil
-        pendingThinkingChange = nil
         availableThinkingLevels = []
         heartbeatJobs = []
         heartbeatError = nil

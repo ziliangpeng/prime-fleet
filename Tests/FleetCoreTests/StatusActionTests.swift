@@ -2,11 +2,13 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// Status-line actions (issue #38): the wire shapes of the status commands,
-// decoding of `get_available_models` / `cron_list` / `get_rlm_children` data,
-// the thinking-level menu rules, and the view-model flows — confirmation
-// before any write, roster refresh after success, inline errors on refusal.
-// All daemon interactions go through fakes; no real daemon is ever contacted.
+// Status-line actions (issues #38, #89): the wire shapes of the status
+// commands, decoding of `get_available_models` / `cron_list` /
+// `get_rlm_children` data, the thinking-level menu rules, and the view-model
+// flows — writes sent immediately (issue #89), confirmation only when the
+// target model's context window is smaller than the session's current
+// context, roster refresh after success, inline errors on refusal. All
+// daemon interactions go through fakes; no real daemon is ever contacted.
 
 private func makeTempDir(_ prefix: String = "pf-status") -> URL {
     let url = FileManager.default.temporaryDirectory
@@ -354,8 +356,10 @@ private func makeStatusViewModel(
     let data = jsonValue(
         #"""
         {"models": [
-            {"provider": "demo-provider", "id": "demo-opus-5", "name": "demo-opus-5.5", "reasoning": true},
+            {"provider": "demo-provider", "id": "demo-opus-5", "name": "demo-opus-5.5", "reasoning": true,
+             "contextWindow": 300000},
             {"provider": "demo-alt", "id": "demo-neon-4"},
+            {"provider": "demo-alt", "id": "demo-flash-2", "contextWindow": 0},
             {"name": "no ids"},
             {"provider": "", "id": "x"},
             "not-an-object"
@@ -363,12 +367,17 @@ private func makeStatusViewModel(
         """#
     )
     let models = AvailableModel.models(from: data)
-    #expect(models.count == 2)
+    #expect(models.count == 3)
     #expect(models[0].provider == "demo-provider")
     #expect(models[0].id == "demo-opus-5")
     #expect(models[0].displayName == "demo-opus-5.5")
     #expect(models[0].modelID == "demo-provider/demo-opus-5")
+    #expect(models[0].contextWindow == 300_000)
     #expect(models[1].displayName == "demo-neon-4")
+    // The window is optional: an omitted field stays nil.
+    #expect(models[1].contextWindow == nil)
+    // A non-positive window is bogus data, treated as unknown.
+    #expect(models[2].contextWindow == nil)
     // Missing models array decodes as empty, not a crash.
     #expect(AvailableModel.models(from: jsonValue("{}")) == [])
 }
@@ -499,9 +508,9 @@ private func makeStatusViewModel(
     #expect(offline == [.model("demo-opus-5.5")])
 }
 
-// MARK: - View-model: confirmation before any write
+// MARK: - View-model: immediate switching, warning-only confirmation (#89)
 
-@Test @MainActor func modelSwitchSendsNothingUntilConfirmedThenRefreshesRoster() async throws {
+@Test @MainActor func modelSwitchWithoutWindowViolationSendsImmediately() async throws {
     let dir = makeTempDir("pf-vm-model")
     let lister = CountingLister(sessions: [
         DaemonSessionInfo(
@@ -532,10 +541,58 @@ private func makeStatusViewModel(
     #expect(vm.availableModels.count == 2)
     #expect(status.modelsFetchCount() == 1)
 
-    // Choosing a model only stages the confirmation; nothing is sent yet.
-    vm.requestModelSwitch(to: vm.availableModels[1])
-    #expect(vm.pendingModelSwitch?.toModel.id == "demo-neon-4")
+    // No context stats reported (older daemon) and no window on the model:
+    // the switch is immediate, nothing is staged.
+    let refreshesBefore = lister.callCount()
+    await vm.switchModel(to: vm.availableModels[1])
+    #expect(status.setModelCalls == [
+        FakeStatusController.SetModelCall(
+            activeSessionId: "live-alpha-1",
+            provider: "demo-alt",
+            modelId: "demo-neon-4"
+        )
+    ])
+    // The roster refreshes right after success (no session event follows).
+    #expect(lister.callCount() == refreshesBefore + 1)
+    #expect(vm.pendingModelSwitch == nil)
+    #expect(vm.statusActionError == nil)
+    vm.stop()
+}
+
+@Test @MainActor func modelSwitchWithContextWindowViolationStagesWarningThenSendsOnConfirm() async throws {
+    let dir = makeTempDir("pf-vm-model-warning")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", modelId: "demo-opus-5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    let flash = AvailableModel(provider: "demo-alt", id: "demo-flash-2", name: "demo-flash-2", contextWindow: 32_000)
+    status.configure(
+        models: [flash, AvailableModel(provider: "demo-alt", id: "demo-neon-4", name: "demo-neon-4")],
+        stats: ContextStats(contextTokens: 90_000, contextWindow: 300_000)
+    )
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached && vm.contextStats != nil }
+
+    // The target window (32k) is smaller than the current context (90k):
+    // the warning is staged with both sizes, nothing is sent yet.
+    await vm.switchModel(to: flash)
+    #expect(vm.pendingModelSwitch?.toModel.id == "demo-flash-2")
     #expect(vm.pendingModelSwitch?.fromModelName == "demo-opus-5.5")
+    #expect(vm.pendingModelSwitch?.contextTokens == 90_000)
+    #expect(vm.pendingModelSwitch?.targetContextWindow == 32_000)
     #expect(status.setModelCalls.isEmpty)
 
     // Cancel: still nothing sent.
@@ -543,18 +600,17 @@ private func makeStatusViewModel(
     #expect(vm.pendingModelSwitch == nil)
     #expect(status.setModelCalls.isEmpty)
 
-    // Request again and confirm: set_model goes out with the provider/id pair,
-    // and the roster refreshes right after success (no session event follows).
-    // The caller passes what it captured at tap time (the dialog's dismissal
-    // cancels the staged switch first).
-    vm.requestModelSwitch(to: vm.availableModels[1])
+    // Stage again and confirm (the caller passes what it captured at tap
+    // time): set_model goes out with the provider/id pair, then the roster
+    // refreshes.
+    await vm.switchModel(to: flash)
     let refreshesBefore = lister.callCount()
     await vm.confirmModelSwitch(vm.pendingModelSwitch)
     #expect(status.setModelCalls == [
         FakeStatusController.SetModelCall(
             activeSessionId: "live-alpha-1",
             provider: "demo-alt",
-            modelId: "demo-neon-4"
+            modelId: "demo-flash-2"
         )
     ])
     #expect(lister.callCount() == refreshesBefore + 1)
@@ -563,7 +619,50 @@ private func makeStatusViewModel(
     vm.stop()
 }
 
-@Test @MainActor func thinkingChangeSendsNothingUntilConfirmed() async throws {
+@Test @MainActor func modelSwitchWithUnknownWindowOrContextSendsImmediately() async throws {
+    let dir = makeTempDir("pf-vm-model-unknown")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", modelId: "demo-opus-5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    let flash = AvailableModel(provider: "demo-alt", id: "demo-flash-2", contextWindow: 32_000)
+    let neon = AvailableModel(provider: "demo-alt", id: "demo-neon-4")
+    status.configure(models: [flash, neon], stats: ContextStats(contextTokens: 90_000, contextWindow: 300_000))
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached && vm.contextStats != nil }
+
+    // A model without a reported window never blocks the switch, even though
+    // the current context (90k) is large.
+    await vm.switchModel(to: neon)
+    #expect(status.setModelCalls.count == 1)
+    #expect(vm.pendingModelSwitch == nil)
+
+    // A windowed model with no context stats reported (older daemon)
+    // switches immediately too.
+    status.configure(stats: nil)
+    await vm.loadContextStats()
+    #expect(vm.contextStats == nil)
+    await vm.switchModel(to: flash)
+    #expect(status.setModelCalls.count == 2)
+    #expect(vm.pendingModelSwitch == nil)
+    #expect(vm.statusActionError == nil)
+    vm.stop()
+}
+
+@Test @MainActor func thinkingChangeSendsImmediately() async throws {
     let dir = makeTempDir("pf-vm-thinking")
     let lister = CountingLister(sessions: [
         DaemonSessionInfo(
@@ -590,17 +689,9 @@ private func makeStatusViewModel(
     // The menu is limited to the snapshot's levels, in canonical order.
     #expect(vm.supportedThinkingLevels == [.off, .low, .high])
 
-    vm.requestThinkingChange(to: .high)
-    #expect(vm.pendingThinkingChange?.toLevel == "high")
-    #expect(vm.pendingThinkingChange?.fromLevel == "off")
-    #expect(status.setThinkingCalls.isEmpty)
-
-    vm.cancelThinkingChange()
-    #expect(vm.pendingThinkingChange == nil)
-
-    vm.requestThinkingChange(to: .high)
+    // The level change is non-destructive: it is sent immediately, no dialog.
     let refreshesBefore = lister.callCount()
-    await vm.confirmThinkingChange(vm.pendingThinkingChange)
+    await vm.setThinkingLevel(to: .high)
     #expect(status.setThinkingCalls == [
         FakeStatusController.SetThinkingCall(activeSessionId: "live-alpha-1", level: "high")
     ])
@@ -669,18 +760,17 @@ private func makeStatusViewModel(
     _ = await waitUntil { vm.connectionState == .attached }
     await vm.loadAvailableModels()
 
-    // set_model refused: error shown inline, roster not refreshed.
-    vm.requestModelSwitch(to: vm.availableModels[0])
+    // set_model refused (sent immediately, no window on the model): error
+    // shown inline, roster not refreshed.
     let refreshesBefore = lister.callCount()
-    await vm.confirmModelSwitch(vm.pendingModelSwitch)
+    await vm.switchModel(to: vm.availableModels[0])
     #expect(vm.statusActionError?.contains("simulated refusal") == true)
     #expect(lister.callCount() == refreshesBefore)
     vm.clearStatusActionError()
     #expect(vm.statusActionError == nil)
 
     // set_thinking_level refused: same.
-    vm.requestThinkingChange(to: .medium)
-    await vm.confirmThinkingChange(vm.pendingThinkingChange)
+    await vm.setThinkingLevel(to: .medium)
     #expect(vm.statusActionError?.contains("simulated thinking refusal") == true)
     vm.stop()
 }
@@ -702,16 +792,16 @@ private func makeStatusViewModel(
     await vm.loadAvailableModels()
     #expect(vm.availableModels.isEmpty)
     #expect(status.modelsFetchCount() == 0)
-    vm.requestModelSwitch(to: AvailableModel(provider: "demo-alt", id: "demo-neon-4"))
+    await vm.switchModel(to: AvailableModel(provider: "demo-alt", id: "demo-neon-4"))
     #expect(vm.pendingModelSwitch == nil)
-    vm.requestThinkingChange(to: .high)
-    #expect(vm.pendingThinkingChange == nil)
+    await vm.setThinkingLevel(to: .high)
+    #expect(status.setThinkingCalls.isEmpty)
     await vm.loadHeartbeats()
     #expect(status.heartbeatFetchCount() == 0)
     vm.stop()
 }
 
-// MARK: - View-model: dialog dismissal vs. deferred confirm (issue #87)
+// MARK: - View-model: dialog dismissal vs. deferred confirm (issues #87, #89)
 
 @Test @MainActor func confirmedSwitchSurvivesDialogDismissalRace() async throws {
     let dir = makeTempDir("pf-vm-dismiss-race")
@@ -725,10 +815,11 @@ private func makeStatusViewModel(
         ),
     ])
     let status = FakeStatusController()
-    status.configure(models: [
-        AvailableModel(provider: "demo-provider", id: "demo-opus-5", name: "demo-opus-5.5"),
-        AvailableModel(provider: "demo-alt", id: "demo-neon-4", name: "demo-neon-4"),
-    ])
+    let flash = AvailableModel(provider: "demo-alt", id: "demo-flash-2", contextWindow: 32_000)
+    status.configure(
+        models: [flash, AvailableModel(provider: "demo-alt", id: "demo-neon-4")],
+        stats: ContextStats(contextTokens: 90_000, contextWindow: 300_000)
+    )
     let vm = makeStatusViewModel(
         lister: lister,
         attacher: FakeAttacher(snapshots: ["live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)]),
@@ -737,14 +828,14 @@ private func makeStatusViewModel(
     )
     await vm.refreshNow()
     vm.select("bot-alpha")
-    _ = await waitUntil { vm.connectionState == .attached }
-    await vm.loadAvailableModels()
+    _ = await waitUntil { vm.connectionState == .attached && vm.contextStats != nil }
 
-    // The exact view sequence when the confirmation button is tapped: the
-    // button captures the staged switch synchronously, then SwiftUI dismisses
-    // the dialog — the isPresented binding's set(false) cancels the staged
+    // The exact view sequence when the warning dialog's button is tapped
+    // (only a window violation stages a pending switch now): the button
+    // captures the staged switch synchronously, then SwiftUI dismisses the
+    // dialog — the isPresented binding's set(false) cancels the staged
     // switch — and only then does the deferred Task run.
-    vm.requestModelSwitch(to: vm.availableModels[1])
+    await vm.switchModel(to: flash)
     let captured = vm.pendingModelSwitch
     vm.cancelModelSwitch()  // what the dismissal binding does
     #expect(vm.pendingModelSwitch == nil)
@@ -756,13 +847,6 @@ private func makeStatusViewModel(
     // Without a captured value (nothing staged at tap time), nothing is sent.
     await vm.confirmModelSwitch(nil)
     #expect(status.setModelCalls.count == 1)
-
-    // Same guarantee for the thinking-level dialog.
-    vm.requestThinkingChange(to: .high)
-    let capturedThinking = vm.pendingThinkingChange
-    vm.cancelThinkingChange()
-    await vm.confirmThinkingChange(capturedThinking)
-    #expect(status.setThinkingCalls.count == 1)
     vm.stop()
 }
 
@@ -834,8 +918,7 @@ private func makeStatusViewModel(
             )
         ),
     ])
-    vm.requestModelSwitch(to: echoAlt)
-    await vm.confirmModelSwitch(vm.pendingModelSwitch)
+    await vm.switchModel(to: echoAlt)
     #expect(vm.isCurrentModel(echoAlt))
     #expect(!vm.isCurrentModel(echoProvider))
 
@@ -1035,10 +1118,14 @@ private func makeStatusViewModel(
 
     let controller = DaemonStatusController(socketPath: server.socketPath)
 
-    // get_available_models: the fake catalogue decodes.
+    // get_available_models: the fake catalogue decodes, window included.
     let models = try await controller.availableModels(activeSessionId: "fake-session-alpha")
-    #expect(models.count == 5)
+    #expect(models.count == 6)
     #expect(models.contains { $0.provider == "demo-provider" && $0.id == "demo-opus-5" })
+    // The small-window model carries its contextWindow (the #89 warning path).
+    #expect(
+        models.first { $0.id == "demo-flash-2" }?.contextWindow == 32_000
+    )
     // The duplicate id under two providers is served as two distinct models.
     #expect(models.filter { $0.id == "demo-echo-1" }.count == 2)
     #expect(models.filter { $0.id == "demo-echo-1" }.map(\.modelID) == [
@@ -1127,9 +1214,10 @@ private func makeStatusViewModel(
         Issue.record("fake catalogue should contain the Neon model")
         return
     }
-    vm.requestModelSwitch(to: neon)
-    #expect(vm.pendingModelSwitch != nil)
-    await vm.confirmModelSwitch(vm.pendingModelSwitch)
+    // Neon reports no contextWindow, so the switch is immediate (issue #89):
+    // no pending confirmation, set_model straight out.
+    await vm.switchModel(to: neon)
+    #expect(vm.pendingModelSwitch == nil)
     let switched = await waitUntil { vm.selectedEntry?.status?.modelName == "demo-neon-4" }
     #expect(switched)
     #expect(vm.statusActionError == nil)
@@ -1137,15 +1225,31 @@ private func makeStatusViewModel(
     // checkmark follows the switch.
     #expect(vm.isCurrentModel(neon))
 
-    // 2. set_model refusal: error line appears, roster keeps the old model.
-    env.server.setSetModelFailure("simulated refusal")
-    vm.requestModelSwitch(to: neon)
+    // The small-window model (32k) against bot-alpha's context (90k): the
+    // warning is staged with both sizes and nothing is sent until confirmed.
+    guard let flash = vm.availableModels.first(where: { $0.id == "demo-flash-2" }) else {
+        Issue.record("fake catalogue should contain the small-window model")
+        return
+    }
+    let setModelBefore = env.server.recordedStatusCommands()["set_model"]?.count ?? 0
+    await vm.switchModel(to: flash)
+    #expect(vm.pendingModelSwitch?.toModel.id == "demo-flash-2")
+    #expect(vm.pendingModelSwitch?.contextTokens == 90_000)
+    #expect(vm.pendingModelSwitch?.targetContextWindow == 32_000)
+    #expect((env.server.recordedStatusCommands()["set_model"]?.count ?? 0) == setModelBefore)
     await vm.confirmModelSwitch(vm.pendingModelSwitch)
+    let flashed = await waitUntil { vm.selectedEntry?.status?.modelName == "demo-flash-2" }
+    #expect(flashed)
+    #expect(vm.pendingModelSwitch == nil)
+
+    // 3. set_model refusal: error line appears, roster keeps the old model.
+    env.server.setSetModelFailure("simulated refusal")
+    await vm.switchModel(to: neon)
     #expect(vm.statusActionError?.contains("simulated refusal") == true)
-    #expect(vm.selectedEntry?.status?.modelName == "demo-neon-4")
+    #expect(vm.selectedEntry?.status?.modelName == "demo-flash-2")
     env.server.setSetModelFailure(nil)
 
-    // 3. Heartbeats popover for bot-beta: fetch on open, refetch when the
+    // 4. Heartbeats popover for bot-beta: fetch on open, refetch when the
     // daemon broadcasts heartbeats_changed while open.
     vm.select("bot-beta")
     let betaAttached = await waitUntil { vm.connectionState == .attached }
@@ -1446,10 +1550,11 @@ private func sessionEventFrame(_ type: String, activeSessionId: String) -> Daemo
     _ = await waitUntil { vm.connectionState == .attached && vm.contextStats != nil }
     #expect(vm.contextStats == ContextStats(contextTokens: 100_000, contextWindow: 200_000))
 
-    // Switching the model refreshes context stats (the window may change).
+    // Switching the model refreshes context stats (the window may change);
+    // the model reports no window, so the switch goes out immediately (#89).
     status.configure(stats: ContextStats(contextTokens: 100_000, contextWindow: 1_000_000))
-    vm.requestModelSwitch(to: AvailableModel(provider: "demo", id: "demo/sonnet", name: "demo-sonnet"))
-    await vm.confirmModelSwitch(vm.pendingModelSwitch)
+    await vm.switchModel(to: AvailableModel(provider: "demo", id: "demo/sonnet", name: "demo-sonnet"))
+    #expect(vm.pendingModelSwitch == nil)
     #expect(vm.contextStats == ContextStats(contextTokens: 100_000, contextWindow: 1_000_000))
 
     // Closing the session clears stale context stats immediately.

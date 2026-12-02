@@ -78,7 +78,9 @@ A command travels as an envelope:
     inside the `command` object, like `prompt`):
     - `get_available_models` — the models the session can switch to;
       `data.models[]` carries `provider`, `id`, `name` (plus metadata such as
-      `reasoning`).
+      `reasoning` and the optional `contextWindow`, the model's context window
+      in tokens — a client warns before switching to a model whose window is
+      smaller than the session's current context).
     - `set_model` with `provider` and `modelId` — switch the session's model;
       the response `data` is the new model object. The daemon sends NO session
       event afterwards, so a client refreshes its roster itself after a

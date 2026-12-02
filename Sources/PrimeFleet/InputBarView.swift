@@ -220,16 +220,15 @@ struct StatusLineView: View {
         return lines.joined(separator: "\n")
     }
 
+    /// The context-window warning (issue #89): only this case still confirms
+    /// a model switch — every other pick sends `set_model` immediately.
     private var modelConfirmationTitle: String {
         guard let pending = viewModel.pendingModelSwitch else { return "" }
         let from = pending.fromModelName ?? "current model"
-        return "Switch \(pending.entryName) from \(from) to \(pending.toModel.displayName)?"
-    }
-
-    private var thinkingConfirmationTitle: String {
-        guard let pending = viewModel.pendingThinkingChange else { return "" }
-        let from = pending.fromLevel ?? "current level"
-        return "Switch \(pending.entryName) thinking from \(from) to \(pending.toLevel)?"
+        let tokens = pending.contextTokens.map { "\($0) tokens" } ?? "the current context"
+        let window = pending.targetContextWindow.map { "\($0) tokens" } ?? "its context window"
+        return "Switch \(pending.entryName) from \(from) to \(pending.toModel.displayName)? "
+            + "\(tokens) exceeds \(pending.toModel.displayName)'s context window (\(window))."
     }
 
     var body: some View {
@@ -289,23 +288,6 @@ struct StatusLineView: View {
                 }
                 Button("Cancel", role: .cancel) {
                     viewModel.cancelModelSwitch()
-                }
-            }
-            .confirmationDialog(
-                thinkingConfirmationTitle,
-                isPresented: Binding(
-                    get: { viewModel.pendingThinkingChange != nil },
-                    set: { if !$0 { viewModel.cancelThinkingChange() } }
-                ),
-                titleVisibility: .visible
-            ) {
-                Button("Switch thinking level") {
-                    // Same capture-at-tap rule as the model dialog above.
-                    let pending = viewModel.pendingThinkingChange
-                    Task { await viewModel.confirmThinkingChange(pending) }
-                }
-                Button("Cancel", role: .cancel) {
-                    viewModel.cancelThinkingChange()
                 }
             }
         }
@@ -407,7 +389,7 @@ struct StatusLineView: View {
             }
             ForEach(viewModel.availableModels, id: \.modelID) { model in
                 Button {
-                    viewModel.requestModelSwitch(to: model)
+                    Task { await viewModel.switchModel(to: model) }
                 } label: {
                     HStack {
                         Text(model.displayName)
@@ -436,7 +418,7 @@ struct StatusLineView: View {
         Menu {
             ForEach(viewModel.supportedThinkingLevels, id: \.rawValue) { level in
                 Button {
-                    viewModel.requestThinkingChange(to: level)
+                    Task { await viewModel.setThinkingLevel(to: level) }
                 } label: {
                     HStack {
                         Text(level.label)
