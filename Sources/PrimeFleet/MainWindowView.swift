@@ -21,6 +21,10 @@ struct MainWindowView: View {
     /// The panel width while a resize drag is in progress (issue #64); nil
     /// when no drag runs, so the panel shows the persisted width.
     @State private var dragWidth: Double?
+    /// The window's keyboard focus (issue #94): the sidebar list and the
+    /// composer register here, so `Esc` in the composer can hand focus back
+    /// to the sidebar (and its arrow-key row navigation).
+    @FocusState private var appFocus: AppFocusTarget?
 
     var body: some View {
         GeometryReader { geo in
@@ -47,11 +51,12 @@ struct MainWindowView: View {
                     SidebarView(
                         viewModel: viewModel,
                         newSessionFlow: newSessionFlow,
-                        commandKeyMonitor: commandKeyMonitor
+                        commandKeyMonitor: commandKeyMonitor,
+                        sidebarFocus: $appFocus
                     )
                         .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 320)
                 } detail: {
-                    ConversationView(viewModel: viewModel)
+                    ConversationView(viewModel: viewModel, composerFocus: $appFocus)
                 }
                 .frame(maxWidth: .infinity)
 

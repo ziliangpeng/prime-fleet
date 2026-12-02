@@ -107,6 +107,13 @@ A command travels as an envelope:
       `{"contextUsage": {"tokens": 103000, "contextWindow": 300000,
       "percent": 34.33}}`. An older daemon that omits `contextUsage` simply
       hides the context item.
+    - `get_commands` — the session's slash commands: prompt templates first,
+      then skills. `data.commands[]` carries `name`, `source` (`prompt` |
+      `skill`), `sourceInfo`, and optional `argumentHint` / `description`;
+      skill names are prefixed `skill:`. Prime Fleet's slash popover decodes
+      the skill entries only (like the terminal UI's completion); a daemon
+      that refuses the command (older build) or a failed query degrades to
+      an empty skill list.
     - `get_state` — the session's current runtime state; the response `data`
       is the same shape as a `list` row (the app reads the roster's `list`
       rows instead, so it has no need to call this).

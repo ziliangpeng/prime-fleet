@@ -12,6 +12,10 @@ struct SidebarView: View {
     /// initializer here would install and remove a monitor on every view
     /// init (#62).
     let commandKeyMonitor: CommandKeyMonitor
+    /// The window's shared keyboard-focus binding (issue #94): the list
+    /// registers as `.sidebar`, so an `Esc` in the composer can hand focus
+    /// back and the arrow keys navigate the rows again.
+    var sidebarFocus: FocusState<AppFocusTarget?>.Binding
     @Environment(\.colorScheme) private var colorScheme
 
     private var listBinding: Binding<SidebarListKind> {
@@ -127,6 +131,7 @@ struct SidebarView: View {
                             }
                         }
                         .listStyle(.sidebar)
+                        .focused(sidebarFocus, equals: .sidebar)
                     }
                 }
             }

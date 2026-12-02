@@ -17,6 +17,7 @@ final class AppRuntime {
     private var observers: [NSObjectProtocol] = []
     private var listToggleMonitor: ListToggleKeyMonitor?
     private var newSessionKeyMonitor: NewSessionKeyMonitor?
+    private var composerFocusMonitor: ComposerFocusKeyMonitor?
 
     init() {
         let args = ProcessInfo.processInfo.arguments
@@ -64,6 +65,14 @@ final class AppRuntime {
                 self?.newSessionFlow.isPresented ?? false
             }
         )
+        // Cmd+K focuses the composer and opens the slash popover on an empty
+        // draft (issue #94).
+        self.composerFocusMonitor = ComposerFocusKeyMonitor {
+            vm.requestInputFocus()
+            if vm.currentDraft.isEmpty {
+                vm.currentDraft = "/"
+            }
+        }
         let center = NotificationCenter.default
         let demo = self.demoEnvironment
         observers.append(
@@ -95,6 +104,7 @@ final class AppRuntime {
                     demo?.stop()
                     self.listToggleMonitor?.stop()
                     self.newSessionKeyMonitor?.stop()
+                    self.composerFocusMonitor?.stop()
                     self.commandKeyMonitor.stop()
                 }
             }
