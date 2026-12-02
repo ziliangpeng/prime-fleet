@@ -85,7 +85,10 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   (tool rows count as rows), and tool rows inside activity groups show a tiny duration
   (`+12s`, `+1m 05s`). In **Every item** mode a narrow left gutter carries a tiny
   `HH:MM` per item and per tool row, aligned to the item's first line; a time equal to
-  the previous row's minute is dimmed further. Hovering an item or tool row shows its
+  the previous row's minute is dimmed further. A timestamp on a day other than the
+  current one also shows its date (`Dec 1, 14:02`, with the year when it differs from
+  the current year), in dividers and gutter labels alike (issue #93); the gutter label
+  stays on one line in its fixed column. Hovering an item or tool row shows its
   exact time as a tooltip. All of it is ~10 pt in tertiary / quaternary label colors,
   correct in light and dark mode; 12h/24h follows the system setting, and items without
   a timestamp show nothing.

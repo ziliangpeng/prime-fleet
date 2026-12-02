@@ -640,7 +640,8 @@ private struct ConversationItemRow: View {
 /// The faint centered gap divider of Gaps mode (design D, issue #76): a
 /// ~10 pt tertiary `14:32` between two hairlines, shown before the first
 /// item of the transcript window and before any item more than 5 minutes
-/// after the previous row. Hovering it shows the exact time.
+/// after the previous row. A timestamp on a different day also shows its
+/// date (`Dec 1, 14:32`; issue #93). Hovering it shows the exact time.
 private struct GapDividerView: View {
     let date: Date
 
@@ -668,7 +669,9 @@ private struct GapDividerView: View {
 /// The narrow left gutter's `HH:MM` (design A, issue #76): ~10 pt, tertiary
 /// label color, dimmed further (quaternary) when the minute repeats the
 /// previous row's; right-aligned in a fixed-width column so every row's
-/// time lines up, with the hover tooltip.
+/// time lines up, with the hover tooltip. A timestamp on a different day
+/// also shows its date (issue #93): the label stays on one line, scaling
+/// down to fit the fixed column instead of clipping or wrapping.
 private struct GutterTimeView: View {
     let date: Date?
     let dimmed: Bool
@@ -686,9 +689,10 @@ private struct GutterTimeView: View {
         .font(.system(size: 10))
         .monospacedDigit()
         .foregroundStyle(dimmed ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.tertiary))
+        .lineLimit(1)
+        .minimumScaleFactor(0.5)
         .frame(width: 46, alignment: .trailing)
         .padding(.top, 5)
-        .fixedSize()
     }
 }
 
