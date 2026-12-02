@@ -2,17 +2,19 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// Unit tests for issue #48: the sidebar wake button wakes an offline row
-// without sending anything. One wake implementation serves both the button and
-// send-on-offline (P6): bots wake via their transcript path, sessions via the
-// daemon list row's `sessionFile` (a daemon `create` with that path); waking
-// does not change the selection, a second wake while one is in flight is
-// ignored, failures show a dismissible error, and waking the selected row
-// attaches to it as after a send-wake. All daemon interactions go through
-// fakes (in-memory or the fake Unix-socket DemoDaemonServer); no real daemon
-// is ever contacted.
+// Unit tests for the wake-at-once path (issues #48, #83): the dwell's fire
+// path and the conversation area's Retry button wake an offline row without
+// sending anything. One wake implementation serves it and send-on-offline
+// (P6): bots wake via their transcript path, sessions via the daemon list
+// row's `sessionFile` (a daemon `create` with that path); waking does not
+// change the selection, a second wake while one is in flight is ignored,
+// failures show their error in the conversation area, and waking the
+// selected row attaches to it as after a send-wake. The selection dwell
+// itself has its own tests (DwellWakeTests). All daemon interactions go
+// through fakes (in-memory or the fake Unix-socket DemoDaemonServer); no
+// real daemon is ever contacted.
 
-private func makeTempDir(_ prefix: String = "pf-wake-button") -> URL {
+private func makeTempDir(_ prefix: String = "pf-wake-at-once") -> URL {
     let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
     try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -178,9 +180,9 @@ private func fakeSnapshot(
     )
 }
 
-// MARK: - Wake button on offline rows (Bots and Sessions)
+// MARK: - Wake at once on offline rows (Bots and Sessions)
 
-@Test @MainActor func wakeButtonWakesOfflineBotWithoutSendingAndKeepsSelection() async throws {
+@Test @MainActor func wakingAnOfflineBotAtOnceSendsNothingAndKeepsSelection() async throws {
     let dir = makeTempDir()
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
@@ -238,7 +240,7 @@ private func fakeSnapshot(
     #expect(refreshed)
 }
 
-@Test @MainActor func wakeButtonWakesOfflineSessionViaDaemonRowSessionFile() async throws {
+@Test @MainActor func wakingAnOfflineSessionAtOnceUsesTheDaemonRowSessionFile() async throws {
     let dir = makeTempDir()
     // No fleet bots: the Sessions list shows every non-bot root session.
     let fleetFile = writeFleetJSON(dir, botsJSON: "")
@@ -396,7 +398,7 @@ private func fakeSnapshot(
     #expect(sender.recordedSends().isEmpty)
 }
 
-@Test @MainActor func sendAfterButtonWakeUsesTheWokenSessionWithoutReopening() async throws {
+@Test @MainActor func sendAfterAWakeUsesTheWokenSessionWithoutReopening() async throws {
     let dir = makeTempDir()
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
@@ -415,7 +417,7 @@ private func fakeSnapshot(
     )
     await vm.refreshNow()
 
-    // Wake via the button first…
+    // Wake first…
     await vm.wake("bot-gamma")
     #expect(sender.recordedOpens().count == 1)
 
@@ -487,8 +489,8 @@ private func fakeSnapshot(
 
 // MARK: - End-to-end over the fake Unix socket
 
-@Test @MainActor func wakeButtonOverFakeSocketWakesSavedSessionRow() async throws {
-    let dir = makeTempDir("pf-wake-e2e")
+@Test @MainActor func wakeAtOnceOverFakeSocketWakesSavedSessionRow() async throws {
+    let dir = makeTempDir("pf-wake-once-e2e")
     let env = try DemoEnvironment(
         agentDirectory: dir,
         resetFleetFile: true,

@@ -2,11 +2,13 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// Focused unit tests for issue #82's WakeCoordinator: the wake lifecycle
-// (a second wake while one is in flight is ignored, errors are set on
-// failure and cleared on retry), the post-wake online overlay with its
-// grace period, and rekey. The daemon call is the injected closure (a
-// fake); no real daemon is ever contacted.
+// Focused unit tests for the WakeCoordinator (issues #82, #83): the wake
+// lifecycle (a second wake while one is in flight is ignored, errors are
+// set on failure and cleared on retry), the post-wake online overlay with
+// its grace period and rebirth drop, rekey, and the 3 s selection dwell
+// with its cancel rules. The daemon call is the injected closure (a fake)
+// and the dwell sleeps through an injected gate on an injected clock, so
+// no test waits in real time; no real daemon is ever contacted.
 
 private func offlineEntry(
     key: String = "bot-gamma",
@@ -49,6 +51,48 @@ private final class FakeOpener: @unchecked Sendable {
 
 private final class MutableClock: @unchecked Sendable {
     var date = Date(timeIntervalSince1970: 1_700_000_000)
+}
+
+/// Fake `sleep` (the coordinator's injected dwell timer, #83): records the
+/// requested duration and suspends until the test opens the gate, so dwell
+/// tests never wait in real time. Cancelling the task (a cancelled dwell)
+/// throws out of the poll loop.
+private final class GateSleep: @unchecked Sendable {
+    private let lock = NSLock()
+    private var open = false
+    private var durations: [TimeInterval] = []
+
+    func sleep(seconds: TimeInterval) async throws {
+        lock.withLock { durations.append(seconds) }
+        while !lock.withLock({ open }) {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
+    func openGate() {
+        lock.withLock { open = true }
+    }
+
+    func recordedDurations() -> [TimeInterval] {
+        lock.withLock { durations }
+    }
+}
+
+/// Waits a short real-time span for a main-actor condition (the dwell task
+/// needs a main-actor hop after the gate opens); nothing here waits out a
+/// dwell duration.
+private func waitBriefly(
+    timeout: TimeInterval = 2,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return await condition()
 }
 
 // MARK: - Wake lifecycle
@@ -214,6 +258,34 @@ private final class MutableClock: @unchecked Sendable {
     #expect(rows[entry.key]?.activeSessionId == nil)
 }
 
+@Test @MainActor func rebirthBetweenSnapshotsDropsAnOverlayMatchingTheNewSession() async throws {
+    // Pins the rebirth check in `applyingOverlay` (found missing by the
+    // #84 review): the snapshot pair, not the woken record, detects the
+    // rebirth. A wake performed on the reborn session (the roster still
+    // showed the old session id at the previous snapshot, and the wake used
+    // the reborn entry) must still drop: woken state never survives a
+    // session-id change between snapshots.
+    let clock = MutableClock()
+    let coordinator = WakeCoordinator(
+        openSavedSession: { _ in "woken-session-1" },
+        sessionPath: { _ in "/tmp/saved.jsonl" },
+        now: { clock.date }
+    )
+    let old = offlineEntry(sessionId: "fake-session-gamma")
+    let reborn = offlineEntry(sessionId: "fake-session-gamma-2")
+
+    // The wake recorded the reborn session id, which matches the fresh row.
+    _ = try await coordinator.wake(entry: reborn)
+
+    let rows = coordinator.applyingOverlay(
+        list: .bots,
+        previous: [old.key: old],
+        next: [reborn.key: reborn]
+    )
+    #expect(rows[reborn.key]?.isOnline == false)
+    #expect(rows[reborn.key]?.activeSessionId == nil)
+}
+
 // MARK: - Rekey
 
 @Test @MainActor func rekeyMovesWakeStateToTheNewKey() async throws {
@@ -245,4 +317,199 @@ private final class MutableClock: @unchecked Sendable {
     let renamed = offlineEntry(key: "bot-gamma-2")
     rows = coordinator.applyingOverlay(list: .bots, previous: [:], next: [renamed.key: renamed])
     #expect(rows[renamed.key]?.isOnline == true)
+}
+
+
+// MARK: - Selection dwell (issue #83)
+
+@Test @MainActor func dwellFiresOnceAfterTheFullDuration() async throws {
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let coordinator = WakeCoordinator(
+        openSavedSession: { _ in "woken-session-1" },
+        sessionPath: { _ in "/tmp/saved.jsonl" },
+        now: { clock.date },
+        sleep: { try await gate.sleep(seconds: $0) }
+    )
+    var elapsed: [SidebarEntryID] = []
+    coordinator.onDwellElapsed = { entry in elapsed.append(entry.listID) }
+    let entry = offlineEntry()
+
+    coordinator.select(entry: entry)
+    #expect(coordinator.isDwelling(entry.listID))
+
+    // The full dwell duration elapses (the injected clock), then the sleep
+    // returns: the row is woken at once, exactly once.
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration)
+    gate.openGate()
+    let fired = await waitBriefly { !elapsed.isEmpty && !coordinator.isDwelling(entry.listID) }
+    #expect(fired)
+    #expect(elapsed == [entry.listID])
+    #expect(gate.recordedDurations() == [WakeCoordinator.dwellDuration])
+    #expect(!coordinator.isDwelling(entry.listID))
+}
+
+@Test @MainActor func dwellSleepReturningEarlyWakesNothing() async throws {
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let coordinator = WakeCoordinator(
+        openSavedSession: { _ in "woken-session-1" },
+        sessionPath: { _ in "/tmp/saved.jsonl" },
+        now: { clock.date },
+        sleep: { try await gate.sleep(seconds: $0) }
+    )
+    var elapsed: [SidebarEntryID] = []
+    coordinator.onDwellElapsed = { entry in elapsed.append(entry.listID) }
+    let entry = offlineEntry()
+
+    coordinator.select(entry: entry)
+    // Only 2 s of injected-clock time pass before the sleep returns: the
+    // dwell dies instead of firing.
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration - 1)
+    gate.openGate()
+    let settled = await waitBriefly { !coordinator.isDwelling(entry.listID) }
+    #expect(settled)
+    #expect(elapsed.isEmpty)
+}
+
+@Test @MainActor func selectingAnotherRowOnlineRowOrNothingCancelsTheDwell() async throws {
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let coordinator = WakeCoordinator(
+        openSavedSession: { _ in "woken-session-1" },
+        sessionPath: { _ in "/tmp/saved.jsonl" },
+        now: { clock.date },
+        sleep: { try await gate.sleep(seconds: $0) }
+    )
+    var elapsed: [SidebarEntryID] = []
+    coordinator.onDwellElapsed = { entry in elapsed.append(entry.listID) }
+
+    let gamma = offlineEntry()
+    coordinator.select(entry: gamma)
+    #expect(coordinator.isDwelling(gamma.listID))
+
+    // Another offline row replaces the dwell (a fresh timer).
+    let delta = offlineEntry(key: "bot-delta")
+    coordinator.select(entry: delta)
+    #expect(!coordinator.isDwelling(gamma.listID))
+    #expect(coordinator.isDwelling(delta.listID))
+    let secondTimerStarted = await waitBriefly { gate.recordedDurations().count == 2 }
+    #expect(secondTimerStarted)
+
+    // An online row and a nil selection cancel outright.
+    coordinator.select(entry: offlineEntry(key: "bot-alpha", sessionId: "fake-session-alpha").withLiveState(
+        activeSessionId: "live-alpha",
+        isOnline: true,
+        isWorking: false,
+        lastActivityAt: nil
+    ))
+    #expect(!coordinator.isDwelling(delta.listID))
+    coordinator.select(entry: gamma)
+    coordinator.select(entry: nil)
+    #expect(!coordinator.isDwelling(gamma.listID))
+
+    // Nothing fires long after the full duration would have passed.
+    clock.date = clock.date.addingTimeInterval(60)
+    gate.openGate()
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    #expect(elapsed.isEmpty)
+}
+
+@Test @MainActor func rosterRefreshKeepsAStillOfflineDwellAndCancelsAnOnlineRow() async throws {
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let coordinator = WakeCoordinator(
+        openSavedSession: { _ in "woken-session-1" },
+        sessionPath: { _ in "/tmp/saved.jsonl" },
+        now: { clock.date },
+        sleep: { try await gate.sleep(seconds: $0) }
+    )
+    var elapsed: [SidebarEntryID] = []
+    coordinator.onDwellElapsed = { entry in elapsed.append(entry.listID) }
+    let entry = offlineEntry()
+
+    coordinator.select(entry: entry)
+    // A refresh that still lists the row offline keeps the dwell counting
+    // (the timer is not restarted).
+    coordinator.rosterRefreshed(selectedEntry: entry)
+    #expect(coordinator.isDwelling(entry.listID))
+    let stillOneTimer = await waitBriefly { gate.recordedDurations().count == 1 }
+    #expect(stillOneTimer)
+
+    // A refresh that lists the row online cancels it.
+    let online = entry.withLiveState(
+        activeSessionId: "live-gamma",
+        isOnline: true,
+        isWorking: false,
+        lastActivityAt: nil
+    )
+    coordinator.rosterRefreshed(selectedEntry: online)
+    #expect(!coordinator.isDwelling(entry.listID))
+
+    // A refresh that lost the row (selection repaired to another row)
+    // cancels it too.
+    coordinator.select(entry: entry)
+    coordinator.rosterRefreshed(selectedEntry: offlineEntry(key: "bot-delta"))
+    #expect(!coordinator.isDwelling(entry.listID))
+
+    clock.date = clock.date.addingTimeInterval(60)
+    gate.openGate()
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    #expect(elapsed.isEmpty)
+}
+
+@Test @MainActor func aWakeStartedWhileDwellingCancelsTheDwell() async throws {
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let coordinator = WakeCoordinator(
+        openSavedSession: { _ in "woken-session-1" },
+        sessionPath: { _ in "/tmp/saved.jsonl" },
+        now: { clock.date },
+        sleep: { try await gate.sleep(seconds: $0) }
+    )
+    var elapsed: [SidebarEntryID] = []
+    coordinator.onDwellElapsed = { entry in elapsed.append(entry.listID) }
+    let entry = offlineEntry()
+
+    // A wake at once (Retry) cancels the row's dwell.
+    coordinator.select(entry: entry)
+    #expect(coordinator.beginWake(entry.listID))
+    #expect(!coordinator.isDwelling(entry.listID))
+    coordinator.endWake(entry.listID)
+
+    // The send path's markWaking cancels it too.
+    coordinator.select(entry: entry)
+    coordinator.markWaking(entry.listID)
+    #expect(!coordinator.isDwelling(entry.listID))
+    coordinator.endWake(entry.listID)
+
+    // A dwell of another row survives a wake of a different row.
+    coordinator.select(entry: entry)
+    coordinator.beginWake(SidebarEntryID(.bots, "bot-delta"))
+    #expect(coordinator.isDwelling(entry.listID))
+    coordinator.endWake(SidebarEntryID(.bots, "bot-delta"))
+    coordinator.cancelDwell()
+
+    clock.date = clock.date.addingTimeInterval(60)
+    gate.openGate()
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    #expect(elapsed.isEmpty)
+}
+
+@Test @MainActor func aDwellNeverStartsForARowWithAWakeInFlight() async throws {
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let coordinator = WakeCoordinator(
+        openSavedSession: { _ in "woken-session-1" },
+        sessionPath: { _ in "/tmp/saved.jsonl" },
+        now: { clock.date },
+        sleep: { try await gate.sleep(seconds: $0) }
+    )
+    let entry = offlineEntry()
+
+    coordinator.beginWake(entry.listID)
+    coordinator.select(entry: entry)
+    #expect(!coordinator.isDwelling(entry.listID))
+    #expect(gate.recordedDurations().isEmpty)
+    coordinator.endWake(entry.listID)
 }

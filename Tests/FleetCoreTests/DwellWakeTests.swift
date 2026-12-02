@@ -1,0 +1,600 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// Unit tests for issue #83's selection dwell: staying on a selected offline
+// row for 3 s wakes it through the same single wake path a send uses, and
+// every way of leaving the row (another row, an online row, a list switch, a
+// roster refresh that brings it online) cancels the wake. The dwell sleeps
+// through an injected gate on an injected clock (no real-time waits) and the
+// daemon is a fake (in-memory sender and attacher); no real daemon is ever
+// contacted.
+
+private func makeTempDir(_ prefix: String = "pf-dwell-wake") -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    let payload = "{\"version\": 1, \"bots\": [\(botsJSON)]}"
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private func waitUntil(
+    timeout: TimeInterval = 5,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return await condition()
+}
+
+// MARK: - Fakes
+
+private final class MutableClock: @unchecked Sendable {
+    var date = Date(timeIntervalSince1970: 1_700_000_000)
+}
+
+/// The injected dwell sleep: records durations and suspends until the test
+/// opens the gate. The injected clock decides whether the dwell elapsed.
+private final class GateSleep: @unchecked Sendable {
+    private let lock = NSLock()
+    private var open = false
+    private var durations: [TimeInterval] = []
+
+    func sleep(seconds: TimeInterval) async throws {
+        lock.withLock { durations.append(seconds) }
+        while !lock.withLock({ open }) {
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
+    func openGate() {
+        lock.withLock { open = true }
+    }
+}
+
+private final class CountingLister: SessionLister, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [DaemonSessionInfo]
+
+    init(sessions: [DaemonSessionInfo] = []) {
+        self.sessions = sessions
+    }
+
+    func setSessions(_ sessions: [DaemonSessionInfo]) {
+        lock.withLock { self.sessions = sessions }
+    }
+
+    func listSessions() async throws -> [DaemonSessionInfo] {
+        lock.withLock { sessions }
+    }
+}
+
+private final class FakeHandle: AttachedSessionHandle, @unchecked Sendable {
+    func startDeliveringEvents() {}
+    func detach() async {}
+}
+
+private final class FakeAttacher: SessionAttacher, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshots: [String: DaemonSnapshot]
+
+    init(snapshots: [String: DaemonSnapshot] = [:]) {
+        self.snapshots = snapshots
+    }
+
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let snapshot: DaemonSnapshot? = lock.withLock { snapshots[activeSessionId] }
+        guard let snapshot else {
+            throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
+        }
+        return AttachResult(snapshot: snapshot, handle: FakeHandle())
+    }
+}
+
+private final class FakeSender: SessionSender, @unchecked Sendable {
+    private let lock = NSLock()
+    private var opens: [String] = []
+    private var sends: [String] = []
+    private var openError: Error?
+
+    func setOpenError(_ error: Error?) {
+        lock.withLock { openError = error }
+    }
+
+    func recordedOpens() -> [String] {
+        lock.withLock { opens }
+    }
+
+    func recordedSends() -> [String] {
+        lock.withLock { sends }
+    }
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        lock.withLock { sends.append(message) }
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        let error: Error? = lock.withLock {
+            opens.append(sessionPath)
+            return openError
+        }
+        if let error { throw error }
+        return "woken-session-1"
+    }
+}
+
+private func fakeSnapshot(sessionId: String, messages: [JSONValue] = []) -> DaemonSnapshot {
+    DaemonSnapshot(
+        activeSessionId: sessionId,
+        sessionFile: "/tmp/\(sessionId).jsonl",
+        snapshot: .object([
+            "state": .object([
+                "status": .string("idle"),
+            ]),
+        ]),
+        messages: messages,
+        lastEventSequence: 1,
+        lastEventGeneration: "g1",
+        chunkCount: 1
+    )
+}
+
+// MARK: - Test app
+
+@MainActor
+private func makeApp(
+    dir: URL,
+    botsJSON: String,
+    sessions: [DaemonSessionInfo],
+    sender: FakeSender,
+    clock: MutableClock,
+    gate: GateSleep
+) -> FleetViewModel {
+    FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(
+            fleetFile: writeFleetJSON(dir, botsJSON: botsJSON),
+            lister: CountingLister(sessions: sessions)
+        ),
+        attacher: FakeAttacher(snapshots: [
+            "woken-session-1": fakeSnapshot(
+                sessionId: "woken-session-1",
+                messages: [
+                    .object(["role": .string("user"), "content": .string("Old prompt")]),
+                    .object([
+                        "role": .string("assistant"),
+                        "content": .array([.object(["type": .string("text"), "text": .string("Old reply")])]),
+                    ]),
+                ]
+            ),
+        ]),
+        sender: sender,
+        sessionPath: { AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path },
+        now: { clock.date },
+        sleep: { try await gate.sleep(seconds: $0) }
+    )
+}
+
+private func offlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
+    DaemonSessionInfo(
+        activeSessionId: sessionId,
+        sessionId: sessionId,
+        name: name,
+        activity: "idle",
+        hasLiveWorker: false
+    )
+}
+
+private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
+    DaemonSessionInfo(
+        activeSessionId: "live-\(sessionId)",
+        sessionId: sessionId,
+        name: name,
+        activity: "idle",
+        hasLiveWorker: true
+    )
+}
+
+// MARK: - The dwell
+
+@Test @MainActor func stayingOnAnOfflineRowForThreeSecondsWakesItOnce() async throws {
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+            """#,
+        sessions: [onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha")],
+        sender: sender,
+        clock: clock,
+        gate: gate
+    )
+    await vm.refreshNow()
+
+    vm.select("bot-gamma")
+    #expect(vm.connectionState == .offline)
+    #expect(vm.isDwellingWake("bot-gamma"))
+    #expect(sender.recordedOpens().isEmpty)
+
+    // Three seconds of dwell, then the timer returns: the row wakes once.
+    clock.date = clock.date.addingTimeInterval(3)
+    gate.openGate()
+    let woke = await waitUntil { sender.recordedOpens().count == 1 }
+    #expect(woke)
+
+    // One open of the bot's transcript path, no message, and the selected
+    // row attached to the woken session with its saved history (as after a
+    // send-wake).
+    let expectedPath = AgentPaths.transcriptURL(sessionId: "fake-session-gamma", agentDirectory: dir).path
+    #expect(sender.recordedOpens() == [expectedPath])
+    #expect(sender.recordedSends().isEmpty)
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+    #expect(vm.conversation.items.count == 2)
+    #expect(vm.selectedKey == "bot-gamma")
+    #expect(!vm.isWaking("bot-gamma"))
+    #expect(!vm.isDwellingWake("bot-gamma"))
+    #expect(vm.wakeError(for: "bot-gamma") == nil)
+}
+
+@Test @MainActor func switchingRowsBeforeThreeSecondsWakesNothing() async throws {
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: #"""
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"},
+            {"name": "bot-delta", "sessionId": "fake-session-delta", "status": "active"}
+            """#,
+        sessions: [
+            offlineBot(name: "bot-gamma", sessionId: "fake-session-gamma"),
+            offlineBot(name: "bot-delta", sessionId: "fake-session-delta"),
+        ],
+        sender: sender,
+        clock: clock,
+        gate: gate
+    )
+    await vm.refreshNow()
+
+    // Stay on bot-gamma for 2 s, then leave: its dwell dies.
+    vm.select("bot-gamma")
+    clock.date = clock.date.addingTimeInterval(2)
+    vm.select("bot-delta")
+    #expect(!vm.isDwellingWake("bot-gamma"))
+    #expect(vm.isDwellingWake("bot-delta"))
+
+    // bot-delta has been selected for less than the dwell: nothing wakes.
+    clock.date = clock.date.addingTimeInterval(1)
+    gate.openGate()
+    let settled = await waitUntil { !vm.isDwellingWake("bot-delta") }
+    #expect(settled)
+    #expect(sender.recordedOpens().isEmpty)
+    #expect(vm.connectionState == .offline)
+}
+
+@Test @MainActor func rapidSwitchingAcrossManyOfflineRowsWakesNothing() async throws {
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let bots = (1...6).map { i in
+        #"{"name": "bot-off\#(i)", "sessionId": "fake-session-off\#(i)", "status": "active"}"#
+    }.joined(separator: ",\n            ")
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: bots,
+        sessions: (1...6).map { i in
+            offlineBot(name: "bot-off\(i)", sessionId: "fake-session-off\(i)")
+        },
+        sender: sender,
+        clock: clock,
+        gate: gate
+    )
+    await vm.refreshNow()
+
+    // Arrow-key style: every row is left again well before the dwell
+    // elapses.
+    for i in 1...6 {
+        vm.select("bot-off\(i)")
+        clock.date = clock.date.addingTimeInterval(0.4)
+    }
+    #expect(vm.isDwellingWake("bot-off6"))
+    gate.openGate()
+    let settled = await waitUntil { !vm.isDwellingWake("bot-off6") }
+    #expect(settled)
+    #expect(sender.recordedOpens().isEmpty)
+}
+
+@Test @MainActor func selectingAnOnlineRowNeverStartsADwell() async throws {
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}"#,
+        sessions: [onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha")],
+        sender: sender,
+        clock: clock,
+        gate: gate
+    )
+    await vm.refreshNow()
+
+    vm.select("bot-alpha")
+    #expect(!vm.isDwellingWake("bot-alpha"))
+
+    clock.date = clock.date.addingTimeInterval(60)
+    gate.openGate()
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    #expect(sender.recordedOpens().isEmpty)
+}
+
+@Test @MainActor func switchingTheSidebarListCancelsTheDwellAndTheNewSelectionDwells() async throws {
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+            """#,
+        sessions: [
+            onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha"),
+            offlineBot(name: "bot-gamma", sessionId: "fake-session-gamma"),
+            DaemonSessionInfo(
+                activeSessionId: "live-research",
+                sessionId: "fake-session-research",
+                name: "research-notes",
+                activity: "idle",
+                hasLiveWorker: true
+            ),
+            DaemonSessionInfo(
+                activeSessionId: "fake-session-saved",
+                sessionId: "fake-session-saved",
+                name: "notes-review",
+                activity: "idle",
+                hasLiveWorker: false,
+                sessionFile: "/tmp/fake-sessions/fake-session-saved.jsonl"
+            ),
+        ],
+        sender: sender,
+        clock: clock,
+        gate: gate
+    )
+    await vm.refreshNow()
+
+    // Dwelling on an offline bot, then switching lists: the bot's dwell
+    // dies (the row is no longer shown), and the Sessions selection — an
+    // online row — starts nothing.
+    vm.select("bot-alpha")
+    vm.select("bot-gamma")
+    #expect(vm.isDwellingWake("bot-gamma"))
+    vm.setVisibleList(.sessions)
+    #expect(!vm.isDwellingWake("bot-gamma"))
+    #expect(vm.selectedKey == "fake-session-research")
+    #expect(!vm.isDwellingWake("fake-session-research"))
+
+    clock.date = clock.date.addingTimeInterval(60)
+    gate.openGate()
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    #expect(sender.recordedOpens().isEmpty)
+
+    // Selecting the offline session row in the newly visible list dwells.
+    vm.select("fake-session-saved")
+    #expect(vm.isDwellingWake("fake-session-saved"))
+    clock.date = clock.date.addingTimeInterval(3)
+    gate.openGate()
+    let woke = await waitUntil { sender.recordedOpens().count == 1 }
+    #expect(woke)
+    #expect(sender.recordedOpens() == ["/tmp/fake-sessions/fake-session-saved.jsonl"])
+}
+
+@Test @MainActor func aRowComingOnlineCancelsItsDwell() async throws {
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let lister = CountingLister(sessions: [
+        onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha"),
+        offlineBot(name: "bot-gamma", sessionId: "fake-session-gamma"),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(
+            fleetFile: writeFleetJSON(dir, botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+            """#),
+            lister: lister
+        ),
+        attacher: FakeAttacher(),
+        sender: sender,
+        sessionPath: { AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path },
+        now: { clock.date },
+        sleep: { try await gate.sleep(seconds: $0) }
+    )
+    await vm.refreshNow()
+
+    vm.select("bot-alpha")
+    vm.select("bot-gamma")
+    #expect(vm.isDwellingWake("bot-gamma"))
+
+    // The roster refresh reports the row online: the dwell ends, and the
+    // timer is not restarted by later refreshes.
+    lister.setSessions([
+        onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha"),
+        onlineBot(name: "bot-gamma", sessionId: "fake-session-gamma"),
+    ])
+    await vm.refreshNow()
+    #expect(!vm.isDwellingWake("bot-gamma"))
+
+    clock.date = clock.date.addingTimeInterval(60)
+    gate.openGate()
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    #expect(sender.recordedOpens().isEmpty)
+}
+
+@Test @MainActor func aSendWakeInFlightPreventsASecondWakeFromTheDwell() async throws {
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+            """#,
+        sessions: [
+            onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha"),
+            offlineBot(name: "bot-gamma", sessionId: "fake-session-gamma"),
+        ],
+        sender: sender,
+        clock: clock,
+        gate: gate
+    )
+    await vm.refreshNow()
+
+    // The row is dwelling, then the user sends before the dwell elapses:
+    // the send wakes the row at once and the dwell dies with it, so the
+    // dwell firing later opens no second wake.
+    vm.select("bot-alpha")
+    vm.select("bot-gamma")
+    #expect(vm.isDwellingWake("bot-gamma"))
+    vm.currentDraft = "Hello there"
+    await vm.sendMessage()
+
+    #expect(sender.recordedOpens().count == 1)
+    #expect(sender.recordedSends() == ["Hello there"])
+    #expect(!vm.isDwellingWake("bot-gamma"))
+
+    clock.date = clock.date.addingTimeInterval(60)
+    gate.openGate()
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    #expect(sender.recordedOpens().count == 1)
+}
+
+// MARK: - Failure, Retry, reselect
+
+@Test @MainActor func aFailedDwellWakeShowsItsErrorAndRetryWakesAtOnce() async throws {
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    sender.setOpenError(DaemonClient.ClientError.daemonRefusal("create", "session file missing"))
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+            """#,
+        sessions: [
+            onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha"),
+            offlineBot(name: "bot-gamma", sessionId: "fake-session-gamma"),
+        ],
+        sender: sender,
+        clock: clock,
+        gate: gate
+    )
+    await vm.refreshNow()
+
+    vm.select("bot-alpha")
+    vm.select("bot-gamma")
+    clock.date = clock.date.addingTimeInterval(3)
+    gate.openGate()
+    let failed = await waitUntil { vm.wakeError(for: "bot-gamma") != nil }
+    #expect(failed)
+
+    // The failure does not auto-retry: one open so far, no dwell running.
+    #expect(sender.recordedOpens().count == 1)
+    #expect(!vm.isDwellingWake("bot-gamma"))
+    #expect(!vm.isWaking("bot-gamma"))
+    #expect(vm.wakeError(for: "bot-gamma")?.contains("session file missing") == true)
+    #expect(vm.recentEntries.first { $0.key == "bot-gamma" }?.isOnline == false)
+
+    // Retry wakes at once (no dwell) and clears the error.
+    sender.setOpenError(nil)
+    await vm.wake("bot-gamma")
+    #expect(sender.recordedOpens().count == 2)
+    #expect(vm.wakeError(for: "bot-gamma") == nil)
+    let online = await waitUntil {
+        vm.recentEntries.first { $0.key == "bot-gamma" }?.isOnline == true
+    }
+    #expect(online)
+}
+
+@Test @MainActor func reselectingARowAfterAFailedDwellWakeDwellsAgain() async throws {
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    sender.setOpenError(DaemonClient.ClientError.daemonRefusal("create", "session file missing"))
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+            """#,
+        sessions: [
+            onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha"),
+            offlineBot(name: "bot-gamma", sessionId: "fake-session-gamma"),
+        ],
+        sender: sender,
+        clock: clock,
+        gate: gate
+    )
+    await vm.refreshNow()
+
+    // First dwell wakes and fails.
+    vm.select("bot-gamma")
+    clock.date = clock.date.addingTimeInterval(3)
+    gate.openGate()
+    let failed = await waitUntil { vm.wakeError(for: "bot-gamma") != nil }
+    #expect(failed)
+
+    // A roster refresh while the row stays selected must not restart the
+    // dwell (no auto-retry).
+    await vm.refreshNow()
+    #expect(!vm.isDwellingWake("bot-gamma"))
+    #expect(sender.recordedOpens().count == 1)
+
+    // Reselecting the row (away and back) starts a fresh dwell, which wakes
+    // cleanly once the daemon accepts it.
+    vm.select("bot-alpha")
+    vm.select("bot-gamma")
+    #expect(vm.isDwellingWake("bot-gamma"))
+    sender.setOpenError(nil)
+    clock.date = clock.date.addingTimeInterval(3)
+    gate.openGate()
+    let woke = await waitUntil { sender.recordedOpens().count == 2 }
+    #expect(woke)
+    #expect(vm.wakeError(for: "bot-gamma") == nil)
+}

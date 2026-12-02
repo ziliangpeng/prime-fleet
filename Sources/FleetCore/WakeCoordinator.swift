@@ -1,12 +1,14 @@
-/// Wake state and logic shared by the sidebar wake button and send-on-offline
-/// (issues #48, #62; refactor issue #82): which rows have a wake in flight, the
-/// last wake error per row, and the post-wake online overlay that bridges
-/// roster lag. `FleetViewModel` forwards to this type; the follow-up selection
-/// dwell wake (#83) touches this file only.
+/// Wake state and logic shared by waking paths (issues #48, #62, #82, #83):
+/// which rows have a wake in flight, the last wake error per row, the
+/// post-wake online overlay that bridges roster lag, and the 3 s selection
+/// dwell that wakes an offline row the user stays on. `FleetViewModel`
+/// forwards selection changes to this type; views only render its state.
 ///
 /// The actual daemon call stays one function — the injected `openSavedSession`
 /// closure (the production `SessionSender`) — so unit tests inject a fake and
-/// no real daemon is ever contacted.
+/// no real daemon is ever contacted. The dwell timer sleeps through the
+/// injected `sleep` and checks the injected clock, so tests never wait in
+/// real time.
 import Foundation
 import Observation
 
@@ -22,6 +24,11 @@ public final class WakeCoordinator {
     /// still shows online for up to this long.
     public static let overlayGrace: TimeInterval = 30
 
+    /// How long the user must stay on a selected offline row before it is
+    /// woken (issue #83). Quick scanning (mouse or arrow keys) resets the
+    /// timer with every selection, so nothing wakes.
+    public static let dwellDuration: TimeInterval = 3
+
     /// A successful wake: the live id to attach to, and when it happened.
     private struct RecentlyWoken {
         let sessionId: String
@@ -29,28 +36,46 @@ public final class WakeCoordinator {
         let wokenAt: Date
     }
 
-    /// Rows with a wake in flight: the wake button shows a spinner and a
-    /// second wake is ignored.
+    /// Rows with a wake in flight: a second wake is ignored.
     public private(set) var wakingEntries: Set<SidebarEntryID> = []
-    /// Error of the last failed wake of a row (the wake button's dismissible
-    /// error icon, issue #48).
+    /// Error of the last failed wake of a row, shown in the conversation
+    /// area with a Retry button (issues #48, #83).
     public private(set) var wakeErrorByEntry: [SidebarEntryID: String] = [:]
     /// Post-wake overlay per row: the woken live state until the roster
     /// confirms the row online.
     private var recentlyWoken: [SidebarEntryID: RecentlyWoken] = [:]
 
+    /// The row the user is staying on and its dwell start, or `nil` (#83).
+    private struct PendingDwell {
+        let id: SidebarEntryID
+        let entry: SidebarEntry
+        let startedAt: Date
+    }
+    private var pendingDwell: PendingDwell?
+    private var dwellTask: Task<Void, Never>?
+
     private let openSavedSession: @Sendable (String) async throws -> String
     private let sessionPath: @Sendable (String) -> String
     private let now: @Sendable () -> Date
+    private let sleep: @Sendable (TimeInterval) async throws -> Void
+
+    /// Fired when the dwell elapses and the row still qualifies: wake it at
+    /// once through the same single wake path a send uses. The view model
+    /// injects this after its own init.
+    public var onDwellElapsed: (@MainActor (SidebarEntry) async -> Void)?
 
     public init(
         openSavedSession: @escaping @Sendable (String) async throws -> String,
         sessionPath: @escaping @Sendable (String) -> String,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
     ) {
         self.openSavedSession = openSavedSession
         self.sessionPath = sessionPath
         self.now = now
+        self.sleep = sleep
     }
 
     // MARK: - Per-row queries
@@ -68,13 +93,89 @@ public final class WakeCoordinator {
         wakeErrorByEntry.removeValue(forKey: id)
     }
 
+    // MARK: - Selection dwell (issue #83)
+
+    /// True while the user has been staying on this offline row and its wake
+    /// is still counting down (the conversation area's "Waking in 3 s…" note).
+    public func isDwelling(_ id: SidebarEntryID) -> Bool {
+        pendingDwell?.id == id
+    }
+
+    /// The user selected `entry` (or nothing) in the visible list: start the
+    /// dwell when the row is offline and no wake is in flight, otherwise drop
+    /// any pending dwell. Selecting another row, an online row, or nothing
+    /// cancels; re-selecting a row with a wake error starts a fresh dwell (a
+    /// new user intent), which the wake itself clears. Called on explicit
+    /// selection — a click, the arrow keys, Cmd+1–9 — and on switching the
+    /// visible list (the newly shown selection counts as selected).
+    public func select(entry: SidebarEntry?) {
+        guard let entry, !entry.isOnline, !wakingEntries.contains(entry.listID) else {
+            cancelDwell()
+            return
+        }
+        if pendingDwell?.id == entry.listID { return }
+        beginDwell(for: entry)
+    }
+
+    /// A roster refresh re-reported the visible selection: cancel a pending
+    /// dwell whose row came online or vanished, and keep one whose row is
+    /// still offline (the timer is not restarted). Never starts a dwell — a
+    /// selection restored at launch or repaired by a refresh is not a user
+    /// stay, and a failed wake must not auto-retry (#83).
+    public func rosterRefreshed(selectedEntry: SidebarEntry?) {
+        guard let dwell = pendingDwell else { return }
+        guard let entry = selectedEntry, entry.listID == dwell.id, !entry.isOnline else {
+            cancelDwell()
+            return
+        }
+    }
+
+    /// Drop the pending dwell (it never fires afterwards).
+    public func cancelDwell() {
+        pendingDwell = nil
+        dwellTask?.cancel()
+        dwellTask = nil
+    }
+
+    private func beginDwell(for entry: SidebarEntry) {
+        cancelDwell()
+        let startedAt = now()
+        let dwellID = entry.listID
+        pendingDwell = PendingDwell(id: dwellID, entry: entry, startedAt: startedAt)
+        let sleep = self.sleep
+        dwellTask = Task { [weak self] in
+            do {
+                try await sleep(Self.dwellDuration)
+            } catch {
+                return  // the dwell was cancelled
+            }
+            guard let self, !Task.isCancelled,
+                let dwell = self.pendingDwell, dwell.id == dwellID,
+                !self.wakingEntries.contains(dwell.id)
+            else { return }
+            // The injected clock decides whether the dwell really elapsed
+            // (a sleep that returns early wakes nothing); a dwell that did
+            // not elapse dies instead of firing later.
+            guard self.now().timeIntervalSince(dwell.startedAt) >= Self.dwellDuration else {
+                self.pendingDwell = nil
+                self.dwellTask = nil
+                return
+            }
+            self.pendingDwell = nil
+            self.dwellTask = nil
+            await self.onDwellElapsed?(dwell.entry)
+        }
+    }
+
     // MARK: - Wake lifecycle
 
-    /// Start a wake from the wake button: ignored while one is in flight, and
-    /// clears the row's stale wake error so it starts clean. Returns false
-    /// when the wake was ignored.
+    /// Start a wake at once (a dwell that elapsed, or Retry in the
+    /// conversation area): ignored while one is in flight, and clears the
+    /// row's stale wake error so it starts clean. Returns false when the
+    /// wake was ignored.
     public func beginWake(_ id: SidebarEntryID) -> Bool {
         guard !wakingEntries.contains(id) else { return false }
+        if pendingDwell?.id == id { cancelDwell() }
         wakingEntries.insert(id)
         wakeErrorByEntry.removeValue(forKey: id)
         return true
@@ -82,7 +183,10 @@ public final class WakeCoordinator {
 
     /// Mark the row waking without touching its wake error — the send path
     /// keeps any wake error and reports its own failures as send errors.
+    /// A pending dwell for the row dies with it: the send wakes the row at
+    /// once, so the dwell firing later must not open a second wake (#83).
     public func markWaking(_ id: SidebarEntryID) {
+        if pendingDwell?.id == id { cancelDwell() }
         wakingEntries.insert(id)
     }
 
@@ -96,8 +200,8 @@ public final class WakeCoordinator {
         wakeErrorByEntry[id] = message
     }
 
-    /// The one wake step, shared by send-on-offline (P6) and the sidebar's
-    /// wake button (#48): open the entry's saved session through the daemon
+    /// The one wake step, shared by send-on-offline (P6), the dwell wake and
+    /// its Retry (#83): open the entry's saved session through the daemon
     /// (`create` with the session file — the daemon list row's
     /// `sessionFile` for sessions, the transcript path for bots) and record
     /// the live id for the roster overlay. Returns the live `activeSessionId`.
@@ -115,8 +219,10 @@ public final class WakeCoordinator {
     // MARK: - Rekey
 
     /// Move a row's wake state to a new key (bot rename; a rebirth's new
-    /// session id is handled by `applyingOverlay`).
+    /// session id is handled by `applyingOverlay`). A pending dwell of the
+    /// renamed row is dropped — its captured entry is stale.
     public func rekey(from old: SidebarEntryID, to new: SidebarEntryID) {
+        if pendingDwell?.id == old { cancelDwell() }
         if let wakeErr = wakeErrorByEntry.removeValue(forKey: old), wakeErrorByEntry[new] == nil {
             wakeErrorByEntry[new] = wakeErr
         }
