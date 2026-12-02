@@ -50,14 +50,6 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   list has keyboard focus; in the composer, arrows keep moving the text cursor. Up/Down in the
   sidebar keep normal row selection.
 - Status dot: online (green), offline (hollow grey; the whole row greyed out).
-- Offline rows (both lists) show a small wake button (power symbol, secondary colour) at the
-  trailing edge, visible on hover and while the row is selected; online rows show none. Clicking it
-  wakes the row through the daemon (the same wake the send path uses: `openSavedSession` for bots,
-  `create` with the list row's `sessionFile` for sessions) without sending anything and without
-  changing the selection. While waking the button is a small spinner and a second wake is ignored;
-  a failure shows the error on the row (tooltip/inline icon, dismissible); the row turns online on
-  the roster refresh triggered right after a successful wake. The row's context menu has a matching
-  "Wake" item. Waking the selected row attaches to it as after a send-wake (P6).
 - Bot name.
 - Right side: a spinner and `working` while the bot is running a turn; otherwise the relative time of last
   activity (`2m`, `1h`, `3d`).
@@ -217,3 +209,22 @@ Developer ID signing.
   opening the child view — and the panel's visibility is unchanged.
 - The parent's sidebar row carries a red dot while a failed descendant is unopened; opening the
   panel clears it (the last open time per root persists in `state.json`).
+
+## P11. Waking — CONFIRMED (issue #83; supersedes the wake button of #48 and the double-click wake of #75)
+
+- Selecting an offline row in either list starts a 3 s dwell; staying on the row wakes it through
+  the daemon (the same wake the send path uses: `openSavedSession` for bots, `create` with the list
+  row's `sessionFile` for sessions) without sending anything, and the selected row attaches to it
+  as after a send-wake (P6). Selecting another row, switching Bots/Sessions, or the row coming
+  online cancels the dwell, so quickly scanning rows (mouse or arrow keys) wakes nothing. Switching
+  to a list whose selected row is offline starts that row's dwell (the shown row counts as
+  selected); a selection restored at app launch does not dwell by itself — the user must select a
+  row.
+- Online rows never schedule a dwell. Sending to an offline row still wakes it at once (P6,
+  unchanged); a dwell dies when a send-wake starts, so a row is never woken twice.
+- While dwelling the conversation area shows a short note ("Waking in 3 s…"), then "Waking…" while
+  the wake runs. A failed wake shows its error in the conversation area with a Retry button that
+  wakes at once; the failure never auto-retries — a roster refresh must not restart the dwell —
+  and reselecting the row later (another row, then back) starts a new dwell.
+- Subagent child views are unchanged: an offline child shows its summary page only, no wake.
+- There is no wake button, no "Wake" context-menu item and no double-click wake.

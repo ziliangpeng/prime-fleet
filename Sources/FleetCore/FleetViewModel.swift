@@ -24,13 +24,18 @@
 /// `set_model` / `set_thinking_level`, so both refresh the roster on success.
 ///
 /// Issue #48 factors the offline wake out of the send path into one
-/// `wake(entry:)` used by both: sending to an offline row (P6) and the
-/// sidebar's wake button, which starts a row's worker without sending
-/// anything and without changing the selection.
+/// `wake(entry:)` used by both: sending to an offline row (P6) and waking a
+/// row without sending anything.
 ///
 /// Issue #82 moves that wake state and logic into `WakeCoordinator`
 /// (waking rows, wake errors, post-wake overlay); the view model keeps thin
 /// forwards (`wake(_:)`, `isWaking`, `wakeError`).
+///
+/// Issue #83 replaces the sidebar's wake controls with a 3 s selection
+/// dwell: staying on a selected offline row wakes it through the same single
+/// wake path. The dwell timer and its cancel rules live in the coordinator
+/// (injectable sleep and clock); `select(_:)` and list switching only notify
+/// it, and the conversation area renders the dwell, wake and error states.
 ///
 /// Issue #49 adds the one-click path: `quickCreateSession` reuses the create
 /// flow with the home directory and no model, so "+" and Cmd+N need no sheet.
@@ -176,8 +181,9 @@ public final class FleetViewModel {
     private let sender: any SessionSender
     private let creator: any SessionCreator
     private let statusController: (any SessionStatusController)?
-    /// Wake state and logic shared by the wake button and send-on-offline
-    /// (issue #82): waking rows, wake errors, post-wake overlay.
+    /// Wake state and logic shared by the dwell wake, Retry and send-on-offline
+    /// (issues #82, #83): waking rows, wake errors, the selection dwell and
+    /// the post-wake overlay.
     private let wakeCoordinator: WakeCoordinator
     private let now: @Sendable () -> Date
     private let foregroundInterval: TimeInterval
@@ -235,7 +241,10 @@ public final class FleetViewModel {
         foregroundInterval: TimeInterval = RosterRefresher.foregroundInterval,
         backgroundInterval: TimeInterval = RosterRefresher.backgroundInterval,
         reconnectDelay: TimeInterval = 1.0,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
     ) {
         self.store = store
         self.rosterService = rosterService
@@ -246,7 +255,8 @@ public final class FleetViewModel {
         self.wakeCoordinator = WakeCoordinator(
             openSavedSession: { try await sender.openSavedSession(sessionPath: $0) },
             sessionPath: sessionPath,
-            now: now
+            now: now,
+            sleep: sleep
         )
         self.isDemoMode = isDemoMode
         self.foregroundInterval = foregroundInterval
@@ -258,6 +268,12 @@ public final class FleetViewModel {
         self.visibleList = loaded.sidebarList
         self.subagentPanelWidth = SubagentPanelWidth.effective(loaded.subagentPanelWidth)
         self.timestampMode = loaded.timestampMode
+        // The coordinator owns the dwell timer (#83); when it elapses, the
+        // row is woken at once through the same single wake path a send-wake
+        // and Retry use.
+        wakeCoordinator.onDwellElapsed = { [weak self] entry in
+            await self?.wake(entry.key)
+        }
     }
 
     /// Production factory wiring `FleetFile`, `DaemonSessionLister`, `DaemonSessionAttacher`,
@@ -468,6 +484,10 @@ public final class FleetViewModel {
         if let key = selectedKeys[list] {
             markEntrySeen(SidebarEntryID(list, key))
         }
+        // Switching lists ends the previous list's dwell; the newly shown
+        // selection counts as selected, so an offline row starts its own
+        // dwell (#83).
+        wakeCoordinator.select(entry: selectedEntry)
         syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)
     }
@@ -495,6 +515,10 @@ public final class FleetViewModel {
         if let key {
             markEntrySeen(SidebarEntryID(list, key))
         }
+        // The selection dwell (#83): staying on an offline row for 3 s wakes
+        // it. Selection change is the one signal; the coordinator owns the
+        // timer and its cancel rules.
+        wakeCoordinator.select(entry: key.flatMap { entriesByList[list]?[$0] })
         syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)
     }
@@ -637,8 +661,8 @@ public final class FleetViewModel {
         sendErrorByEntry.removeValue(forKey: SidebarEntryID(visibleList, key))
     }
 
-    /// Error of the visible-list row `key`'s last failed wake; shown as a
-    /// dismissible icon on the row (issue #48).
+    /// Error of the visible-list row `key`'s last failed wake, shown in the
+    /// conversation area with a Retry button (issues #48, #83).
     public func wakeError(for key: String) -> String? {
         wakeCoordinator.wakeError(for: SidebarEntryID(visibleList, key))
     }
@@ -650,6 +674,12 @@ public final class FleetViewModel {
 
     public func isWaking(_ key: String) -> Bool {
         wakeCoordinator.isWaking(SidebarEntryID(visibleList, key))
+    }
+
+    /// True while the user has been staying on this offline row and its wake
+    /// is still counting down (the conversation area's note, #83).
+    public func isDwellingWake(_ key: String) -> Bool {
+        wakeCoordinator.isDwelling(SidebarEntryID(visibleList, key))
     }
 
     public func isSending(_ key: String) -> Bool {
@@ -732,7 +762,7 @@ public final class FleetViewModel {
             } else {
                 didWake = true
                 wakeCoordinator.markWaking(id)
-                // One wake implementation for both paths (#48): open the saved
+                // One wake implementation for all paths (#48): open the saved
                 // session, mark the row online, and attach when it is selected
                 // (so history loads first, giving an exact baseline for
                 // pending-bubble reconciliation and capturing the immediate
@@ -784,14 +814,14 @@ public final class FleetViewModel {
         }
     }
 
-    /// The one wake implementation, shared by send-on-offline (P6) and the
-    /// sidebar's wake button (#48): open the entry's saved session through the
-    /// daemon (`create` with the session file — the daemon list row's
-    /// `sessionFile` for sessions, the transcript path for bots), record the
+    /// The one wake implementation, shared by send-on-offline (P6), the
+    /// selection dwell and its Retry (#83): open the entry's saved session
+    /// through the daemon (`create` with the session file — the daemon list
+    /// row's `sessionFile` for sessions, the transcript path for bots), record the
     /// live id in the roster overlay so the row turns online until the next
     /// refresh confirms it, and — when the row is selected — attach to the
     /// woken session so history loads and live events arrive (a send needs the
-    /// history first for exact pending-bubble reconciliation; the wake button
+    /// history first for exact pending-bubble reconciliation; the dwell wake
     /// attaches like a send-wake). Returns the live `activeSessionId`.
     private func wake(entry: SidebarEntry) async throws -> String {
         let list = entry.kind
@@ -822,13 +852,14 @@ public final class FleetViewModel {
         return wokenId
     }
 
-    /// Wake the visible list's offline row `key` (the sidebar's wake button
-    /// and its "Wake" context-menu item, issue #48): start the session's
-    /// worker through the daemon without sending anything and without
-    /// changing the selection. While waking the row shows a spinner and
-    /// ignores a second wake. On success the row turns online on the immediate
-    /// roster refresh; a selected row attaches to the woken session as after a
-    /// send-wake. A failure shows as a dismissible error on the row.
+    /// Wake the visible list's offline row `key` at once (issue #83): the
+    /// dwell's single fire path and the conversation area's Retry button. It
+    /// starts the session's worker through the daemon without sending
+    /// anything and without changing the selection; while waking a second
+    /// wake is ignored. On success the row turns online on the immediate
+    /// roster refresh; a selected row attaches to the woken session as after
+    /// a send-wake. A failure shows its error in the conversation area until
+    /// the user retries or reselects the row.
     public func wake(_ key: String) async {
         let list = visibleList
         let id = SidebarEntryID(list, key)
@@ -2013,6 +2044,11 @@ public final class FleetViewModel {
         // page, and the child attachment follows the worker axis (issue #51).
         reconcileViewedChildAfterRoster(previousForest: previousForest)
         syncChildAttachment()
+
+        // A dwell of a row that came online (or vanished) ends here; a row
+        // still offline keeps counting (the timer is not restarted, and a
+        // failed wake never auto-restarts, #83).
+        wakeCoordinator.rosterRefreshed(selectedEntry: selectedEntry)
 
         syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)

@@ -67,10 +67,11 @@ carries a small `steer`/`follow-up` tag until the daemon delivers it.
   sent to a subagent.
 - Hold `Cmd` — the first 9 visible rows show their `Cmd+N` shortcut number.
 
-Offline rows (both lists) show a small wake button on hover (and while selected) that starts the
-session's worker through the daemon without sending anything; the row's context menu has a matching
-**Wake** item. While waking the button is a spinner; a failed wake shows a dismissible error on the
-row. Sending to an offline row uses the same wake automatically.
+Offline rows (both lists) wake themselves: stay on a selected offline row for 3 seconds and the app
+starts its session worker through the daemon (the conversation area shows "Waking in 3 s…", then
+"Waking…" while it runs). Selecting another row or switching lists cancels, so quickly scanning
+rows wakes nothing; sending to an offline row still wakes it at once. A failed wake shows its error
+in the conversation area with a **Retry** button.
 
 The Bots / Sessions choice, each list's pins, order and selection, and per-row send times are
 persisted in `state.json` (bots keyed by name, sessions keyed by session id).

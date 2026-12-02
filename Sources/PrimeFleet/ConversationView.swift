@@ -42,18 +42,56 @@ struct ConversationView: View {
         let items = viewModel.conversation.items
         let pending = viewModel.pendingMessages(for: entry.key)
         let isWaking = viewModel.isWaking(entry.key)
+        let isDwelling = viewModel.isDwellingWake(entry.key)
 
         switch viewModel.connectionState {
         case .none:
             ContentUnavailableView("Nothing selected", systemImage: "message")
 
-        case .offline where items.isEmpty && pending.isEmpty && !isWaking:
+        case .offline where items.isEmpty && pending.isEmpty && isWaking:
+            // The dwell elapsed (or a send woke the row): the wake is running.
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("Waking \(entry.displayName)…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        case .offline where items.isEmpty && pending.isEmpty && isDwelling:
+            // The user is staying on this offline row: it wakes itself after
+            // the dwell (issue #83).
             ContentUnavailableView(
-                "\(entry.displayName) is offline",
+                "Waking in \(Int(WakeCoordinator.dwellDuration)) s…",
                 systemImage: "moon.zzz",
-                description: Text("No live session in the daemon. Send a message to wake it automatically.")
+                description: Text("Staying on this row wakes it through the daemon. Select another row to cancel.")
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        case .offline where items.isEmpty && pending.isEmpty:
+            if let wakeError = viewModel.wakeError(for: entry.key) {
+                // The dwell's wake failed (issue #83): the error stays until
+                // the user retries or reselects the row; no auto-retry.
+                ContentUnavailableView {
+                    Label("Wake failed", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(wakeError)
+                } actions: {
+                    Button("Retry") {
+                        Task { await viewModel.wake(entry.key) }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ContentUnavailableView(
+                    "\(entry.displayName) is offline",
+                    systemImage: "moon.zzz",
+                    description: Text(
+                        "No live session in the daemon. Stay on this row for a few seconds or send a message to wake it."
+                    )
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
 
         case .attaching where items.isEmpty && pending.isEmpty && !isWaking:
             VStack(spacing: 10) {
