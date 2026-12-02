@@ -122,33 +122,41 @@ private func waitUntilDelivered(
 
     // 100 streaming deltas for one session, then a different frame, then
     // more deltas for another session (not collapsible with the first run).
-    let enqueueTask = Task.detached(priority: .userInitiated) {
-        for n in 1...100 {
-            coalescer.enqueue(streamingUpdateFrame(n))
-        }
-        coalescer.enqueue(numberedFrame(999))
-        for n in 101...110 {
-            coalescer.enqueue(streamingUpdateFrame(n, sessionId: "fake-other"))
-        }
+    // Enqueued synchronously on the main actor, so no flush (which runs on
+    // the main actor) can interleave and split a run.
+    for n in 1...100 {
+        coalescer.enqueue(streamingUpdateFrame(n))
     }
-    _ = await enqueueTask.value
+    coalescer.enqueue(numberedFrame(999))
+    for n in 101...110 {
+        coalescer.enqueue(streamingUpdateFrame(n, sessionId: "fake-other"))
+    }
 
     // 100 deltas collapse to 1 (the newest), plus the unrelated frame, plus
     // 10 deltas of the other session (its own run, collapsed to its newest).
-    // Collapsing is best effort: a flush can run while the enqueue loop is
-    // still going (slow CI runners), splitting a run. Order, the newest frame
-    // of each run, and the unrelated frame must always hold.
-    let deadline = Date().addingTimeInterval(10)
-    while recorder.delivered.last != 110, Date() < deadline {
-        try? await Task.sleep(nanoseconds: 10_000_000)
+    let allDelivered = await waitUntilDelivered(recorder, coalescer: coalescer, count: 3)
+    #expect(allDelivered)
+    #expect(recorder.delivered == [100, 999, 110])
+    #expect(deliveredTexts == ["delta 100", "", "delta 110"])
+}
+
+@Test @MainActor func adjacentRunsOfDifferentSessionsDoNotCollapse() async throws {
+    let recorder = FrameRecorder()
+    let coalescer = DaemonFrameCoalescer(
+        deliver: { frame in
+            recorder.append([frame.value["meta"]?["sequence"]?.intValue.map(Int.init) ?? -1])
+        },
+        collapsible: FleetViewModel.isCollapsibleStreamingUpdate
+    )
+
+    for n in 1...5 {
+        coalescer.enqueue(streamingUpdateFrame(n))
     }
-    let delivered = recorder.delivered
-    #expect(delivered.last == 110)
-    #expect(delivered == delivered.sorted { ($0 == 999 ? 100.5 : Double($0)) < ($1 == 999 ? 100.5 : Double($1)) })
-    #expect(delivered.filter { $0 <= 100 }.last == 100)
-    #expect(delivered.contains(999))
-    #expect(deliveredTexts.contains("delta 100"))
-    #expect(deliveredTexts.contains("delta 110"))
-    #expect(!deliveredTexts.contains("delta 1"))
-    #expect(!deliveredTexts.contains("delta 99"))
+    for n in 6...10 {
+        coalescer.enqueue(streamingUpdateFrame(n, sessionId: "fake-other"))
+    }
+
+    let allDelivered = await waitUntilDelivered(recorder, coalescer: coalescer, count: 2)
+    #expect(allDelivered)
+    #expect(recorder.delivered == [5, 10])
 }
