@@ -54,6 +54,27 @@ public struct ConversationFollowState: Equatable, Sendable {
         self.hasNewMessages = false
     }
 
+    /// Classifies one keyboard scroll step (arrows, Page Up/Down, Home, End)
+    /// as "moved up" (away from the bottom) or not, from the scroll direction
+    /// only (issue #77).
+    ///
+    /// The bottom distance alone cannot classify the step: while lazy rows
+    /// mount during a downward keyboard scroll (End, repeated Page Down), the
+    /// document grows below the viewport faster than the scroll lands, so the
+    /// distance can grow across the step even though the user scrolled toward
+    /// the bottom. Reading that growth as a move up stopped following right
+    /// after it had resumed and pinned the render window at the tail again,
+    /// so new items accumulated below the window (found in the #74 review).
+    /// The origin movement is the user's own action and is immune to content
+    /// arriving below the viewport.
+    public static func keyboardScrollMovedUp(
+        beforeOriginY: CGFloat,
+        afterOriginY: CGFloat,
+        isFlipped: Bool
+    ) -> Bool {
+        isFlipped ? (afterOriginY < beforeOriginY) : (afterOriginY > beforeOriginY)
+    }
+
     /// Whether a measured bottom distance counts as "at the bottom".
     /// A `nil` reading (unmeasured / unmounted anchor) is not at the bottom.
     public func isAtBottom(_ distance: CGFloat?) -> Bool {

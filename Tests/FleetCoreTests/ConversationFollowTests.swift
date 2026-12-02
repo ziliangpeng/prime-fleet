@@ -210,6 +210,41 @@ import Testing
     #expect(ConversationFollowState.bottomDistance(contentBounds: doc, visibleBounds: nonFlippedScrolledUp, isFlipped: false) == 500)
 }
 
+@Test func keyboardScrollClassificationIsDirectionOnly() {
+    // Issue #77: during a downward keyboard scroll (End, Page Down) lazy rows
+    // keep mounting, so the document grows below the viewport and the bottom
+    // distance grows even though the user scrolled toward the bottom. The
+    // keyboard classification uses the scroll direction only; distance growth
+    // from newly mounted content is not a move up.
+
+    // Page Up in a flipped document moves the origin up: a move up.
+    #expect(ConversationFollowState.keyboardScrollMovedUp(beforeOriginY: 1000, afterOriginY: 400, isFlipped: true))
+    // The same step in unflipped coordinates moves the origin down instead.
+    #expect(!ConversationFollowState.keyboardScrollMovedUp(beforeOriginY: 1000, afterOriginY: 400, isFlipped: false))
+
+    // Page Down while the document grows below the viewport (the bottom
+    // distance grew from 0 to 400 points across the step): not a move up.
+    #expect(!ConversationFollowState.keyboardScrollMovedUp(beforeOriginY: 400, afterOriginY: 1000, isFlipped: true))
+
+    // A step that did not move the origin (the scroll hit the edge) is not a
+    // move up; the observer skips such steps entirely.
+    #expect(!ConversationFollowState.keyboardScrollMovedUp(beforeOriginY: 400, afterOriginY: 400, isFlipped: true))
+}
+
+@Test func downwardKeyboardStepWhileFollowingKeepsFollowing() {
+    // The issue #77 regression at the state level: following had just resumed
+    // (End reached the bottom), then the user pages down again while the
+    // document grows below the viewport (bottom distance 400). A downward
+    // step never stops following, so streamed items keep auto-scrolling
+    // instead of accumulating below the pinned window.
+    var state = ConversationFollowState()
+    state.handleUserScroll(bottomDistance: 400, movedUp: false)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+    let scrolls = state.contentArrived()
+    #expect(scrolls)
+}
+
 @Test func tailContentChangeDetection() {
     // #62: only a tail change (new item, or changed last item) counts as new
     // content for the "New messages" button; a mid-history edit does not.
