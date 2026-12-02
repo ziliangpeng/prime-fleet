@@ -11,7 +11,11 @@ import Foundation
 
 /// One model the session can switch to, from `get_available_models`
 /// (`data.models[]`: `provider`, `id`, `name`).
-public struct AvailableModel: Equatable, Identifiable, Sendable {
+///
+/// Deliberately NOT `Identifiable`: the bare `id` is not unique — two
+/// providers can serve the same model id. Lists (`ForEach`) key rows by
+/// `modelID` (the provider/id pair `set_model` uses).
+public struct AvailableModel: Equatable, Sendable {
     public let provider: String
     public let id: String
     public let name: String?

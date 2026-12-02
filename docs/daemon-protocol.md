@@ -56,7 +56,7 @@ A command travels as an envelope:
     present only while a live worker serves the session, so a client treats it
     as the online signal when listing with `all`. Rows also carry runtime
     status fields (all optional — decode them as optional so older daemons
-    keep working): `model` (`id`, `name`), `thinkingLevel`
+    keep working): `model` (`id`, `name`, `provider`), `thinkingLevel`
     (`off`/`low`/`medium`/`high`), `isStreaming`, `isRunningTools`,
     `isBashRunning`, `isCompacting`, `isQuotaParked`, `hasRunningSubagents`,
     `hasRegisteredCronJob`, `sessionActions` (`queuedCount` plus `steering` /

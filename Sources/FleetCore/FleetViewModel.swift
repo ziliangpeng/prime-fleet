@@ -939,7 +939,7 @@ public final class FleetViewModel {
     }
 
     /// Record the user's model choice; shows the confirmation dialog. The
-    /// command is only sent by `confirmModelSwitch()`.
+    /// command is only sent by `confirmModelSwitch(_:)`.
     public func requestModelSwitch(to model: AvailableModel) {
         guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return }
         pendingModelSwitch = PendingModelSwitch(
@@ -951,9 +951,16 @@ public final class FleetViewModel {
 
     /// Send the confirmed `set_model` and refresh the roster (the daemon sends
     /// no session event afterwards). A refusal shows in `statusActionError`.
-    public func confirmModelSwitch() async {
+    ///
+    /// The caller passes the pending switch it captured synchronously when
+    /// the confirmation dialog's button was tapped. Dismissing the dialog
+    /// runs the `isPresented` binding's `set(false)`, which cancels
+    /// `pendingModelSwitch` — so a deferred `Task` reading the property
+    /// afterwards would find it already cancelled and silently send nothing
+    /// (that race is why the switch "did nothing"). `nil` sends nothing.
+    public func confirmModelSwitch(_ pending: PendingModelSwitch?) async {
         guard let statusController,
-            let pending = pendingModelSwitch,
+            let pending,
             let entry = selectedEntry,
             entry.isOnline,
             let activeId = entry.activeSessionId
@@ -981,8 +988,20 @@ public final class FleetViewModel {
         pendingModelSwitch = nil
     }
 
+    /// Marks the model menu's current-model checkmark: the roster row's
+    /// provider/id pair (the roster refresh after a switch already carries
+    /// it), falling back to the bare model id for older rows without a
+    /// provider — then two providers serving the same id both match.
+    public func isCurrentModel(_ model: AvailableModel) -> Bool {
+        guard let status = selectedEntry?.status, let id = status.modelId else { return false }
+        if let provider = status.modelProvider {
+            return model.provider == provider && model.id == id
+        }
+        return model.id == id
+    }
+
     /// Record the user's thinking-level choice; shows the confirmation dialog.
-    /// The command is only sent by `confirmThinkingChange()`.
+    /// The command is only sent by `confirmThinkingChange(_:)`.
     public func requestThinkingChange(to level: ThinkingLevel) {
         guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return }
         pendingThinkingChange = PendingThinkingChange(
@@ -992,10 +1011,14 @@ public final class FleetViewModel {
         )
     }
 
-    /// Send the confirmed `set_thinking_level` and refresh the roster.
-    public func confirmThinkingChange() async {
+    /// Send the confirmed `set_thinking_level` and refresh the roster. Like
+    /// `confirmModelSwitch(_:)`, the caller passes the pending change it
+    /// captured synchronously at tap time (the dialog's dismissal cancels
+    /// `pendingThinkingChange` before a deferred Task could read it); `nil`
+    /// sends nothing.
+    public func confirmThinkingChange(_ pending: PendingThinkingChange?) async {
         guard let statusController,
-            let pending = pendingThinkingChange,
+            let pending,
             let entry = selectedEntry,
             entry.isOnline,
             let activeId = entry.activeSessionId

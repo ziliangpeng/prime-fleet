@@ -15,6 +15,10 @@ public struct SessionStatus: Equatable, Sendable {
     public let modelName: String?
     /// `model.id` (issue #38: marks the current model in the switch menu).
     public let modelId: String?
+    /// `model.provider` — with `modelId` the exact pair the switch menu's
+    /// checkmark matches (two providers can serve the same model id; issue
+    /// #87). Older rows without it fall back to the bare id.
+    public let modelProvider: String?
     /// `model.reasoning` (issue #38: false models only support `thinking off`).
     public let modelReasoning: Bool?
     /// `thinkingLevel` ("off", "low", "medium", "high").
@@ -39,6 +43,7 @@ public struct SessionStatus: Equatable, Sendable {
     public init(
         modelName: String? = nil,
         modelId: String? = nil,
+        modelProvider: String? = nil,
         modelReasoning: Bool? = nil,
         thinkingLevel: String? = nil,
         isStreaming: Bool = false,
@@ -57,6 +62,7 @@ public struct SessionStatus: Equatable, Sendable {
     ) {
         self.modelName = modelName
         self.modelId = modelId
+        self.modelProvider = modelProvider
         self.modelReasoning = modelReasoning
         self.thinkingLevel = thinkingLevel
         self.isStreaming = isStreaming
@@ -79,6 +85,7 @@ public struct SessionStatus: Equatable, Sendable {
     public init?(value: JSONValue) {
         let modelName = value["model"]?["name"]?.stringValue ?? value["model"]?["id"]?.stringValue
         let modelId = value["model"]?["id"]?.stringValue
+        let modelProvider = value["model"]?["provider"]?.stringValue
         let modelReasoning = value["model"]?["reasoning"]?.boolValue
         let thinkingLevel = value["thinkingLevel"]?.stringValue
         let isStreaming = value["isStreaming"]?.boolValue ?? false
@@ -113,6 +120,7 @@ public struct SessionStatus: Equatable, Sendable {
         self.init(
             modelName: modelName,
             modelId: modelId,
+            modelProvider: modelProvider,
             modelReasoning: modelReasoning,
             thinkingLevel: thinkingLevel,
             isStreaming: isStreaming,

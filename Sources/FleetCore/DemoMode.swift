@@ -556,6 +556,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
                                 "id": .string(status.modelId ?? modelName),
                                 "name": .string(modelName),
                             ]
+                            if let provider = status.modelProvider {
+                                modelFields["provider"] = .string(provider)
+                            }
                             if let reasoning = status.modelReasoning {
                                 modelFields["reasoning"] = .bool(reasoning)
                             }
@@ -1174,6 +1177,10 @@ public final class DemoDaemonServer: @unchecked Sendable {
         ("demo-provider", "demo-opus-5", "demo-opus-5.5", true),
         ("demo-provider", "demo-glm-5", "demo-glm-5.3", false),
         ("demo-alt", "demo-neon-4", "demo-neon-4", nil),
+        // The same model id under two providers, with different names: the
+        // menu must key rows by provider/id, not the bare id.
+        ("demo-provider", "demo-echo-1", "demo-echo-one", true),
+        ("demo-alt", "demo-echo-1", "demo-alt-echo-one", nil),
     ]
 
     /// A copy of `status` with the model replaced (the fake `set_model`).
@@ -1186,6 +1193,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
         SessionStatus(
             modelName: modelName,
             modelId: modelId,
+            modelProvider: modelProvider,
             modelReasoning: status?.modelReasoning,
             thinkingLevel: status?.thinkingLevel,
             isStreaming: status?.isStreaming ?? false,
@@ -1701,6 +1709,7 @@ public enum DemoFixtures {
                 status: SessionStatus(
                     modelName: "demo-opus-5.5",
                     modelId: "demo-opus-5",
+                    modelProvider: "demo-provider",
                     modelReasoning: true,
                     thinkingLevel: "off",
                     hasRunningSubagents: true,
