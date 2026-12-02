@@ -667,11 +667,6 @@ public final class FleetViewModel {
         wakeCoordinator.wakeError(for: SidebarEntryID(visibleList, key))
     }
 
-    /// Dismiss the row's wake error (issue #48).
-    public func clearWakeError(for key: String) {
-        wakeCoordinator.clearWakeError(for: SidebarEntryID(visibleList, key))
-    }
-
     public func isWaking(_ key: String) -> Bool {
         wakeCoordinator.isWaking(SidebarEntryID(visibleList, key))
     }

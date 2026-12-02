@@ -351,9 +351,6 @@ private func fakeSnapshot(
     #expect(vm.wakeError(for: "bot-gamma")?.contains("session file missing") == true)
     #expect(vm.recentEntries.first { $0.key == "bot-gamma" }?.isOnline == false)
     #expect(vm.selectedKey == "bot-alpha")
-    // The error is dismissible.
-    vm.clearWakeError(for: "bot-gamma")
-    #expect(vm.wakeError(for: "bot-gamma") == nil)
 }
 
 @Test @MainActor func wakingTheSelectedRowAttachesAndLoadsHistoryLikeASendWake() async throws {
