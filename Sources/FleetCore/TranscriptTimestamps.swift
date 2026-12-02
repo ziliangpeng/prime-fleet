@@ -185,9 +185,10 @@ public enum TimestampText {
         date.formatted(date: .omitted, time: .shortened)
     }
 
-    /// Full tooltip text with weekday, date and seconds (`Tue Dec 1,
-    /// 14:02:16`), shown on hover over any item or tool row.
+    /// Full tooltip text with weekday, date and seconds (`Tue, Dec 1,
+    /// 14:02:16` in en_US), shown on hover over any item or tool row.
     public static func tooltip(_ date: Date) -> String {
-        date.formatted(date: .abbreviated, time: .standard)
+        date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()
+            .hour().minute().second())
     }
 }
