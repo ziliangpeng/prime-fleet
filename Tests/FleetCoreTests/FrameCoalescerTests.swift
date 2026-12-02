@@ -122,25 +122,41 @@ private func waitUntilDelivered(
 
     // 100 streaming deltas for one session, then a different frame, then
     // more deltas for another session (not collapsible with the first run).
-    let enqueueTask = Task.detached(priority: .userInitiated) {
-        for n in 1...100 {
-            coalescer.enqueue(streamingUpdateFrame(n))
-        }
-        coalescer.enqueue(numberedFrame(999))
-        for n in 101...110 {
-            coalescer.enqueue(streamingUpdateFrame(n, sessionId: "fake-other"))
-        }
+    // Enqueued synchronously on the main actor, so no flush (which runs on
+    // the main actor) can interleave and split a run.
+    for n in 1...100 {
+        coalescer.enqueue(streamingUpdateFrame(n))
     }
-    _ = await enqueueTask.value
+    coalescer.enqueue(numberedFrame(999))
+    for n in 101...110 {
+        coalescer.enqueue(streamingUpdateFrame(n, sessionId: "fake-other"))
+    }
 
     // 100 deltas collapse to 1 (the newest), plus the unrelated frame, plus
     // 10 deltas of the other session (its own run, collapsed to its newest).
-    let expectedCount = 3
-    let allDelivered = await waitUntilDelivered(recorder, coalescer: coalescer, count: expectedCount)
+    let allDelivered = await waitUntilDelivered(recorder, coalescer: coalescer, count: 3)
     #expect(allDelivered)
     #expect(recorder.delivered == [100, 999, 110])
-    #expect(deliveredTexts.contains("delta 100"))
-    #expect(deliveredTexts.contains("delta 110"))
-    #expect(!deliveredTexts.contains("delta 1"))
-    #expect(!deliveredTexts.contains("delta 99"))
+    #expect(deliveredTexts == ["delta 100", "", "delta 110"])
+}
+
+@Test @MainActor func adjacentRunsOfDifferentSessionsDoNotCollapse() async throws {
+    let recorder = FrameRecorder()
+    let coalescer = DaemonFrameCoalescer(
+        deliver: { frame in
+            recorder.append([frame.value["meta"]?["sequence"]?.intValue.map(Int.init) ?? -1])
+        },
+        collapsible: FleetViewModel.isCollapsibleStreamingUpdate
+    )
+
+    for n in 1...5 {
+        coalescer.enqueue(streamingUpdateFrame(n))
+    }
+    for n in 6...10 {
+        coalescer.enqueue(streamingUpdateFrame(n, sessionId: "fake-other"))
+    }
+
+    let allDelivered = await waitUntilDelivered(recorder, coalescer: coalescer, count: 2)
+    #expect(allDelivered)
+    #expect(recorder.delivered == [5, 10])
 }
