@@ -102,6 +102,11 @@ public final class FleetViewModel {
     public private(set) var modelsError: String?
     /// A model switch awaiting the user's confirmation; `nil` when none.
     public private(set) var pendingModelSwitch: PendingModelSwitch?
+    /// The selected entry's current model as provider/id, when known. Set
+    /// from a successful `set_model` response (the roster row carries only
+    /// the bare model id, which two providers can serve), so the model menu's
+    /// checkmark can match the exact pair; reset when the selection changes.
+    public private(set) var currentModelID: String?
     /// A thinking-level change awaiting the user's confirmation.
     public private(set) var pendingThinkingChange: PendingThinkingChange?
     /// Error of the last `set_model` / `set_thinking_level`; shown inline.
@@ -951,9 +956,16 @@ public final class FleetViewModel {
 
     /// Send the confirmed `set_model` and refresh the roster (the daemon sends
     /// no session event afterwards). A refusal shows in `statusActionError`.
-    public func confirmModelSwitch() async {
+    ///
+    /// The caller passes the pending switch it captured synchronously when
+    /// the confirmation dialog's button was tapped. Dismissing the dialog
+    /// runs the `isPresented` binding's `set(false)`, which cancels
+    /// `pendingModelSwitch` — so a deferred `Task` reading the property
+    /// afterwards would find it already cancelled and silently send nothing
+    /// (that race is why the switch "did nothing"). `nil` sends nothing.
+    public func confirmModelSwitch(_ pending: PendingModelSwitch?) async {
         guard let statusController,
-            let pending = pendingModelSwitch,
+            let pending,
             let entry = selectedEntry,
             entry.isOnline,
             let activeId = entry.activeSessionId
@@ -964,11 +976,12 @@ public final class FleetViewModel {
         pendingModelSwitch = nil
         statusActionError = nil
         do {
-            _ = try await statusController.setModel(
+            let switched = try await statusController.setModel(
                 activeSessionId: activeId,
                 provider: pending.toModel.provider,
                 modelId: pending.toModel.id
             )
+            currentModelID = switched.modelID
             await refreshNow()
             await loadContextStats()
         } catch {
@@ -979,6 +992,16 @@ public final class FleetViewModel {
     /// Dismiss the model confirmation without sending anything.
     public func cancelModelSwitch() {
         pendingModelSwitch = nil
+    }
+
+    /// Marks the model menu's current-model checkmark: the exact provider/id
+    /// pair when the last `set_model` reported it, else the roster row's bare
+    /// model id (two providers can serve the same id, so both match then).
+    public func isCurrentModel(_ model: AvailableModel) -> Bool {
+        if let currentModelID {
+            return model.modelID == currentModelID
+        }
+        return model.id == selectedEntry?.status?.modelId
     }
 
     /// Record the user's thinking-level choice; shows the confirmation dialog.
@@ -992,10 +1015,14 @@ public final class FleetViewModel {
         )
     }
 
-    /// Send the confirmed `set_thinking_level` and refresh the roster.
-    public func confirmThinkingChange() async {
+    /// Send the confirmed `set_thinking_level` and refresh the roster. Like
+    /// `confirmModelSwitch(_:)`, the caller passes the pending change it
+    /// captured synchronously at tap time (the dialog's dismissal cancels
+    /// `pendingThinkingChange` before a deferred Task could read it); `nil`
+    /// sends nothing.
+    public func confirmThinkingChange(_ pending: PendingThinkingChange?) async {
         guard let statusController,
-            let pending = pendingThinkingChange,
+            let pending,
             let entry = selectedEntry,
             entry.isOnline,
             let activeId = entry.activeSessionId
@@ -1328,6 +1355,7 @@ public final class FleetViewModel {
         statusActionError = nil
         pendingModelSwitch = nil
         pendingThinkingChange = nil
+        currentModelID = nil
         availableThinkingLevels = []
         heartbeatJobs = []
         heartbeatError = nil

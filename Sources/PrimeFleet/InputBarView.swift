@@ -220,10 +220,6 @@ struct StatusLineView: View {
         return lines.joined(separator: "\n")
     }
 
-    private var currentModelId: String? {
-        entry.status?.modelId
-    }
-
     private var modelConfirmationTitle: String {
         guard let pending = viewModel.pendingModelSwitch else { return "" }
         let from = pending.fromModelName ?? "current model"
@@ -284,7 +280,12 @@ struct StatusLineView: View {
                 titleVisibility: .visible
             ) {
                 Button("Switch model") {
-                    Task { await viewModel.confirmModelSwitch() }
+                    // Capture synchronously at tap time: dismissing the
+                    // dialog runs the isPresented binding's set(false),
+                    // which cancels `pendingModelSwitch` before a deferred
+                    // Task could read it (the switch silently did nothing).
+                    let pending = viewModel.pendingModelSwitch
+                    Task { await viewModel.confirmModelSwitch(pending) }
                 }
                 Button("Cancel", role: .cancel) {
                     viewModel.cancelModelSwitch()
@@ -299,7 +300,9 @@ struct StatusLineView: View {
                 titleVisibility: .visible
             ) {
                 Button("Switch thinking level") {
-                    Task { await viewModel.confirmThinkingChange() }
+                    // Same capture-at-tap rule as the model dialog above.
+                    let pending = viewModel.pendingThinkingChange
+                    Task { await viewModel.confirmThinkingChange(pending) }
                 }
                 Button("Cancel", role: .cancel) {
                     viewModel.cancelThinkingChange()
@@ -402,13 +405,13 @@ struct StatusLineView: View {
             if viewModel.availableModels.isEmpty {
                 Section(viewModel.isFetchingModels ? "Loading models…" : "No models reported") {}
             }
-            ForEach(viewModel.availableModels) { model in
+            ForEach(viewModel.availableModels, id: \.modelID) { model in
                 Button {
                     viewModel.requestModelSwitch(to: model)
                 } label: {
                     HStack {
                         Text(model.displayName)
-                        if model.id == currentModelId {
+                        if viewModel.isCurrentModel(model) {
                             Image(systemName: "checkmark")
                         }
                     }

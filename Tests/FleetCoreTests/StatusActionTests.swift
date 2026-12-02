@@ -545,9 +545,11 @@ private func makeStatusViewModel(
 
     // Request again and confirm: set_model goes out with the provider/id pair,
     // and the roster refreshes right after success (no session event follows).
+    // The caller passes what it captured at tap time (the dialog's dismissal
+    // cancels the staged switch first).
     vm.requestModelSwitch(to: vm.availableModels[1])
     let refreshesBefore = lister.callCount()
-    await vm.confirmModelSwitch()
+    await vm.confirmModelSwitch(vm.pendingModelSwitch)
     #expect(status.setModelCalls == [
         FakeStatusController.SetModelCall(
             activeSessionId: "live-alpha-1",
@@ -598,7 +600,7 @@ private func makeStatusViewModel(
 
     vm.requestThinkingChange(to: .high)
     let refreshesBefore = lister.callCount()
-    await vm.confirmThinkingChange()
+    await vm.confirmThinkingChange(vm.pendingThinkingChange)
     #expect(status.setThinkingCalls == [
         FakeStatusController.SetThinkingCall(activeSessionId: "live-alpha-1", level: "high")
     ])
@@ -670,7 +672,7 @@ private func makeStatusViewModel(
     // set_model refused: error shown inline, roster not refreshed.
     vm.requestModelSwitch(to: vm.availableModels[0])
     let refreshesBefore = lister.callCount()
-    await vm.confirmModelSwitch()
+    await vm.confirmModelSwitch(vm.pendingModelSwitch)
     #expect(vm.statusActionError?.contains("simulated refusal") == true)
     #expect(lister.callCount() == refreshesBefore)
     vm.clearStatusActionError()
@@ -678,7 +680,7 @@ private func makeStatusViewModel(
 
     // set_thinking_level refused: same.
     vm.requestThinkingChange(to: .medium)
-    await vm.confirmThinkingChange()
+    await vm.confirmThinkingChange(vm.pendingThinkingChange)
     #expect(vm.statusActionError?.contains("simulated thinking refusal") == true)
     vm.stop()
 }
@@ -706,6 +708,123 @@ private func makeStatusViewModel(
     #expect(vm.pendingThinkingChange == nil)
     await vm.loadHeartbeats()
     #expect(status.heartbeatFetchCount() == 0)
+    vm.stop()
+}
+
+// MARK: - View-model: dialog dismissal vs. deferred confirm (issue #87)
+
+@Test @MainActor func confirmedSwitchSurvivesDialogDismissalRace() async throws {
+    let dir = makeTempDir("pf-vm-dismiss-race")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", modelId: "demo-opus-5", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.configure(models: [
+        AvailableModel(provider: "demo-provider", id: "demo-opus-5", name: "demo-opus-5.5"),
+        AvailableModel(provider: "demo-alt", id: "demo-neon-4", name: "demo-neon-4"),
+    ])
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    await vm.loadAvailableModels()
+
+    // The exact view sequence when the confirmation button is tapped: the
+    // button captures the staged switch synchronously, then SwiftUI dismisses
+    // the dialog — the isPresented binding's set(false) cancels the staged
+    // switch — and only then does the deferred Task run.
+    vm.requestModelSwitch(to: vm.availableModels[1])
+    let captured = vm.pendingModelSwitch
+    vm.cancelModelSwitch()  // what the dismissal binding does
+    #expect(vm.pendingModelSwitch == nil)
+    await vm.confirmModelSwitch(captured)
+    #expect(status.setModelCalls.count == 1)
+    #expect(vm.statusActionError == nil)
+    #expect(vm.pendingModelSwitch == nil)
+
+    // Without a captured value (nothing staged at tap time), nothing is sent.
+    await vm.confirmModelSwitch(nil)
+    #expect(status.setModelCalls.count == 1)
+
+    // Same guarantee for the thinking-level dialog.
+    vm.requestThinkingChange(to: .high)
+    let capturedThinking = vm.pendingThinkingChange
+    vm.cancelThinkingChange()
+    await vm.confirmThinkingChange(capturedThinking)
+    #expect(status.setThinkingCalls.count == 1)
+    vm.stop()
+}
+
+// MARK: - View-model: model menu identity and checkmark (issue #87)
+
+@Test func modelIdentityIsTheProviderIDPairNotTheBareID() {
+    // Two providers serve the same model id with different names: the bare
+    // id is not an identity; the provider/id pair is (set_model needs both).
+    let a = AvailableModel(provider: "demo-provider", id: "demo-echo-1", name: "demo-echo-one")
+    let b = AvailableModel(provider: "demo-alt", id: "demo-echo-1", name: "demo-alt-echo-one")
+    #expect(a != b)
+    #expect(a.modelID == "demo-provider/demo-echo-1")
+    #expect(b.modelID == "demo-alt/demo-echo-1")
+    #expect(a.modelID != b.modelID)
+    #expect(Set([a, b].map(\.modelID)).count == 2)
+}
+
+@Test @MainActor func modelCheckmarkUsesProviderIDWhenKnownAndBareIDOtherwise() async throws {
+    let dir = makeTempDir("pf-vm-checkmark")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-echo-one", modelId: "demo-echo-1", thinkingLevel: "off")
+        ),
+    ])
+    let status = FakeStatusController()
+    let echoAlt = AvailableModel(provider: "demo-alt", id: "demo-echo-1", name: "demo-alt-echo-one")
+    let echoProvider = AvailableModel(provider: "demo-provider", id: "demo-echo-1", name: "demo-echo-one")
+    status.configure(models: [echoProvider, echoAlt])
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: ["live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil)]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    await vm.loadAvailableModels()
+
+    // Before any switch the provider is unknown (the roster row carries only
+    // the bare id), so both catalogue rows sharing that id match — the
+    // documented fallback.
+    #expect(vm.currentModelID == nil)
+    #expect(vm.isCurrentModel(echoAlt))
+    #expect(vm.isCurrentModel(echoProvider))
+    #expect(!vm.isCurrentModel(AvailableModel(provider: "demo-alt", id: "demo-neon-4")))
+
+    // After a successful set_model the exact provider/id pair is known, so
+    // the checkmark singles out the row that was picked.
+    vm.requestModelSwitch(to: echoAlt)
+    await vm.confirmModelSwitch(vm.pendingModelSwitch)
+    #expect(vm.currentModelID == "demo-alt/demo-echo-1")
+    #expect(vm.isCurrentModel(echoAlt))
+    #expect(!vm.isCurrentModel(echoProvider))
+
+    // Switching rows resets it.
+    vm.select("bot-beta")  // not in the roster: the selection becomes nil
+    #expect(vm.currentModelID == nil)
     vm.stop()
 }
 
@@ -890,8 +1009,13 @@ private func makeStatusViewModel(
 
     // get_available_models: the fake catalogue decodes.
     let models = try await controller.availableModels(activeSessionId: "fake-session-alpha")
-    #expect(models.count == 3)
+    #expect(models.count == 5)
     #expect(models.contains { $0.provider == "demo-provider" && $0.id == "demo-opus-5" })
+    // The duplicate id under two providers is served as two distinct models.
+    #expect(models.filter { $0.id == "demo-echo-1" }.count == 2)
+    #expect(models.filter { $0.id == "demo-echo-1" }.map(\.modelID) == [
+        "demo-provider/demo-echo-1", "demo-alt/demo-echo-1",
+    ])
 
     // set_model: the wire carries the provider/id pair, and the roster row
     // reflects the new model right after (the daemon sends no event).
@@ -977,7 +1101,7 @@ private func makeStatusViewModel(
     }
     vm.requestModelSwitch(to: neon)
     #expect(vm.pendingModelSwitch != nil)
-    await vm.confirmModelSwitch()
+    await vm.confirmModelSwitch(vm.pendingModelSwitch)
     let switched = await waitUntil { vm.selectedEntry?.status?.modelName == "demo-neon-4" }
     #expect(switched)
     #expect(vm.statusActionError == nil)
@@ -985,7 +1109,7 @@ private func makeStatusViewModel(
     // 2. set_model refusal: error line appears, roster keeps the old model.
     env.server.setSetModelFailure("simulated refusal")
     vm.requestModelSwitch(to: neon)
-    await vm.confirmModelSwitch()
+    await vm.confirmModelSwitch(vm.pendingModelSwitch)
     #expect(vm.statusActionError?.contains("simulated refusal") == true)
     #expect(vm.selectedEntry?.status?.modelName == "demo-neon-4")
     env.server.setSetModelFailure(nil)
@@ -1294,7 +1418,7 @@ private func sessionEventFrame(_ type: String, activeSessionId: String) -> Daemo
     // Switching the model refreshes context stats (the window may change).
     status.configure(stats: ContextStats(contextTokens: 100_000, contextWindow: 1_000_000))
     vm.requestModelSwitch(to: AvailableModel(provider: "demo", id: "demo/sonnet", name: "demo-sonnet"))
-    await vm.confirmModelSwitch()
+    await vm.confirmModelSwitch(vm.pendingModelSwitch)
     #expect(vm.contextStats == ContextStats(contextTokens: 100_000, contextWindow: 1_000_000))
 
     // Closing the session clears stale context stats immediately.
