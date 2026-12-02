@@ -556,6 +556,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
                                 "id": .string(status.modelId ?? modelName),
                                 "name": .string(modelName),
                             ]
+                            if let provider = status.modelProvider {
+                                modelFields["provider"] = .string(provider)
+                            }
                             if let reasoning = status.modelReasoning {
                                 modelFields["reasoning"] = .bool(reasoning)
                             }
@@ -1190,6 +1193,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
         SessionStatus(
             modelName: modelName,
             modelId: modelId,
+            modelProvider: modelProvider,
             modelReasoning: status?.modelReasoning,
             thinkingLevel: status?.thinkingLevel,
             isStreaming: status?.isStreaming ?? false,
@@ -1705,6 +1709,7 @@ public enum DemoFixtures {
                 status: SessionStatus(
                     modelName: "demo-opus-5.5",
                     modelId: "demo-opus-5",
+                    modelProvider: "demo-provider",
                     modelReasoning: true,
                     thinkingLevel: "off",
                     hasRunningSubagents: true,

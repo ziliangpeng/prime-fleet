@@ -102,11 +102,6 @@ public final class FleetViewModel {
     public private(set) var modelsError: String?
     /// A model switch awaiting the user's confirmation; `nil` when none.
     public private(set) var pendingModelSwitch: PendingModelSwitch?
-    /// The selected entry's current model as provider/id, when known. Set
-    /// from a successful `set_model` response (the roster row carries only
-    /// the bare model id, which two providers can serve), so the model menu's
-    /// checkmark can match the exact pair; reset when the selection changes.
-    public private(set) var currentModelID: String?
     /// A thinking-level change awaiting the user's confirmation.
     public private(set) var pendingThinkingChange: PendingThinkingChange?
     /// Error of the last `set_model` / `set_thinking_level`; shown inline.
@@ -976,12 +971,11 @@ public final class FleetViewModel {
         pendingModelSwitch = nil
         statusActionError = nil
         do {
-            let switched = try await statusController.setModel(
+            _ = try await statusController.setModel(
                 activeSessionId: activeId,
                 provider: pending.toModel.provider,
                 modelId: pending.toModel.id
             )
-            currentModelID = switched.modelID
             await refreshNow()
             await loadContextStats()
         } catch {
@@ -994,14 +988,16 @@ public final class FleetViewModel {
         pendingModelSwitch = nil
     }
 
-    /// Marks the model menu's current-model checkmark: the exact provider/id
-    /// pair when the last `set_model` reported it, else the roster row's bare
-    /// model id (two providers can serve the same id, so both match then).
+    /// Marks the model menu's current-model checkmark: the roster row's
+    /// provider/id pair (the roster refresh after a switch already carries
+    /// it), falling back to the bare model id for older rows without a
+    /// provider — then two providers serving the same id both match.
     public func isCurrentModel(_ model: AvailableModel) -> Bool {
-        if let currentModelID {
-            return model.modelID == currentModelID
+        guard let status = selectedEntry?.status, let id = status.modelId else { return false }
+        if let provider = status.modelProvider {
+            return model.provider == provider && model.id == id
         }
-        return model.id == selectedEntry?.status?.modelId
+        return model.id == id
     }
 
     /// Record the user's thinking-level choice; shows the confirmation dialog.
@@ -1355,7 +1351,6 @@ public final class FleetViewModel {
         statusActionError = nil
         pendingModelSwitch = nil
         pendingThinkingChange = nil
-        currentModelID = nil
         availableThinkingLevels = []
         heartbeatJobs = []
         heartbeatError = nil

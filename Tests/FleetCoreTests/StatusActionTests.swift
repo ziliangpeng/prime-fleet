@@ -780,7 +780,7 @@ private func makeStatusViewModel(
     #expect(Set([a, b].map(\.modelID)).count == 2)
 }
 
-@Test @MainActor func modelCheckmarkUsesProviderIDWhenKnownAndBareIDOtherwise() async throws {
+@Test @MainActor func modelCheckmarkMatchesTheRosterProviderIDPair() async throws {
     let dir = makeTempDir("pf-vm-checkmark")
     let lister = CountingLister(sessions: [
         DaemonSessionInfo(
@@ -788,7 +788,12 @@ private func makeStatusViewModel(
             sessionId: "fake-session-alpha",
             activity: "idle",
             hasLiveWorker: true,
-            status: SessionStatus(modelName: "demo-echo-one", modelId: "demo-echo-1", thinkingLevel: "off")
+            status: SessionStatus(
+                modelName: "demo-echo-one",
+                modelId: "demo-echo-1",
+                modelProvider: "demo-provider",
+                thinkingLevel: "off"
+            )
         ),
     ])
     let status = FakeStatusController()
@@ -806,25 +811,48 @@ private func makeStatusViewModel(
     _ = await waitUntil { vm.connectionState == .attached }
     await vm.loadAvailableModels()
 
-    // Before any switch the provider is unknown (the roster row carries only
-    // the bare id), so both catalogue rows sharing that id match — the
-    // documented fallback.
-    #expect(vm.currentModelID == nil)
-    #expect(vm.isCurrentModel(echoAlt))
+    // The roster row carries the provider/id pair, so the checkmark singles
+    // out the current row even though another provider serves the same id.
     #expect(vm.isCurrentModel(echoProvider))
+    #expect(!vm.isCurrentModel(echoAlt))
     #expect(!vm.isCurrentModel(AvailableModel(provider: "demo-alt", id: "demo-neon-4")))
 
-    // After a successful set_model the exact provider/id pair is known, so
-    // the checkmark singles out the row that was picked.
+    // After a switch the refreshed roster row carries the new pair (the
+    // daemon sends no event; the app refreshes the roster itself), and the
+    // checkmark follows it.
+    lister.setSessions([
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(
+                modelName: "demo-alt-echo-one",
+                modelId: "demo-echo-1",
+                modelProvider: "demo-alt",
+                thinkingLevel: "off"
+            )
+        ),
+    ])
     vm.requestModelSwitch(to: echoAlt)
     await vm.confirmModelSwitch(vm.pendingModelSwitch)
-    #expect(vm.currentModelID == "demo-alt/demo-echo-1")
     #expect(vm.isCurrentModel(echoAlt))
     #expect(!vm.isCurrentModel(echoProvider))
 
-    // Switching rows resets it.
-    vm.select("bot-beta")  // not in the roster: the selection becomes nil
-    #expect(vm.currentModelID == nil)
+    // An older row without a provider falls back to the bare id: both
+    // providers serving that id match then.
+    lister.setSessions([
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-echo-one", modelId: "demo-echo-1", thinkingLevel: "off")
+        ),
+    ])
+    await vm.refreshNow()
+    #expect(vm.isCurrentModel(echoAlt))
+    #expect(vm.isCurrentModel(echoProvider))
     vm.stop()
 }
 
@@ -1105,6 +1133,9 @@ private func makeStatusViewModel(
     let switched = await waitUntil { vm.selectedEntry?.status?.modelName == "demo-neon-4" }
     #expect(switched)
     #expect(vm.statusActionError == nil)
+    // The refreshed roster row carries the provider/id pair, so the menu's
+    // checkmark follows the switch.
+    #expect(vm.isCurrentModel(neon))
 
     // 2. set_model refusal: error line appears, roster keeps the old model.
     env.server.setSetModelFailure("simulated refusal")
