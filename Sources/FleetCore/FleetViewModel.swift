@@ -127,6 +127,11 @@ public final class FleetViewModel {
     /// the user never dragged the handle. Persisted in
     /// `state.subagentPanelWidth`, unlike visibility (per-window).
     public private(set) var subagentPanelWidth: Double
+    /// How the transcript shows timestamps (issue #76): centered gap
+    /// dividers (default) or a per-item left gutter. Persisted in
+    /// `state.timestampMode`; both the root and the read-only child
+    /// transcript follow it.
+    public private(set) var timestampMode: TranscriptTimestampMode
     /// The tree node selected in the panel; `nil` means the root (issue #50).
     /// Reset to the root whenever the sidebar selection changes roots.
     public private(set) var selectedSubagentNodeID: String?
@@ -263,6 +268,7 @@ public final class FleetViewModel {
         self.state = loaded
         self.visibleList = loaded.sidebarList
         self.subagentPanelWidth = SubagentPanelWidth.effective(loaded.subagentPanelWidth)
+        self.timestampMode = loaded.timestampMode
     }
 
     /// Production factory wiring `FleetFile`, `DaemonSessionLister`, `DaemonSessionAttacher`,
@@ -1102,6 +1108,16 @@ public final class FleetViewModel {
         guard normalized != subagentPanelWidth else { return }
         subagentPanelWidth = normalized
         state.subagentPanelWidth = normalized
+        persistState()
+    }
+
+    /// The status line's clock menu (issue #76): switch the transcript's
+    /// timestamp display; persisted in `state.timestampMode`. No-op when the
+    /// mode does not change.
+    public func setTimestampMode(_ mode: TranscriptTimestampMode) {
+        guard mode != timestampMode else { return }
+        timestampMode = mode
+        state.timestampMode = mode
         persistState()
     }
 

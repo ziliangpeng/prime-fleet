@@ -86,6 +86,17 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Failed or aborted assistant turns show a short red line with the error.
 - New output appears live, as in the terminal UI (streamed from daemon events); a `working` indicator
   shows at the bottom while the bot is busy.
+- Transcript timestamps (issue #76): two display modes, switched by a tiny clock menu
+  at the end of the status line and persisted in `state.json` (default: Gaps). In
+  **Gaps** mode a faint centered divider with the time (`— 14:32 —`) precedes the first
+  item of the transcript window and any item more than 5 minutes after the previous row
+  (tool rows count as rows), and tool rows inside activity groups show a tiny duration
+  (`+12s`, `+1m 05s`). In **Every item** mode a narrow left gutter carries a tiny
+  `HH:MM` per item and per tool row, aligned to the item's first line; a time equal to
+  the previous row's minute is dimmed further. Hovering an item or tool row shows its
+  exact time as a tooltip. All of it is ~10 pt in tertiary / quaternary label colors,
+  correct in light and dark mode; 12h/24h follows the system setting, and items without
+  a timestamp show nothing.
 - A read-only status line under the input bar shows what the selected bot or session is running:
   model (`model.name`, falling back to `model.id`), thinking level, current activity detail
   (compacting, quota parked, running bash, running tools, streaming — the most specific one),

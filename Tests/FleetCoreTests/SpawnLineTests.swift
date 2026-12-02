@@ -215,7 +215,8 @@ private func spawnLine(_ item: ConversationItem) -> SpawnLineItem? {
 
     // The child finishes while the parent is attached: the terminal notice
     // arrives as a live message. It dedupes into the existing line (no new
-    // item, so `apply` reports no visible change) ...
+    // item). Issue #76: the notice carries the anchoring timestamp, so
+    // `apply` reports a visible change (the line gains its gutter time).
     let noticeArrived = model.apply(
         sessionEventFrame(
             sequence: 3,
@@ -225,7 +226,7 @@ private func spawnLine(_ item: ConversationItem) -> SpawnLineItem? {
             ])
         )
     )
-    #expect(!noticeArrived)
+    #expect(noticeArrived)
     // ... and the notice renders as no separate activity entry.
     let lines = model.items.compactMap(spawnLine)
     #expect(lines.count == 1)
