@@ -964,6 +964,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
                             if let reasoning = model.reasoning {
                                 fields["reasoning"] = .bool(reasoning)
                             }
+                            if let contextWindow = model.contextWindow {
+                                fields["contextWindow"] = .int(Int64(contextWindow))
+                            }
                             return .object(fields)
                         })
                     ]),
@@ -1173,14 +1176,20 @@ public final class DemoDaemonServer: @unchecked Sendable {
     }
 
     /// The fake model catalogue `get_available_models` serves (A7: fake data).
-    private static let fakeAvailableModels: [(provider: String, id: String, name: String?, reasoning: Bool?)] = [
-        ("demo-provider", "demo-opus-5", "demo-opus-5.5", true),
-        ("demo-provider", "demo-glm-5", "demo-glm-5.3", false),
-        ("demo-alt", "demo-neon-4", "demo-neon-4", nil),
+    /// `contextWindow` is optional on the wire: most entries omit it (the
+    /// older-daemon shape), `demo-flash-2` reports a small window so the
+    /// context-exceeds-window warning can be exercised in demo mode (#89).
+    private static let fakeAvailableModels: [
+        (provider: String, id: String, name: String?, reasoning: Bool?, contextWindow: Int?)
+    ] = [
+        ("demo-provider", "demo-opus-5", "demo-opus-5.5", true, nil),
+        ("demo-provider", "demo-glm-5", "demo-glm-5.3", false, nil),
+        ("demo-alt", "demo-neon-4", "demo-neon-4", nil, nil),
+        ("demo-alt", "demo-flash-2", "demo-flash-2", nil, 32_000),
         // The same model id under two providers, with different names: the
         // menu must key rows by provider/id, not the bare id.
-        ("demo-provider", "demo-echo-1", "demo-echo-one", true),
-        ("demo-alt", "demo-echo-1", "demo-alt-echo-one", nil),
+        ("demo-provider", "demo-echo-1", "demo-echo-one", true, nil),
+        ("demo-alt", "demo-echo-1", "demo-alt-echo-one", nil, nil),
     ]
 
     /// A copy of `status` with the model replaced (the fake `set_model`).

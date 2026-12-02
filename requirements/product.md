@@ -103,6 +103,16 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   and after each `turn_end` / `agent_end` / compaction event of the attached session — no polling
   beyond that. The fields are optional, so older daemons keep working (a missing context field
   simply hides the context item).
+- The status line's model and thinking items are menus (issue #89). Picking a
+  model switches immediately: the daemon `set_model` is sent right away, with
+  no confirmation dialog — unless the target model's `contextWindow` (optional
+  in the `get_available_models` response) is known and smaller than the
+  session's current context size (`get_session_stats`'s `contextUsage.tokens`);
+  only then a warning dialog naming both sizes is confirmed before `set_model`
+  is sent. Unknown window or unknown context size never blocks the switch.
+  Picking a thinking level likewise sends `set_thinking_level` immediately
+  (non-destructive, no dialog). After either switch the roster is refreshed
+  (the daemon sends no session event), and a refusal shows as an error line.
 
 ## P6. Input — CONFIRMED
 

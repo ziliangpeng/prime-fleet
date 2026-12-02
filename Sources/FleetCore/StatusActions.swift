@@ -1,8 +1,10 @@
 /// Status-line actions (issue #38): switching the selected session's model and
-/// thinking level (write, confirmed first) and viewing its heartbeats and
-/// subagents (read only), all through the daemon socket
-/// (requirements/product.md P5; docs/daemon-protocol.md). Issue #42 adds the
-/// read-only `get_session_stats` query behind the context item.
+/// thinking level (write, sent immediately — issue #89 confirms only when the
+/// target model's context window is smaller than the session's current
+/// context) and viewing its heartbeats and subagents (read only), all through
+/// the daemon socket (requirements/product.md P5; docs/daemon-protocol.md).
+/// Issue #42 adds the read-only `get_session_stats` query behind the context
+/// item.
 ///
 /// The daemon sends NO session event after `set_model` / `set_thinking_level`,
 /// so the caller refreshes the roster right after a success; a `success:false`
@@ -19,11 +21,16 @@ public struct AvailableModel: Equatable, Sendable {
     public let provider: String
     public let id: String
     public let name: String?
+    /// The model's context window in tokens (`contextWindow`), when the
+    /// daemon reports it (issue #89): switching to a model whose window is
+    /// smaller than the session's current context asks for confirmation.
+    public let contextWindow: Int?
 
-    public init(provider: String, id: String, name: String? = nil) {
+    public init(provider: String, id: String, name: String? = nil, contextWindow: Int? = nil) {
         self.provider = provider
         self.id = id
         self.name = name
+        self.contextWindow = contextWindow
     }
 
     /// Stable identity: the provider/id pair the daemon uses in `set_model`.
@@ -37,7 +44,14 @@ public struct AvailableModel: Equatable, Sendable {
             let id = value["id"]?.stringValue,
             !provider.isEmpty, !id.isEmpty
         else { return nil }
-        self.init(provider: provider, id: id, name: value["name"]?.stringValue)
+        // A non-positive window is bogus data, treated as unknown.
+        let window = value["contextWindow"]?.intValue.map(Int.init)
+        self.init(
+            provider: provider,
+            id: id,
+            name: value["name"]?.stringValue,
+            contextWindow: (window ?? 0) > 0 ? window : nil
+        )
     }
 
     /// Decode the `data.models[]` array of a `get_available_models` response;
@@ -250,10 +264,12 @@ public struct DaemonStatusController: SessionStatusController {
                 timeout: self.requestTimeout
             )
         }
+        let window = data["contextWindow"]?.intValue.map(Int.init)
         return AvailableModel(
             provider: data["provider"]?.stringValue ?? provider,
             id: data["id"]?.stringValue ?? modelId,
-            name: data["name"]?.stringValue
+            name: data["name"]?.stringValue,
+            contextWindow: (window ?? 0) > 0 ? window : nil
         )
     }
 
