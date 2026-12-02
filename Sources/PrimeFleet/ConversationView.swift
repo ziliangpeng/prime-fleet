@@ -258,6 +258,11 @@ struct ConversationTranscriptList: View {
     /// Pure follow/at-bottom state (see `ConversationFollowState`).
     @State private var follow = ConversationFollowState()
 
+    /// Issue #90: handle for scrolling the attached scroll view to its
+    /// measured bottom; `ScrollViewProxy.scrollTo` alone lands on estimated
+    /// lazy-row heights and stops short of the true bottom.
+    @State private var bottomScroller = TranscriptBottomScroller()
+
     /// Issue #71: only a tail window of the transcript is mounted in the lazy
     /// stack; a multi-thousand-item session otherwise keeps SwiftUI's lazy
     /// layout working over the whole transcript on every change. Ids stay
@@ -363,13 +368,34 @@ struct ConversationTranscriptList: View {
                                 window.pin(itemCount: items.count)
                             }
                         },
-                        onBottomDistanceChanged: { distance in
+                        onBottomDistanceChanged: { distance, userScrollActive in
                             let wasFollowing = follow.isFollowing
                             follow.observeBottomDistance(distance)
                             if !wasFollowing, follow.isFollowing {
                                 window.unpin()
                             }
-                        }
+                            // Issue #90: while following, layout drift (lazy
+                            // rows measuring their real heights after a
+                            // programmatic scrollTo, content growth, window
+                            // resize) must re-anchor to the true bottom; the
+                            // first scrollTo alone lands on estimated row
+                            // heights and stops short, and repeating it lands
+                            // on the same estimate again. The measured bottom
+                            // of the document view's real bounds converges.
+                            // Never while the user's own scroll gesture is in
+                            // flight. Deferred to the next run-loop turn so a
+                            // scroll triggered from a geometry notification
+                            // never re-enters layout.
+                            if follow.shouldReAnchorAfterLayoutChange(
+                                bottomDistance: distance,
+                                userScrollActive: userScrollActive
+                            ) {
+                                DispatchQueue.main.async {
+                                    bottomScroller.scrollToMeasuredBottom()
+                                }
+                            }
+                        },
+                        bottomScroller: bottomScroller
                     )
                 )
             }

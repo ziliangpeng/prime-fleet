@@ -261,3 +261,65 @@ import Testing
     // Empty to empty: no.
     #expect(!ConversationFollowState.tailContentChanged(old: [String](), new: [String]()))
 }
+
+// Issue #90: re-anchoring after layout drift. A programmatic
+// `scrollTo(bottomID, anchor: .bottom)` computes its offset from the
+// estimated heights of not-yet-materialized lazy rows; when those rows
+// measure their real (taller) heights, the document grows below the viewport
+// and the view stops short of the true bottom. While following, that drift
+// must re-scroll; while the user reads history or scrolls themselves, it
+// must not.
+
+@Test func layoutDriftWhileFollowingReAnchors() {
+    var state = ConversationFollowState()
+
+    // Content extends measurably below the viewport after lazy rows measured
+    // taller: re-scroll while following.
+    #expect(state.shouldReAnchorAfterLayoutChange(bottomDistance: 3_355, userScrollActive: false))
+    #expect(state.shouldReAnchorAfterLayoutChange(bottomDistance: 100, userScrollActive: false))
+
+    // Just past the threshold counts; at or within it (micro-jitter, already
+    // at the bottom, content shorter than the viewport) it does not.
+    #expect(state.shouldReAnchorAfterLayoutChange(bottomDistance: 33, userScrollActive: false))
+    #expect(!state.shouldReAnchorAfterLayoutChange(bottomDistance: 32, userScrollActive: false))
+    #expect(!state.shouldReAnchorAfterLayoutChange(bottomDistance: 0, userScrollActive: false))
+    #expect(!state.shouldReAnchorAfterLayoutChange(bottomDistance: -40, userScrollActive: false))
+
+    // An unmeasured reading (unmounted anchor) re-anchors nothing.
+    #expect(!state.shouldReAnchorAfterLayoutChange(bottomDistance: nil, userScrollActive: false))
+}
+
+@Test func layoutDriftNeverReAnchorsWhileUserScrolls() {
+    var state = ConversationFollowState()
+
+    // A user scroll gesture in flight (live scroll or a keyboard scroll
+    // step) owns the viewport; re-scrolling would fight the user.
+    #expect(!state.shouldReAnchorAfterLayoutChange(bottomDistance: 3_355, userScrollActive: true))
+
+    // After the user scrolled away from the bottom, following is off: layout
+    // drift (new content growing below, rows materializing above) must leave
+    // the reading position alone.
+    state.handleUserScroll(bottomDistance: 1_900, movedUp: true)
+    #expect(!state.isFollowing)
+    #expect(!state.shouldReAnchorAfterLayoutChange(bottomDistance: 4_000, userScrollActive: false))
+
+    // Back at the bottom the user resumes following, and drift re-anchors
+    // again.
+    state.handleUserScroll(bottomDistance: 0, movedUp: false)
+    #expect(state.isFollowing)
+    #expect(state.shouldReAnchorAfterLayoutChange(bottomDistance: 500, userScrollActive: false))
+}
+
+@Test func layoutDriftWhileStreamingKeepsReAnchoring() {
+    var state = ConversationFollowState()
+
+    // Streaming output grows the document below the viewport while
+    // following; every layout pass re-scrolls until it settles at the bottom.
+    for _ in 0..<30 {
+        let scrolls = state.contentArrived()
+        #expect(scrolls)
+        #expect(state.shouldReAnchorAfterLayoutChange(bottomDistance: 3_000, userScrollActive: false))
+        state.observeBottomDistance(0)
+        #expect(!state.shouldReAnchorAfterLayoutChange(bottomDistance: 0, userScrollActive: false))
+    }
+}
