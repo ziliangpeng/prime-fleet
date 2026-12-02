@@ -277,7 +277,8 @@ private struct SidebarRowView: View {
     /// Whether this row is the visible list's selection: offline rows show the
     /// wake button on hover and while selected (#48).
     let isSelected: Bool
-    /// Wake this row's session through the daemon (the wake button, #48).
+    /// Wake this row's session through the daemon (the wake button and the
+    /// double-click, #48/#75).
     let onWake: () -> Void
     /// Dismiss this row's wake error (#48).
     let onDismissWakeError: () -> Void
@@ -285,14 +286,23 @@ private struct SidebarRowView: View {
     @State private var isHovering = false
 
     var body: some View {
+        // The row is ONE interactive surface. Its decorative content —
+        // status dot, name, times, badges — is not hit-testable, so a click
+        // anywhere except the wake button falls through the SwiftUI cell to
+        // the row's background interposer below (#75): double-clicking the
+        // name or the dot wakes the row like the ⏻ button does, while
+        // single clicks, selection and drags still reach the List unchanged
+        // through the interposer's forwarding.
         HStack(spacing: 8) {
             StatusDotView(isOnline: entry.isOnline)
+                .allowsHitTesting(false)
 
             Text(entry.displayName)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .italic(entry.isDisplayNameDerived)
                 .fontWeight(isUnread ? .semibold : .regular)
+                .allowsHitTesting(false)
 
             Spacer(minLength: 4)
 
@@ -304,21 +314,24 @@ private struct SidebarRowView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                .allowsHitTesting(false)
             } else if let lastActivity = entry.lastActivityAt {
                 Text(RelativeTime.format(lastActivity, relativeTo: now))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+                    .allowsHitTesting(false)
             }
 
             // The red subagent-failure dot (issue #50): cleared when the
-            // subagent panel is opened for this row.
+            // subagent panel is opened for this row. Not hit-testable (see
+            // above); its tooltip lives on the row's interposer.
             if hasSubagentFailure {
                 Circle()
                     .fill(Color.red)
                     .frame(width: 7, height: 7)
                     .accessibilityLabel("A subagent failed")
-                    .help("A subagent of this session failed — open the subagent panel (Cmd+Option+I)")
+                    .allowsHitTesting(false)
             }
 
             if isUnread {
@@ -326,6 +339,7 @@ private struct SidebarRowView: View {
                     .fill(Color.accentColor)
                     .frame(width: 7, height: 7)
                     .accessibilityLabel("Unread")
+                    .allowsHitTesting(false)
             }
 
             if let shortcutNumber {
@@ -339,16 +353,52 @@ private struct SidebarRowView: View {
                         Capsule().fill(Color.secondary.opacity(0.18))
                     )
                     .accessibilityLabel("Shortcut Command \(shortcutNumber)")
+                    .allowsHitTesting(false)
             }
 
-            // Offline rows only: wake the session without sending anything (#48).
+            // Offline rows only: wake the session without sending anything
+            // (#48). The one part of the row that keeps its own hit area:
+            // its single click must keep waking without the double-click
+            // detour.
             if !entry.isOnline {
                 wakeControl
             }
         }
         .padding(.vertical, 2)
         .opacity(entry.isOnline ? 1.0 : 0.5)
+        // The row's hover gesture stays — removing it would stop the hover
+        // state over the row, and (an undocumented interaction found by the
+        // issue #75 probe) the SwiftUI cell then stops hit-testing the wake
+        // button too: with no hover gesture on the row, every click on the
+        // trailing ⏻ falls to the background interposer and a single click
+        // never wakes. Keep this modifier exactly here.
         .onHover { isHovering = $0 }
+        // Issue #75: the interposer behind the row content. Double-clicking
+        // the row wakes an offline bot or session through the daemon — the
+        // same action as the ⏻ button, without aiming at the small trailing
+        // control. A SwiftUI gesture cannot see the clicks here (the
+        // AppKit-backed List runs its own mouse handling for selection and
+        // swallows the events before SwiftUI's gesture recognizers), so a
+        // local interposer view checks the NSEvent's clickCount instead. It
+        // never swallows: every click is forwarded unchanged, so
+        // single-click selection stays immediate, and keyboard selection,
+        // the context menu and drag-reorder keep working. A live row ignores
+        // the double-click (it is already running; the selection from the
+        // first click is all the user gets). It also carries the failure
+        // dot's tooltip (NSView.toolTip): the dot itself is not hit-testable
+        // anymore, so its SwiftUI .help could not be relied on. The optional
+        // tooltip covers the whole row surface.
+        .background(
+            DoubleClickCatcher(
+                onDoubleClick: {
+                    guard !entry.isOnline else { return }
+                    onWake()
+                },
+                toolTip: hasSubagentFailure
+                    ? "A subagent of this session failed — open the subagent panel (Cmd+Option+I)"
+                    : nil
+            )
+        )
     }
 
     /// The trailing wake control of an offline row (#48): a spinner while
@@ -402,6 +452,50 @@ struct StatusDotView: View {
                 .stroke(Color.secondary, lineWidth: 1.5)
                 .frame(width: 8, height: 8)
                 .accessibilityLabel("Offline")
+        }
+    }
+}
+
+/// A background interposer that reports double-clicks on its row to
+/// `onDoubleClick` (issue #75). Only `mouseDown` is overridden, and only to
+/// count clicks; every event is forwarded unchanged (`super` passes it along
+/// the responder chain to the List), so the row's normal behavior —
+/// selection, drag, hover — is untouched. Because the row's decorative
+/// SwiftUI content is not hit-testable (see `SidebarRowView.body`), clicks
+/// that miss the wake button land here. The optional tooltip replaces the
+/// failure dot's `.help` (the dot is not hit-testable either, so its
+/// SwiftUI tooltip could not be relied on). No global monitors, no AX, no
+/// permission prompts.
+private struct DoubleClickCatcher: NSViewRepresentable {
+    let onDoubleClick: () -> Void
+    /// Row-level tooltip text, or `nil` for none.
+    let toolTip: String?
+
+    func makeNSView(context: Context) -> CatcherView {
+        let view = CatcherView()
+        view.onDoubleClick = onDoubleClick
+        view.toolTipText = toolTip
+        return view
+    }
+
+    func updateNSView(_ view: CatcherView, context: Context) {
+        view.onDoubleClick = onDoubleClick
+        view.toolTipText = toolTip
+    }
+
+    final class CatcherView: NSView {
+        var onDoubleClick: (() -> Void)?
+        var toolTipText: String? {
+            didSet {
+                if toolTip != toolTipText { toolTip = toolTipText }
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount >= 2 {
+                onDoubleClick?()
+            }
+            super.mouseDown(with: event)
         }
     }
 }
