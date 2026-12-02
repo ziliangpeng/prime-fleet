@@ -221,6 +221,17 @@ public protocol SessionStatusController: Sendable {
     /// (`get_session_stats`, issue #42); `nil` when the daemon's response
     /// carried no `contextUsage` (older daemon — the item is hidden).
     func contextStats(activeSessionId: String) async throws -> ContextStats?
+
+    /// The session's skill slash commands (`get_commands`, issue #94). The
+    /// default serves none, so fake controllers (and older daemons, via the
+    /// caller's graceful fallback) keep working without it.
+    func slashCommands(activeSessionId: String) async throws -> [SkillCommand]
+}
+
+public extension SessionStatusController {
+    func slashCommands(activeSessionId: String) async throws -> [SkillCommand] {
+        []
+    }
 }
 
 /// Production `SessionStatusController`: discovers the daemon socket (unless
@@ -306,6 +317,13 @@ public struct DaemonStatusController: SessionStatusController {
             try await $0.getSessionStats(activeSessionId: activeSessionId, timeout: self.requestTimeout)
         }
         return ContextStats(value: data)
+    }
+
+    public func slashCommands(activeSessionId: String) async throws -> [SkillCommand] {
+        let data = try await withClient {
+            try await $0.getCommands(activeSessionId: activeSessionId, timeout: self.requestTimeout)
+        }
+        return SkillCommand.skills(from: data)
     }
 
     /// Run one command on a short-lived connection and return its result.

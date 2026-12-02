@@ -119,6 +119,11 @@ public final class FleetViewModel {
     /// issue #42); `nil` hides the status line's context item (older daemons,
     /// offline entries, or a failed query).
     public private(set) var contextStats: ContextStats?
+    /// Skill slash commands of the selected entry (`get_commands`, issue
+    /// #94) — the slash popover's level-1 rows beyond the builtin commands.
+    /// Empty while offline or when the daemon reports none (graceful
+    /// fallback: skills are decoration, never a hard dependency).
+    public private(set) var skillCommands: [SkillCommand] = []
 
     // MARK: - Subagent tree panel state (issue #50)
 
@@ -1050,6 +1055,39 @@ public final class FleetViewModel {
         statusActionError = nil
     }
 
+    /// Fetch the selected entry's skill slash commands (`get_commands`,
+    /// issue #94) — called when the slash popover opens. Cached per live
+    /// session id, so re-opening or typing does not refetch. Any failure
+    /// (daemon unreachable, an older daemon refusing the command) degrades
+    /// to an empty list: the popover simply shows the builtin commands only.
+    public func loadSkillCommands() async {
+        guard let statusController,
+            let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId
+        else {
+            skillCommands = []
+            skillCommandsSessionId = nil
+            return
+        }
+        guard skillCommandsSessionId != activeId else { return }
+        let skills: [SkillCommand]
+        do {
+            skills = try await statusController.slashCommands(activeSessionId: activeId)
+        } catch {
+            skills = []
+        }
+        if selectedEntry?.activeSessionId == activeId {
+            skillCommands = skills
+            skillCommandsSessionId = activeId
+        }
+    }
+
+    /// Ask the input bar to take keyboard focus (the New Session flow,
+    /// issue #27; `Cmd+K`, issue #94) by bumping the focus request the
+    /// composer's editor follows.
+    public func requestInputFocus() {
+        inputFocusRequestID &+= 1
+    }
+
     /// The ⏱ popover opened/closed. Opening fetches the session's heartbeats;
     /// while open, a `heartbeats_changed` broadcast refetches them (#38).
     public func setHeartbeatPopoverOpen(_ isOpen: Bool) {
@@ -1355,6 +1393,8 @@ public final class FleetViewModel {
         availableThinkingLevels = []
         heartbeatJobs = []
         heartbeatError = nil
+        skillCommands = []
+        skillCommandsSessionId = nil
         // The tree selection follows the root: switching roots resets it
         // (issue #50).
         selectedSubagentNodeID = nil
@@ -1364,6 +1404,10 @@ public final class FleetViewModel {
 
     /// Key of the row the current status-line state belongs to.
     private var statusActionStateKey: SidebarEntryID?
+
+    /// The live session id the current `skillCommands` were fetched for
+    /// (issue #94), so the popover's open does not refetch per keystroke.
+    private var skillCommandsSessionId: String?
 
     private func syncStatusActionState() {
         let key = selectedEntry?.listID

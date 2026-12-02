@@ -1145,6 +1145,58 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 writeAll(fd: fd, text: encoded)
             }
 
+        case "get_commands":
+            // Issue #94: the slash popover's skill rows. The response
+            // mirrors the real daemon's `data.commands` shape (prompt
+            // templates first, then skills — the app decodes skills only),
+            // with strictly fake data.
+            recordStatusCommand(type, cmd)
+            let activeId = cmd["activeSessionId"]?.stringValue ?? ""
+            let (known, failure): (Bool, String?) = lock.withLock {
+                (sessions[activeId] != nil, statusQueryFailureMessage)
+            }
+            let response: JSONValue
+            if let failure {
+                response = refusal(id, type, failure)
+            } else if !known {
+                response = refusal(id, type, "no such session: \(activeId)")
+            } else {
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string(type),
+                    "success": .bool(true),
+                    "data": .object([
+                        "commands": .array([
+                            // A prompt template (not a slash command for the
+                            // app; its decoder must skip it).
+                            .object([
+                                "name": .string("demo-template"),
+                                "source": .string("prompt"),
+                                "sourceInfo": .string("~/agent-dir/demo"),
+                                "argumentHint": .string("<topic>"),
+                                "description": .string("A fake prompt template."),
+                            ]),
+                            // Two fake skills.
+                            .object([
+                                "name": .string("skill:demo-research"),
+                                "source": .string("skill"),
+                                "sourceInfo": .string("~/agent-dir/skills/demo-research"),
+                                "description": .string("Research a fake topic."),
+                            ]),
+                            .object([
+                                "name": .string("skill:demo-notes"),
+                                "source": .string("skill"),
+                                "sourceInfo": .string("~/agent-dir/skills/demo-notes"),
+                            ]),
+                        ])
+                    ]),
+                ])
+            }
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
         default:
             let err: JSONValue = .object([
                 "type": .string("response"),

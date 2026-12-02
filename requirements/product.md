@@ -132,6 +132,24 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Messages must arrive at the bot as a genuine **user** message (not an agent-to-agent message).
 - Sending to an offline bot wakes it automatically and shows `waking…` meanwhile.
 - Per-bot drafts are kept while the app runs.
+- Slash commands (issue #94): typing `/` as the **first character** of the composer opens an
+  inline popover directly above the input box (a `/` mid-sentence or on a later line never
+  does). It lists `/model`, `/thinking` and the session's skills (daemon `get_commands`,
+  shown as `/skill:<name>`; an unsupported or failed query just leaves the skills out),
+  filtered live while typing (case-insensitive substring), at most ~7 rows with the active
+  row scrolled into view. `↑`/`↓` move the selection, `Tab` completes the command name,
+  `Enter` accepts the selected row (while the popover is open a half-typed command is never
+  sent), and a mouse click accepts too. `/model` and `/thinking` enter a second-level
+  picker of the available models / thinking levels, filtered the same way; accepting one
+  calls the same immediate-switch action as the status line's menus (including the
+  context-window warning) and clears the composer. Accepting a skill inserts
+  `/skill:<name> ` so the user types the request and sends it as a normal message. While
+  the row is offline the two commands stay listed with an offline note, and accepting them
+  shows a brief inline error instead of failing silently.
+- `Cmd+K` focuses the composer; with an empty draft it inserts `/` so the slash popover
+  opens right away (an existing draft is never overwritten). `Esc` closes an open popover
+  (keeping the text); with the popover closed it unfocuses the composer and returns focus
+  to the sidebar, so the arrow keys navigate the list again.
 
 ## P7. Open in Terminal — REMOVED (#56)
 

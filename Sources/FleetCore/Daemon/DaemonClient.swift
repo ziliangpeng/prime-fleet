@@ -413,6 +413,16 @@ public final class DaemonClient: @unchecked Sendable {
         try await request(.getSessionStats(activeSessionId: activeSessionId), timeout: timeout)
     }
 
+    /// The session's slash commands (`get_commands`; issue #94): prompt
+    /// templates and skills. The response `data` carries a `commands` array;
+    /// the caller decodes the entries it needs (`SkillCommand.skills`).
+    public func getCommands(
+        activeSessionId: String,
+        timeout: TimeInterval = DaemonClient.requestTimeout
+    ) async throws -> JSONValue {
+        try await request(.getCommands(activeSessionId: activeSessionId), timeout: timeout)
+    }
+
     public func deleteSavedSession(
         sessionPath: String,
         timeout: TimeInterval = DaemonClient.requestTimeout

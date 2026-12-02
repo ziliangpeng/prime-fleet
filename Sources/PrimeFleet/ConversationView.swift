@@ -5,6 +5,9 @@ import SwiftUI
 /// sidebar row (bot or session; product.md P1, P5, P6).
 struct ConversationView: View {
     let viewModel: FleetViewModel
+    /// The window's shared keyboard-focus binding (issue #94), forwarded to
+    /// the input bar so `Esc` can hand focus back to the sidebar.
+    var composerFocus: FocusState<AppFocusTarget?>.Binding
 
     var body: some View {
         if viewModel.isViewingSubagentChild {
@@ -30,7 +33,7 @@ struct ConversationView: View {
                 Divider()
                 contentBody(for: entry)
                 Divider()
-                InputBarView(viewModel: viewModel, entry: entry)
+                InputBarView(viewModel: viewModel, entry: entry, composerFocus: composerFocus)
             }
         } else {
             ContentUnavailableView("Nothing selected", systemImage: "message")

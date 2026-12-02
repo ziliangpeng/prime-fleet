@@ -13,9 +13,14 @@ import SwiftUI
 struct InputBarView: View {
     let viewModel: FleetViewModel
     let entry: SidebarEntry
+    /// The window's shared keyboard-focus binding (issue #94): the composer
+    /// registers as `.composer` so `Esc` can hand focus back to the sidebar.
+    let composerFocus: FocusState<AppFocusTarget?>.Binding
 
     @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
     @State private var isComposing: Bool = false
+    /// The slash-command popover's pure state machine (issue #94).
+    @State private var slashSession = SlashCommandSession()
 
     private var draftBinding: Binding<String> {
         Binding(
@@ -90,8 +95,12 @@ struct InputBarView: View {
                     isComposing: $isComposing,
                     isDisabled: isWaking || isSending,
                     focusToken: viewModel.inputFocusRequestID,
-                    onSubmit: submit
+                    slashSession: $slashSession,
+                    onSubmit: submit,
+                    onSlashOutcome: applySlashOutcome,
+                    onEscapeUnfocus: { composerFocus.wrappedValue = .sidebar }
                 )
+                .focused(composerFocus, equals: .composer)
                 .frame(height: editorHeight)
             }
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
@@ -99,6 +108,31 @@ struct InputBarView: View {
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(Color.primary.opacity(0.14), lineWidth: 1)
             )
+            // The slash popover (issue #94): an inline list directly above
+            // the input box, never an anchored system popover.
+            .overlay(alignment: .top) {
+                if slashSession.isOpen {
+                    SlashCommandPopoverView(
+                        items: slashSession.items,
+                        mode: slashSession.mode,
+                        selectedIndex: slashSession.selectedIndex,
+                        isOnline: slashSession.isOnline,
+                        onSelect: { index in
+                            slashSession.select(index)
+                            applySlashOutcome(slashSession.accept())
+                        }
+                    )
+                    .offset(
+                        y: -(SlashCommandPopoverView.height(rowCount: slashSession.items.count) + 8)
+                    )
+                }
+            }
+
+            if let slashError = slashSession.inlineError {
+                Text(slashError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
 
             HStack(spacing: 10) {
                 Text(ComposerHint.hint(isBusy: viewModel.isSelectedEntryWorking))
@@ -130,6 +164,57 @@ struct InputBarView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(.bar)
+        // The slash session follows the draft and its sources (issue #94):
+        // every text change re-parses; model, thinking and skill lists arrive
+        // asynchronously; the row itself (online state) changes with the
+        // roster.
+        .onAppear { refreshSlashSession() }
+        .onChange(of: viewModel.draft(for: entry.key)) { _, _ in refreshSlashSession() }
+        .onChange(of: entry) { _, _ in refreshSlashSession() }
+        .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
+        .onChange(of: viewModel.availableThinkingLevels) { _, _ in refreshSlashSession() }
+        .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
+        // Opening the popover fetches the session's skill commands once per
+        // live session (issue #94).
+        .onChange(of: slashSession.isOpen) { _, open in
+            if open {
+                Task { await viewModel.loadSkillCommands() }
+            }
+        }
+    }
+
+    /// Recompute the slash popover's pure state from the current draft and
+    /// sources (issue #94).
+    private func refreshSlashSession() {
+        slashSession.update(
+            text: viewModel.draft(for: entry.key),
+            catalog: SlashCommandCatalog(skills: viewModel.skillCommands),
+            models: viewModel.availableModels,
+            thinkingLevels: viewModel.supportedThinkingLevels,
+            isOnline: entry.isOnline
+        )
+    }
+
+    /// Apply an accepted popover row (issue #94): a draft replacement lands
+    /// in the composer; a model or thinking pick goes straight to the view
+    /// model's existing switch actions (reusing their immediate-switch and
+    /// context-window warning logic) and clears the composer; an offline
+    /// pick only surfaces the session's inline error.
+    private func applySlashOutcome(_ outcome: SlashCommandOutcome) {
+        switch outcome {
+        case .none:
+            break
+        case let .draft(text):
+            viewModel.setDraft(text, for: entry.key)
+        case let .switchModel(model):
+            viewModel.setDraft("", for: entry.key)
+            Task { await viewModel.switchModel(to: model) }
+        case let .setThinking(level):
+            viewModel.setDraft("", for: entry.key)
+            Task { await viewModel.setThinkingLevel(to: level) }
+        case .offline:
+            break
+        }
     }
 
     private var placeholderText: String {
@@ -551,7 +636,12 @@ final class ComposerTextView: NSTextView {
 /// AppKit-backed multi-line text input with IME-safe Return-key handling
 /// (Return = steer, Option+Return = follow-up, Shift+Return = newline) and
 /// smooth dynamic height up to ~6 lines. `focusToken` focuses the editor
-/// whenever it changes (the New Session flow asks for input focus, issue #27).
+/// whenever it changes (the New Session flow asks for input focus, issue #27;
+/// Cmd+K does too, issue #94). While the slash popover is open it owns the
+/// Tab, arrow, Return and Esc keys (issue #94): ↑/↓ move the popover's
+/// selection, Tab completes, Return accepts (never sends the half-typed
+/// command), Esc closes the popover — and with it closed, Esc unfocuses the
+/// composer back to the sidebar.
 struct ComposerTextEditor: NSViewRepresentable {
     static let minHeight: CGFloat = 34
     static let maxHeight: CGFloat = 132
@@ -561,8 +651,15 @@ struct ComposerTextEditor: NSViewRepresentable {
     @Binding var isComposing: Bool
     var isDisabled: Bool
     var focusToken: UInt64
+    /// The slash popover's state (issue #94); the coordinator drives it from
+    /// the key events and the view renders it.
+    @Binding var slashSession: SlashCommandSession
     /// Called with the send mode the Return key picked (#43).
     var onSubmit: (SendMode) -> Void
+    /// Apply an accepted slash popover row (issue #94).
+    var onSlashOutcome: (SlashCommandOutcome) -> Void
+    /// Esc with the popover closed: hand focus back to the sidebar (issue #94).
+    var onEscapeUnfocus: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -668,14 +765,63 @@ struct ComposerTextEditor: NSViewRepresentable {
             let modifiers = composerView?.lastKeyEventModifiers
                 ?? NSApp.currentEvent?.modifierFlags.intersection(.deviceIndependentFlagsMask)
                 ?? []
+            let selectorName = NSStringFromSelector(commandSelector)
             let action = ComposerKeyLogic.actionForReturnSelector(
-                selectorName: NSStringFromSelector(commandSelector),
+                selectorName: selectorName,
                 hasMarkedText: textView.hasMarkedText(),
                 hadMarkedTextOnKeyDown: composerView?.hadMarkedTextOnKeyDown ?? false,
                 shiftPressed: modifiers.contains(.shift),
                 optionPressed: modifiers.contains(.option),
                 controlOrCommandPressed: !modifiers.intersection([.control, .command]).isEmpty
             )
+
+            // The slash popover owns its keys while it is open (issue #94);
+            // an input method composing always wins over everything else.
+            let composing = textView.hasMarkedText()
+                || (composerView?.hadMarkedTextOnKeyDown ?? false)
+            if !composing, parent.slashSession.isOpen {
+                switch selectorName {
+                case "moveUp:", "moveDown:":
+                    parent.slashSession.moveSelection(selectorName == "moveUp:" ? -1 : 1)
+                    return true
+                case "insertTab:", "insertTabIgnoringFieldEditor:":
+                    if let completed = parent.slashSession.tabCompletion() {
+                        parent.onSlashOutcome(.draft(completed))
+                    }
+                    return true
+                case ComposerKeyLogic.insertNewlineSelector,
+                    ComposerKeyLogic.insertNewlineIgnoringFieldEditorSelector,
+                    ComposerKeyLogic.insertLineBreakSelector,
+                    ComposerKeyLogic.noopSelector:
+                    // While the popover is open a Return accepts the selected
+                    // row instead of sending the half-typed command — but
+                    // only for the keys that would send or no-op; a plain
+                    // newline (Shift/Control+Return) keeps its own meaning.
+                    switch action {
+                    case .send, .appkitDefault, nil:
+                        parent.onSlashOutcome(parent.slashSession.accept())
+                        return true
+                    case .insertNewline:
+                        // Shift/Control+Return keeps its own meaning: the
+                        // newline ends the command phase and closes the
+                        // popover on the next draft update.
+                        return false
+                    case .ignoreForIME:
+                        return true
+                    }
+                case "cancelOperation:", "cancel:":
+                    _ = parent.slashSession.escape()
+                    return true
+                default:
+                    break
+                }
+            } else if !composing, selectorName == "cancelOperation:" || selectorName == "cancel:" {
+                // Esc with the popover closed: unfocus back to the sidebar
+                // (issue #94), so the arrow keys navigate the list again.
+                parent.onEscapeUnfocus()
+                return true
+            }
+
             guard let action else { return false }
 
             switch action {
@@ -709,5 +855,159 @@ struct ComposerTextEditor: NSViewRepresentable {
                 parent.dynamicHeight = target
             }
         }
+    }
+}
+
+/// The window's keyboard-focus targets (issue #94): the composer (focused
+/// through the view model's focus request and tracked here so `Esc` can hand
+/// focus back) and the sidebar list.
+enum AppFocusTarget: Hashable {
+    case composer
+    case sidebar
+}
+
+/// The slash-command popover (issue #94): an inline list directly above the
+/// input box. At most `maxVisibleRows` rows with vertical scrolling; the
+/// selected row stays scrolled into view; a click accepts the row. Level-1
+/// rows of online-only commands carry an offline note while the entry is
+/// offline.
+struct SlashCommandPopoverView: View {
+    let items: [SlashCommandItem]
+    let mode: SlashCommandMode
+    let selectedIndex: Int
+    let isOnline: Bool
+    let onSelect: (Int) -> Void
+
+    static let rowHeight: CGFloat = 26
+    static let maxVisibleRows = 7
+    static let verticalPadding: CGFloat = 6
+
+    /// The popover's height for `rowCount` rows (capped at the visible
+    /// maximum), so the caller can offset it above the input box.
+    static func height(rowCount: Int) -> CGFloat {
+        let rows = CGFloat(min(max(rowCount, 1), maxVisibleRows))
+        return rows * rowHeight + verticalPadding * 2
+    }
+
+    private var header: String? {
+        switch mode {
+        case .model: return "Switch model"
+        case .thinking: return "Set thinking level"
+        case .commands, .closed: return nil
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let header {
+                Text(header)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+            }
+            if items.isEmpty {
+                Text(emptyText)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    ScrollViewReader { proxy in
+                        VStack(spacing: 0) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                row(item, index: index)
+                                    .id(item.id)
+                            }
+                        }
+                        .padding(.vertical, Self.verticalPadding)
+                        .onAppear { scrollToSelection(proxy) }
+                        .onChange(of: selectedIndex) { _, _ in scrollToSelection(proxy) }
+                    }
+                }
+                .frame(maxHeight: Self.height(rowCount: items.count))
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(width: 320, alignment: .leading)
+        .background(
+            Color(nsColor: .controlBackgroundColor),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.primary.opacity(0.2), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
+    }
+
+    private var emptyText: String {
+        switch mode {
+        case .model: return "No matching models"
+        case .thinking: return "No matching levels"
+        case .commands, .closed: return "No matching commands"
+        }
+    }
+
+    private func scrollToSelection(_ proxy: ScrollViewProxy) {
+        guard items.indices.contains(selectedIndex) else { return }
+        proxy.scrollTo(items[selectedIndex].id, anchor: .center)
+    }
+
+    @ViewBuilder
+    private func row(_ item: SlashCommandItem, index: Int) -> some View {
+        let isSelected = index == selectedIndex
+        HStack(spacing: 6) {
+            Text(label(for: item))
+                .font(.callout)
+                .foregroundStyle(Color.primary)
+            if let detail = detail(for: item) {
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: Self.rowHeight)
+        .contentShape(Rectangle())
+        .background(
+            isSelected
+                ? RoundedRectangle(cornerRadius: 5).fill(Color.accentColor.opacity(0.18))
+                : nil
+        )
+        .onTapGesture { onSelect(index) }
+    }
+
+    /// Level-1 rows show the command with its leading `/`; level-2 rows show
+    /// the item title as typed.
+    private func label(for item: SlashCommandItem) -> String {
+        switch item.kind {
+        case .modelCommand, .thinkingCommand, .skill: return "/\(item.title)"
+        case .model, .thinking: return item.title
+        }
+    }
+
+    /// The row's secondary text: the description at level 1 (plus the
+    /// offline note for online-only commands), the model id at level 2.
+    private func detail(for item: SlashCommandItem) -> String? {
+        var parts: [String] = []
+        switch item.kind {
+        case .modelCommand, .thinkingCommand:
+            parts.append(item.detail ?? "")
+            if !isOnline {
+                parts.append("offline")
+            }
+        case .skill:
+            parts.append(item.detail ?? "")
+        case .model:
+            parts.append(item.detail ?? "")
+        case .thinking:
+            return nil
+        }
+        let joined = parts.filter { !$0.isEmpty }.joined(separator: " — ")
+        return joined.isEmpty ? nil : joined
     }
 }
