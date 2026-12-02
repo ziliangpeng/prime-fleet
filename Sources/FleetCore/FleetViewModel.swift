@@ -939,7 +939,7 @@ public final class FleetViewModel {
     }
 
     /// Record the user's model choice; shows the confirmation dialog. The
-    /// command is only sent by `confirmModelSwitch()`.
+    /// command is only sent by `confirmModelSwitch(_:)`.
     public func requestModelSwitch(to model: AvailableModel) {
         guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return }
         pendingModelSwitch = PendingModelSwitch(
@@ -1001,7 +1001,7 @@ public final class FleetViewModel {
     }
 
     /// Record the user's thinking-level choice; shows the confirmation dialog.
-    /// The command is only sent by `confirmThinkingChange()`.
+    /// The command is only sent by `confirmThinkingChange(_:)`.
     public func requestThinkingChange(to level: ThinkingLevel) {
         guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return }
         pendingThinkingChange = PendingThinkingChange(
