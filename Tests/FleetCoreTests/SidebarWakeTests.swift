@@ -318,7 +318,7 @@ private func fakeSnapshot(
     #expect(vm.wakeError(for: "bot-gamma") == nil)
 }
 
-@Test @MainActor func wakeFailureShowsDismissibleErrorAndRowStaysOffline() async throws {
+@Test @MainActor func wakeFailureShowsErrorAndRowStaysOffline() async throws {
     let dir = makeTempDir()
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
