@@ -180,9 +180,19 @@ public enum ToolDurationFormat {
 /// current locale; no separate app preference.
 public enum TimestampText {
     /// `14:02` or `2:02 PM` per the system's 12/24-hour setting: the divider
-    /// and gutter label.
-    public static func clock(_ date: Date) -> String {
-        date.formatted(date: .omitted, time: .shortened)
+    /// and gutter label. A timestamp not on `now`'s calendar day also shows
+    /// its date (`Dec 1, 14:02`), with the year too when it differs from
+    /// `now`'s (`Dec 1, 2025, 14:02`), so the older rows of a long-lived
+    /// session stay readable (issue #93). `now` and `calendar` default to
+    /// the current date and calendar; tests inject fixed ones.
+    public static func clock(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        if calendar.isDate(date, inSameDayAs: now) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            return date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        }
+        return date.formatted(.dateTime.year().month(.abbreviated).day().hour().minute())
     }
 
     /// Full tooltip text with weekday, date and seconds (`Tue, Dec 1,

@@ -181,6 +181,77 @@ private func compactionItem(at iso: String?) -> ConversationItem {
     #expect(layout.itemDimmed == [false, false, true])
 }
 
+// MARK: - Clock text: the date on other days (issue #93)
+
+private var utcCalendar: Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "UTC")!
+    return calendar
+}
+
+private var tokyoCalendar: Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+    return calendar
+}
+
+// Reference styles in the same (current) locale the production code uses,
+// so the assertions hold on any machine locale: they pin which fields the
+// label carries, not their localized spelling.
+private func timeOnly(_ date: Date) -> String {
+    date.formatted(date: .omitted, time: .shortened)
+}
+
+private func monthDayTime(_ date: Date) -> String {
+    date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+}
+
+private func yearMonthDayTime(_ date: Date) -> String {
+    date.formatted(.dateTime.year().month(.abbreviated).day().hour().minute())
+}
+
+@Test func clockOnTheCurrentDayShowsTimeOnly() {
+    let now = date("2026-03-01T14:30:00Z")
+    // Earlier the same day, and the day's first minute: the calendar day,
+    // not the time of day, drives the branch.
+    for sameDay in ["2026-03-01T02:02:00Z", "2026-03-01T00:00:00Z"] {
+        let label = TimestampText.clock(date(sameDay), now: now, calendar: utcCalendar)
+        #expect(label == timeOnly(date(sameDay)))
+        // No month, day or year fields sneak in.
+        #expect(label != monthDayTime(date(sameDay)))
+    }
+}
+
+@Test func clockOnAPreviousDaySameYearShowsMonthDayAndTime() {
+    // Two minutes before `now`, but on the previous calendar day.
+    let now = date("2026-03-01T00:01:00Z")
+    let yesterday = date("2026-02-28T23:59:00Z")
+    let label = TimestampText.clock(yesterday, now: now, calendar: utcCalendar)
+    #expect(label == monthDayTime(yesterday))
+    // The date really is in the label, not just the time.
+    #expect(label != timeOnly(yesterday))
+}
+
+@Test func clockOnADifferentYearAlsoShowsTheYear() {
+    let now = date("2026-01-01T09:00:00Z")
+    let lastYear = date("2025-12-31T14:02:00Z")
+    #expect(
+        TimestampText.clock(lastYear, now: now, calendar: utcCalendar)
+            == yearMonthDayTime(lastYear)
+    )
+}
+
+@Test func clockDayComparisonUsesTheInjectedCalendar() {
+    // 20:00 UTC on Mar 1 and 02:00 UTC on Mar 2 are the same calendar day
+    // (Mar 2) in Tokyo but different days in UTC.
+    let now = date("2026-03-01T20:00:00Z")
+    let later = date("2026-03-02T02:00:00Z")
+    // Same Tokyo day: time only.
+    #expect(TimestampText.clock(later, now: now, calendar: tokyoCalendar) == timeOnly(later))
+    // Different UTC days: the date shows.
+    #expect(TimestampText.clock(later, now: now, calendar: utcCalendar) == monthDayTime(later))
+}
+
 // MARK: - Tool-row duration formatting
 
 @Test func toolDurationsCarryAPlusAndPadSeconds() {
