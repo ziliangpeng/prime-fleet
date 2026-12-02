@@ -11,21 +11,39 @@ import SwiftUI
 /// never for programmatic `ScrollViewProxy.scrollTo`. A scoped `.keyDown`
 /// monitor also covers keyboard scroll keys (`Page Up`, `Page Down`, `Home`,
 /// `End`, `Up`, `Down`) when focus is inside the transcript scroll view.
+///
+/// Geometry callbacks also cover the document view's frame changes (issue
+/// #90): a programmatic `scrollTo` lands on estimated row heights, and when
+/// lazy rows later measure their real heights the document grows *below* the
+/// viewport without moving the clip view's bounds — only a document frame
+/// change signals that drift.
 struct TranscriptScrollObserver: NSViewRepresentable {
     /// Called when the user scrolls the transcript, with the current bottom
     /// distance (points; positive = scrolled up) and whether the gesture moved
     /// upward (away from the bottom).
     let onUserScroll: (CGFloat, Bool) -> Void
 
-    /// Called whenever the scroll view's visible bounds change (for example
-    /// momentum landing at the bottom or a window resize), so the follow state
-    /// can resume when the bottom comes back into view.
-    let onBottomDistanceChanged: (CGFloat) -> Void
+    /// Called whenever the scroll geometry changes — the visible bounds
+    /// (momentum landing, window resize, programmatic scrolls) or the
+    /// document frame (lazy rows measuring their real heights, content
+    /// growth) — with the current bottom distance (points; positive =
+    /// scrolled up) and whether a user scroll gesture is in flight (live
+    /// scroll or a keyboard scroll step), so the follow state can resume at
+    /// the bottom and re-anchor after layout drift without fighting the
+    /// user's own scrolling.
+    let onBottomDistanceChanged: (CGFloat, Bool) -> Void
+
+    /// Handle for scrolling the attached scroll view to its measured bottom
+    /// (issue #90): `ScrollViewProxy.scrollTo` lands on estimated row
+    /// heights, so the view re-anchors through the real AppKit bounds when
+    /// layout drift leaves the true bottom below the viewport.
+    let bottomScroller: TranscriptBottomScroller
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onUserScroll: onUserScroll,
-            onBottomDistanceChanged: onBottomDistanceChanged
+            onBottomDistanceChanged: onBottomDistanceChanged,
+            bottomScroller: bottomScroller
         )
     }
 
@@ -83,7 +101,8 @@ struct TranscriptScrollObserver: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         var onUserScroll: (CGFloat, Bool) -> Void
-        var onBottomDistanceChanged: (CGFloat) -> Void
+        var onBottomDistanceChanged: (CGFloat, Bool) -> Void
+        let bottomScroller: TranscriptBottomScroller
 
         private weak var scrollView: NSScrollView?
         private var lastKnownOriginY: CGFloat?
@@ -91,11 +110,19 @@ struct TranscriptScrollObserver: NSViewRepresentable {
         private var liveScrollLastOriginY: CGFloat?
         private var liveScrollStartDistance: CGFloat?
         private var liveScrollMovedUp = false
+        /// True between a keyboard scroll key press and the completion of its
+        /// async origin measurement, so geometry changes in that window count
+        /// as user-driven (issue #90).
+        private var keyboardScrollInFlight = false
+        /// The document view currently observed for frame changes; SwiftUI
+        /// can swap it, and the observers must follow (issue #90).
+        private weak var observedDocumentView: NSView?
 
         private let tokens = ObserverTokens()
 
         private final class ObserverTokens: @unchecked Sendable {
             var observers: [any NSObjectProtocol] = []
+            var documentObservers: [any NSObjectProtocol] = []
             var keyMonitor: Any?
         }
 
@@ -105,10 +132,12 @@ struct TranscriptScrollObserver: NSViewRepresentable {
 
         init(
             onUserScroll: @escaping (CGFloat, Bool) -> Void,
-            onBottomDistanceChanged: @escaping (CGFloat) -> Void
+            onBottomDistanceChanged: @escaping (CGFloat, Bool) -> Void,
+            bottomScroller: TranscriptBottomScroller
         ) {
             self.onUserScroll = onUserScroll
             self.onBottomDistanceChanged = onBottomDistanceChanged
+            self.bottomScroller = bottomScroller
         }
 
         func attach(to scrollView: NSScrollView) {
@@ -116,9 +145,11 @@ struct TranscriptScrollObserver: NSViewRepresentable {
             detach()
             self.scrollView = scrollView
             lastKnownOriginY = scrollView.contentView.bounds.origin.y
+            bottomScroller.attach(scrollView)
 
             let center = NotificationCenter.default
             scrollView.contentView.postsBoundsChangedNotifications = true
+            syncDocumentObservers()
 
             tokens.observers.append(
                 center.addObserver(
@@ -170,16 +201,58 @@ struct TranscriptScrollObserver: NSViewRepresentable {
                 NotificationCenter.default.removeObserver(observer)
             }
             tokens.observers.removeAll()
+            removeDocumentObservers()
             if let keyMonitor = tokens.keyMonitor {
                 NSEvent.removeMonitor(keyMonitor)
                 tokens.keyMonitor = nil
             }
             scrollView = nil
+            bottomScroller.detach()
             resetLiveScrollTracking()
+        }
+
+        /// Whether a user scroll gesture currently owns the viewport: a live
+        /// scroll (trackpad, wheel, scroller drag, momentum) or a keyboard
+        /// scroll step between key press and measurement.
+        var userScrollActive: Bool {
+            liveScrollStartOriginY != nil || keyboardScrollInFlight
+        }
+
+        /// Observe the scroll view's current document view for frame changes
+        /// (issue #90): when lazy rows measure their real heights after a
+        /// programmatic scroll, the document frame grows without the clip
+        /// view's bounds moving. Re-installs when SwiftUI swaps the document
+        /// view.
+        func syncDocumentObservers() {
+            guard let scrollView, let documentView = scrollView.documentView else { return }
+            guard observedDocumentView !== documentView else { return }
+            removeDocumentObservers()
+            observedDocumentView = documentView
+            documentView.postsFrameChangedNotifications = true
+            tokens.documentObservers.append(
+                NotificationCenter.default.addObserver(
+                    forName: NSView.frameDidChangeNotification,
+                    object: documentView,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.handleGeometryChange() }
+                }
+            )
+        }
+
+        private func removeDocumentObservers() {
+            for observer in tokens.documentObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            tokens.documentObservers.removeAll()
+            observedDocumentView = nil
         }
 
         deinit {
             for observer in tokens.observers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            for observer in tokens.documentObservers {
                 NotificationCenter.default.removeObserver(observer)
             }
             if let keyMonitor = tokens.keyMonitor {
@@ -272,10 +345,18 @@ struct TranscriptScrollObserver: NSViewRepresentable {
         }
 
         private func handleBoundsDidChange() {
+            handleGeometryChange()
+        }
+
+        /// One geometry reading: visible-bounds and document-frame changes
+        /// both land here, with the user-gesture flag so the follow state can
+        /// tell layout drift from the user's own scrolling (issue #90).
+        private func handleGeometryChange() {
             guard let scrollView else { return }
+            syncDocumentObservers()
             lastKnownOriginY = scrollView.contentView.bounds.origin.y
             guard let distance = bottomDistance(of: scrollView) else { return }
-            onBottomDistanceChanged(distance)
+            onBottomDistanceChanged(distance, userScrollActive)
         }
 
         private func handleKeyDown(_ event: NSEvent) {
@@ -291,7 +372,9 @@ struct TranscriptScrollObserver: NSViewRepresentable {
             }
 
             let beforeOriginY = scrollView.contentView.bounds.origin.y
+            keyboardScrollInFlight = true
             DispatchQueue.main.async { [weak self, weak scrollView] in
+                defer { self?.keyboardScrollInFlight = false }
                 guard let self, let scrollView else { return }
                 let afterOriginY = scrollView.contentView.bounds.origin.y
                 guard afterOriginY != beforeOriginY,
@@ -314,5 +397,40 @@ struct TranscriptScrollObserver: NSViewRepresentable {
                 self.onUserScroll(afterDistance, movedUp)
             }
         }
+    }
+}
+
+/// Scrolls the transcript's enclosing `NSScrollView` to the measured bottom
+/// of its document view (issue #90).
+///
+/// SwiftUI's `ScrollViewProxy.scrollTo(bottomID, anchor: .bottom)` computes
+/// its target offset from the *estimated* heights of not-yet-materialized
+/// lazy rows; when those rows measure their real (taller) heights, the
+/// document grows below the viewport and the view stops short of the true
+/// bottom. The document view's AppKit bounds are the real, measured layout,
+/// so scrolling the clip view to `document.maxY - clip.height` lands at the
+/// true bottom and converges.
+@MainActor
+final class TranscriptBottomScroller {
+    private weak var scrollView: NSScrollView?
+
+    /// Called by `TranscriptScrollObserver` when it locates the scroll view.
+    fileprivate func attach(_ scrollView: NSScrollView) {
+        self.scrollView = scrollView
+    }
+
+    /// Called by `TranscriptScrollObserver` when the observer goes away.
+    fileprivate func detach() {
+        scrollView = nil
+    }
+
+    /// Scroll so the bottom of the document view's measured bounds aligns
+    /// with the bottom of the visible area. A no-op while detached.
+    func scrollToMeasuredBottom() {
+        guard let scrollView, let documentView = scrollView.documentView else { return }
+        let clip = scrollView.contentView
+        let targetY = documentView.bounds.maxY - clip.bounds.height
+        clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: targetY))
+        scrollView.reflectScrolledClipView(clip)
     }
 }

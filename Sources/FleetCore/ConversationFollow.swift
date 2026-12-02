@@ -132,6 +132,30 @@ public struct ConversationFollowState: Equatable, Sendable {
         }
     }
 
+    /// Whether a layout-driven geometry change should re-scroll to the
+    /// bottom (issue #90).
+    ///
+    /// A programmatic `scrollTo(bottomID, anchor: .bottom)` computes its
+    /// offset from the estimated heights of not-yet-materialized lazy rows;
+    /// when those rows then measure their real (taller) heights, the document
+    /// grows below the viewport and the view sits above the true bottom with
+    /// nothing left to correct it. The same drift happens when content grows
+    /// or the window resizes while following.
+    ///
+    /// Re-scrolling is correct only while following (the contract is "stay at
+    /// the bottom"), only when the content now extends measurably below the
+    /// viewport (past `bottomThreshold`, so micro-jitter never loops), and
+    /// never while a user scroll gesture is in flight — the gesture owns the
+    /// viewport then, and re-scrolling would fight the user.
+    public func shouldReAnchorAfterLayoutChange(
+        bottomDistance: CGFloat?,
+        userScrollActive: Bool
+    ) -> Bool {
+        guard isFollowing, !userScrollActive else { return false }
+        guard let bottomDistance else { return false }
+        return bottomDistance > bottomThreshold
+    }
+
     /// Notify that new content arrived at the bottom of the transcript (new or
     /// updated items, working/waking indicator). Returns `true` when the view
     /// should auto-scroll to the bottom; otherwise flags unseen content for the
