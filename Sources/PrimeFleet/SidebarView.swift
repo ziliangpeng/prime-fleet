@@ -17,6 +17,18 @@ struct SidebarView: View {
     /// back and the arrow keys navigate the rows again.
     var sidebarFocus: FocusState<AppFocusTarget?>.Binding
     @Environment(\.colorScheme) private var colorScheme
+    /// Whether the Retired / Archived footers are expanded (issue #99);
+    /// collapsed at rest, per app run.
+    @State private var isRetiredExpanded = false
+    @State private var isArchivedExpanded = false
+
+    /// Rows of the visible list's recovery footer (issue #99): retired bots
+    /// in Bots, archived sessions in Sessions.
+    private var visibleFooterRows: Int {
+        viewModel.visibleList == .bots
+            ? viewModel.retiredBots.count
+            : viewModel.archivedSessions.count
+    }
 
     private var listBinding: Binding<SidebarListKind> {
         Binding(
@@ -71,9 +83,13 @@ struct SidebarView: View {
             .padding(.bottom, 6)
 
             Group {
+                // Issue #99: the footer alone is content too — every active
+                // bot retired (or every session archived) still shows the
+                // list with its recovery footer, not the empty state.
                 if viewModel.hasLoadedRoster
                     && viewModel.pinnedEntries.isEmpty
                     && viewModel.recentEntries.isEmpty
+                    && visibleFooterRows == 0
                 {
                     emptyState
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -85,12 +101,14 @@ struct SidebarView: View {
                                     ForEach(viewModel.pinnedEntries, id: \.key) { entry in
                                         SidebarRowView(
                                             entry: entry,
+                                            isSelected: viewModel.selectedKey == entry.key,
                                             isWorking: viewModel.isWorking(entry),
                                             isUnread: viewModel.isUnread(entry.key),
                                             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
                                             now: context.date,
                                             shortcutNumber: commandKeyMonitor.isCommandHeld
-                                                ? viewModel.shortcutNumber(for: entry) : nil
+                                                ? viewModel.shortcutNumber(for: entry) : nil,
+                                            viewModel: viewModel
                                         )
                                         .tag(entry.key)
                                         .listRowBackground(
@@ -100,6 +118,7 @@ struct SidebarView: View {
                                             Button("Unpin") {
                                                 viewModel.unpin(entry.key)
                                             }
+                                            retireOrArchiveMenuItem(for: entry)
                                         }
                                     }
                                     .onMove { source, destination in
@@ -113,18 +132,64 @@ struct SidebarView: View {
                                     ForEach(viewModel.recentEntries, id: \.key) { entry in
                                         SidebarRowView(
                                             entry: entry,
+                                            isSelected: viewModel.selectedKey == entry.key,
                                             isWorking: viewModel.isWorking(entry),
                                             isUnread: viewModel.isUnread(entry.key),
                                             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
                                             now: context.date,
                                             shortcutNumber: commandKeyMonitor.isCommandHeld
-                                                ? viewModel.shortcutNumber(for: entry) : nil
+                                                ? viewModel.shortcutNumber(for: entry) : nil,
+                                            viewModel: viewModel
                                         )
                                         .tag(entry.key)
                                         .contextMenu {
                                             Button("Pin") {
                                                 viewModel.pin(entry.key)
                                             }
+                                            retireOrArchiveMenuItem(for: entry)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Issue #99: the collapsed recovery footers. The
+                            // Retired footer belongs to the Bots list, the
+                            // Archived footer to the Sessions list; each shows
+                            // only while it has rows.
+                            if viewModel.visibleList == .bots, !viewModel.retiredBots.isEmpty {
+                                recoveryFooter(
+                                    title: "Retired (\(viewModel.retiredBots.count))",
+                                    isExpanded: $isRetiredExpanded
+                                ) {
+                                    ForEach(viewModel.retiredBots, id: \.name) { bot in
+                                        HStack {
+                                            Text(bot.name)
+                                                .lineLimit(1)
+                                                .foregroundStyle(.secondary)
+                                            Spacer(minLength: 4)
+                                            Button("Reinstate") {
+                                                Task { await viewModel.reinstateBot(bot.name) }
+                                            }
+                                            .controlSize(.small)
+                                        }
+                                    }
+                                }
+                            }
+                            if viewModel.visibleList == .sessions, !viewModel.archivedSessions.isEmpty {
+                                recoveryFooter(
+                                    title: "Archived (\(viewModel.archivedSessions.count))",
+                                    isExpanded: $isArchivedExpanded
+                                ) {
+                                    ForEach(viewModel.archivedSessions, id: \.key) { entry in
+                                        HStack {
+                                            Text(entry.displayName)
+                                                .lineLimit(1)
+                                                .foregroundStyle(.secondary)
+                                            Spacer(minLength: 4)
+                                            Button("Restore") {
+                                                viewModel.restoreArchivedSession(entry.key)
+                                            }
+                                            .controlSize(.small)
                                         }
                                     }
                                 }
@@ -132,6 +197,26 @@ struct SidebarView: View {
                         }
                         .listStyle(.sidebar)
                         .focused(sidebarFocus, equals: .sidebar)
+                        .confirmationDialog(
+                            "Retire \(viewModel.pendingRetireBot?.displayName ?? "")?",
+                            isPresented: retireDialogBinding,
+                            titleVisibility: .visible
+                        ) {
+                            Button("Retire", role: .destructive) {
+                                // Capture synchronously (#87 pattern): the
+                                // dialog's dismissal cancels `pendingRetireBot`
+                                // before a deferred Task would read it.
+                                let bot = viewModel.pendingRetireBot
+                                Task { await viewModel.confirmRetireBot(bot) }
+                            }
+                            Button("Cancel", role: .cancel) {
+                                viewModel.cancelRetireBot()
+                            }
+                        } message: {
+                            Text(
+                                "Stops any live worker, hides the bot from Bots, and keeps all files and history — 0 tokens."
+                            )
+                        }
                     }
                 }
             }
@@ -151,6 +236,51 @@ struct SidebarView: View {
                 guard viewModel.visibleList != .sessions else { return .ignored }
                 viewModel.setVisibleList(.sessions)
                 return .handled
+            }
+
+            // Issue #99: the archive Undo banner, at the sidebar's bottom
+            // for its 5-second window.
+            if let banner = viewModel.undoBanner {
+                Divider()
+                HStack(spacing: 6) {
+                    Image(systemName: "archivebox")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("Archived \(banner.name)")
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Undo") {
+                        viewModel.undoArchiveSession()
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+
+            // Issue #99: an inline line for a failed retire / reinstate /
+            // archive / restore, dismissed by the user.
+            if let lifecycleError = viewModel.lifecycleError {
+                Divider()
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                    Text(lifecycleError)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Dismiss") {
+                        viewModel.dismissLifecycleError()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
             }
 
             if let failure = viewModel.rosterFailure {
@@ -174,6 +304,59 @@ struct SidebarView: View {
                 .padding(.vertical, 8)
                 .help(failure.description)
             }
+        }
+    }
+
+    private var retireDialogBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.pendingRetireBot != nil },
+            set: { shown in
+                if !shown { viewModel.cancelRetireBot() }
+            }
+        )
+    }
+
+    /// The context-menu item of the row's archivebox action (issue #99):
+    /// "Retire Bot…" in Bots, "Archive Session" in Sessions.
+    @ViewBuilder
+    private func retireOrArchiveMenuItem(for entry: SidebarEntry) -> some View {
+        if entry.kind == .bots {
+            Button("Retire Bot…") {
+                viewModel.requestRetireBot(entry.key)
+            }
+        } else {
+            Button("Archive Session") {
+                Task { await viewModel.archiveSession(entry.key) }
+            }
+        }
+    }
+
+    /// One collapsed recovery footer (issue #99): a header row that toggles
+    /// expansion, then the rows — each carrying its own action button.
+    @ViewBuilder
+    private func recoveryFooter<Rows: View>(
+        title: String,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder rows: () -> Rows
+    ) -> some View {
+        Section {
+            if isExpanded.wrappedValue {
+                rows()
+            }
+        } header: {
+            Button {
+                withAnimation {
+                    isExpanded.wrappedValue.toggle()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isExpanded.wrappedValue ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(title)
+                }
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -234,6 +417,8 @@ struct SidebarView: View {
 
 private struct SidebarRowView: View {
     let entry: SidebarEntry
+    /// The list's selected row keeps its archive action visible (issue #99).
+    let isSelected: Bool
     let isWorking: Bool
     let isUnread: Bool
     /// A failed subagent descendant the user has not seen yet (issue #50).
@@ -242,6 +427,9 @@ private struct SidebarRowView: View {
     /// The Cmd+1…9 shortcut number to badge the row with while Command is held,
     /// or `nil` (not held, or beyond the ninth visible row) (P4).
     let shortcutNumber: Int?
+    /// Whether the pointer hovers the row; the archive action follows it
+    /// (issue #99).
+    @State private var isHovered = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -299,9 +487,82 @@ private struct SidebarRowView: View {
                     )
                     .accessibilityLabel("Shortcut Command \(shortcutNumber)")
             }
+
+            // Issue #99: the trailing archivebox action, hidden at rest and
+            // shown while the row is hovered or selected.
+            if isHovered || isSelected {
+                ArchiveActionButton(entry: entry, viewModel: viewModel)
+            }
         }
         .padding(.vertical, 2)
         .opacity(entry.isOnline ? 1.0 : 0.5)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    /// The row's owner: the archive action routes back into the view model
+    /// (issue #99).
+    let viewModel: FleetViewModel
+
+    init(
+        entry: SidebarEntry,
+        isSelected: Bool,
+        isWorking: Bool,
+        isUnread: Bool,
+        hasSubagentFailure: Bool,
+        now: Date,
+        shortcutNumber: Int?,
+        viewModel: FleetViewModel
+    ) {
+        self.entry = entry
+        self.isSelected = isSelected
+        self.isWorking = isWorking
+        self.isUnread = isUnread
+        self.hasSubagentFailure = hasSubagentFailure
+        self.now = now
+        self.shortcutNumber = shortcutNumber
+        self.viewModel = viewModel
+    }
+}
+
+/// The compact trailing icon button of the Retire / Archive row action
+/// (issue #99): the SF Symbol `archivebox`, a subtle hover tint, and the
+/// list-specific tooltip. The action itself is the one the context menu and
+/// the view model expose: Retire opens the confirmation, Archive runs at
+/// once.
+private struct ArchiveActionButton: View {
+    let entry: SidebarEntry
+    let viewModel: FleetViewModel
+    @State private var isHovered = false
+
+    private var tooltip: String {
+        entry.kind == .bots ? "Retire bot" : "Archive session"
+    }
+
+    var body: some View {
+        Button(action: handleTap) {
+            Image(systemName: "archivebox")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(isHovered ? Color.primary.opacity(0.08) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .help(tooltip)
+        .onHover { isHovered = $0 }
+    }
+
+    private func handleTap() {
+        if entry.kind == .bots {
+            viewModel.requestRetireBot(entry.key)
+        } else {
+            Task { await viewModel.archiveSession(entry.key) }
+        }
     }
 }
 

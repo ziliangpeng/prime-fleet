@@ -160,8 +160,9 @@ terminal clients attached to the same session (A3).
 ## P8. Out of scope for v1 — CONFIRMED
 
 Aborting a turn; showing bot state files, question counts, costs, models or
-heartbeats; notifications or Dock badges; bot lifecycle actions (create, rebirth, retire, rename);
-archived sessions (the Sessions list shows drafts and live/saved sessions only); history of
+heartbeats; notifications or Dock badges; bot lifecycle actions (create, rebirth, rename —
+retire and reinstate are P12); archived sessions beyond the P12 archive/restore
+(the Sessions list shows drafts and live/saved sessions only); history of
 previous sessions of a reborn bot; images and attachments;
 search; settings UI (settings are edited in the state file); menu bar icon; login item;
 Developer ID signing.
@@ -260,3 +261,36 @@ Developer ID signing.
   and reselecting the row later (another row, then back) starts a new dwell.
 - Subagent child views are unchanged: an offline child shows its summary page only, no wake.
 - There is no wake button, no "Wake" context-menu item and no double-click wake.
+
+
+## P12. Retire and Archive — CONFIRMED (issue #99)
+
+Zero-token lifecycle actions in the sidebar, all of them reversible; no bot or
+session data is ever deleted.
+
+- **Row action button**: a compact trailing icon button (SF Symbol
+  `archivebox`), hidden at rest and shown while the row is hovered or
+  selected, on every row of both lists. Tooltip `Retire bot` in Bots,
+  `Archive session` in Sessions. Each list's context menu carries the
+  matching item (`Retire Bot…` / `Archive Session`).
+- **Retire Bot** (Bots list): opens a confirmation dialog (`Retire <name>?` —
+  it stops any live worker, hides the bot from Bots, and keeps all files and
+  history; 0 tokens). On confirm the live worker is stopped with the daemon
+  `kill` (best-effort: an already-stopped worker is not an error), `fleet.json`
+  is updated atomically (`status = "retired"`, `retired = <ISO 8601
+  timestamp>`, `.prev` backup + `.tmp` + rename, unknown keys preserved), and
+  the roster refreshes; a retired selected row moves the selection to another
+  active bot (or none). Retiring never deletes bot files or transcripts.
+- **Archive Session** (Sessions list): archives immediately, no confirmation,
+  and shows a 5-second **Undo** banner at the bottom of the sidebar. The live
+  worker is stopped with the daemon `kill` (best-effort), the session's key is
+  recorded in `state.json` (`archivedSessionKeys`, most recent first) so it is
+  hidden from the active list (Pinned/Recent), and Undo (within the window)
+  removes the key again.
+- **Recovery footers**: at the bottom of the Bots list a collapsed
+  `Retired (N)` disclosure row (shown when at least one retired bot exists)
+  that expands to list retired bots, each with a **Reinstate** button
+  (`status = "active"`, `retired` removed, atomic write, refresh). At the
+  bottom of the Sessions list a collapsed `Archived (N)` row that expands to
+  list archived sessions, each with a **Restore** button (the key leaves
+  `archivedSessionKeys`).

@@ -155,6 +155,10 @@ public struct AppState: Equatable, Sendable {
     /// How the transcript shows timestamps (issue #76): centered gap
     /// dividers (default) or a per-item left gutter.
     public var timestampMode: TranscriptTimestampMode
+    /// Session keys the user archived from the Sessions list (issue #99),
+    /// most recent first. They stay out of the active list (Pinned/Recent)
+    /// and feed the Archived footer until restored.
+    public var archivedSessionKeys: [String]
 
     public init(
         version: Int = currentVersion,
@@ -167,7 +171,8 @@ public struct AppState: Equatable, Sendable {
         sidebarList: SidebarListKind = .bots,
         subagentPanelOpenedAt: [String: Date] = [:],
         subagentPanelWidth: Double? = nil,
-        timestampMode: TranscriptTimestampMode = .gaps
+        timestampMode: TranscriptTimestampMode = .gaps,
+        archivedSessionKeys: [String] = []
     ) {
         self.version = version
         self.pinned = pinned
@@ -180,6 +185,7 @@ public struct AppState: Equatable, Sendable {
         self.subagentPanelOpenedAt = subagentPanelOpenedAt
         self.subagentPanelWidth = subagentPanelWidth
         self.timestampMode = timestampMode
+        self.archivedSessionKeys = archivedSessionKeys
     }
 }
 
@@ -195,6 +201,7 @@ extension AppState: Codable {
         case version
         case subagentPanelWidth
         case timestampMode
+        case archivedSessionKeys
     }
 
     /// Tolerates missing keys (the file is user-editable) but stays strict
@@ -227,6 +234,9 @@ extension AppState: Codable {
         // of failing the whole state file.
         let rawMode = (try? c.decodeIfPresent(String.self, forKey: .timestampMode)) ?? nil
         timestampMode = rawMode.flatMap(TranscriptTimestampMode.init(rawValue:)) ?? .gaps
+        // Issue #99: tolerant like the rest — a missing or wrongly typed
+        // key degrades to "nothing archived" instead of failing the state.
+        archivedSessionKeys = (try? c.decodeIfPresent([String].self, forKey: .archivedSessionKeys)) ?? []
     }
 
     /// Writes only the unified form (issue #11): both lists as objects, the
@@ -244,6 +254,9 @@ extension AppState: Codable {
         try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
         try c.encodeIfPresent(subagentPanelWidth, forKey: .subagentPanelWidth)
         try c.encode(timestampMode, forKey: .timestampMode)
+        if !archivedSessionKeys.isEmpty {
+            try c.encode(archivedSessionKeys, forKey: .archivedSessionKeys)
+        }
     }
 }
 

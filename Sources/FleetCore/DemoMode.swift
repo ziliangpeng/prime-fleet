@@ -147,6 +147,8 @@ public final class DemoDaemonServer: @unchecked Sendable {
     private var setModelFailureMessage: String?
     private var setThinkingFailureMessage: String?
     private var statusQueryFailureMessage: String?
+    /// Issue #99: `activeSessionId`s the fake daemon was asked to `kill`.
+    private var killedSessions: [String] = []
 
     public init(
         sessions: [DemoSession] = DemoFixtures.defaultSessions(),
@@ -391,6 +393,12 @@ public final class DemoDaemonServer: @unchecked Sendable {
     /// `cron_list`, `get_rlm_children`) respond `success: false`.
     public func setStatusQueryFailure(_ message: String?) {
         lock.withLock { statusQueryFailureMessage = message }
+    }
+
+    /// The `activeSessionId`s of every `kill` the fake daemon received, in
+    /// order (issue #99).
+    public func recordedKills() -> [String] {
+        lock.withLock { killedSessions }
     }
 
     /// Broadcast a bare `{"type":"heartbeats_changed"}` frame to every
@@ -1192,6 +1200,47 @@ public final class DemoDaemonServer: @unchecked Sendable {
                         ])
                     ]),
                 ])
+            }
+            if let encoded = encodeLine(response) {
+                writeAll(fd: fd, text: encoded)
+            }
+
+        case "kill":
+            // Issue #99: stop the session's live worker. The session keeps
+            // its row (like the real daemon's `list all`, which keeps saved
+            // sessions) but reports no `workerState`, so it turns offline.
+            let activeId = cmd["activeSessionId"]?.stringValue ?? ""
+            let known: Bool = lock.withLock {
+                killedSessions.append(activeId)
+                guard var session = sessions[activeId] else { return false }
+                session.online = false
+                session.activity = "idle"
+                session.lastActivityAt = Date()
+                if session.messages.isEmpty {
+                    // Keep a minimal saved row so a later wake (create with
+                    // the session file) has history to restore.
+                    savedSessions[session.sessionId, default: session].messages = [
+                        .object([
+                            "role": .string("user"),
+                            "content": .string("Hello from a fake bot."),
+                            "timestamp": .string(isoString(Date().addingTimeInterval(-3600))),
+                        ]),
+                    ]
+                }
+                sessions[activeId] = session
+                return true
+            }
+            let response: JSONValue
+            if known {
+                response = .object([
+                    "type": .string("response"),
+                    "id": .string(id),
+                    "command": .string("kill"),
+                    "success": .bool(true),
+                    "data": .object([:]),
+                ])
+            } else {
+                response = refusal(id, "kill", "no such session: \(activeId)")
             }
             if let encoded = encodeLine(response) {
                 writeAll(fd: fd, text: encoded)
@@ -2109,6 +2158,7 @@ public final class DemoEnvironment: @unchecked Sendable {
         let sender = DaemonSessionSender(cliPath: cliPath)
         let creator = DaemonSessionCreator(cliPath: cliPath)
         let statusController = DaemonStatusController(cliPath: cliPath)
+        let killer = DaemonSessionKiller(cliPath: cliPath)
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: dir).path
         }
@@ -2119,6 +2169,8 @@ public final class DemoEnvironment: @unchecked Sendable {
             sender: sender,
             creator: creator,
             statusController: statusController,
+            fleetStore: FleetStore(url: fleetFile.url),
+            killer: killer,
             sessionPath: resolveSessionPath,
             isDemoMode: true,
             foregroundInterval: foregroundInterval,

@@ -46,6 +46,12 @@
 /// page built from roster rows and the parent's child-terminal notices, and
 /// a deleted viewed child falls back to its parent with a notice. Nothing is
 /// ever sent to a child.
+///
+/// Issue #99 adds the zero-token lifecycle actions: Retire Bot (a confirmed
+/// `fleet.json` edit plus a best-effort daemon `kill` of the live worker)
+/// and Archive Session (a `state.json` key plus the same best-effort kill),
+/// each with its recovery path — Reinstate in the Retired footer, Undo and
+/// the Archived footer's Restore. Files and transcripts are never deleted.
 import Foundation
 import Observation
 
@@ -177,6 +183,19 @@ public final class FleetViewModel {
     /// for the new session's first message (P9).
     public private(set) var inputFocusRequestID: UInt64 = 0
 
+    // MARK: - Retire / Archive state (issue #99)
+
+    /// The bot awaiting the Retire confirmation dialog; `nil` when none.
+    public private(set) var pendingRetireBot: SidebarEntry?
+    /// Retired `fleet.json` entries of the last roster snapshot, in file
+    /// order (the Retired footer, issue #99).
+    public private(set) var retiredBots: [FleetEntry] = []
+    /// The archived session of the 5-second Undo banner; `nil` when none.
+    public private(set) var undoBanner: ArchivedUndoBanner?
+    /// Error of the last Retire / Reinstate / Archive / Restore; shown as a
+    /// line in the sidebar (issue #99).
+    public private(set) var lifecycleError: String?
+
     // MARK: - Dependencies & internals
 
     private let store: StateStore
@@ -185,6 +204,14 @@ public final class FleetViewModel {
     private let sender: any SessionSender
     private let creator: any SessionCreator
     private let statusController: (any SessionStatusController)?
+    /// Writes `fleet.json` for Retire / Reinstate (issue #99); `nil` in old
+    /// test rigs that never exercise the actions.
+    private let fleetStore: FleetStore?
+    /// Sends the daemon `kill` for Retire / Archive (issue #99); `nil` in
+    /// test rigs using a recording fake instead.
+    private let killer: (any SessionKiller)?
+    /// How long the archive Undo banner stays (issue #99).
+    private let undoBannerDuration: TimeInterval
     /// Wake state and logic shared by the dwell wake, Retry and send-on-offline
     /// (issues #82, #83): waking rows, wake errors, the selection dwell and
     /// the post-wake overlay.
@@ -206,6 +233,12 @@ public final class FleetViewModel {
 
     /// Every root's subagent tree of the last roster snapshot (issue #50).
     private var subagentForest: SubagentForest = .empty
+    /// Roster rows of archived sessions (issue #99): the active Sessions
+    /// list hides them, the Archived footer lists them. Keyed by session key;
+    /// rows the daemon stops reporting keep their last known shape.
+    private var archivedEntries: [String: SidebarEntry] = [:]
+    /// The auto-dismiss task of the archive Undo banner (issue #99).
+    private var undoBannerTask: Task<Void, Never>?
     /// Sidebar keys whose root has a failed descendant the user has not
     /// seen yet (the red dot, issue #50).
     private var subagentFailureKeys: Set<String> = []
@@ -238,6 +271,9 @@ public final class FleetViewModel {
         sender: any SessionSender = DaemonSessionSender(),
         creator: any SessionCreator = DaemonSessionCreator(),
         statusController: (any SessionStatusController)? = nil,
+        fleetStore: FleetStore? = nil,
+        killer: (any SessionKiller)? = DaemonSessionKiller(),
+        undoBannerDuration: TimeInterval = 5,
         sessionPath: @escaping @Sendable (String) -> String = {
             AgentPaths.transcriptURL(sessionId: $0).path
         },
@@ -256,6 +292,9 @@ public final class FleetViewModel {
         self.sender = sender
         self.creator = creator
         self.statusController = statusController
+        self.fleetStore = fleetStore
+        self.killer = killer
+        self.undoBannerDuration = undoBannerDuration
         self.wakeCoordinator = WakeCoordinator(
             openSavedSession: { try await sender.openSavedSession(sessionPath: $0) },
             sessionPath: sessionPath,
@@ -305,6 +344,7 @@ public final class FleetViewModel {
         let sender = DaemonSessionSender(cliPath: cliPath, socketPath: socketPath)
         let creator = DaemonSessionCreator(cliPath: cliPath, socketPath: socketPath)
         let statusController = DaemonStatusController(cliPath: cliPath, socketPath: socketPath)
+        let killer = DaemonSessionKiller(cliPath: cliPath, socketPath: socketPath)
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: agentDirectory).path
         }
@@ -315,6 +355,8 @@ public final class FleetViewModel {
             sender: sender,
             creator: creator,
             statusController: statusController,
+            fleetStore: FleetStore(url: fleetFile.url),
+            killer: killer,
             sessionPath: resolveSessionPath,
             isDemoMode: isDemoMode
         )
@@ -880,6 +922,160 @@ public final class FleetViewModel {
         } catch {
             wakeCoordinator.endWake(id)
             wakeCoordinator.recordFailure(id, message: String(describing: error))
+        }
+    }
+
+
+    // MARK: - Retire / Archive (issue #99)
+
+    /// The archive Undo banner (issue #99): the archived session whose Undo
+    /// button is showing.
+    public struct ArchivedUndoBanner: Equatable, Sendable {
+        public let key: String
+        public let name: String
+    }
+
+    /// Archived sessions in `archivedSessionKeys` order (most recent first,
+    /// issue #99): the Archived footer's rows. A key without a known roster
+    /// row (the daemon stopped listing it) falls back to a bare row named by
+    /// its key, so Restore is always offered.
+    public var archivedSessions: [SidebarEntry] {
+        state.archivedSessionKeys.map { key in
+            archivedEntries[key] ?? SidebarEntry(
+                kind: .sessions,
+                key: key,
+                sessionId: key,
+                isOnline: false
+            )
+        }
+    }
+
+    /// Open the Retire confirmation for the visible Bots row `key`
+    /// (the archivebox button or "Retire Bot…" menu item, issue #99).
+    public func requestRetireBot(_ key: String) {
+        guard let entry = entriesByList[.bots]?[key] else { return }
+        pendingRetireBot = entry
+    }
+
+    /// Dismiss the Retire confirmation without changing anything.
+    public func cancelRetireBot() {
+        pendingRetireBot = nil
+    }
+
+    /// The user confirmed the Retire dialog: stop the live worker (a
+    /// best-effort daemon `kill`; a worker that already stopped is not a
+    /// failure), write `status: "retired"` + the `retired` timestamp to
+    /// `fleet.json`, and refresh. Files and transcripts are never deleted.
+    /// A selected retired bot loses its selection in the refresh's fallback.
+    ///
+    /// The caller passes the bot it captured synchronously when the dialog's
+    /// button was tapped, like the model switch's confirm (#87): dismissing
+    /// the dialog runs the `isPresented` binding's `set(false)`, which cancels
+    /// `pendingRetireBot` — a deferred `Task` reading the property afterwards
+    /// would find it already cancelled and retire nothing. `nil` retires
+    /// nothing.
+    public func confirmRetireBot(_ bot: SidebarEntry?) async {
+        pendingRetireBot = nil
+        guard let entry = bot else { return }
+        guard let fleetStore else {
+            lifecycleError = "Retire is unavailable (no fleet.json writer)"
+            return
+        }
+        await stopWorkerIfOnline(entry)
+        do {
+            try fleetStore.retireBot(named: entry.key, at: now())
+        } catch {
+            lifecycleError = String(describing: error)
+            return
+        }
+        await refreshNow()
+    }
+
+    /// Reinstate a retired bot from the Retired footer: `status: "active"`,
+    /// `retired` removed (issue #99).
+    public func reinstateBot(_ name: String) async {
+        guard let fleetStore else {
+            lifecycleError = "Reinstate is unavailable (no fleet.json writer)"
+            return
+        }
+        do {
+            try fleetStore.reinstateBot(named: name)
+        } catch {
+            lifecycleError = String(describing: error)
+            return
+        }
+        await refreshNow()
+    }
+
+    /// Archive the visible Sessions row `key` at once — no confirmation
+    /// (issue #99): stop the live worker (best-effort `kill`), hide the row
+    /// from the active list by recording its key in `state.json`, and show
+    /// the 5-second Undo banner.
+    public func archiveSession(_ key: String) async {
+        let id = SidebarEntryID(.sessions, key)
+        guard let entry = entriesByList[.sessions]?[key] else { return }
+        await stopWorkerIfOnline(entry)
+        if !state.archivedSessionKeys.contains(key) {
+            state.archivedSessionKeys.insert(key, at: 0)
+        }
+        // The row leaves the active list now; its draft and pending bubbles
+        // die with it (a Restore starts fresh).
+        archivedEntries[key] = entry
+        draftsByEntry.removeValue(forKey: id)
+        pendingMessagesByEntry.removeValue(forKey: id)
+        sendErrorByEntry.removeValue(forKey: id)
+        persistState()
+        recomputeSections(.sessions)
+        await refreshNow()
+        showUndoBanner(for: entry)
+    }
+
+    /// Undo the banner's archive within its 5 s window (issue #99): the key
+    /// leaves `archivedSessionKeys` and the row returns with the next refresh.
+    public func undoArchiveSession() {
+        guard let banner = undoBanner else { return }
+        restoreArchivedSession(banner.key)
+    }
+
+    /// Restore an archived session from the Archived footer (issue #99).
+    public func restoreArchivedSession(_ key: String) {
+        undoBannerTask?.cancel()
+        undoBannerTask = nil
+        undoBanner = nil
+        guard state.archivedSessionKeys.contains(key) else { return }
+        state.archivedSessionKeys.removeAll { $0 == key }
+        archivedEntries.removeValue(forKey: key)
+        persistState()
+        Task { [weak self] in
+            await self?.refreshNow()
+        }
+    }
+
+    /// Dismiss the lifecycle error line (issue #99).
+    public func dismissLifecycleError() {
+        lifecycleError = nil
+    }
+
+    /// Stop `entry`'s live worker with the daemon `kill` (issue #99). The
+    /// kill is best-effort: the row may have gone offline since the roster
+    /// refresh, and an already-stopped worker is exactly the goal — so any
+    /// error is ignored and the flow continues.
+    private func stopWorkerIfOnline(_ entry: SidebarEntry) async {
+        guard entry.isOnline, let activeId = entry.activeSessionId, let killer else { return }
+        try? await killer.kill(activeSessionId: activeId)
+    }
+
+    private func showUndoBanner(for entry: SidebarEntry) {
+        undoBanner = ArchivedUndoBanner(key: entry.key, name: entry.displayName)
+        let duration = undoBannerDuration
+        undoBannerTask?.cancel()
+        undoBannerTask = Task { [weak self] in
+            let nanoseconds = UInt64(max(0, duration) * 1_000_000_000)
+            if nanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: nanoseconds)
+            }
+            guard !Task.isCancelled else { return }
+            self?.undoBanner = nil
         }
     }
 
@@ -2063,15 +2259,30 @@ public final class FleetViewModel {
             }
         }
 
+        // Retired bots feed the Retired footer (issue #99); the active rows
+        // stay untouched by it.
+        retiredBots = snapshot.retiredBots
+
         entriesByList[.bots] = applyingRosterRows(
             list: .bots,
             previous: entriesByList[.bots] ?? [:],
             next: Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.key, $0) })
         )
+        // Archived sessions (issue #99) leave the active list and keep their
+        // rows for the Archived footer; a Restore returns them through the
+        // next refresh.
+        let archivedKeys = Set(state.archivedSessionKeys)
+        var nextSessions: [String: SidebarEntry] = [:]
+        for entry in snapshot.sessions where !archivedKeys.contains(entry.key) {
+            nextSessions[entry.key] = entry
+        }
+        for entry in snapshot.sessions where archivedKeys.contains(entry.key) {
+            archivedEntries[entry.key] = entry
+        }
         entriesByList[.sessions] = applyingRosterRows(
             list: .sessions,
             previous: entriesByList[.sessions] ?? [:],
-            next: Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.key, $0) })
+            next: nextSessions
         )
         // Provisional rows of just-created sessions survive refreshes while
         // the roster lags and merge away once the real row appears (#36).
