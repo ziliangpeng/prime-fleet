@@ -169,10 +169,10 @@ previous sessions of a reborn bot; images and attachments;
 search; settings UI (settings are edited in the state file); menu bar icon; login item;
 Developer ID signing.
 
-## P9. New session — CONFIRMED (issues #27, #49)
+## P9. New session — CONFIRMED (issues #27, #49, #103)
 
-- A small "+" button in the sidebar header, next to the Bots | Sessions control, shown only while
-  the Sessions list is visible; also Sidebar menu items "New Session" with `Cmd+N` and
+- A small "+" button in the sidebar header, next to the Bots | Sessions control, always shown on
+  both the Bots and Sessions lists (issue #103); also Sidebar menu items "New Session" with `Cmd+N` and
   "New Session with Options…" with `Cmd+Shift+N`. All of them also work from the Bots list and
   switch to Sessions (as the conversation pane follows the new row). The two keyboard shortcuts
   are matched exactly (a local key monitor owns every N+Command key event ahead of menu matching,

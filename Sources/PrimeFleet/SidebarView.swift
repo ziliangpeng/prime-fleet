@@ -60,23 +60,22 @@ struct SidebarView: View {
                 .labelsHidden()
                 .help("Ctrl+Tab switches between Bots and Sessions")
 
-                // Issue #49: a plain click creates right away in the home
-                // directory; Option-click keeps the sheet (issue #27). Only
-                // offered where the result is shown.
-                if viewModel.visibleList == .sessions {
-                    Button {
-                        if isOptionClick {
-                            newSessionFlow.present()
-                        } else {
-                            newSessionFlow.quickCreate(viewModel: viewModel)
-                        }
-                    } label: {
-                        Image(systemName: "plus")
+                // Issue #103: always offered, on both the Bots and Sessions
+                // lists, so the segmented control never shifts when the tab
+                // changes. Issue #49: a plain click creates right away in the
+                // home directory; Option-click keeps the sheet (issue #27).
+                Button {
+                    if isOptionClick {
+                        newSessionFlow.present()
+                    } else {
+                        newSessionFlow.quickCreate(viewModel: viewModel)
                     }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .help("New session (⌥-click for options)")
+                } label: {
+                    Image(systemName: "plus")
                 }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("New session (⌥-click for options)")
             }
             .padding(.horizontal, 10)
             .padding(.top, 8)
