@@ -83,6 +83,10 @@ to the new name.
 
 ## A7. Safety — CONFIRMED
 
-- The app never writes session files or the roster; all changes go through the daemon.
+- The app never writes session files; all session changes go through the daemon.
+  The one roster write is the Retire / Reinstate action (issue #99): an atomic
+  `fleet.json` edit (`.prev` backup + `.tmp` + rename, unknown keys preserved)
+  that touches only `status` and `retired` of the named bot. It never deletes
+  bot files or transcripts.
 - The app never sends anything automatically; every message is a user keypress.
 - Test fixtures and demo data are fake (see `AGENTS.md` section 0).

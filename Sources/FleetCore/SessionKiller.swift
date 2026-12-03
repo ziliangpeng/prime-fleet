@@ -1,0 +1,60 @@
+/// Stopping a live session worker through the daemon `kill` command
+/// (issue #99). Retire Bot and Archive Session both stop the live worker
+/// first — a zero-token action, like everything else in that flow — and both
+/// ignore kill errors: a worker that already stopped is not a failure.
+import Foundation
+
+/// Abstraction over the daemon `kill` so `FleetViewModel` is unit-tested with
+/// a recording fake while production speaks the real protocol (A3, A7).
+public protocol SessionKiller: Sendable {
+    /// Stop the live worker of `activeSessionId`. A saved (offline) session
+    /// keeps its file; `create` with its path brings it back.
+    func kill(activeSessionId: String) async throws
+}
+
+/// Production `SessionKiller`: discover the daemon socket (unless an explicit
+/// `socketPath` is given), open a short-lived `DaemonClient`, send `kill`,
+/// disconnect — the same shape as the sender, creator and status controller.
+public struct DaemonSessionKiller: SessionKiller {
+    public let cliPath: String
+    public let socketPath: String?
+    public let handshakeTimeout: TimeInterval
+    public let requestTimeout: TimeInterval
+
+    public init(
+        cliPath: String = DaemonDiscovery.cliPath,
+        socketPath: String? = nil,
+        handshakeTimeout: TimeInterval = DaemonClient.handshakeTimeout,
+        requestTimeout: TimeInterval = DaemonClient.requestTimeout
+    ) {
+        self.cliPath = cliPath
+        self.socketPath = socketPath
+        self.handshakeTimeout = handshakeTimeout
+        self.requestTimeout = requestTimeout
+    }
+
+    public func kill(activeSessionId: String) async throws {
+        let client = try await connectClient()
+        defer { client.disconnect() }
+        try await client.kill(activeSessionId: activeSessionId, timeout: requestTimeout)
+    }
+
+    private func connectClient() async throws -> DaemonClient {
+        let cliPath = self.cliPath
+        let explicitSocketPath = self.socketPath
+        let handshakeTimeout = self.handshakeTimeout
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let path = try explicitSocketPath ?? DaemonDiscovery.socketPath(cliPath: cliPath)
+                    let client = DaemonClient(socketPath: path, clientId: "prime-fleet-kill")
+                    try client.connect(timeout: handshakeTimeout)
+                    continuation.resume(returning: client)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,548 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// Issue #99: Retire Bot / Reinstate and Archive Session / Undo / Restore.
+// All daemon interaction goes through fakes; `fleet.json` and `state.json`
+// live in temp directories. The real fleet file and daemon are never touched.
+
+private func makeTempDir(_ prefix: String = "pf-99") -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func writeFleetJSON(_ dir: URL, payload: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private let demoFleetJSON = #"""
+{
+  "version": 1,
+  "fleetLayerField": "keep me",
+  "bots": [
+    {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active", "soulFile": "alpha-soul"},
+    {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"},
+    {"name": "bot-old", "sessionId": "fake-session-old", "status": "retired", "retired": "2026-01-01T00:00:00Z"}
+  ]
+}
+"""#
+
+private func isoDate(_ raw: String) -> Date {
+    ISO8601DateFormatter().date(from: raw)!
+}
+
+private func waitUntil(
+    timeout: TimeInterval = 5,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return await condition()
+}
+
+private final class FakeSessionLister: SessionLister, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [DaemonSessionInfo]
+
+    init(sessions: [DaemonSessionInfo] = []) {
+        self.sessions = sessions
+    }
+
+    func setSessions(_ sessions: [DaemonSessionInfo]) {
+        lock.withLock { self.sessions = sessions }
+    }
+
+    func listSessions() async throws -> [DaemonSessionInfo] {
+        lock.withLock { sessions }
+    }
+}
+
+private final class FakeSessionKiller: SessionKiller, @unchecked Sendable {
+    private let lock = NSLock()
+    private var killed: [String] = []
+    private var failure: Error?
+
+    func kill(activeSessionId: String) async throws {
+        try lock.withLock {
+            killed.append(activeSessionId)
+            if let failure { throw failure }
+        }
+    }
+
+    func kills() -> [String] {
+        lock.withLock { killed }
+    }
+
+    func setFailure(_ failure: Error?) {
+        lock.withLock { self.failure = failure }
+    }
+}
+
+@MainActor
+private func makeViewModel(
+    fleetFile: FleetFile,
+    lister: FakeSessionLister,
+    killer: FakeSessionKiller,
+    stateURL: URL,
+    undoBannerDuration: TimeInterval = 5
+) -> FleetViewModel {
+    FleetViewModel(
+        store: StateStore(url: stateURL),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: NoopSessionAttacher(),
+        fleetStore: FleetStore(url: fleetFile.url),
+        killer: killer,
+        undoBannerDuration: undoBannerDuration
+    )
+}
+
+/// An attacher that never succeeds; the lifecycle actions do not need one.
+private struct NoopSessionAttacher: SessionAttacher {
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
+    }
+}
+
+// MARK: - FleetStore
+
+@Suite struct FleetStoreTests {
+    @Test func retireWritesStatusTimestampAndBackupAtomically() throws {
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let store = FleetStore(url: fleetFile.url)
+
+        try store.retireBot(named: "bot-alpha", at: isoDate("2026-02-03T04:05:06Z"))
+
+        let entries = try fleetFile.load()
+        let alpha = entries.first { $0.name == "bot-alpha" }
+        #expect(alpha?.status == "retired")
+        #expect(alpha?.retiredAt == isoDate("2026-02-03T04:05:06Z"))
+
+        // Unknown keys survive at both levels.
+        let data = try Data(contentsOf: fleetFile.url)
+        let root = try JSONDecoder().decode(JSONValue.self, from: data)
+        #expect(root["fleetLayerField"]?.stringValue == "keep me")
+        #expect(root["bots"]?[0]?["soulFile"]?.stringValue == "alpha-soul")
+        #expect(root["bots"]?[0]?["name"]?.stringValue == "bot-alpha")
+
+        // The .prev backup holds the pre-retire file; no .tmp is left behind.
+        let backup = try Data(contentsOf: fleetFile.url.appendingPathExtension("prev"))
+        let backupRoot = try JSONDecoder().decode(JSONValue.self, from: backup)
+        #expect(backupRoot["bots"]?[0]?["status"]?.stringValue == "active")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("fleet").path)
+            .filter { $0.hasSuffix(".tmp") }
+        #expect(leftovers.isEmpty)
+    }
+
+    @Test func reinstateSetsActiveAndClearsRetired() throws {
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let store = FleetStore(url: fleetFile.url)
+
+        try store.reinstateBot(named: "bot-old")
+
+        let entries = try fleetFile.load()
+        let old = entries.first { $0.name == "bot-old" }
+        #expect(old?.status == "active")
+        #expect(old?.retiredAt == nil)
+        let root = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: fleetFile.url))
+        #expect(root["bots"]?[2]?["retired"] == nil)
+    }
+
+    @Test func errorsOnMissingBotAndMissingFile() throws {
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let store = FleetStore(url: fleetFile.url)
+
+        #expect(throws: FleetStoreError.botNotFound("bot-nope")) {
+            try store.retireBot(named: "bot-nope")
+        }
+
+        let empty = FleetStore(url: dir.appendingPathComponent("fleet/none.json"))
+        #expect(throws: FleetStoreError.self) {
+            try empty.reinstateBot(named: "bot-alpha")
+        }
+    }
+
+    @Test func retireIsIdempotentPerFileState() throws {
+        // Retiring twice keeps the same fields shape (the second write's
+        // backup is the already-retired file).
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let store = FleetStore(url: fleetFile.url)
+        try store.retireBot(named: "bot-beta", at: isoDate("2026-02-03T04:05:06Z"))
+        try store.retireBot(named: "bot-beta", at: isoDate("2026-02-04T04:05:06Z"))
+        let entries = try fleetFile.load()
+        #expect(entries.first { $0.name == "bot-beta" }?.retiredAt == isoDate("2026-02-04T04:05:06Z"))
+    }
+}
+
+// MARK: - View model: retire / reinstate
+
+@Suite @MainActor struct RetireArchiveTests {
+    private func onlineSessions() -> [DaemonSessionInfo] {
+        [
+            DaemonSessionInfo(
+                activeSessionId: "live-alpha", sessionId: "fake-session-alpha",
+                activity: "idle", hasLiveWorker: true,
+                lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+            ),
+            DaemonSessionInfo(
+                activeSessionId: "fake-session-beta", sessionId: "fake-session-beta",
+                activity: "idle", hasLiveWorker: false,
+                lastActivityAt: isoDate("2026-01-01T00:00:00Z")
+            ),
+            DaemonSessionInfo(
+                activeSessionId: "fake-session-gamma", sessionId: "fake-session-gamma",
+                name: "research-notes", activity: "idle", hasLiveWorker: true,
+                lastActivityAt: isoDate("2026-01-03T00:00:00Z")
+            ),
+            DaemonSessionInfo(
+                activeSessionId: "fake-session-saved", sessionId: "fake-session-saved",
+                name: "notes-review", activity: "idle", hasLiveWorker: false,
+                lastActivityAt: isoDate("2026-01-04T00:00:00Z")
+            ),
+        ]
+    }
+
+    @Test func retiringAnOnlineBotKillsWorkerUpdatesFleetJSONAndHidesRow() async throws {
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = FakeSessionLister(sessions: onlineSessions())
+        let killer = FakeSessionKiller()
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        await vm.refreshNow()
+        vm.setVisibleList(.bots)
+        #expect(vm.visibleEntries.contains { $0.key == "bot-alpha" })
+        vm.select("bot-alpha")
+
+        // The confirmation flow: request, capture, then confirm — the dialog
+        // button captures the entry synchronously (#87 pattern).
+        vm.requestRetireBot("bot-alpha")
+        #expect(vm.pendingRetireBot?.key == "bot-alpha")
+        await vm.confirmRetireBot(vm.pendingRetireBot)
+
+        // The live worker was killed; the offline bot-beta retire below does not.
+        #expect(killer.kills() == ["live-alpha"])
+        #expect(!vm.visibleEntries.contains { $0.key == "bot-alpha" })
+        // The selected row moved to another active bot.
+        #expect(vm.selectedKey != "bot-alpha")
+        // The Retired footer carries both the pre-retired and the new one.
+        #expect(Set(vm.retiredBots.map(\.name)) == ["bot-alpha", "bot-old"])
+
+        let entries = try fleetFile.load()
+        let alpha = entries.first { $0.name == "bot-alpha" }
+        #expect(alpha?.status == "retired")
+        #expect(alpha?.retiredAt != nil)
+        // The .prev backup was written.
+        #expect(FileManager.default.fileExists(atPath: fleetFile.url.appendingPathExtension("prev").path))
+    }
+
+    @Test func retiringAnOfflineBotSkipsTheKill() async throws {
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = FakeSessionLister(sessions: onlineSessions())
+        let killer = FakeSessionKiller()
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        await vm.refreshNow()
+        vm.setVisibleList(.bots)
+
+        vm.requestRetireBot("bot-beta")
+        await vm.confirmRetireBot(vm.pendingRetireBot)
+
+        #expect(killer.kills().isEmpty)
+        #expect(!vm.visibleEntries.contains { $0.key == "bot-beta" })
+    }
+
+    @Test func aFailedKillDoesNotBlockTheRetire() async throws {
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = FakeSessionLister(sessions: onlineSessions())
+        let killer = FakeSessionKiller()
+        killer.setFailure(DaemonClient.ClientError.daemonRefusal("kill", "no such session"))
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        await vm.refreshNow()
+        vm.setVisibleList(.bots)
+
+        vm.requestRetireBot("bot-alpha")
+        await vm.confirmRetireBot(vm.pendingRetireBot)
+
+        #expect(killer.kills() == ["live-alpha"])
+        #expect(!vm.visibleEntries.contains { $0.key == "bot-alpha" })
+    }
+
+    @Test func reinstatingABotBringsTheRowBack() async throws {
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = FakeSessionLister(sessions: onlineSessions())
+        let killer = FakeSessionKiller()
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        await vm.refreshNow()
+        vm.setVisibleList(.bots)
+        vm.requestRetireBot("bot-alpha")
+        await vm.confirmRetireBot(vm.pendingRetireBot)
+        #expect(!vm.visibleEntries.contains { $0.key == "bot-alpha" })
+
+        await vm.reinstateBot("bot-alpha")
+
+        #expect(vm.visibleEntries.contains { $0.key == "bot-alpha" })
+        #expect(vm.retiredBots.map(\.name) == ["bot-old"])
+        let alpha = try fleetFile.load().first { $0.name == "bot-alpha" }
+        #expect(alpha?.status == "active")
+        #expect(alpha?.retiredAt == nil)
+    }
+
+    @Test func confirmingWithNilAfterDismissalRetiresNothing() async throws {
+        // The dialog's dismissal cancels `pendingRetireBot` before the
+        // confirm task runs (#87 pattern): a nil confirm must retire nothing.
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = FakeSessionLister(sessions: onlineSessions())
+        let killer = FakeSessionKiller()
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        await vm.refreshNow()
+        vm.setVisibleList(.bots)
+
+        vm.requestRetireBot("bot-alpha")
+        vm.cancelRetireBot()  // what the dialog dismissal's binding runs
+        await vm.confirmRetireBot(nil)
+
+        #expect(vm.visibleEntries.contains { $0.key == "bot-alpha" })
+        #expect(killer.kills().isEmpty)
+        let alpha = try fleetFile.load().first { $0.name == "bot-alpha" }
+        #expect(alpha?.status == "active")
+    }
+
+    @Test func cancelRetireChangesNothing() async throws {
+        let dir = makeTempDir()
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = FakeSessionLister(sessions: onlineSessions())
+        let killer = FakeSessionKiller()
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        await vm.refreshNow()
+        vm.setVisibleList(.bots)
+
+        vm.requestRetireBot("bot-alpha")
+        vm.cancelRetireBot()
+        #expect(vm.pendingRetireBot == nil)
+        #expect(vm.visibleEntries.contains { $0.key == "bot-alpha" })
+        #expect(killer.kills().isEmpty)
+        let alpha = try fleetFile.load().first { $0.name == "bot-alpha" }
+        #expect(alpha?.status == "active")
+    }
+}
+
+// MARK: - View model: archive / undo / restore
+
+@Suite @MainActor struct ArchiveSessionTests {
+    private func sessions() -> [DaemonSessionInfo] {
+        [
+            DaemonSessionInfo(
+                activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha",
+                activity: "idle", hasLiveWorker: true,
+                lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+            ),
+            DaemonSessionInfo(
+                activeSessionId: "fake-session-research", sessionId: "fake-session-research",
+                name: "research-notes", activity: "idle", hasLiveWorker: true,
+                lastActivityAt: isoDate("2026-01-03T00:00:00Z")
+            ),
+            DaemonSessionInfo(
+                activeSessionId: "fake-session-saved", sessionId: "fake-session-saved",
+                name: "notes-review", activity: "idle", hasLiveWorker: false,
+                lastActivityAt: isoDate("2026-01-04T00:00:00Z")
+            ),
+        ]
+    }
+
+    private func makeArchiveViewModel(
+        dir: URL, killer: FakeSessionKiller, lister: FakeSessionLister,
+        undoBannerDuration: TimeInterval = 5
+    ) -> FleetViewModel {
+        makeViewModel(
+            fleetFile: writeFleetJSON(dir, payload: demoFleetJSON),
+            lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json"),
+            undoBannerDuration: undoBannerDuration
+        )
+    }
+
+    @Test func archivingAnOnlineSessionKillsWorkerHidesRowAndShowsUndo() async throws {
+        let dir = makeTempDir()
+        let killer = FakeSessionKiller()
+        let lister = FakeSessionLister(sessions: sessions())
+        let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
+        await vm.refreshNow()
+        vm.setVisibleList(.sessions)
+        #expect(vm.visibleEntries.contains { $0.key == "fake-session-research" })
+
+        await vm.archiveSession("fake-session-research")
+
+        #expect(killer.kills() == ["fake-session-research"])
+        #expect(!vm.visibleEntries.contains { $0.key == "fake-session-research" })
+        #expect(vm.archivedSessions.map(\.key) == ["fake-session-research"])
+        #expect(vm.archivedSessions.first?.displayName == "research-notes")
+        #expect(vm.undoBanner?.key == "fake-session-research")
+
+        // The key persists in state.json.
+        let reloaded = StateStore(url: dir.appendingPathComponent("state.json")).load()
+        #expect(reloaded.archivedSessionKeys == ["fake-session-research"])
+
+        // Undo within the window restores it.
+        vm.undoArchiveSession()
+        let restored = await waitUntil { vm.visibleEntries.contains { $0.key == "fake-session-research" } }
+        #expect(restored)
+        #expect(vm.undoBanner == nil)
+        let after = StateStore(url: dir.appendingPathComponent("state.json")).load()
+        #expect(after.archivedSessionKeys.isEmpty)
+    }
+
+    @Test func archivingAnOfflineSessionSkipsTheKill() async throws {
+        let dir = makeTempDir()
+        let killer = FakeSessionKiller()
+        let lister = FakeSessionLister(sessions: sessions())
+        let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
+        await vm.refreshNow()
+        vm.setVisibleList(.sessions)
+
+        await vm.archiveSession("fake-session-saved")
+
+        #expect(killer.kills().isEmpty)
+        #expect(vm.archivedSessions.map(\.key) == ["fake-session-saved"])
+    }
+
+    @Test func theUndoBannerDismissesItselfAfterItsWindow() async throws {
+        let dir = makeTempDir()
+        let killer = FakeSessionKiller()
+        let lister = FakeSessionLister(sessions: sessions())
+        let vm = makeArchiveViewModel(
+            dir: dir, killer: killer, lister: lister, undoBannerDuration: 0.05
+        )
+        await vm.refreshNow()
+        vm.setVisibleList(.sessions)
+        await vm.archiveSession("fake-session-research")
+        #expect(vm.undoBanner != nil)
+
+        let dismissed = await waitUntil(timeout: 3) { vm.undoBanner == nil }
+        #expect(dismissed)
+        // The banner vanishing does not un-archive anything.
+        #expect(!vm.visibleEntries.contains { $0.key == "fake-session-research" })
+    }
+
+    @Test func restoreFromTheFooterBringsTheSessionBack() async throws {
+        let dir = makeTempDir()
+        let killer = FakeSessionKiller()
+        let lister = FakeSessionLister(sessions: sessions())
+        let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
+        await vm.refreshNow()
+        vm.setVisibleList(.sessions)
+        await vm.archiveSession("fake-session-research")
+        await vm.archiveSession("fake-session-saved")
+        #expect(vm.archivedSessions.map(\.key) == ["fake-session-saved", "fake-session-research"])
+
+        // The banner of the second archive is still up; restoring from the
+        // footer clears it too.
+        vm.restoreArchivedSession("fake-session-research")
+        let restored = await waitUntil { vm.visibleEntries.contains { $0.key == "fake-session-research" } }
+        #expect(restored)
+        #expect(vm.archivedSessions.map(\.key) == ["fake-session-saved"])
+        #expect(vm.undoBanner == nil)
+    }
+
+    @Test func anArchivedSessionSurvivesRosterRefreshesAndARestart() async throws {
+        let dir = makeTempDir()
+        let killer = FakeSessionKiller()
+        let lister = FakeSessionLister(sessions: sessions())
+        let stateURL = dir.appendingPathComponent("state.json")
+        let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
+        await vm.refreshNow()
+        vm.setVisibleList(.sessions)
+        await vm.archiveSession("fake-session-research")
+        await vm.refreshNow()
+        await vm.refreshNow()
+        #expect(!vm.visibleEntries.contains { $0.key == "fake-session-research" })
+        #expect(vm.archivedSessions.map(\.key) == ["fake-session-research"])
+
+        // A fresh view model reading the same state.json hides it too.
+        let vm2 = makeViewModel(
+            fleetFile: FleetFile(url: dir.appendingPathComponent("fleet/fleet.json")),
+            lister: lister, killer: killer, stateURL: stateURL
+        )
+        await vm2.refreshNow()
+        vm2.setVisibleList(.sessions)
+        #expect(!vm2.visibleEntries.contains { $0.key == "fake-session-research" })
+    }
+
+    @Test func anArchivedKeyWithoutARosterRowStillRestores() async throws {
+        let dir = makeTempDir()
+        let killer = FakeSessionKiller()
+        let lister = FakeSessionLister(sessions: sessions())
+        let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
+        await vm.refreshNow()
+        vm.setVisibleList(.sessions)
+        await vm.archiveSession("fake-session-research")
+        // The daemon stops listing the session entirely.
+        lister.setSessions(sessions().filter { $0.sessionId != "fake-session-research" })
+        await vm.refreshNow()
+
+        #expect(vm.archivedSessions.map(\.key) == ["fake-session-research"])
+        // The fallback row names the key and Restore still works.
+        #expect(vm.archivedSessions.first?.displayName == "research-notes")
+        vm.restoreArchivedSession("fake-session-research")
+        let restored = await waitUntil {
+            vm.state.archivedSessionKeys.isEmpty && vm.undoBanner == nil
+        }
+        #expect(restored)
+    }
+
+    @Test func retiringASelectedSessionRowMovesTheSelection() async throws {
+        // Archiving the selected session must not leave a dangling selection.
+        let dir = makeTempDir()
+        let killer = FakeSessionKiller()
+        let lister = FakeSessionLister(sessions: sessions())
+        let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
+        await vm.refreshNow()
+        vm.setVisibleList(.sessions)
+        vm.select("fake-session-research")
+        #expect(vm.selectedKey == "fake-session-research")
+
+        await vm.archiveSession("fake-session-research")
+
+        #expect(vm.selectedKey == nil || vm.selectedKey != "fake-session-research")
+        #expect(vm.visibleEntries.allSatisfy { $0.key != "fake-session-research" })
+    }
+}

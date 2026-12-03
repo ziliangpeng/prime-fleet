@@ -326,6 +326,9 @@ public struct RosterSnapshot: Equatable, Sendable {
     public let bots: [SidebarEntry]
     /// Non-bot root sessions for the Sessions sidebar list (#24).
     public let sessions: [SidebarEntry]
+    /// Retired `fleet.json` entries, in file order: the sidebar's Retired
+    /// footer and the Reinstate action (issue #99).
+    public let retiredBots: [FleetEntry]
     /// The daemon's raw `list` rows, subagents included: the source of the
     /// subagent tree panel (issue #50). Empty on the failure fallbacks.
     public let rawSessions: [DaemonSessionInfo]
@@ -339,6 +342,7 @@ public struct RosterSnapshot: Equatable, Sendable {
         bots: [SidebarEntry],
         sessions: [SidebarEntry] = [],
         rawSessions: [DaemonSessionInfo] = [],
+        retiredBots: [FleetEntry] = [],
         renames: [Rename],
         fetchedAt: Date,
         failure: RosterFailure? = nil
@@ -346,6 +350,7 @@ public struct RosterSnapshot: Equatable, Sendable {
         self.bots = bots
         self.sessions = sessions
         self.rawSessions = rawSessions
+        self.retiredBots = retiredBots
         self.renames = renames
         self.fetchedAt = fetchedAt
         self.failure = failure
@@ -389,6 +394,7 @@ public final class RosterService: @unchecked Sendable {
     private var lastGoodBots: [SidebarEntry] = []
     private var lastGoodSessions: [SidebarEntry] = []
     private var lastGoodRawSessions: [DaemonSessionInfo] = []
+    private var lastGoodRetiredBots: [FleetEntry] = []
     private var lastGoodRenames: [Rename] = []
 
     public init(
@@ -424,29 +430,33 @@ public final class RosterService: @unchecked Sendable {
         let merged = mergeRoster(entries: entries, sessions: sessions, offlineLastActivity: offlineLastActivity)
         let botSessionIds = Set(entries.filter(\.isActive).map(\.sessionId))
         let sessionEntries = mergeSessions(sessions: sessions, excludingBotSessionIds: botSessionIds)
+        let retiredBots = entries.filter(\.isRetired)
         lock.withLock {
             lastGoodBots = merged.bots
             lastGoodSessions = sessionEntries
             lastGoodRawSessions = sessions
+            lastGoodRetiredBots = retiredBots
             lastGoodRenames = merged.renames
         }
         return RosterSnapshot(
             bots: merged.bots,
             sessions: sessionEntries,
             rawSessions: sessions,
+            retiredBots: retiredBots,
             renames: merged.renames,
             fetchedAt: Date()
         )
     }
 
     private func keepLastGood(_ failure: RosterFailure) -> RosterSnapshot {
-        let (bots, sessions, rawSessions, renames) = lock.withLock {
-            (lastGoodBots, lastGoodSessions, lastGoodRawSessions, lastGoodRenames)
+        let (bots, sessions, rawSessions, retiredBots, renames) = lock.withLock {
+            (lastGoodBots, lastGoodSessions, lastGoodRawSessions, lastGoodRetiredBots, lastGoodRenames)
         }
         return RosterSnapshot(
             bots: bots,
             sessions: sessions,
             rawSessions: rawSessions,
+            retiredBots: retiredBots,
             renames: renames,
             fetchedAt: Date(),
             failure: failure

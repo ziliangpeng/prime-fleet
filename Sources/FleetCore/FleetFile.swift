@@ -9,23 +9,31 @@ public struct FleetEntry: Equatable, Sendable {
     public let status: String
     public let previousNames: [String]
     public let previousSessionIds: [String]
+    /// The `retired` timestamp the fleet layer writes when a bot is retired;
+    /// `nil` while the bot is active (issue #99).
+    public let retiredAt: Date?
 
     public init(
         name: String,
         sessionId: String,
         status: String,
         previousNames: [String] = [],
-        previousSessionIds: [String] = []
+        previousSessionIds: [String] = [],
+        retiredAt: Date? = nil
     ) {
         self.name = name
         self.sessionId = sessionId
         self.status = status
         self.previousNames = previousNames
         self.previousSessionIds = previousSessionIds
+        self.retiredAt = retiredAt
     }
 
     /// P2: only `active` entries are shown.
     public var isActive: Bool { status == "active" }
+
+    /// Retired entries feed the sidebar's Retired footer (issue #99).
+    public var isRetired: Bool { status == "retired" }
 }
 
 public enum FleetFileError: Error, CustomStringConvertible, Sendable {
@@ -85,7 +93,8 @@ public struct FleetFile: Sendable {
                 sessionId: sessionId,
                 status: bot["status"]?.stringValue ?? "",
                 previousNames: bot["previousNames"]?.arrayValue?.compactMap { $0.stringValue } ?? [],
-                previousSessionIds: bot["previousSessionIds"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+                previousSessionIds: bot["previousSessionIds"]?.arrayValue?.compactMap { $0.stringValue } ?? [],
+                retiredAt: bot["retired"]?.stringValue.flatMap(RosterDates.parse)
             )
         }
     }
