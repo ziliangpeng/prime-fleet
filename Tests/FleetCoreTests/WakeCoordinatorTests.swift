@@ -2,13 +2,14 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// Focused unit tests for the WakeCoordinator (issues #82, #83): the wake
-// lifecycle (a second wake while one is in flight is ignored, errors are
-// set on failure and cleared on retry), the post-wake online overlay with
+// Focused unit tests for the WakeCoordinator (issues #82, #83, #97): the
+// wake lifecycle (a second wake while one is in flight is ignored, errors
+// are set on failure and cleared on retry), the post-wake online overlay with
 // its grace period and rebirth drop, rekey, and the 3 s selection dwell
-// with its cancel rules. The daemon call is the injected closure (a fake)
-// and the dwell sleeps through an injected gate on an injected clock, so
-// no test waits in real time; no real daemon is ever contacted.
+// with its live countdown (3 → 2 → 1, issue #97) and its cancel rules. The
+// daemon call is the injected closure (a fake) and the dwell sleeps through
+// an injected gate or clock-advancing fake on an injected clock, so no test
+// waits in real time; no real daemon is ever contacted.
 
 private func offlineEntry(
     key: String = "bot-gamma",
@@ -71,6 +72,76 @@ private final class GateSleep: @unchecked Sendable {
 
     func openGate() {
         lock.withLock { open = true }
+    }
+
+    func recordedDurations() -> [TimeInterval] {
+        lock.withLock { durations }
+    }
+}
+
+/// Fake `sleep` + `now` pair for the countdown tests (issue #97): a sleep
+/// call advances the shared clock by the requested tick and then suspends
+/// until the test releases it (`releaseOneTick`), one tick at a time — so
+/// the test observes each countdown step deterministically, with no
+/// real-time wait. Cancelling the dwell task throws out of the suspension.
+private final class TickSleepClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date = Date(timeIntervalSince1970: 1_700_000_000)
+    private var durations: [TimeInterval] = []
+    private var waiting: Set<Int> = []
+    private var released: Set<Int> = []
+    /// Releases banked while no tick is suspended: the next tick to arrive
+    /// consumes one instead of suspending (a burst of releases must not be
+    /// lost while the dwell task waits for its next main-actor hop).
+    private var credits = 0
+
+    func now() -> Date {
+        lock.withLock { date }
+    }
+
+    func sleep(seconds: TimeInterval) async throws {
+        let ticket = lock.withLock { () -> Int in
+            durations.append(seconds)
+            date = date.addingTimeInterval(seconds)
+            let ticket = durations.count
+            waiting.insert(ticket)
+            return ticket
+        }
+        // A cancelled dwell task throws out of the poll loop; its ticket
+        // leaves the waiting set either way, so a release never goes to a
+        // dead tick.
+        defer { lock.withLock { _ = waiting.remove(ticket) } }
+        while true {
+            let ready = lock.withLock { () -> Bool in
+                if released.contains(ticket) { return true }
+                if credits > 0 {
+                    credits -= 1
+                    return true
+                }
+                return false
+            }
+            if ready { return }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
+    /// Let one tick pass: wake the oldest suspended tick, or bank the
+    /// release for the next tick to arrive.
+    func releaseOneTick() {
+        lock.withLock {
+            if let first = waiting.min() {
+                released.insert(first)
+                waiting.remove(first)
+            } else {
+                credits += 1
+            }
+        }
+    }
+
+    /// How many tick sleeps are currently suspended (tests wait for a
+    /// cancelled dwell's tick to clean up before releasing the next).
+    func suspendedTickCount() -> Int {
+        lock.withLock { waiting.count }
     }
 
     func recordedDurations() -> [TimeInterval] {
@@ -340,8 +411,103 @@ private func waitBriefly(
     let fired = await waitBriefly { !elapsed.isEmpty && !coordinator.isDwelling(entry.listID) }
     #expect(fired)
     #expect(elapsed == [entry.listID])
-    #expect(gate.recordedDurations() == [WakeCoordinator.dwellDuration])
+    // The dwell sleeps one tick at a time (issue #97); with the whole
+    // duration already on the clock, the first tick returns into an
+    // elapsed dwell and fires at once.
+    #expect(gate.recordedDurations() == [WakeCoordinator.dwellTick])
     #expect(!coordinator.isDwelling(entry.listID))
+    #expect(coordinator.dwellRemainingSeconds(for: entry.listID) == nil)
+}
+
+@Test @MainActor func dwellCountsDownThreeTwoOneThenWakes() async throws {
+    // Issue #97: the shown seconds step down 3 → 2 → 1 as the dwell's 1 s
+    // ticks pass on the injected clock, then the wake fires.
+    let time = TickSleepClock()
+    let coordinator = WakeCoordinator(
+        openSavedSession: { _ in "woken-session-1" },
+        sessionPath: { _ in "/tmp/saved.jsonl" },
+        now: { time.now() },
+        sleep: { try await time.sleep(seconds: $0) }
+    )
+    var elapsed: [SidebarEntryID] = []
+    coordinator.onDwellElapsed = { entry in elapsed.append(entry.listID) }
+    let entry = offlineEntry()
+
+    coordinator.select(entry: entry)
+    let started = await waitBriefly { time.recordedDurations() == [WakeCoordinator.dwellTick] }
+    #expect(started)
+    #expect(coordinator.isDwelling(entry.listID))
+    #expect(coordinator.dwellRemainingSeconds(for: entry.listID) == 3)
+
+    // The first 1 s tick passes: the countdown shows 2.
+    time.releaseOneTick()
+    let atTwo = await waitBriefly { coordinator.dwellRemainingSeconds(for: entry.listID) == 2 }
+    #expect(atTwo)
+
+    // The second tick: 1.
+    time.releaseOneTick()
+    let atOne = await waitBriefly { coordinator.dwellRemainingSeconds(for: entry.listID) == 1 }
+    #expect(atOne)
+
+    // The third tick elapses the dwell: the row wakes once and the
+    // countdown is gone (the wake's own state takes over).
+    time.releaseOneTick()
+    let fired = await waitBriefly { !elapsed.isEmpty && !coordinator.isDwelling(entry.listID) }
+    #expect(fired)
+    #expect(elapsed == [entry.listID])
+    #expect(time.recordedDurations() == [
+        WakeCoordinator.dwellTick, WakeCoordinator.dwellTick, WakeCoordinator.dwellTick,
+    ])
+    #expect(coordinator.dwellRemainingSeconds(for: entry.listID) == nil)
+}
+
+@Test @MainActor func switchingRowsMidCountdownCancelsAndNeverWakes() async throws {
+    // Issue #97: leaving the row mid-countdown (here after the first tick,
+    // with 2 s still shown) drops its countdown at once, and the row never
+    // wakes even after the full duration passes elsewhere.
+    let time = TickSleepClock()
+    let coordinator = WakeCoordinator(
+        openSavedSession: { _ in "woken-session-1" },
+        sessionPath: { _ in "/tmp/saved.jsonl" },
+        now: { time.now() },
+        sleep: { try await time.sleep(seconds: $0) }
+    )
+    var elapsed: [SidebarEntryID] = []
+    coordinator.onDwellElapsed = { entry in elapsed.append(entry.listID) }
+    let gamma = offlineEntry()
+    let delta = offlineEntry(key: "bot-delta")
+
+    coordinator.select(entry: gamma)
+    let started = await waitBriefly { time.recordedDurations() == [WakeCoordinator.dwellTick] }
+    #expect(started)
+
+    // The first tick passes (the countdown shows 2), then the user switches
+    // rows mid-countdown.
+    time.releaseOneTick()
+    let midCountdown = await waitBriefly {
+        coordinator.dwellRemainingSeconds(for: gamma.listID) == 2
+    }
+    #expect(midCountdown)
+    coordinator.select(entry: delta)
+
+    // The switch cancels the first countdown; only the new row counts.
+    #expect(!coordinator.isDwelling(gamma.listID))
+    #expect(coordinator.dwellRemainingSeconds(for: gamma.listID) == nil)
+    #expect(coordinator.isDwelling(delta.listID))
+    #expect(coordinator.dwellRemainingSeconds(for: delta.listID) == 3)
+
+    // The new row's dwell runs out and wakes it; the old row never fires.
+    // (Wait for the cancelled dwell's suspended tick to clean up and the
+    // new dwell's first tick to suspend, so every released tick lands on
+    // the new dwell.)
+    let deltaTicking = await waitBriefly {
+        time.recordedDurations().count == 3 && time.suspendedTickCount() == 1
+    }
+    #expect(deltaTicking)
+    for _ in 0..<3 { time.releaseOneTick() }
+    let deltaWoke = await waitBriefly { elapsed.contains(delta.listID) }
+    #expect(deltaWoke)
+    #expect(!elapsed.contains(gamma.listID))
 }
 
 @Test @MainActor func dwellSleepReturningEarlyWakesNothing() async throws {

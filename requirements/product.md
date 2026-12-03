@@ -253,7 +253,8 @@ Developer ID signing.
   row.
 - Online rows never schedule a dwell. Sending to an offline row still wakes it at once (P6,
   unchanged); a dwell dies when a send-wake starts, so a row is never woken twice.
-- While dwelling the conversation area shows a short note ("Waking in 3 s…"), then "Waking…" while
+- While dwelling the conversation area shows a short note whose seconds count down live
+  ("Waking in 3 s…" → "Waking in 2 s…" → "Waking in 1 s…"), then "Waking…" while
   the wake runs. A failed wake shows its error in the conversation area with a Retry button that
   wakes at once; the failure never auto-retries — a roster refresh must not restart the dwell —
   and reselecting the row later (another row, then back) starts a new dwell.

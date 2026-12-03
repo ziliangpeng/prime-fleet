@@ -63,9 +63,13 @@ struct ConversationView: View {
 
         case .offline where items.isEmpty && pending.isEmpty && isDwelling:
             // The user is staying on this offline row: it wakes itself after
-            // the dwell (issue #83).
+            // the dwell (issue #83), and the remaining seconds count down
+            // live: "Waking in 3 s…" → "Waking in 2 s…" → "Waking in 1 s…",
+            // then the wake state's "Waking…" takes over (issue #97).
+            let remaining = viewModel.dwellRemainingSeconds(for: entry.key)
+                ?? Int(WakeCoordinator.dwellDuration)
             ContentUnavailableView(
-                "Waking in \(Int(WakeCoordinator.dwellDuration)) s…",
+                "Waking in \(remaining) s…",
                 systemImage: "moon.zzz",
                 description: Text("Staying on this row wakes it through the daemon. Select another row to cancel.")
             )
