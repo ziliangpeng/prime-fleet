@@ -353,6 +353,12 @@ struct TranscriptScrollObserver: NSViewRepresentable {
         /// tell layout drift from the user's own scrolling (issue #90).
         private func handleGeometryChange() {
             guard let scrollView else { return }
+            // A re-anchor scroll from `TranscriptBottomScroller` emits
+            // geometry notifications synchronously; those are our own doing,
+            // not layout drift, and must not re-enter the follow state to
+            // burn the re-anchor budget or schedule another scroll
+            // (issue #105).
+            guard !bottomScroller.isScrollingToBottom else { return }
             syncDocumentObservers()
             lastKnownOriginY = scrollView.contentView.bounds.origin.y
             guard let distance = bottomDistance(of: scrollView) else { return }
@@ -414,6 +420,16 @@ struct TranscriptScrollObserver: NSViewRepresentable {
 final class TranscriptBottomScroller {
     private weak var scrollView: NSScrollView?
 
+    /// Issue #105: a re-anchor scroll is already queued, so the geometry
+    /// callbacks of one layout pass coalesce into a single scroll.
+    private var isReAnchorScheduled = false
+
+    /// Issue #105: a re-anchor scroll is executing right now. Synchronous
+    /// geometry notifications emitted by our own `clip.scroll(to:)` /
+    /// `reflectScrolledClipView` must not re-enter re-anchoring. Read by the
+    /// observer's coordinator.
+    private(set) var isScrollingToBottom = false
+
     /// Called by `TranscriptScrollObserver` when it locates the scroll view.
     fileprivate func attach(_ scrollView: NSScrollView) {
         self.scrollView = scrollView
@@ -422,15 +438,58 @@ final class TranscriptBottomScroller {
     /// Called by `TranscriptScrollObserver` when the observer goes away.
     fileprivate func detach() {
         scrollView = nil
+        isReAnchorScheduled = false
+        isScrollingToBottom = false
+    }
+
+    /// Queue one scroll to the measured bottom on the next run-loop turn
+    /// (issue #105). At most one scroll is pending at a time, and none while
+    /// a scroll is in flight, so a burst of geometry callbacks cannot queue a
+    /// scroll storm that pegs the main thread at 100% CPU.
+    func scheduleScrollToMeasuredBottom() {
+        guard !isReAnchorScheduled, !isScrollingToBottom else { return }
+        isReAnchorScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isReAnchorScheduled = false
+            self.scrollToMeasuredBottom()
+        }
     }
 
     /// Scroll so the bottom of the document view's measured bounds aligns
-    /// with the bottom of the visible area. A no-op while detached.
+    /// with the bottom of the visible area. A no-op while detached, guarded
+    /// against re-entrancy, and skipped when the clip view already sits at
+    /// the constrained target (a redundant scroll would only emit more
+    /// geometry notifications and feed a re-anchor loop, issue #105).
     func scrollToMeasuredBottom() {
-        guard let scrollView, let documentView = scrollView.documentView else { return }
+        guard !isScrollingToBottom,
+              let scrollView,
+              let documentView = scrollView.documentView
+        else { return }
         let clip = scrollView.contentView
-        let targetY = documentView.bounds.maxY - clip.bounds.height
-        clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: targetY))
+        // A flipped document view has its origin at the top: target the
+        // bottom edge minus the viewport height. An unflipped one has its
+        // origin at the bottom already.
+        let rawTargetY: CGFloat
+        if documentView.isFlipped {
+            rawTargetY = max(
+                documentView.bounds.minY,
+                documentView.bounds.maxY - clip.bounds.height
+            )
+        } else {
+            rawTargetY = documentView.bounds.minY
+        }
+        // Constrain through the clip view so AppKit's own limits (content
+        // insets, elastic scroll) decide the real target.
+        let constrained = clip.constrainBoundsRect(
+            NSRect(origin: CGPoint(x: clip.bounds.origin.x, y: rawTargetY), size: clip.bounds.size)
+        ).origin
+        // Already at the target within half a point: scrolling again would
+        // notify geometry without moving anything.
+        guard abs(constrained.y - clip.bounds.origin.y) >= 0.5 else { return }
+        isScrollingToBottom = true
+        defer { isScrollingToBottom = false }
+        clip.scroll(to: constrained)
         scrollView.reflectScrolledClipView(clip)
     }
 }
