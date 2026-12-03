@@ -681,6 +681,13 @@ public final class FleetViewModel {
         wakeCoordinator.isDwelling(SidebarEntryID(visibleList, key))
     }
 
+    /// The seconds still to go in this row's dwell countdown (issue #97):
+    /// 3 → 2 → 1 while the user stays on the offline row, `nil` once the
+    /// wake starts or the dwell is cancelled.
+    public func dwellRemainingSeconds(for key: String) -> Int? {
+        wakeCoordinator.dwellRemainingSeconds(for: SidebarEntryID(visibleList, key))
+    }
+
     public func isSending(_ key: String) -> Bool {
         sendingEntries.contains(SidebarEntryID(visibleList, key))
     }

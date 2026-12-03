@@ -5,10 +5,11 @@ import Testing
 // Unit tests for issue #83's selection dwell: staying on a selected offline
 // row for 3 s wakes it through the same single wake path a send uses, and
 // every way of leaving the row (another row, an online row, a list switch, a
-// roster refresh that brings it online) cancels the wake. The dwell sleeps
-// through an injected gate on an injected clock (no real-time waits) and the
-// daemon is a fake (in-memory sender and attacher); no real daemon is ever
-// contacted.
+// roster refresh that brings it online) cancels the wake. Issue #97 adds the
+// live countdown (3 → 2 → 1) the conversation area renders while dwelling.
+// The dwell sleeps through an injected gate on an injected clock (no
+// real-time waits) and the daemon is a fake (in-memory sender and attacher);
+// no real daemon is ever contacted.
 
 private func makeTempDir(_ prefix: String = "pf-dwell-wake") -> URL {
     let url = FileManager.default.temporaryDirectory
@@ -64,6 +65,76 @@ private final class GateSleep: @unchecked Sendable {
 
     func openGate() {
         lock.withLock { open = true }
+    }
+}
+
+/// Fake `sleep` + `now` pair for the countdown test (issue #97): a sleep
+/// call advances the shared clock by the requested tick and then suspends
+/// until the test releases it (`releaseOneTick`), one tick at a time — so
+/// the test observes each countdown step deterministically, with no
+/// real-time wait. Cancelling the dwell task throws out of the suspension.
+private final class TickSleepClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date = Date(timeIntervalSince1970: 1_700_000_000)
+    private var durations: [TimeInterval] = []
+    private var waiting: Set<Int> = []
+    private var released: Set<Int> = []
+    /// Releases banked while no tick is suspended: the next tick to arrive
+    /// consumes one instead of suspending (a burst of releases must not be
+    /// lost while the dwell task waits for its next main-actor hop).
+    private var credits = 0
+
+    func now() -> Date {
+        lock.withLock { date }
+    }
+
+    func sleep(seconds: TimeInterval) async throws {
+        let ticket = lock.withLock { () -> Int in
+            durations.append(seconds)
+            date = date.addingTimeInterval(seconds)
+            let ticket = durations.count
+            waiting.insert(ticket)
+            return ticket
+        }
+        // A cancelled dwell task throws out of the poll loop; its ticket
+        // leaves the waiting set either way, so a release never goes to a
+        // dead tick.
+        defer { lock.withLock { _ = waiting.remove(ticket) } }
+        while true {
+            let ready = lock.withLock { () -> Bool in
+                if released.contains(ticket) { return true }
+                if credits > 0 {
+                    credits -= 1
+                    return true
+                }
+                return false
+            }
+            if ready { return }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
+    /// Let one tick pass: wake the oldest suspended tick, or bank the
+    /// release for the next tick to arrive.
+    func releaseOneTick() {
+        lock.withLock {
+            if let first = waiting.min() {
+                released.insert(first)
+                waiting.remove(first)
+            } else {
+                credits += 1
+            }
+        }
+    }
+
+    /// How many tick sleeps are currently suspended (tests wait for a
+    /// cancelled dwell's tick to clean up before releasing the next).
+    func suspendedTickCount() -> Int {
+        lock.withLock { waiting.count }
+    }
+
+    func recordedDurations() -> [TimeInterval] {
+        lock.withLock { durations }
     }
 }
 
@@ -167,8 +238,8 @@ private func makeApp(
     botsJSON: String,
     sessions: [DaemonSessionInfo],
     sender: FakeSender,
-    clock: MutableClock,
-    gate: GateSleep
+    now: @escaping @Sendable () -> Date,
+    sleep: @escaping @Sendable (TimeInterval) async throws -> Void
 ) -> FleetViewModel {
     FleetViewModel(
         store: StateStore(url: dir.appendingPathComponent("state.json")),
@@ -190,6 +261,25 @@ private func makeApp(
         ]),
         sender: sender,
         sessionPath: { AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path },
+        now: now,
+        sleep: sleep
+    )
+}
+
+@MainActor
+private func makeApp(
+    dir: URL,
+    botsJSON: String,
+    sessions: [DaemonSessionInfo],
+    sender: FakeSender,
+    clock: MutableClock,
+    gate: GateSleep
+) -> FleetViewModel {
+    makeApp(
+        dir: dir,
+        botsJSON: botsJSON,
+        sessions: sessions,
+        sender: sender,
         now: { clock.date },
         sleep: { try await gate.sleep(seconds: $0) }
     )
@@ -259,6 +349,53 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     #expect(!vm.isWaking("bot-gamma"))
     #expect(!vm.isDwellingWake("bot-gamma"))
     #expect(vm.wakeError(for: "bot-gamma") == nil)
+}
+
+@Test @MainActor func theDwellCountsDownThreeTwoOneThroughTheViewModel() async throws {
+    // Issue #97: the view model exposes the live countdown (3 → 2 → 1) the
+    // conversation area renders; it is gone once the wake starts.
+    let dir = makeTempDir()
+    let sender = FakeSender()
+    let time = TickSleepClock()
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+            """#,
+        sessions: [onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha")],
+        sender: sender,
+        now: { time.now() },
+        sleep: { try await time.sleep(seconds: $0) }
+    )
+    await vm.refreshNow()
+
+    vm.select("bot-gamma")
+    let started = await waitUntil {
+        time.recordedDurations() == [WakeCoordinator.dwellTick]
+    }
+    #expect(started)
+    #expect(vm.isDwellingWake("bot-gamma"))
+    #expect(vm.dwellRemainingSeconds(for: "bot-gamma") == 3)
+
+    // Each 1 s tick of dwell time steps the countdown down; another row
+    // never sees a countdown.
+    time.releaseOneTick()
+    let atTwo = await waitUntil { vm.dwellRemainingSeconds(for: "bot-gamma") == 2 }
+    #expect(atTwo)
+    time.releaseOneTick()
+    let atOne = await waitUntil { vm.dwellRemainingSeconds(for: "bot-gamma") == 1 }
+    #expect(atOne)
+    #expect(vm.dwellRemainingSeconds(for: "bot-alpha") == nil)
+
+    // The third tick elapses the dwell: the wake starts and the countdown
+    // is gone.
+    time.releaseOneTick()
+    let woke = await waitUntil {
+        sender.recordedOpens().count == 1 && !vm.isDwellingWake("bot-gamma")
+    }
+    #expect(woke)
+    #expect(vm.dwellRemainingSeconds(for: "bot-gamma") == nil)
 }
 
 @Test @MainActor func switchingRowsBeforeThreeSecondsWakesNothing() async throws {

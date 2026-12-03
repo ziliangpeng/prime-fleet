@@ -1,7 +1,8 @@
-/// Wake state and logic shared by waking paths (issues #48, #62, #82, #83):
-/// which rows have a wake in flight, the last wake error per row, the
+/// Wake state and logic shared by waking paths (issues #48, #62, #82, #83,
+/// #97): which rows have a wake in flight, the last wake error per row, the
 /// post-wake online overlay that bridges roster lag, and the 3 s selection
-/// dwell that wakes an offline row the user stays on. `FleetViewModel`
+/// dwell that wakes an offline row the user stays on — its remaining seconds
+/// count down live while the row stays selected. `FleetViewModel`
 /// forwards selection changes to this type; views only render its state.
 ///
 /// The actual daemon call stays one function — the injected `openSavedSession`
@@ -29,6 +30,11 @@ public final class WakeCoordinator {
     /// timer with every selection, so nothing wakes.
     public static let dwellDuration: TimeInterval = 3
 
+    /// One step of the dwell countdown (issue #97): the dwell sleeps this
+    /// slice at a time instead of its whole duration, so the remaining
+    /// seconds step down live (3 → 2 → 1) while the user stays on the row.
+    public static let dwellTick: TimeInterval = 1
+
     /// A successful wake: the live id to attach to, and when it happened.
     private struct RecentlyWoken {
         let sessionId: String
@@ -53,6 +59,9 @@ public final class WakeCoordinator {
     }
     private var pendingDwell: PendingDwell?
     private var dwellTask: Task<Void, Never>?
+    /// Seconds still to go in the pending dwell's countdown (issue #97),
+    /// `nil` when no dwell is pending.
+    private var dwellRemainingSeconds: Int?
 
     private let openSavedSession: @Sendable (String) async throws -> String
     private let sessionPath: @Sendable (String) -> String
@@ -91,9 +100,19 @@ public final class WakeCoordinator {
     // MARK: - Selection dwell (issue #83)
 
     /// True while the user has been staying on this offline row and its wake
-    /// is still counting down (the conversation area's "Waking in 3 s…" note).
+    /// is still counting down (the conversation area's "Waking in N s…"
+    /// note, issues #83 and #97).
     public func isDwelling(_ id: SidebarEntryID) -> Bool {
         pendingDwell?.id == id
+    }
+
+    /// The seconds still to go in this row's dwell countdown (issue #97):
+    /// `dwellDuration` → … → 1 while the user stays on the row, `nil` for
+    /// any other row or once the dwell fired or was cancelled (the wake's
+    /// own "Waking…" state takes over).
+    public func dwellRemainingSeconds(for id: SidebarEntryID) -> Int? {
+        guard pendingDwell?.id == id else { return nil }
+        return dwellRemainingSeconds
     }
 
     /// The user selected `entry` (or nothing) in the visible list: start the
@@ -130,6 +149,7 @@ public final class WakeCoordinator {
         pendingDwell = nil
         dwellTask?.cancel()
         dwellTask = nil
+        dwellRemainingSeconds = nil
     }
 
     private func beginDwell(for entry: SidebarEntry) {
@@ -137,29 +157,52 @@ public final class WakeCoordinator {
         let startedAt = now()
         let dwellID = entry.listID
         pendingDwell = PendingDwell(id: dwellID, entry: entry, startedAt: startedAt)
+        dwellRemainingSeconds = Self.remainingDwellSeconds(elapsed: 0)
         let sleep = self.sleep
         dwellTask = Task { [weak self] in
-            do {
-                try await sleep(Self.dwellDuration)
-            } catch {
-                return  // the dwell was cancelled
+            // The dwell sleeps one tick at a time so the shown seconds count
+            // down live (issue #97) instead of jumping straight to the wake.
+            var slept: TimeInterval = 0
+            while true {
+                do {
+                    try await sleep(Self.dwellTick)
+                } catch {
+                    return  // the dwell was cancelled
+                }
+                slept += Self.dwellTick
+                guard let self, !Task.isCancelled,
+                    let dwell = self.pendingDwell, dwell.id == dwellID,
+                    !self.wakingEntries.contains(dwell.id)
+                else { return }
+                // The injected clock decides whether the dwell really
+                // elapsed (a sleep that returns early wakes nothing); a
+                // dwell that did not elapse dies instead of firing later.
+                let elapsed = self.now().timeIntervalSince(dwell.startedAt)
+                guard elapsed + 0.001 >= slept else {
+                    self.endDwell()
+                    return
+                }
+                if elapsed + 0.001 >= Self.dwellDuration {
+                    self.endDwell()
+                    await self.onDwellElapsed?(dwell.entry)
+                    return
+                }
+                self.dwellRemainingSeconds = Self.remainingDwellSeconds(elapsed: elapsed)
             }
-            guard let self, !Task.isCancelled,
-                let dwell = self.pendingDwell, dwell.id == dwellID,
-                !self.wakingEntries.contains(dwell.id)
-            else { return }
-            // The injected clock decides whether the dwell really elapsed
-            // (a sleep that returns early wakes nothing); a dwell that did
-            // not elapse dies instead of firing later.
-            guard self.now().timeIntervalSince(dwell.startedAt) >= Self.dwellDuration else {
-                self.pendingDwell = nil
-                self.dwellTask = nil
-                return
-            }
-            self.pendingDwell = nil
-            self.dwellTask = nil
-            await self.onDwellElapsed?(dwell.entry)
         }
+    }
+
+    /// Clear the pending dwell without firing it (it elapsed, died or was
+    /// replaced) and reset the countdown.
+    private func endDwell() {
+        pendingDwell = nil
+        dwellTask = nil
+        dwellRemainingSeconds = nil
+    }
+
+    /// Whole seconds still to show for `elapsed` seconds of the dwell.
+    private static func remainingDwellSeconds(elapsed: TimeInterval) -> Int {
+        Int(((dwellDuration - elapsed) / dwellTick).rounded(.up))
     }
 
     // MARK: - Wake lifecycle
