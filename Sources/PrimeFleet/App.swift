@@ -228,6 +228,17 @@ private struct SidebarMenuItems: View {
         }
         .keyboardShortcut("]", modifiers: [.command, .shift])
 
+        // Issue #101: Cmd+E as a left-hand toggle between the two lists,
+        // next to Ctrl+Tab and the Cmd+Shift+[ / ] selectors above. The
+        // menu key equivalent alone is enough, also with the composer
+        // focused: the app's Edit menu carries no Find > Use Selection for
+        // Find item that could claim Cmd+E, verified with an in-process
+        // event probe.
+        Button("Switch List") {
+            viewModel?.toggleVisibleList()
+        }
+        .keyboardShortcut("e", modifiers: .command)
+
         Divider()
 
         // Issue #49: Cmd+N creates right away in the home directory with the

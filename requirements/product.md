@@ -42,7 +42,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   subagents are never shown. A session's display name is its `sessionName`; an unnamed session
   shows the first characters of its first message (single line, truncated) in italics.
 - Ctrl+Tab toggles between Bots and Sessions, also while the input bar has focus (the composer
-  inserts no tab and keyboard focus does not move). Cmd+1…9, the Command-held number badges and
+  inserts no tab and keyboard focus does not move). `Cmd+E` (and Sidebar → Switch List) toggles the
+  same way — a left-hand alternative that also works while the input bar has focus (the app's Edit
+  menu has no Find items, so nothing else claims the key). Cmd+1…9, the Command-held number badges and
   Cmd+Shift+X act only on the visible list.
 - Shortcuts: `Cmd+Shift+[` shows Bots and `Cmd+Shift+]` shows Sessions (also Sidebar → Show Bots /
   Show Sessions); they work while the input bar has focus, and pressing the key for the list already
