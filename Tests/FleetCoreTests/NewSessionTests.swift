@@ -415,6 +415,42 @@ private func makeViewModel(
     #expect(creator.recordedCalls().count == 2)
 }
 
+@Test @MainActor func createSessionFromBotsListSwitchesToSessionsAndFocuses() async throws {
+    let dir = makeTempDir()
+    let existingSession = listRow("research-live", durableId: "fake-session-research")
+    let lister = FakeLister(sessions: [existingSession])
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+    creator.setDelay(nanoseconds: 0) { created in
+        lister.setSessions([
+            existingSession,
+            listRow(created.activeSessionId, durableId: created.sessionId, lifecycle: "draft"),
+        ])
+    }
+
+    // The "+" button is always in the sidebar header (#103): the
+    // options-sheet create also starts from the Bots list.
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    #expect(vm.visibleList == .bots)
+    #expect(vm.inputFocusRequestID == 0)
+
+    let ok = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: "acme/model-x")
+    #expect(ok)
+
+    // Same flow as a create started on Sessions: switch to Sessions, select
+    // the new session, attach it, focus the input bar, no leftover state.
+    #expect(vm.visibleList == .sessions)
+    #expect(vm.selectedKey == "fake-session-new-1")
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+    #expect(attacher.recordedAttachedIds().contains("new-live-1"))
+    #expect(vm.inputFocusRequestID == 1)
+    #expect(!vm.isCreatingSession)
+    #expect(vm.createSessionError == nil)
+}
+
 @Test @MainActor func createSessionIgnoresDoubleSubmitAndCreatesOnce() async throws {
     let dir = makeTempDir()
     let lister = FakeLister(sessions: [])
