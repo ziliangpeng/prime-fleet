@@ -390,16 +390,16 @@ struct ConversationTranscriptList: View {
                             // on the same estimate again. The measured bottom
                             // of the document view's real bounds converges.
                             // Never while the user's own scroll gesture is in
-                            // flight. Deferred to the next run-loop turn so a
-                            // scroll triggered from a geometry notification
-                            // never re-enters layout.
-                            if follow.shouldReAnchorAfterLayoutChange(
+                            // flight. Issue #105: the request is bounded (at
+                            // most `maxConsecutiveReAnchors` drifts in a row)
+                            // and the scheduled scroll is coalesced and
+                            // re-entrancy-guarded, so a scroll target that
+                            // cannot converge never loops at 100% CPU.
+                            if follow.requestReAnchorAfterLayoutChange(
                                 bottomDistance: distance,
                                 userScrollActive: userScrollActive
                             ) {
-                                DispatchQueue.main.async {
-                                    bottomScroller.scrollToMeasuredBottom()
-                                }
+                                bottomScroller.scheduleScrollToMeasuredBottom()
                             }
                         },
                         bottomScroller: bottomScroller

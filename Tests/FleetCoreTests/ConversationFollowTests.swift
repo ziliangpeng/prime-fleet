@@ -310,6 +310,115 @@ import Testing
     #expect(state.shouldReAnchorAfterLayoutChange(bottomDistance: 500, userScrollActive: false))
 }
 
+// Issue #105: the re-anchor path is bounded. When the measured bottom never
+// converges (AppKit clamps the origin, SwiftUI resets the offset, lazy row
+// heights oscillate at the bottom), each failed re-anchor used to re-trigger
+// the next one and peg the main thread at 100% CPU. The budget grants a few
+// passes of normal lazy-layout convergence and then stops; reaching the
+// bottom, resuming, new content, or a user scroll resets it.
+
+// #expect evaluates its expression inside an immutable macro expansion, so
+// the mutating request goes through this helper first.
+private func reAnchorGranted(
+    _ state: inout ConversationFollowState,
+    bottomDistance: CGFloat?
+) -> Bool {
+    state.requestReAnchorAfterLayoutChange(
+        bottomDistance: bottomDistance,
+        userScrollActive: false
+    )
+}
+
+private func burnReAnchorBudget(_ state: inout ConversationFollowState, bottomDistance: CGFloat) {
+    while reAnchorGranted(&state, bottomDistance: bottomDistance) {}
+}
+
+@Test func reAnchorBudgetCapsConsecutiveUnconvergedDrift() {
+    var state = ConversationFollowState()
+
+    // The bottom never comes within threshold: exactly
+    // maxConsecutiveReAnchors re-anchors are granted, then no more.
+    for _ in 0..<ConversationFollowState.maxConsecutiveReAnchors {
+        #expect(reAnchorGranted(&state, bottomDistance: 500))
+    }
+    #expect(state.consecutiveReAnchors == ConversationFollowState.maxConsecutiveReAnchors)
+    #expect(!reAnchorGranted(&state, bottomDistance: 500))
+    #expect(!reAnchorGranted(&state, bottomDistance: 3_000))
+    #expect(state.consecutiveReAnchors == ConversationFollowState.maxConsecutiveReAnchors)
+
+    // The pure predicate stays intact for existing callers: the cap lives in
+    // the budgeted request, not in the drift decision.
+    #expect(state.shouldReAnchorAfterLayoutChange(bottomDistance: 500, userScrollActive: false))
+
+    // Conditions that never re-anchor return false without spending budget.
+    var fresh = ConversationFollowState()
+    #expect(!reAnchorGranted(&fresh, bottomDistance: 0))
+    #expect(!reAnchorGranted(&fresh, bottomDistance: nil))
+    let duringUserScroll = fresh.requestReAnchorAfterLayoutChange(
+        bottomDistance: 500,
+        userScrollActive: true
+    )
+    #expect(!duringUserScroll)
+    #expect(fresh.consecutiveReAnchors == 0)
+}
+
+@Test func reachingBottomResetsReAnchorBudgetWhileFollowing() {
+    var state = ConversationFollowState()
+
+    // Burn the whole budget without converging.
+    burnReAnchorBudget(&state, bottomDistance: 500)
+    #expect(!reAnchorGranted(&state, bottomDistance: 500))
+
+    // A geometry reading within threshold resets the budget even while
+    // already following: the previous drift resolved, so new drift after it
+    // re-anchors normally.
+    state.observeBottomDistance(10)
+    #expect(state.isFollowing)
+    #expect(state.consecutiveReAnchors == 0)
+    #expect(reAnchorGranted(&state, bottomDistance: 500))
+}
+
+@Test func resumeResetsReAnchorBudget() {
+    var state = ConversationFollowState()
+    burnReAnchorBudget(&state, bottomDistance: 500)
+    state.resume()
+    #expect(state.consecutiveReAnchors == 0)
+    #expect(reAnchorGranted(&state, bottomDistance: 500))
+}
+
+@Test func contentArrivedResetsReAnchorBudget() {
+    var state = ConversationFollowState()
+    burnReAnchorBudget(&state, bottomDistance: 500)
+    let scrolls = state.contentArrived()
+    #expect(scrolls)
+    #expect(state.consecutiveReAnchors == 0)
+    #expect(reAnchorGranted(&state, bottomDistance: 500))
+}
+
+@Test func userScrollResetsReAnchorBudget() {
+    var state = ConversationFollowState()
+    burnReAnchorBudget(&state, bottomDistance: 500)
+
+    // A user scroll away from the bottom stops following and resets the
+    // budget; drift must not re-anchor while the user reads history.
+    state.handleUserScroll(bottomDistance: 500, movedUp: true)
+    #expect(!state.isFollowing)
+    #expect(state.consecutiveReAnchors == 0)
+    #expect(!reAnchorGranted(&state, bottomDistance: 500))
+
+    // Back at the bottom the user resumes following, and drift re-anchors
+    // again with a fresh budget.
+    state.handleUserScroll(bottomDistance: 0, movedUp: false)
+    #expect(state.isFollowing)
+    #expect(reAnchorGranted(&state, bottomDistance: 500))
+
+    // A user scroll that stays within the bottom threshold resets the
+    // budget as well.
+    burnReAnchorBudget(&state, bottomDistance: 500)
+    state.handleUserScroll(bottomDistance: 5, movedUp: false)
+    #expect(state.consecutiveReAnchors == 0)
+}
+
 @Test func layoutDriftWhileStreamingKeepsReAnchoring() {
     var state = ConversationFollowState()
 

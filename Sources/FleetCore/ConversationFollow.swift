@@ -48,6 +48,19 @@ public struct ConversationFollowState: Equatable, Sendable {
     /// while `isFollowing` is `true`.
     public private(set) var hasNewMessages: Bool
 
+    /// Issue #105: consecutive layout-driven re-anchors granted since the
+    /// last convergence at the bottom. Real lazy-layout convergence takes a
+    /// few passes, but a scroll target that can never land (AppKit clamping
+    /// the origin, SwiftUI resetting the offset, oscillating row heights)
+    /// must not re-anchor forever at 100% CPU.
+    public private(set) var consecutiveReAnchors: Int = 0
+
+    /// Issue #105: the re-anchor budget — the maximum number of consecutive
+    /// layout-driven re-anchors granted before the view gives up and waits
+    /// for a reset (reaching the bottom, `resume()`, `contentArrived()`, or
+    /// a user scroll).
+    public static let maxConsecutiveReAnchors = 6
+
     public init(bottomThreshold: CGFloat = 32) {
         self.bottomThreshold = max(0, bottomThreshold)
         self.isFollowing = true
@@ -90,6 +103,9 @@ public struct ConversationFollowState: Equatable, Sendable {
     ///   from) the bottom; `false` if the user stayed at or returned to the
     ///   bottom.
     public mutating func userScrolled(leftBottom: Bool) {
+        // The user owns the viewport now; any earlier layout drift is
+        // resolved, so the re-anchor budget starts fresh (issue #105).
+        consecutiveReAnchors = 0
         if leftBottom {
             isFollowing = false
         } else {
@@ -127,7 +143,12 @@ public struct ConversationFollowState: Equatable, Sendable {
     /// following); it only resumes following when `!isFollowing` and the view
     /// is back within `bottomThreshold`.
     public mutating func observeBottomDistance(_ distance: CGFloat?) {
-        if !isFollowing, isAtBottom(distance) {
+        guard isAtBottom(distance) else { return }
+        // Within threshold the view converged at the bottom — even while
+        // already following — so the previous drift resolved and the
+        // re-anchor budget starts fresh (issue #105).
+        consecutiveReAnchors = 0
+        if !isFollowing {
             userReachedBottom()
         }
     }
@@ -156,12 +177,38 @@ public struct ConversationFollowState: Equatable, Sendable {
         return bottomDistance > bottomThreshold
     }
 
+    /// Issue #105: the bounded form of `shouldReAnchorAfterLayoutChange`.
+    /// Returns `true` (and spends one unit of the re-anchor budget) only when
+    /// the drift would re-anchor *and* the budget is not exhausted, so a
+    /// scroll target that can never converge stops after
+    /// `maxConsecutiveReAnchors` attempts instead of looping forever. The
+    /// budget resets on convergence (see `observeBottomDistance`),
+    /// `resume()`, `contentArrived()`, and user scrolls.
+    @discardableResult
+    public mutating func requestReAnchorAfterLayoutChange(
+        bottomDistance: CGFloat?,
+        userScrollActive: Bool
+    ) -> Bool {
+        guard shouldReAnchorAfterLayoutChange(
+            bottomDistance: bottomDistance,
+            userScrollActive: userScrollActive
+        ) else {
+            return false
+        }
+        guard consecutiveReAnchors < Self.maxConsecutiveReAnchors else { return false }
+        consecutiveReAnchors += 1
+        return true
+    }
+
     /// Notify that new content arrived at the bottom of the transcript (new or
     /// updated items, working/waking indicator). Returns `true` when the view
     /// should auto-scroll to the bottom; otherwise flags unseen content for the
     /// "New messages" button.
     @discardableResult
     public mutating func contentArrived() -> Bool {
+        // New content resets the re-anchor budget (issue #105): the scroll
+        // it triggers gets a fresh set of passes to converge.
+        consecutiveReAnchors = 0
         if isFollowing {
             return true
         }
@@ -174,6 +221,7 @@ public struct ConversationFollowState: Equatable, Sendable {
     public mutating func resume() {
         isFollowing = true
         hasNewMessages = false
+        consecutiveReAnchors = 0
     }
 
     /// Whether a transcript change touched the tail — a new item was
