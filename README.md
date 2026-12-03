@@ -44,6 +44,8 @@ carries a small `steer`/`follow-up` tag until the daemon delivers it.
 
 - `Ctrl+Tab` — toggle the sidebar between **Bots** and **Sessions** (works while typing in the
   input bar; no tab is inserted and focus does not move).
+- `Cmd+E` — toggle the sidebar between **Bots** and **Sessions** as a left-hand alternative (also
+  the **Sidebar** menu's "Switch List"); works while typing in the input bar too.
 - `Cmd+Shift+[` / `Cmd+Shift+]` — show **Bots** / **Sessions** (also in the **Sidebar** menu; works
   while typing in the input bar; pressing the key for the list already shown does nothing).
 - `←` / `→` — show **Bots** / **Sessions** while the sidebar list has keyboard focus; in the input
