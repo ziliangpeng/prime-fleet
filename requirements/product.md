@@ -148,6 +148,16 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   `/skill:<name> ` so the user types the request and sends it as a normal message. While
   the row is offline the two commands stay listed with an offline note, and accepting them
   shows a brief inline error instead of failing silently.
+- Bot mentions (issue #107): typing `@` at the start of the composer or right after whitespace opens
+  an inline popover directly above the input box listing the active bots (sidebar order, Pinned then
+  Recent) with their online status dots; an `@` inside a word (e.g. an email address) never opens it.
+  It offers the other bots while chatting with a bot (never the bot itself) and all active bots in a
+  non-bot session, on both the Bots and the Sessions tabs. Typing after the `@` filters live
+  (case-insensitive substring); `↑`/`↓` move the selection, `Tab`/`Enter` or a mouse click accepts and
+  inserts `@<bot-name> ` at the cursor (no double space when one already follows), also mid-sentence.
+  `Esc` dismisses the popover for the current token without unfocusing the composer; typing on
+  re-opens it. None of the keys are intercepted while an input method has active marked text. The
+  mention is plain text — no special wire protocol or routing.
 - `Cmd+K` focuses the composer; with an empty draft it inserts `/` so the slash popover
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
   (keeping the text); with the popover closed it unfocuses the composer and returns focus

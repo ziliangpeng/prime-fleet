@@ -21,6 +21,15 @@ struct InputBarView: View {
     @State private var isComposing: Bool = false
     /// The slash-command popover's pure state machine (issue #94).
     @State private var slashSession = SlashCommandSession()
+    /// The `@` bot-mention popover's pure state machine (issue #107).
+    @State private var mentionSession = BotMentionSession()
+    /// The composer's caret as a UTF-16 offset into the draft, tracked for
+    /// the mention popover's token parser (issue #107).
+    @State private var cursorUTF16: Int = 0
+    /// A caret position to apply with the next programmatic draft update
+    /// (issue #107): accepting a mention places the caret itself instead of
+    /// jumping to the end of the text.
+    @State private var pendingCursorUTF16: Int? = nil
 
     private var draftBinding: Binding<String> {
         Binding(
@@ -96,6 +105,10 @@ struct InputBarView: View {
                     isDisabled: isWaking || isSending,
                     focusToken: viewModel.inputFocusRequestID,
                     slashSession: $slashSession,
+                    mentionSession: $mentionSession,
+                    cursorUTF16: $cursorUTF16,
+                    pendingCursorUTF16: $pendingCursorUTF16,
+                    onMentionAccept: acceptMention,
                     onSubmit: submit,
                     onSlashOutcome: applySlashOutcome,
                     onEscapeUnfocus: { composerFocus.wrappedValue = .sidebar }
@@ -111,7 +124,22 @@ struct InputBarView: View {
             // The slash popover (issue #94): an inline list directly above
             // the input box, never an anchored system popover.
             .overlay(alignment: .top) {
-                if slashSession.isOpen {
+                // The bot-mention popover (issue #107) wins while it is open;
+                // its `@` token and the slash popover's leading `/` can never
+                // be live at the same time, so a plain else-if suffices.
+                if mentionSession.isOpen {
+                    BotMentionPopoverView(
+                        items: mentionSession.items,
+                        selectedIndex: mentionSession.selectedIndex,
+                        onSelect: { index in
+                            mentionSession.select(index)
+                            acceptMention()
+                        }
+                    )
+                    .offset(
+                        y: -(BotMentionPopoverView.height(rowCount: mentionSession.items.count) + 8)
+                    )
+                } else if slashSession.isOpen {
                     SlashCommandPopoverView(
                         items: slashSession.items,
                         mode: slashSession.mode,
@@ -168,12 +196,26 @@ struct InputBarView: View {
         // every text change re-parses; model, thinking and skill lists arrive
         // asynchronously; the row itself (online state) changes with the
         // roster.
-        .onAppear { refreshSlashSession() }
-        .onChange(of: viewModel.draft(for: entry.key)) { _, _ in refreshSlashSession() }
-        .onChange(of: entry) { _, _ in refreshSlashSession() }
+        .onAppear {
+            refreshSlashSession()
+            refreshMentionSession()
+        }
+        .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
+            refreshSlashSession()
+            refreshMentionSession()
+        }
+        .onChange(of: entry) { _, _ in
+            refreshSlashSession()
+            refreshMentionSession()
+        }
         .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
         .onChange(of: viewModel.availableThinkingLevels) { _, _ in refreshSlashSession() }
         .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
+        // The mention popover also follows the caret and the roster (issue
+        // #107): every caret move re-parses the `@` token, and the active-bot
+        // list changes with the roster.
+        .onChange(of: cursorUTF16) { _, _ in refreshMentionSession() }
+        .onChange(of: viewModel.activeBots) { _, _ in refreshMentionSession() }
         // Opening the popover fetches the session's skill commands once per
         // live session (issue #94).
         .onChange(of: slashSession.isOpen) { _, open in
@@ -193,6 +235,33 @@ struct InputBarView: View {
             thinkingLevels: viewModel.supportedThinkingLevels,
             isOnline: entry.isOnline
         )
+    }
+
+    /// Recompute the mention popover's pure state (issue #107): the roster's
+    /// active bots minus the row itself when chatting with a bot (a bot
+    /// never mentions itself), all of them in any other session.
+    private func refreshMentionSession() {
+        let bots = viewModel.activeBots
+            .filter { entry.kind != .bots || $0.key != entry.key }
+            .map { BotMentionCandidate(name: $0.key, isOnline: $0.isOnline) }
+        mentionSession.update(
+            text: viewModel.draft(for: entry.key),
+            cursorUTF16: cursorUTF16,
+            bots: bots
+        )
+    }
+
+    /// Accept the mention popover's selected row (issue #107): Tab, Return
+    /// or a row click replaces the `@<query>` token with `@<bot-name> ` and
+    /// places the caret right after the space (via `pendingCursorUTF16`, so
+    /// the programmatic draft update does not jump to the end of the text).
+    private func acceptMention() {
+        guard let replacement = mentionSession.accept(in: viewModel.draft(for: entry.key)) else {
+            return
+        }
+        cursorUTF16 = replacement.cursorUTF16
+        pendingCursorUTF16 = replacement.cursorUTF16
+        viewModel.setDraft(replacement.text, for: entry.key)
     }
 
     /// Apply an accepted popover row (issue #94): a draft replacement lands
@@ -637,11 +706,14 @@ final class ComposerTextView: NSTextView {
 /// (Return = steer, Option+Return = follow-up, Shift+Return = newline) and
 /// smooth dynamic height up to ~6 lines. `focusToken` focuses the editor
 /// whenever it changes (the New Session flow asks for input focus, issue #27;
-/// Cmd+K does too, issue #94). While the slash popover is open it owns the
-/// Tab, arrow, Return and Esc keys (issue #94): ↑/↓ move the popover's
-/// selection, Tab completes, Return accepts (never sends the half-typed
-/// command), Esc closes the popover — and with it closed, Esc unfocuses the
-/// composer back to the sidebar.
+/// Cmd+K does too, issue #94). While a popover is open it owns the Tab,
+/// arrow, Return and Esc keys (issues #94, #107): ↑/↓ move the popover's
+/// selection, Tab completes (slash) or accepts (mention), Return accepts
+/// (never sends the half-typed command or mention), Esc closes the popover —
+/// and with both closed, Esc unfocuses the composer back to the sidebar.
+/// The caret's UTF-16 offset is tracked for the mention popover's token
+/// parser, and a pending caret position overrides the programmatic update's
+/// end-of-text jump (issue #107).
 struct ComposerTextEditor: NSViewRepresentable {
     static let minHeight: CGFloat = 34
     static let maxHeight: CGFloat = 132
@@ -654,6 +726,18 @@ struct ComposerTextEditor: NSViewRepresentable {
     /// The slash popover's state (issue #94); the coordinator drives it from
     /// the key events and the view renders it.
     @Binding var slashSession: SlashCommandSession
+    /// The `@` bot-mention popover's state (issue #107), driven the same way.
+    @Binding var mentionSession: BotMentionSession
+    /// The caret's UTF-16 offset into the draft, tracked for the mention
+    /// popover's token parser (issue #107).
+    @Binding var cursorUTF16: Int
+    /// A caret position to apply with the next programmatic draft update
+    /// (issue #107) — accepting a mention sets its own caret instead of the
+    /// default end-of-text jump.
+    @Binding var pendingCursorUTF16: Int?
+    /// Accept the mention popover's selected row (issue #107): Tab, Return
+    /// or a row click.
+    var onMentionAccept: () -> Void
     /// Called with the send mode the Return key picked (#43).
     var onSubmit: (SendMode) -> Void
     /// Apply an accepted slash popover row (issue #94).
@@ -729,8 +813,20 @@ struct ComposerTextEditor: NSViewRepresentable {
         if !textView.hasMarkedText(), textView.string != text {
             context.coordinator.isProgrammaticUpdate = true
             textView.string = text
-            textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            // A mention replacement (issue #107) places the caret itself;
+            // any other programmatic update keeps the end-of-text jump.
+            let nsLength = (text as NSString).length
+            let location = pendingCursorUTF16.map { min($0, nsLength) } ?? nsLength
+            textView.setSelectedRange(NSRange(location: location, length: 0))
             context.coordinator.isProgrammaticUpdate = false
+            if let pending = pendingCursorUTF16 {
+                // Consumed: clear it off the main update pass so a later
+                // render does not reuse it (a newer pending value wins).
+                DispatchQueue.main.async {
+                    guard context.coordinator.parent.pendingCursorUTF16 == pending else { return }
+                    context.coordinator.parent.pendingCursorUTF16 = nil
+                }
+            }
             DispatchQueue.main.async {
                 context.coordinator.recalculateHeight()
             }
@@ -756,8 +852,19 @@ struct ComposerTextEditor: NSViewRepresentable {
             }
             if !marked {
                 parent.text = textView.string
+                parent.cursorUTF16 = textView.selectedRange().location
             }
             recalculateHeight()
+        }
+
+        /// Track the caret for the mention popover (issue #107): every caret
+        /// move — typing, arrows, clicks — re-parses the `@` token. Skipped
+        /// while an input method has active marked text (its inline session
+        /// moves the caret constantly) and while the coordinator itself
+        /// rewrote the draft.
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard !isProgrammaticUpdate, let textView, !textView.hasMarkedText() else { return }
+            parent.cursorUTF16 = textView.selectedRange().location
         }
 
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -775,11 +882,48 @@ struct ComposerTextEditor: NSViewRepresentable {
                 controlOrCommandPressed: !modifiers.intersection([.control, .command]).isEmpty
             )
 
-            // The slash popover owns its keys while it is open (issue #94);
-            // an input method composing always wins over everything else.
+            // The popovers own their keys while they are open (issues #94,
+            // #107); an input method composing always wins over everything
+            // else.
             let composing = textView.hasMarkedText()
                 || (composerView?.hadMarkedTextOnKeyDown ?? false)
-            if !composing, parent.slashSession.isOpen {
+            // The mention popover goes first (issue #107): it shares its keys
+            // with the slash popover and must never fall through to the slash
+            // handling or the composer's own Esc unfocus below.
+            if !composing, parent.mentionSession.isOpen {
+                switch selectorName {
+                case "moveUp:", "moveDown:":
+                    parent.mentionSession.moveSelection(selectorName == "moveUp:" ? -1 : 1)
+                    return true
+                case "insertTab:", "insertTabIgnoringFieldEditor:":
+                    parent.onMentionAccept()
+                    return true
+                case ComposerKeyLogic.insertNewlineSelector,
+                    ComposerKeyLogic.insertNewlineIgnoringFieldEditorSelector,
+                    ComposerKeyLogic.insertLineBreakSelector,
+                    ComposerKeyLogic.noopSelector:
+                    // While the popover is open a Return accepts the selected
+                    // row instead of sending the half-typed mention — but
+                    // only for the keys that would send or no-op; a plain
+                    // newline (Shift/Control+Return) keeps its own meaning.
+                    switch action {
+                    case .send, .appkitDefault, nil:
+                        parent.onMentionAccept()
+                        return true
+                    case .insertNewline:
+                        return false
+                    case .ignoreForIME:
+                        return true
+                    }
+                case "cancelOperation:", "cancel:":
+                    // Esc closes the popover for this token without
+                    // unfocusing the composer.
+                    _ = parent.mentionSession.escape()
+                    return true
+                default:
+                    break
+                }
+            } else if !composing, parent.slashSession.isOpen {
                 switch selectorName {
                 case "moveUp:", "moveDown:":
                     parent.slashSession.moveSelection(selectorName == "moveUp:" ? -1 : 1)
@@ -1009,5 +1153,87 @@ struct SlashCommandPopoverView: View {
         }
         let joined = parts.filter { !$0.isEmpty }.joined(separator: " — ")
         return joined.isEmpty ? nil : joined
+    }
+}
+
+/// The `@` bot-mention popover (issue #107): an inline list directly above
+/// the input box, mirroring `SlashCommandPopoverView`'s frame, material,
+/// border, shadow and scroll-to-selection behaviour. Each row shows the
+/// bot's online status dot and `@<name>`; a click accepts the row. The
+/// session only opens with a non-empty list, so there is no empty state.
+struct BotMentionPopoverView: View {
+    let items: [BotMentionCandidate]
+    let selectedIndex: Int
+    let onSelect: (Int) -> Void
+
+    static let rowHeight: CGFloat = 26
+    static let maxVisibleRows = 7
+    static let verticalPadding: CGFloat = 6
+
+    /// The popover's height for `rowCount` rows (capped at the visible
+    /// maximum), so the caller can offset it above the input box.
+    static func height(rowCount: Int) -> CGFloat {
+        let rows = CGFloat(min(max(rowCount, 1), maxVisibleRows))
+        return rows * rowHeight + verticalPadding * 2
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Mention a bot")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+            ScrollView {
+                ScrollViewReader { proxy in
+                    VStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            row(item, index: index)
+                                .id(item.id)
+                        }
+                    }
+                    .padding(.vertical, Self.verticalPadding)
+                    .onAppear { scrollToSelection(proxy) }
+                    .onChange(of: selectedIndex) { _, _ in scrollToSelection(proxy) }
+                }
+            }
+            .frame(maxHeight: Self.height(rowCount: items.count))
+        }
+        .padding(.horizontal, 4)
+        .frame(width: 320, alignment: .leading)
+        .background(
+            Color(nsColor: .controlBackgroundColor),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.primary.opacity(0.2), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
+    }
+
+    private func scrollToSelection(_ proxy: ScrollViewProxy) {
+        guard items.indices.contains(selectedIndex) else { return }
+        proxy.scrollTo(items[selectedIndex].id, anchor: .center)
+    }
+
+    @ViewBuilder
+    private func row(_ item: BotMentionCandidate, index: Int) -> some View {
+        let isSelected = index == selectedIndex
+        HStack(spacing: 6) {
+            StatusDotView(isOnline: item.isOnline)
+            Text("@\(item.name)")
+                .font(.callout)
+                .foregroundStyle(Color.primary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: Self.rowHeight)
+        .contentShape(Rectangle())
+        .background(
+            isSelected
+                ? RoundedRectangle(cornerRadius: 5).fill(Color.accentColor.opacity(0.18))
+                : nil
+        )
+        .onTapGesture { onSelect(index) }
     }
 }

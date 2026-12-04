@@ -379,6 +379,14 @@ public final class FleetViewModel {
         pinnedEntries + recentEntries
     }
 
+    /// The active bot rows in sidebar order (Pinned first, then Recent),
+    /// independent of which list is visible — the composer's `@` bot-mention
+    /// popover (issue #107) offers them on both the Bots and the Sessions
+    /// tabs.
+    public var activeBots: [SidebarEntry] {
+        (sectionsByList[.bots]?.pinned ?? []) + (sectionsByList[.bots]?.recent ?? [])
+    }
+
     /// The visible list's selected row key (P3, P4).
     public var selectedKey: String? {
         selectedKeys[visibleList]
