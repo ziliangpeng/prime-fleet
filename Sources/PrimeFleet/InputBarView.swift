@@ -123,7 +123,7 @@ struct InputBarView: View {
             )
             // The slash popover (issue #94): an inline list directly above
             // the input box, never an anchored system popover.
-            .overlay(alignment: .top) {
+            .overlay(alignment: .topLeading) {
                 // The bot-mention popover (issue #107) wins while it is open;
                 // its `@` token and the slash popover's leading `/` can never
                 // be live at the same time, so a plain else-if suffices.
@@ -137,7 +137,7 @@ struct InputBarView: View {
                         }
                     )
                     .offset(
-                        y: -(BotMentionPopoverView.height(rowCount: mentionSession.items.count) + 8)
+                        y: -(BotMentionPopoverView.totalHeight(rowCount: mentionSession.items.count) + 8)
                     )
                 } else if slashSession.isOpen {
                     SlashCommandPopoverView(
@@ -151,7 +151,10 @@ struct InputBarView: View {
                         }
                     )
                     .offset(
-                        y: -(SlashCommandPopoverView.height(rowCount: slashSession.items.count) + 8)
+                        y: -(SlashCommandPopoverView.totalHeight(
+                            rowCount: slashSession.items.count,
+                            mode: slashSession.mode
+                        ) + 8)
                     )
                 }
             }
@@ -1022,15 +1025,27 @@ struct SlashCommandPopoverView: View {
     let isOnline: Bool
     let onSelect: (Int) -> Void
 
-    static let rowHeight: CGFloat = 26
-    static let maxVisibleRows = 7
+    static let rowHeight: CGFloat = 28
+    static let maxVisibleRows = 8
     static let verticalPadding: CGFloat = 6
+    static let headerHeight: CGFloat = 20
+    static let headerTopPadding: CGFloat = 6
+    static let headerSpacing: CGFloat = 2
 
-    /// The popover's height for `rowCount` rows (capped at the visible
-    /// maximum), so the caller can offset it above the input box.
-    static func height(rowCount: Int) -> CGFloat {
-        let rows = CGFloat(min(max(rowCount, 1), maxVisibleRows))
-        return rows * rowHeight + verticalPadding * 2
+    /// The list's height for `rowCount` rows (capped at the visible
+    /// maximum), so the popover can size the `ScrollView` exactly.
+    static func listHeight(rowCount: Int) -> CGFloat {
+        CGFloat(min(max(rowCount, 1), maxVisibleRows)) * rowHeight + verticalPadding * 2
+    }
+
+    /// The popover's total rendered height, so the caller can offset it
+    /// cleanly above the input box. A header is shown in the model and
+    /// thinking modes; an empty list renders like a single row, which
+    /// `listHeight`'s floor already covers.
+    static func totalHeight(rowCount: Int, mode: SlashCommandMode) -> CGFloat {
+        let list = listHeight(rowCount: rowCount)
+        guard mode == .model || mode == .thinking else { return list }
+        return headerTopPadding + headerHeight + headerSpacing + list
     }
 
     private var header: String? {
@@ -1042,19 +1057,22 @@ struct SlashCommandPopoverView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: header == nil ? 0 : Self.headerSpacing) {
             if let header {
                 Text(header)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 8)
+                    .frame(height: Self.headerHeight, alignment: .leading)
+                    .padding(.top, Self.headerTopPadding)
             }
             if items.isEmpty {
                 Text(emptyText)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    .frame(height: Self.rowHeight, alignment: .leading)
+                    .padding(.vertical, Self.verticalPadding)
             } else {
                 ScrollView {
                     ScrollViewReader { proxy in
@@ -1069,11 +1087,12 @@ struct SlashCommandPopoverView: View {
                         .onChange(of: selectedIndex) { _, _ in scrollToSelection(proxy) }
                     }
                 }
-                .frame(maxHeight: Self.height(rowCount: items.count))
+                .frame(height: Self.listHeight(rowCount: items.count))
             }
         }
         .padding(.horizontal, 4)
         .frame(width: 320, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .background(
             Color(nsColor: .controlBackgroundColor),
             in: RoundedRectangle(cornerRadius: 8)
@@ -1166,23 +1185,36 @@ struct BotMentionPopoverView: View {
     let selectedIndex: Int
     let onSelect: (Int) -> Void
 
-    static let rowHeight: CGFloat = 26
-    static let maxVisibleRows = 7
+    static let rowHeight: CGFloat = 28
+    static let maxVisibleRows = 8
     static let verticalPadding: CGFloat = 6
+    static let headerHeight: CGFloat = 20
+    static let headerTopPadding: CGFloat = 6
+    static let headerSpacing: CGFloat = 2
 
-    /// The popover's height for `rowCount` rows (capped at the visible
-    /// maximum), so the caller can offset it above the input box.
-    static func height(rowCount: Int) -> CGFloat {
-        let rows = CGFloat(min(max(rowCount, 1), maxVisibleRows))
-        return rows * rowHeight + verticalPadding * 2
+    /// The list's height for `rowCount` rows (capped at the visible
+    /// maximum), so the popover can size the `ScrollView` exactly.
+    static func listHeight(rowCount: Int) -> CGFloat {
+        CGFloat(min(max(rowCount, 1), maxVisibleRows)) * rowHeight + verticalPadding * 2
+    }
+
+    /// The popover's total rendered height, so the caller can offset it
+    /// cleanly above the input box. The "Mention a bot" header is always
+    /// shown, so `hasHeader` defaults to true.
+    static func totalHeight(rowCount: Int, hasHeader: Bool = true) -> CGFloat {
+        let list = listHeight(rowCount: rowCount)
+        guard hasHeader else { return list }
+        return headerTopPadding + headerHeight + headerSpacing + list
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Self.headerSpacing) {
             Text("Mention a bot")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 8)
+                .frame(height: Self.headerHeight, alignment: .leading)
+                .padding(.top, Self.headerTopPadding)
             ScrollView {
                 ScrollViewReader { proxy in
                     VStack(spacing: 0) {
@@ -1196,10 +1228,11 @@ struct BotMentionPopoverView: View {
                     .onChange(of: selectedIndex) { _, _ in scrollToSelection(proxy) }
                 }
             }
-            .frame(maxHeight: Self.height(rowCount: items.count))
+            .frame(height: Self.listHeight(rowCount: items.count))
         }
         .padding(.horizontal, 4)
         .frame(width: 320, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .background(
             Color(nsColor: .controlBackgroundColor),
             in: RoundedRectangle(cornerRadius: 8)
