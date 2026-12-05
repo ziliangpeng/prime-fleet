@@ -26,10 +26,13 @@ struct MainWindowView: View {
     /// the composer can hand focus back to the sidebar (and its arrow-key
     /// row navigation).
     @FocusState private var appFocus: AppFocusTarget?
-    /// Whether the composer's inline popover is open, kept by the input bar
-    /// so the Tab-cycle key monitor can leave the Tab to the popover's
-    /// completion (issue #119).
-    @State private var isComposerPopoverOpen = false
+    /// Live, reference-backed keyboard-focus state (issue #123): the
+    /// mic-button focus flag and the composer popover flag. The Tab-cycle
+    /// key monitor reads this instance directly — a captured
+    /// `FocusState.Binding` reads back stale or `nil` inside the `NSEvent`
+    /// monitor, which is why Space/Return never started a recording on the
+    /// mic button.
+    @State private var focusState = WindowFocusState()
     /// The window's Tab / Space / Escape key monitor (issue #119). Owned
     /// here (not in `AppRuntime`) because it drives this window's
     /// `@FocusState` binding; installed once on appear.
@@ -68,7 +71,8 @@ struct MainWindowView: View {
                     ConversationView(
                         viewModel: viewModel,
                         composerFocus: $appFocus,
-                        composerPopoverOpen: $isComposerPopoverOpen
+                        composerPopoverOpen: $focusState.isComposerPopoverOpen,
+                        isVoiceButtonFocused: focusState.isVoiceButtonFocused
                     )
                 }
                 .frame(maxWidth: .infinity)
@@ -100,6 +104,28 @@ struct MainWindowView: View {
         .sheet(isPresented: $newSessionFlow.isPresented) {
             NewSessionSheetView(viewModel: viewModel, flow: newSessionFlow)
         }
+        // Whenever the `@FocusState` moves to the composer or the sidebar
+        // (programmatic focus, a mouse click on another control, Esc in the
+        // composer), the mic button stops owning the cycle (issue #123).
+        .onChange(of: appFocus) { _, newValue in
+            if newValue == .composer || newValue == .sidebar {
+                focusState.isVoiceButtonFocused = false
+            }
+        }
+        // The mic button disappears with the composer: a subagent child
+        // view (issue #51) or no selection must clear its focus flag, or a
+        // later Tab would treat the gone button as the cycle's current stop
+        // (issue #123).
+        .onChange(of: viewModel.isViewingSubagentChild) { _, viewingChild in
+            if viewingChild {
+                focusState.isVoiceButtonFocused = false
+            }
+        }
+        .onChange(of: viewModel.selectedEntry) { _, entry in
+            if entry == nil {
+                focusState.isVoiceButtonFocused = false
+            }
+        }
         .onAppear {
             installFocusCycleMonitor()
         }
@@ -116,17 +142,19 @@ struct MainWindowView: View {
     private func installFocusCycleMonitor() {
         guard focusCycleMonitor == nil else { return }
         let focus = $appFocus
-        let popoverOpen = $isComposerPopoverOpen
         focusCycleMonitor = FocusCycleKeyMonitor(
-            currentFocus: { focus.wrappedValue },
-            setFocus: { focus.wrappedValue = $0 },
+            // Only the sidebar / nil fallback still reads the captured
+            // `@FocusState` binding; the mic button and the composer are
+            // derived from live AppKit state and `focusState` (issue #123).
+            currentAppFocus: { focus.wrappedValue },
+            setAppFocus: { focus.wrappedValue = $0 },
+            focusState: focusState,
             hasComposer: {
                 // The composer is hidden while a subagent child is viewed
                 // (read-only, issue #51) and when nothing is selected; the
                 // cycle then collapses onto the sidebar (issue #119).
                 !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
             },
-            isComposerPopoverOpen: { popoverOpen.wrappedValue },
             activateVoiceButton: {
                 // Space/Return on the mic button (issue #119): start a
                 // recording, or stop the running one, transcribe, and

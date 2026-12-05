@@ -14,6 +14,11 @@ import FleetCore
 /// untouched, as does Tab while the composer's slash/mention popover is
 /// open or an input method has marked text: those keep their existing
 /// Tab-complete/accept behavior (issues #94, #107).
+///
+/// Issue #123: the current focus is derived from live AppKit state plus the
+/// reference-backed `WindowFocusState`, never from a captured
+/// `FocusState.Binding` (which reads back stale or `nil` inside the escaping
+/// monitor callback, so Space/Return on the mic never fired).
 @MainActor
 final class FocusCycleKeyMonitor {
     private let tokens = MonitorTokens()
@@ -29,10 +34,10 @@ final class FocusCycleKeyMonitor {
     static func intercept(
         keyCode: Int,
         flags: NSEvent.ModifierFlags,
-        currentFocus: () -> AppFocusTarget?,
-        setFocus: (AppFocusTarget) -> Void,
+        currentAppFocus: () -> AppFocusTarget?,
+        setAppFocus: (AppFocusTarget) -> Void,
+        focusState: WindowFocusState,
         hasComposer: () -> Bool,
-        isComposerPopoverOpen: () -> Bool,
         activateVoiceButton: () -> Void,
         cancelVoiceRecordingIfActive: () -> Bool
     ) -> Bool {
@@ -45,7 +50,22 @@ final class FocusCycleKeyMonitor {
             window.attachedSheet == nil,
             NSApp.modalWindow == nil
         else { return false }
-        let current = currentFocus()
+        // The effective current focus (issue #123), derived from live
+        // AppKit state plus the reference-backed `WindowFocusState` — the
+        // captured `FocusState.Binding` reads back stale or `nil` inside
+        // this monitor, which is why Space/Return never fired on the mic.
+        let composerTextView = window.firstResponder as? NSTextView
+        let current: AppFocusTarget?
+        if composerTextView != nil {
+            current = .composer
+            // The user clicked back into the text box with the mouse: the
+            // mic-button focus flag dies immediately (issue #123).
+            focusState.isVoiceButtonFocused = false
+        } else if focusState.isVoiceButtonFocused {
+            current = .voiceButton
+        } else {
+            current = currentAppFocus()
+        }
 
         // Tab (48) / backtab (25): plain Tab or Shift+Tab only. Anything
         // else keeps its existing behavior.
@@ -55,16 +75,15 @@ final class FocusCycleKeyMonitor {
             guard isPlainTab || isShiftTab else { return false }
             // While the composer holds focus, its open popover or an active
             // input-method session owns the Tab (issues #94, #107).
-            let composerTextView = window.firstResponder as? NSTextView
             if current == .composer || composerTextView != nil {
-                if isComposerPopoverOpen() || (composerTextView?.hasMarkedText() ?? false) {
+                if focusState.isComposerPopoverOpen || (composerTextView?.hasMarkedText() ?? false) {
                     return false
                 }
             }
             let target = isPlainTab
                 ? AppFocusCycle.next(from: current, hasComposer: hasComposer())
                 : AppFocusCycle.previous(from: current, hasComposer: hasComposer())
-            moveFocus(to: target, in: window, setFocus: setFocus)
+            moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
             // Swallow the event so AppKit neither inserts a tab nor runs
             // its key-view focus move.
             return true
@@ -73,39 +92,53 @@ final class FocusCycleKeyMonitor {
         guard current == .voiceButton, flags.isEmpty else { return false }
         // Space (49) or Return (36): start a recording, or stop the running
         // one, transcribe, and auto-send. Swallowed so AppKit never scrolls
-        // or activates the button a second time.
+        // or activates the button a second time. `isVoiceButtonFocused`
+        // stays true while recording, so the second Space/Return stops and
+        // sends (issue #123).
         if keyCode == 49 || keyCode == 36 {
             activateVoiceButton()
             return true
         }
-        // Escape (53) while recording discards it; otherwise it passes on.
-        if keyCode == 53, cancelVoiceRecordingIfActive() {
+        // Escape (53) while recording discards it; while idle it moves
+        // focus to the sidebar (issue #123).
+        if keyCode == 53 {
+            if cancelVoiceRecordingIfActive() {
+                return true
+            }
+            focusState.isVoiceButtonFocused = false
+            setAppFocus(.sidebar)
             return true
         }
         return false
     }
 
-    /// Applies one focus move (issue #119): the SwiftUI `@FocusState` does
-    /// the focusing; moving to the mic button also drops the window's first
-    /// responder first, so the composer's caret is really gone — with Full
-    /// Keyboard Access off the button may not become first responder, and a
-    /// live caret would otherwise still eat Space as typing.
+    /// Applies one focus move (issue #119, #123): the SwiftUI `@FocusState`
+    /// does the focusing; moving to the mic button also drops the window's
+    /// first responder first, so the composer's caret is really gone — with
+    /// Full Keyboard Access off the button may not become first responder,
+    /// and a live caret would otherwise still eat Space as typing. The
+    /// mic-button flag in the live `WindowFocusState` (not the
+    /// `FocusState.Binding`, which reads back stale inside the monitor,
+    /// issue #123) tracks whether the button owns the cycle, so Space /
+    /// Return on it fire reliably.
     private static func moveFocus(
         to target: AppFocusTarget,
         in window: NSWindow,
-        setFocus: (AppFocusTarget) -> Void
+        focusState: WindowFocusState,
+        setAppFocus: (AppFocusTarget) -> Void
     ) {
+        focusState.isVoiceButtonFocused = target == .voiceButton
         if target == .voiceButton {
             window.makeFirstResponder(nil)
         }
-        setFocus(target)
+        setAppFocus(target)
     }
 
     init(
-        currentFocus: @escaping () -> AppFocusTarget?,
-        setFocus: @escaping (AppFocusTarget) -> Void,
+        currentAppFocus: @escaping () -> AppFocusTarget?,
+        setAppFocus: @escaping (AppFocusTarget) -> Void,
+        focusState: WindowFocusState,
         hasComposer: @escaping () -> Bool,
-        isComposerPopoverOpen: @escaping () -> Bool,
         activateVoiceButton: @escaping () -> Void,
         cancelVoiceRecordingIfActive: @escaping () -> Bool
     ) {
@@ -121,10 +154,10 @@ final class FocusCycleKeyMonitor {
                 FocusCycleKeyMonitor.intercept(
                     keyCode: keyCode,
                     flags: flags,
-                    currentFocus: currentFocus,
-                    setFocus: setFocus,
+                    currentAppFocus: currentAppFocus,
+                    setAppFocus: setAppFocus,
+                    focusState: focusState,
                     hasComposer: hasComposer,
-                    isComposerPopoverOpen: isComposerPopoverOpen,
                     activateVoiceButton: activateVoiceButton,
                     cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive
                 )

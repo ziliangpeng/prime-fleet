@@ -21,6 +21,12 @@ struct InputBarView: View {
     /// #107) is open, reported up to the window: its Tab-cycle key monitor
     /// leaves the Tab to the popover's completion (issue #119).
     var composerPopoverOpen: Binding<Bool>
+    /// Whether the mic/stop button owns the Tab-cycle focus, from the
+    /// window's live `WindowFocusState` (issue #123): the accent focus ring
+    /// shows on `isVoiceButtonFocused || composerFocus == .voiceButton`, so
+    /// the ring matches the key monitor even when the `@FocusState` binding
+    /// itself has not caught up.
+    var isVoiceButtonFocused: Bool
 
     @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
     @State private var isComposing: Bool = false
@@ -325,11 +331,14 @@ struct InputBarView: View {
         }
     }
 
-    /// The mic/stop button's keyboard-focus treatment (issue #119):
+    /// The mic/stop button's keyboard-focus treatment (issues #119, #123):
     /// focusable and bound to `.voiceButton` in the window's Tab cycle,
     /// with a clearly visible accent ring whenever the cycle stops here —
     /// Space then records, or stops and sends (handled by the window's key
-    /// monitor). A mouse click keeps working exactly as before.
+    /// monitor). A mouse click keeps working exactly as before. The ring is
+    /// driven by the live `WindowFocusState` flag as well as the
+    /// `@FocusState` (issue #123), so it shows even when the binding has
+    /// not caught up after `makeFirstResponder(nil)`.
     private func voiceFocus<Button: View>(_ button: Button) -> some View {
         button
             .padding(4)
@@ -337,7 +346,7 @@ struct InputBarView: View {
             .focusable(true)
             .focused(composerFocus, equals: .voiceButton)
             .overlay {
-                if composerFocus.wrappedValue == .voiceButton {
+                if isVoiceButtonFocused || composerFocus.wrappedValue == .voiceButton {
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(Color.accentColor, lineWidth: 2)
                 }
