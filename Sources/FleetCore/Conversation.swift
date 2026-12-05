@@ -38,6 +38,38 @@ public struct UserMessageItem: Equatable, Sendable, Identifiable {
     }
 }
 
+/// One recorded voice message (issue #127): a playable clip bubble with its
+/// duration and normalized waveform bars, persisted by `VoiceClipStore` and
+/// merged into the transcript by `FleetViewModel`.
+public struct VoiceClipItem: Equatable, Sendable, Identifiable {
+    public let id: String
+    /// The persisted `.wav` file inside the voice clip store.
+    public let audioURL: URL
+    /// Playback duration in seconds parsed from the WAV data.
+    public let duration: TimeInterval
+    /// Normalized 0…1 peak bars extracted from the recorded 16-bit PCM WAV.
+    public let waveform: [Float]
+    public let timestamp: Date
+    /// Elapsed transcription wall time, `nil` until transcription succeeds.
+    public var transcriptionDuration: TimeInterval?
+
+    public init(
+        id: String,
+        audioURL: URL,
+        duration: TimeInterval,
+        waveform: [Float],
+        timestamp: Date,
+        transcriptionDuration: TimeInterval? = nil
+    ) {
+        self.id = id
+        self.audioURL = audioURL
+        self.duration = duration
+        self.waveform = waveform
+        self.timestamp = timestamp
+        self.transcriptionDuration = transcriptionDuration
+    }
+}
+
 /// A rendered assistant text message (block-level Markdown, plus live streaming state).
 public struct AssistantMessageItem: Equatable, Sendable, Identifiable {
     public let id: String
@@ -309,6 +341,8 @@ public enum ConversationItem: Equatable, Sendable, Identifiable {
     case error(ErrorItem)
     /// Subagent spawn line, `⑂ name · status · Open ›` (issue #52).
     case spawnLine(SpawnLineItem)
+    /// A recorded voice message, playable in place (issue #127).
+    case voiceClip(VoiceClipItem)
 
     public var id: String {
         switch self {
@@ -319,6 +353,7 @@ public enum ConversationItem: Equatable, Sendable, Identifiable {
         case let .compaction(item): return item.id
         case let .error(item): return item.id
         case let .spawnLine(item): return item.id
+        case let .voiceClip(item): return item.id
         }
     }
 }

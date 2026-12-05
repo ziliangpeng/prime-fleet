@@ -157,8 +157,9 @@ struct MainWindowView: View {
             },
             activateVoiceButton: {
                 // Space/Return on the mic button (issue #119): start a
-                // recording, or stop the running one, transcribe, and
-                // auto-send. Matches the (disabled-while-busy) button.
+                // recording, or stop the running one — the clip shows at
+                // once and its transcript auto-sends from the background
+                // (issue #127). Matches the (disabled-while-busy) button.
                 guard let entry = viewModel.selectedEntry,
                     !viewModel.isWaking(entry.key),
                     !viewModel.isSending(entry.key)
@@ -168,8 +169,6 @@ struct MainWindowView: View {
                     viewModel.startVoiceRecording(for: entry)
                 case .recording:
                     Task { await viewModel.stopAndSendVoiceRecording() }
-                case .transcribing:
-                    break
                 }
             },
             cancelVoiceRecordingIfActive: {

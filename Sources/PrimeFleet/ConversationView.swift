@@ -56,7 +56,9 @@ struct ConversationView: View {
 
     @ViewBuilder
     private func contentBody(for entry: SidebarEntry) -> some View {
-        let items = viewModel.conversation.items
+        // The merged transcript (issue #127): the conversation projection
+        // with this row's voice clips interleaved chronologically.
+        let items = viewModel.conversationItems
         let pending = viewModel.pendingMessages(for: entry.key)
         let isWaking = viewModel.isWaking(entry.key)
         let isDwelling = viewModel.isDwellingWake(entry.key)
@@ -142,7 +144,7 @@ struct ConversationView: View {
                     entryName: entry.displayName,
                     sessionId: entry.sessionId,
                     items: items,
-                    itemsRevision: viewModel.conversation.itemsRevision,
+                    itemsRevision: viewModel.conversationItemsRevision,
                     pendingMessages: pending,
                     isWorking: viewModel.isSelectedEntryWorking,
                     isWaking: isWaking,
@@ -294,6 +296,9 @@ struct ConversationTranscriptList: View {
     /// instead of diffing whole item arrays (#62 semantics preserved).
     @State private var previousTailItem: ConversationItem?
     @State private var previousItemCount = 0
+    /// The shared single-clip player of this transcript's voice clip
+    /// bubbles (issue #127): starting one clip stops another.
+    @State private var voiceClipPlayer = VoiceClipPlayer()
 
     private let bottomID = "conversation-bottom-anchor"
 
@@ -355,6 +360,7 @@ struct ConversationTranscriptList: View {
                             gutterDimmed: timestampLayout.itemDimmed[index],
                             entryDimmed: timestampLayout.entryDimmed[index],
                             spawnLineOutcome: spawnLineOutcome,
+                            voiceClipPlayer: voiceClipPlayer,
                             onOpenSpawnLine: onOpenSpawnLine
                         )
                         .equatable()
@@ -609,6 +615,11 @@ private struct ConversationItemRow: View, Equatable {
     /// Issue #113: precomputed at the `ForEach` call site (the status
     /// closure itself is not equatable, so it must not live here).
     let spawnLineOutcome: SubagentOutcome?
+    /// The transcript's shared single-clip player (issue #127). Not
+    /// compared in `==`: it is the same reference for every row and the
+    /// bubble observes it directly, so a playback tick re-renders only the
+    /// playing bubble, never the whole window.
+    let voiceClipPlayer: VoiceClipPlayer
     /// Not compared in `==`: an action closure changes nothing the row
     /// renders.
     let onOpenSpawnLine: (SpawnLineItem) -> Void
@@ -659,6 +670,8 @@ private struct ConversationItemRow: View, Equatable {
                 onOpen: onOpenSpawnLine,
                 timeTooltip: spawnLine.timestamp.map(TimestampText.tooltip)
             )
+        case let .voiceClip(clip):
+            VoiceClipBubbleView(clip: clip, player: voiceClipPlayer)
         }
     }
 }
@@ -806,6 +819,121 @@ private struct UserMessageBubble: View {
                 .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+/// One playable voice clip bubble (issue #127): right-aligned like a user
+/// message, with a Play/Pause button, an interactive waveform (clicking a
+/// position seeks there), the clip duration (`0:03 / 0:08` while a position
+/// is loaded), and — once transcription finished — a compact muted
+/// `transcribed 1.4s` caption. Transcription itself is silent background
+/// work: the bubble never shows any "Transcribing…" text.
+private struct VoiceClipBubbleView: View {
+    let clip: VoiceClipItem
+    let player: VoiceClipPlayer
+
+    private static let barWidth: CGFloat = 3
+    private static let barSpacing: CGFloat = 2
+    private static let barAreaHeight: CGFloat = 26
+
+    private var isClipLoaded: Bool {
+        player.playingClipID == clip.id
+    }
+
+    private var isThisClipPlaying: Bool {
+        isClipLoaded && player.isPlaying
+    }
+
+    private var playbackFraction: Double {
+        guard isClipLoaded, player.duration > 0 else { return 0 }
+        return min(1, max(0, player.currentTime / player.duration))
+    }
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 60)
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack(spacing: 10) {
+                    Button {
+                        player.toggle(clip: clip)
+                    } label: {
+                        Image(systemName: isThisClipPlaying ? "pause.fill" : "play.fill")
+                            .frame(width: 18)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(isThisClipPlaying ? "Pause the clip" : "Play the clip")
+                    waveform
+                    Text(durationLabel)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(minWidth: 58, alignment: .trailing)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
+
+                if let transcription = clip.transcriptionDuration {
+                    Text("transcribed \(Self.transcriptionLabel(transcription))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    /// The 24-bar waveform with the playback progress fill: bars up to the
+    /// playhead render in accent color, the rest dimmed; a click (or short
+    /// drag) seeks to that fraction of the clip.
+    private var waveform: some View {
+        let width = CGFloat(clip.waveform.count)
+            * (Self.barWidth + Self.barSpacing) - Self.barSpacing
+        return HStack(alignment: .center, spacing: Self.barSpacing) {
+            ForEach(clip.waveform.indices, id: \.self) { index in
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(barColor(at: index))
+                    .frame(width: Self.barWidth, height: 4 + 18 * CGFloat(clip.waveform[index]))
+            }
+        }
+        .frame(width: max(width, 1), height: Self.barAreaHeight)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onEnded { value in
+                    guard width > 0 else { return }
+                    player.seek(clip: clip, fraction: value.location.x / width)
+                }
+        )
+    }
+
+    private func barColor(at index: Int) -> Color {
+        guard !clip.waveform.isEmpty else { return Color.secondary.opacity(0.5) }
+        let progress = playbackFraction * Double(clip.waveform.count)
+        return Double(index) < progress ? Color.accentColor : Color.secondary.opacity(0.55)
+    }
+
+    private var durationLabel: String {
+        if isClipLoaded {
+            return "\(Self.clockLabel(player.currentTime)) / \(Self.clockLabel(clip.duration))"
+        }
+        return Self.clockLabel(clip.duration)
+    }
+
+    /// `0:08`-style whole-second clock label.
+    static func clockLabel(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        return "\(total / 60):\(String(format: "%02d", total % 60))"
+    }
+
+    /// Compact transcription duration caption (issue #127): one decimal
+    /// under a minute (`1.4s`), whole minutes and seconds above (`1m 12s`).
+    static func transcriptionLabel(_ seconds: TimeInterval) -> String {
+        let clamped = max(0, seconds)
+        if clamped < 60 {
+            return String(format: "%.1fs", clamped)
+        }
+        let total = Int(clamped.rounded())
+        return "\(total / 60)m \(total % 60)s"
     }
 }
 
