@@ -16,6 +16,9 @@ struct SubagentChildView: View {
     /// The app-level shared single-clip voice player (issue #131): passed
     /// down to the child transcript, same instance as the root transcript.
     let voiceClipPlayer: VoiceClipPlayer
+    /// The active skin's tokens (issue #133): status colors, accent and the
+    /// header strip's tint.
+    @Environment(\.fleetSkin) private var skin
 
     @State private var isTaskExpanded = false
 
@@ -98,7 +101,7 @@ struct SubagentChildView: View {
             VStack(alignment: .leading, spacing: 18) {
                 Label(outcomeHeading(node), systemImage: outcomeIcon(node))
                     .font(.headline)
-                    .foregroundStyle(node.outcome == .error ? Color.red : Color.primary)
+                    .foregroundStyle(node.outcome == .error ? skin.statusError : Color.primary)
 
                 summarySection(
                     title: "Task",
@@ -169,6 +172,7 @@ struct SubagentChildView: View {
 /// breadcrumb, status, model, duration, ctx, and the collapsible task
 /// prompt.
 private struct ChildHeaderStrip: View {
+    @Environment(\.fleetSkin) private var skin
     let viewModel: FleetViewModel
     let node: SubagentNode
     let path: [SubagentNode]
@@ -182,7 +186,7 @@ private struct ChildHeaderStrip: View {
                     SubagentStatusDotView(outcome: node.outcome, workerLoaded: node.workerLoaded)
                     Text(outcomeLabel)
                         .font(.caption)
-                        .foregroundStyle(node.outcome == .error ? Color.red : Color.secondary)
+                        .foregroundStyle(node.outcome == .error ? skin.statusError : Color.secondary)
                 }
                 if let model = node.modelName {
                     Text(model)
@@ -201,7 +205,7 @@ private struct ChildHeaderStrip: View {
                     Text(StatusLineFormat.contextText(stats))
                         .font(.caption)
                         .monospacedDigit()
-                        .foregroundStyle(stats.isWarning ? Color.orange : Color.secondary)
+                        .foregroundStyle(stats.isWarning ? skin.statusWarning : Color.secondary)
                         .help("Context usage against the model's context window")
                 }
                 Spacer(minLength: 0)
@@ -210,7 +214,7 @@ private struct ChildHeaderStrip: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(Color.accentColor.opacity(0.08))
+        .background(skin.childHeaderTint)
     }
 
     /// root › child › grandchild; every earlier segment is clickable and
@@ -234,7 +238,7 @@ private struct ChildHeaderStrip: View {
                     } label: {
                         Text(segment.name)
                             .font(.headline)
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(skin.accent)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -297,6 +301,7 @@ private struct ChildHeaderStrip: View {
 /// composer would be, plus the child's status line — its model and ctx, and
 /// the ⑂ item of the root's tree (opening the panel never takes focus).
 private struct ChildFooterBar: View {
+    @Environment(\.fleetSkin) private var skin
     let viewModel: FleetViewModel
     let node: SubagentNode
 
@@ -322,7 +327,7 @@ private struct ChildFooterBar: View {
                 if let stats = viewModel.childContextStats {
                     Text(StatusLineFormat.contextText(stats))
                         .monospacedDigit()
-                        .foregroundStyle(stats.isWarning ? Color.orange : Color.secondary)
+                        .foregroundStyle(stats.isWarning ? skin.statusWarning : Color.secondary)
                         .help("Context usage against the model's context window")
                 }
                 if let info = viewModel.selectedSubagentLineInfo {
@@ -334,8 +339,8 @@ private struct ChildFooterBar: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(
                         info.hasUnopenedFailure
-                            ? Color.red
-                            : info.runningCount > 0 ? Color.accentColor : Color.secondary
+                            ? skin.statusError
+                            : info.runningCount > 0 ? skin.accent : Color.secondary
                     )
                     .help(subagentsTooltip(info))
                 }
@@ -365,13 +370,14 @@ private struct ChildFooterBar: View {
 /// The one-line notice after a viewed child disappeared from the roster and
 /// the view fell back to its parent (issue #51).
 struct ChildFallbackNoticeView: View {
+    @Environment(\.fleetSkin) private var skin
     let notice: String
     let onDismiss: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(skin.statusWarning)
                 .font(.caption)
             Text(notice)
                 .font(.caption)
@@ -388,6 +394,6 @@ struct ChildFallbackNoticeView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.08))
+        .background(skin.statusWarning.opacity(0.08))
     }
 }

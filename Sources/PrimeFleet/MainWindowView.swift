@@ -18,6 +18,9 @@ struct MainWindowView: View {
     /// `AppRuntime` so playback survives view-tree refreshes, passed down to
     /// the conversation pane's transcript.
     let voiceClipPlayer: VoiceClipPlayer
+    /// The active skin's tokens (issue #133): the sidebar column's width
+    /// bounds and the subagent panel's reserved leading width.
+    @Environment(\.fleetSkin) private var skin
 
     /// Below this window width the subagent panel stays hidden (issue #50).
     static let subagentPanelMinWindowWidth: CGFloat = 900
@@ -53,14 +56,18 @@ struct MainWindowView: View {
             // The widest width the panel may take in this window: the split
             // view keeps its ~587 pt minimum, so a wider panel overflows the
             // HStack and clips the sidebar and the panel (PR #68 review).
-            let panelMaxWidth = SubagentPanelWidth.maxWidth(windowWidth: Double(geo.size.width))
+            let panelMaxWidth = SubagentPanelWidth.maxWidth(
+                windowWidth: Double(geo.size.width),
+                reservedLeadingWidth: skin.reservedLeadingWidth
+            )
             // The rendered width: the stored preference capped for this
             // window (the stored value itself stays as chosen for wider
             // windows); a drag in progress shows its live width, capped by
             // the same limit so the panel never overflows mid-drag.
             let panelWidth = dragWidth ?? SubagentPanelWidth.effective(
                 viewModel.subagentPanelWidth,
-                windowWidth: Double(geo.size.width)
+                windowWidth: Double(geo.size.width),
+                reservedLeadingWidth: skin.reservedLeadingWidth
             )
             HStack(spacing: 0) {
                 NavigationSplitView {
@@ -70,7 +77,11 @@ struct MainWindowView: View {
                         commandKeyMonitor: commandKeyMonitor,
                         sidebarFocus: $appFocus
                     )
-                        .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 320)
+                        .navigationSplitViewColumnWidth(
+                            min: skin.sidebarMinWidth,
+                            ideal: skin.sidebarIdealWidth,
+                            max: skin.sidebarMaxWidth
+                        )
                 } detail: {
                     ConversationView(
                         viewModel: viewModel,
