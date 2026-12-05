@@ -131,6 +131,21 @@ public struct ActivityGroup: Equatable, Sendable, Identifiable {
 
     /// Collapsed one-line label (e.g. `ran 3 tools`, `ran 2 tools · 1 subagent reply`).
     public var summary: String {
+        summaryParts(toolDurationText: nil, thinkingDurationText: nil)
+    }
+
+    /// Collapsed one-line label with the thinking and tool durations split
+    /// out when known (issue #116): `ran 3 tools 2.1s · thinking 16.4s`,
+    /// `thinking 16.4s`, `thinking · ran 3 tools 2.1s`. Unknown durations are
+    /// omitted, and no trailing total is appended on top of the split.
+    public var summaryWithDurations: String {
+        summaryParts(
+            toolDurationText: toolDuration.map(DurationFormat.format),
+            thinkingDurationText: thinkingDuration.map(DurationFormat.format)
+        )
+    }
+
+    private func summaryParts(toolDurationText: String?, thinkingDurationText: String?) -> String {
         var tools = 0
         var subagentReplies = 0
         var agentMessages = 0
@@ -151,7 +166,11 @@ public struct ActivityGroup: Equatable, Sendable, Identifiable {
 
         var parts: [String] = []
         if tools > 0 {
-            parts.append(tools == 1 ? "ran 1 tool" : "ran \(tools) tools")
+            var part = tools == 1 ? "ran 1 tool" : "ran \(tools) tools"
+            if let toolDurationText {
+                part += " \(toolDurationText)"
+            }
+            parts.append(part)
         }
         if subagentReplies > 0 {
             parts.append(subagentReplies == 1 ? "1 subagent reply" : "\(subagentReplies) subagent replies")
@@ -163,7 +182,11 @@ public struct ActivityGroup: Equatable, Sendable, Identifiable {
             parts.append(heartbeats == 1 ? "1 heartbeat" : "\(heartbeats) heartbeats")
         }
         if thinking > 0 {
-            parts.append("thinking")
+            var part = "thinking"
+            if let thinkingDurationText {
+                part += " \(thinkingDurationText)"
+            }
+            parts.append(part)
         }
         if other > 0 {
             parts.append(other == 1 ? "1 event" : "\(other) events")
@@ -174,6 +197,30 @@ public struct ActivityGroup: Equatable, Sendable, Identifiable {
     /// Total known duration across entries in this group, if any entry carries one.
     public var duration: TimeInterval? {
         let durations = entries.compactMap(\.duration)
+        guard !durations.isEmpty else { return nil }
+        return durations.reduce(0, +)
+    }
+
+    /// Total known duration of the thinking entries in this group (issue
+    /// #116), `nil` when no thinking entry carries one.
+    public var thinkingDuration: TimeInterval? {
+        durationSum { kind in
+            if case .thinking = kind { return true }
+            return false
+        }
+    }
+
+    /// Total known duration of the tool entries in this group (issue #116),
+    /// `nil` when no tool entry carries one.
+    public var toolDuration: TimeInterval? {
+        durationSum { kind in
+            if case .toolCall = kind { return true }
+            return false
+        }
+    }
+
+    private func durationSum(where kindMatches: (ActivityEntry.Kind) -> Bool) -> TimeInterval? {
+        let durations = entries.compactMap { kindMatches($0.kind) ? $0.duration : nil }
         guard !durations.isEmpty else { return nil }
         return durations.reduce(0, +)
     }
@@ -411,10 +458,15 @@ public struct ConversationModel: Equatable, Sendable {
             return false
         }
 
+        // Issue #116: delivery time of the frame (`meta.emittedAt`), used as
+        // the end timestamp of an assistant turn when the event itself
+        // carries no `timestamp`.
+        let frameTimestamp = parseTimestamp(frame.value["meta"]?["emittedAt"])
+
         if frame.type == "session_closed" {
             let hadStreaming = streamingAssistant != nil
             let wasWorking = isWorking
-            finalizeStreamingAssistant()
+            finalizeStreamingAssistant(endedAt: frameTimestamp)
             isWorking = false
             if hadStreaming {
                 rebuildItems()
@@ -442,7 +494,7 @@ public struct ConversationModel: Equatable, Sendable {
 
         let previousWorking = isWorking
         let isStreamingDelta = eventType == "message_update"
-        let handled = applySessionEvent(type: eventType, event: event)
+        let handled = applySessionEvent(type: eventType, event: event, frameTimestamp: frameTimestamp)
         if handled {
             // Issue #71: streaming deltas are re-projected at most once per
             // `ConversationLimits.streamingRenderInterval` (each delta carries
@@ -650,7 +702,7 @@ public struct ConversationModel: Equatable, Sendable {
 
     // MARK: - Live event handling
 
-    private mutating func applySessionEvent(type: String, event: JSONValue) -> Bool {
+    private mutating func applySessionEvent(type: String, event: JSONValue, frameTimestamp: Date?) -> Bool {
         switch type {
         case "agent_start", "turn_start":
             isWorking = true
@@ -658,13 +710,13 @@ public struct ConversationModel: Equatable, Sendable {
 
         case "agent_end":
             let hadStreaming = streamingAssistant != nil
-            finalizeStreamingAssistant()
+            finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
             isWorking = false
             return hadStreaming
 
         case "turn_end":
             let hadStreaming = streamingAssistant != nil
-            finalizeStreamingAssistant()
+            finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
             var appendedError = false
             if let errorText = event["error"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                 !errorText.isEmpty
@@ -691,19 +743,19 @@ public struct ConversationModel: Equatable, Sendable {
             guard let message = event["message"] else { return false }
             let role = message["role"]?.stringValue ?? ""
             if role == "assistant" {
-                finalizeStreamingAssistant()
+                finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
                 streamingAssistant = StreamingAssistantState(baseId: nextId("assistant"), message: message)
                 isWorking = true
                 return true
             }
             if role == "toolResult" {
-                finalizeStreamingAssistant()
+                finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
                 applyToolResultMessage(message)
                 pendingNonAssistantEnds[role, default: 0] += 1
                 return true
             }
             if Self.isKnownNonAssistantRole(role) {
-                finalizeStreamingAssistant()
+                finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
                 let applied = appendTranscriptMessage(message)
                 pendingNonAssistantEnds[role, default: 0] += 1
                 return applied
@@ -734,7 +786,12 @@ public struct ConversationModel: Equatable, Sendable {
             if role == "assistant" {
                 let baseId = streamingAssistant?.baseId ?? nextId("assistant")
                 streamingAssistant = nil
-                let records = expandAssistantMessage(message, baseId: baseId, isStreaming: false)
+                let records = expandAssistantMessage(
+                    message,
+                    baseId: baseId,
+                    isStreaming: false,
+                    endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp)
+                )
                 committedRecords.append(contentsOf: records)
                 return true
             }
@@ -751,7 +808,7 @@ public struct ConversationModel: Equatable, Sendable {
                 if consumeNonAssistantEnd(role: role) {
                     return false
                 }
-                finalizeStreamingAssistant()
+                finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
                 return appendTranscriptMessage(message)
             }
             return false
@@ -773,7 +830,7 @@ public struct ConversationModel: Equatable, Sendable {
             )
 
         case "tool_execution_start":
-            finalizeStreamingAssistant()
+            finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
             let callId = event["toolCallId"]?.stringValue ?? ""
             let toolName = event["toolName"]?.stringValue ?? "tool"
             let args = event["args"]
@@ -823,7 +880,7 @@ public struct ConversationModel: Equatable, Sendable {
             if !aborted && !skipped && !explicitNullResult
                 && (errorMessage == nil || errorMessage?.isEmpty == true)
             {
-                finalizeStreamingAssistant()
+                finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
                 let tokens = (result?["tokensBefore"] ?? event["tokensBefore"])?.intValue.map(Int.init)
                 let summary = (result?["summary"] ?? event["summary"])?.stringValue
                 committedRecords.append(
@@ -856,11 +913,23 @@ public struct ConversationModel: Equatable, Sendable {
         }
     }
 
-    private mutating func finalizeStreamingAssistant() {
+    private mutating func finalizeStreamingAssistant(endedAt: Date?) {
         guard let streaming = streamingAssistant else { return }
         streamingAssistant = nil
-        let records = expandAssistantMessage(streaming.message, baseId: streaming.baseId, isStreaming: false)
+        let records = expandAssistantMessage(
+            streaming.message,
+            baseId: streaming.baseId,
+            isStreaming: false,
+            endedAt: endedAt
+        )
         committedRecords.append(contentsOf: records)
+    }
+
+    /// The timestamp a finalizing event gives the assistant turn it closes
+    /// (issue #116): the event's own `timestamp` when present, else the
+    /// frame's `meta.emittedAt` delivery time.
+    private func finalizingTimestamp(event: JSONValue, frameTimestamp: Date?) -> Date? {
+        parseTimestamp(event["timestamp"]) ?? frameTimestamp
     }
 
     private mutating func appendErrorIfNotDuplicate(
@@ -1143,10 +1212,21 @@ public struct ConversationModel: Equatable, Sendable {
     private func expandAssistantMessage(
         _ message: JSONValue,
         baseId: String,
-        isStreaming: Bool
+        isStreaming: Bool,
+        endedAt: Date? = nil
     ) -> [Record] {
         var result: [Record] = []
         let timestamp = parseTimestamp(message["timestamp"])
+        // Issue #116: the elapsed time of the assistant turn (start
+        // `message.timestamp` to the finalizing event's timestamp) becomes
+        // the duration of the FIRST thinking entry of the message; later
+        // thinking blocks keep `nil` so group totals never double-count.
+        // A streaming message has not ended yet, and missing or non-positive
+        // differences are ignored.
+        var pendingThinkingDuration: TimeInterval?
+        if !isStreaming, let endedAt, let timestamp, endedAt > timestamp {
+            pendingThinkingDuration = endedAt.timeIntervalSince(timestamp)
+        }
         var textIndex = 0
         var thinkingIndex = 0
         var toolIndex = 0
@@ -1210,6 +1290,8 @@ public struct ConversationModel: Equatable, Sendable {
                     {
                         let id = "\(baseId)-thinking-\(thinkingIndex)"
                         thinkingIndex += 1
+                        let thinkingDuration = pendingThinkingDuration
+                        pendingThinkingDuration = nil
                         result.append(
                             .activity(
                                 ActivityRecord(
@@ -1222,7 +1304,7 @@ public struct ConversationModel: Equatable, Sendable {
                                     isError: false,
                                     isRunning: isStreaming,
                                     timestamp: timestamp,
-                                    duration: nil,
+                                    duration: thinkingDuration,
                                     maxDetailLength: maxActivityDetailLength
                                 )
                             )

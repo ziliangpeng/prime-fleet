@@ -35,6 +35,7 @@ private func sessionEventFrame(
     sessionId: String = "fake-session-1",
     sequence: UInt64? = nil,
     generation: String? = "g1",
+    emittedAt: String? = nil,
     event: JSONValue
 ) -> DaemonEventFrame {
     var payload: [String: JSONValue] = [
@@ -50,9 +51,55 @@ private func sessionEventFrame(
                 "sequence": .int(Int64(sequence)),
             ])
         }
+        if let emittedAt {
+            meta["emittedAt"] = .string(emittedAt)
+        }
         payload["meta"] = .object(meta)
     }
     return DaemonEventFrame(type: "session_event", value: .object(payload))
+}
+
+/// One `message_end` event for an assistant message, with the optional event
+/// timestamp issue #116 reads as the turn's end.
+private func assistantMessageEndEvent(message: JSONValue, eventTimestamp: String?) -> JSONValue {
+    var fields: [String: JSONValue] = [
+        "type": .string("message_end"),
+        "message": message,
+    ]
+    if let eventTimestamp {
+        fields["timestamp"] = .string(eventTimestamp)
+    }
+    return .object(fields)
+}
+
+/// A model after one assistant `message_end` was applied live (no preceding
+/// `message_start`): `1767225600000` epoch ms is `2026-01-01T00:00:00Z`.
+private func modelAfterAssistantMessageEnd(
+    message: JSONValue,
+    eventTimestamp: String? = nil,
+    emittedAt: String? = nil
+) -> ConversationModel {
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+    _ = model.apply(
+        sessionEventFrame(
+            sequence: 1,
+            emittedAt: emittedAt,
+            event: assistantMessageEndEvent(message: message, eventTimestamp: eventTimestamp)
+        )
+    )
+    return model
+}
+
+/// The first `.thinking` entry of a model's items, if any.
+private func firstThinkingEntry(of model: ConversationModel) -> ActivityEntry? {
+    for item in model.items {
+        if case let .activityGroup(group) = item {
+            for entry in group.entries where entry.kind == .thinking {
+                return entry
+            }
+        }
+    }
+    return nil
 }
 
 @Test func firstUserMessageCollapsesToStartPromptAndLaterOnesStayUserBubbles() throws {
@@ -796,4 +843,150 @@ final class FakeConversationDaemon: FakeSocketDaemon {
     }
     #expect(group.entries.count == 1)
     #expect(group.entries[0].kind == .subagentReply)
+}
+
+// MARK: - Thinking durations (issue #116)
+
+@Test func thinkingEntryCarriesAssistantTurnDurationFromMessageEnd() throws {
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+
+    // Live turn: start, a streaming delta, then message_end with the event's
+    // own timestamp as the turn's end.
+    _ = model.apply(sessionEventFrame(
+        sequence: 1,
+        event: try json(#"{"type":"message_start","message":{"role":"assistant","content":[],"timestamp":1767225600000}}"#)
+    ))
+    _ = model.apply(sessionEventFrame(
+        sequence: 2,
+        event: try json(#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Weighing options."},{"type":"text","text":"Ans"}],"timestamp":1767225600000}}"#)
+    ))
+    // While streaming the turn has not ended: no duration yet.
+    #expect(firstThinkingEntry(of: model)?.duration == nil)
+
+    let endApplied = model.apply(sessionEventFrame(
+        sequence: 3,
+        event: assistantMessageEndEvent(
+            message: try json(#"{"role":"assistant","content":[{"type":"thinking","thinking":"Weighing options."},{"type":"text","text":"Answer."}],"timestamp":1767225600000}"#),
+            eventTimestamp: "2026-01-01T00:00:16.400Z"
+        )
+    ))
+    #expect(endApplied)
+
+    guard let entry = firstThinkingEntry(of: model), let duration = entry.duration else {
+        Issue.record("expected the finalized thinking entry to carry the turn duration")
+        return
+    }
+    #expect(abs(duration - 16.4) < 0.001)
+    guard case let .activityGroup(group) = model.items.first else {
+        Issue.record("expected the thinking activity group")
+        return
+    }
+    #expect(group.thinkingDuration != nil)
+    #expect(group.toolDuration == nil)
+    #expect(group.summary == "thinking")
+    #expect(group.summaryWithDurations == "thinking 16s")
+}
+
+@Test func thinkingDurationFallsBackToFrameEmittedAt() throws {
+    // The daemon's live frames carry no event `timestamp`; the frame's
+    // `meta.emittedAt` delivery time closes the turn instead.
+    let model = try modelAfterAssistantMessageEnd(
+        message: try json(#"{"role":"assistant","content":[{"type":"thinking","thinking":"Planning."}],"timestamp":1767225600000}"#),
+        emittedAt: "2026-01-01T00:00:09Z"
+    )
+    guard let duration = firstThinkingEntry(of: model)?.duration else {
+        Issue.record("expected a thinking duration from meta.emittedAt")
+        return
+    }
+    #expect(abs(duration - 9.0) < 0.001)
+}
+
+@Test func multipleThinkingBlocksAssignTurnDurationOnlyToTheFirst() throws {
+    let model = try modelAfterAssistantMessageEnd(
+        message: try json(#"{"role":"assistant","content":[{"type":"thinking","thinking":"First pass."},{"type":"thinking","thinking":"Second pass."},{"type":"text","text":"Done."}],"timestamp":1767225600000}"#),
+        eventTimestamp: "2026-01-01T00:00:21Z"
+    )
+    guard case let .activityGroup(group) = model.items.first else {
+        Issue.record("expected the thinking activity group")
+        return
+    }
+    #expect(group.entries.count == 2)
+    #expect(abs((group.entries[0].duration ?? 0) - 21.0) < 0.001)
+    #expect(group.entries[1].duration == nil)
+    // The group total counts the turn once, not once per thinking block.
+    #expect(abs((group.thinkingDuration ?? 0) - 21.0) < 0.001)
+    #expect(group.summaryWithDurations == "thinking 21s")
+}
+
+@Test func thinkingDurationOmittedWhenTimestampsMissingOrNotPositive() throws {
+    let message = try json(#"{"role":"assistant","content":[{"type":"thinking","thinking":"Hmm."},{"type":"text","text":"Hi."}],"timestamp":1767225600000}"#)
+
+    // No end timestamp on the event or the frame.
+    var model = try modelAfterAssistantMessageEnd(message: message, eventTimestamp: nil)
+    #expect(firstThinkingEntry(of: model)?.duration == nil)
+
+    // End exactly at start: the difference is not positive.
+    model = try modelAfterAssistantMessageEnd(message: message, eventTimestamp: "2026-01-01T00:00:00Z")
+    #expect(firstThinkingEntry(of: model)?.duration == nil)
+
+    // End before start (clock skew): ignored.
+    model = try modelAfterAssistantMessageEnd(message: message, eventTimestamp: "2025-12-31T23:59:50Z")
+    #expect(firstThinkingEntry(of: model)?.duration == nil)
+
+    // No start timestamp on the message: nothing to difference.
+    let noStartMessage = try json(#"{"role":"assistant","content":[{"type":"thinking","thinking":"Hmm."},{"type":"text","text":"Hi."}]}"#)
+    model = try modelAfterAssistantMessageEnd(message: noStartMessage, eventTimestamp: "2026-01-01T00:00:05Z")
+    #expect(firstThinkingEntry(of: model)?.duration == nil)
+
+    // Persisted history (snapshot) carries no finalizing timestamp either:
+    // durations stay nil there (issue #116 acceptance criterion 3).
+    let historyModel = ConversationModel(snapshot: makeSnapshot(messages: [message]))
+    #expect(firstThinkingEntry(of: historyModel)?.duration == nil)
+    guard case let .activityGroup(historyGroup) = historyModel.items.first else {
+        Issue.record("expected the history thinking group")
+        return
+    }
+    #expect(historyGroup.summaryWithDurations == "thinking")
+}
+
+@Test func activityGroupSummarySplitsThinkingAndToolDurations() {
+    func tool(_ id: String, _ duration: TimeInterval?) -> ActivityEntry {
+        ActivityEntry(id: id, kind: .toolCall(name: "bash"), title: "bash: fake", detail: "", duration: duration)
+    }
+    func think(_ id: String, _ duration: TimeInterval?) -> ActivityEntry {
+        ActivityEntry(id: id, kind: .thinking, title: "thinking: fake", detail: "", duration: duration)
+    }
+
+    // Both known: each duration attaches to its own part, no trailing total.
+    let both = ActivityGroup(id: "g1", entries: [
+        think("t1", 16.0), tool("c1", 0.5), tool("c2", 0.25), tool("c3", 1.25),
+    ])
+    #expect(both.thinkingDuration == 16.0)
+    #expect(both.toolDuration == 2.0)
+    #expect(both.summary == "ran 3 tools · thinking")
+    #expect(both.summaryWithDurations == "ran 3 tools 2s · thinking 16s")
+    #expect(both.duration == 18.0)
+
+    // Only the thinking duration known.
+    let thinkingKnown = ActivityGroup(id: "g2", entries: [think("t1", 16.0), tool("c1", nil)])
+    #expect(thinkingKnown.toolDuration == nil)
+    #expect(thinkingKnown.summaryWithDurations == "ran 1 tool · thinking 16s")
+
+    // Only the tool duration known.
+    let toolKnown = ActivityGroup(id: "g3", entries: [think("t1", nil), tool("c1", 2.0), tool("c2", 3.0)])
+    #expect(toolKnown.thinkingDuration == nil)
+    #expect(toolKnown.summaryWithDurations == "ran 2 tools 5s · thinking")
+
+    // Tools only, no thinking entries.
+    let toolsOnly = ActivityGroup(id: "g4", entries: [tool("c1", 2.0), tool("c2", 3.0)])
+    #expect(toolsOnly.thinkingDuration == nil)
+    #expect(toolsOnly.summaryWithDurations == "ran 2 tools 5s")
+
+    // Thinking only.
+    let thinkingOnly = ActivityGroup(id: "g5", entries: [think("t1", 16.0)])
+    #expect(thinkingOnly.summaryWithDurations == "thinking 16s")
+
+    // Sub-second and minute-scale durations reuse the row formatting.
+    #expect(ActivityGroup(id: "g6", entries: [think("t1", 0.4)]).summaryWithDurations == "thinking <1s")
+    #expect(ActivityGroup(id: "g7", entries: [think("t1", 65.0)]).summaryWithDurations == "thinking 1m 5s")
 }
