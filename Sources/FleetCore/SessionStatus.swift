@@ -165,8 +165,11 @@ public enum StatusLineItem: Equatable, Sendable {
     case steering(Int)
     case followUps(Int)
     /// Context size against the model's context window (issue #42); the
-    /// cumulative usage moved from the line into this item's tooltip.
+    /// cumulative cost lives in this item's tooltip.
     case context(ContextStats)
+    /// Cumulative input/output token counts (issue #135), shown whenever at
+    /// least one side is non-zero; the cost stays in the tooltip.
+    case tokens(input: Int, output: Int)
 
     /// The item's plain-text label (menu and popover affordances included).
     public var text: String {
@@ -184,6 +187,7 @@ public enum StatusLineItem: Equatable, Sendable {
         case let .steering(count): return "\(count) steering"
         case let .followUps(count): return count == 1 ? "1 follow-up" : "\(count) follow-ups"
         case let .context(stats): return StatusLineFormat.contextText(stats)
+        case let .tokens(input, output): return StatusLineFormat.tokensText(input: input, output: output)
         }
     }
 }
@@ -192,8 +196,8 @@ public enum StatusLineItem: Equatable, Sendable {
 /// `opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued ·
 /// ctx 103k / 300k (34%)`. Items that are false or empty are left out; an
 /// offline entry shows only what is known (the model), or nothing. The
-/// cumulative usage is no longer an item: it lives in the context item's
-/// tooltip (issue #42).
+/// cumulative token counts are a line item again (issue #135); the cost
+/// stays in the context item's tooltip (issue #42).
 public enum StatusLineFormat {
     public static func line(
         _ status: SessionStatus,
@@ -255,6 +259,9 @@ public enum StatusLineFormat {
         if status.followUpCount > 0 {
             items.append(.followUps(status.followUpCount))
         }
+        if status.inputTokens > 0 || status.outputTokens > 0 {
+            items.append(.tokens(input: status.inputTokens, output: status.outputTokens))
+        }
         if let context {
             items.append(.context(context))
         }
@@ -285,6 +292,19 @@ public enum StatusLineFormat {
         "ctx \(tokenCount(stats.contextTokens)) / \(tokenCount(stats.contextWindow)) (\(stats.percent)%)"
     }
 
+    /// The tokens item's text: `257k in / 2.4k out` (issue #135), or just
+    /// the non-zero side when only one is present.
+    public static func tokensText(input: Int, output: Int) -> String {
+        var parts: [String] = []
+        if input > 0 {
+            parts.append("\(tokenCount(input)) in")
+        }
+        if output > 0 {
+            parts.append("\(tokenCount(output)) out")
+        }
+        return parts.joined(separator: " / ")
+    }
+
     /// The context item's tooltip: the cumulative usage that used to be a
     /// line item (`257k in / 2.4k out · $0.29`; issue #42). Returns `nil`
     /// when the entry reported no usage at all.
@@ -304,6 +324,13 @@ public enum StatusLineFormat {
             text += " · \(cost(status.cost))"
         }
         return text
+    }
+
+    /// The tokens item's tooltip (issue #135): the cumulative cost with two
+    /// decimals, or a plain label when the entry reported no cost.
+    public static func tokensTooltip(_ status: SessionStatus) -> String {
+        guard status.cost > 0 else { return "Cumulative input/output tokens" }
+        return "Cumulative cost \(cost(status.cost))"
     }
 
     /// The single most specific current activity (issue #32 objective:

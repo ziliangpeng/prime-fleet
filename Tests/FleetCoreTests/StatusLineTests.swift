@@ -129,15 +129,15 @@ private func row(_ fields: String) -> JSONValue {
         outputTokens: 2_400,
         cost: 0.29
     )
-    // Issue #42: the cumulative usage left the line (it lives in the context
-    // item's tooltip now); without context stats there is no context item.
+    // Issue #135: the cumulative token counts are back on the line, right
+    // next to the context item; without context stats there is no context item.
     #expect(
         StatusLineFormat.line(status, isOnline: true)
-            == "opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued"
+            == "opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued · 257k in / 2.4k out"
     )
     #expect(
         StatusLineFormat.line(status, context: ContextStats(contextTokens: 103_000, contextWindow: 300_000), isOnline: true)
-            == "opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued · ctx 103k / 300k (34%)"
+            == "opus-5.5 · thinking off · running bash · ⑂ subagents · ⏱ cron · 2 queued · 257k in / 2.4k out · ctx 103k / 300k (34%)"
     )
 }
 
@@ -211,6 +211,49 @@ private func row(_ fields: String) -> JSONValue {
     #expect(StatusLineFormat.tokenCount(12_345_678) == "12M")
 }
 
+@Test func statusLineTokensItem() {
+    // Both sides non-zero (issue #135), compact k/M via tokenCount.
+    #expect(StatusLineFormat.tokensText(input: 257_000, output: 2_400) == "257k in / 2.4k out")
+    #expect(StatusLineFormat.tokensText(input: 4_511_168, output: 12_345_678) == "4.5M in / 12M out")
+    // Only one side non-zero: just that side.
+    #expect(StatusLineFormat.tokensText(input: 257_000, output: 0) == "257k in")
+    #expect(StatusLineFormat.tokensText(input: 0, output: 2_400) == "2.4k out")
+    // Both zero: empty text (the item itself is omitted from the line).
+    #expect(StatusLineFormat.tokensText(input: 0, output: 0) == "")
+
+    // The item appears right before the context item when either side is
+    // non-zero, and is omitted when both are zero.
+    let both = SessionStatus(modelName: "opus-5.5", inputTokens: 257_000, outputTokens: 2_400)
+    #expect(
+        StatusLineFormat.items(both, context: ContextStats(contextTokens: 103_000, contextWindow: 300_000), isOnline: true)
+            == [
+                .model("opus-5.5"), .tokens(input: 257_000, output: 2_400),
+                .context(ContextStats(contextTokens: 103_000, contextWindow: 300_000))
+            ]
+    )
+    let inputOnly = SessionStatus(modelName: "opus-5.5", inputTokens: 858)
+    #expect(
+        StatusLineFormat.items(inputOnly, isOnline: true) == [.model("opus-5.5"), .tokens(input: 858, output: 0)]
+    )
+    let outputOnly = SessionStatus(outputTokens: 2)
+    #expect(StatusLineFormat.items(outputOnly, isOnline: true) == [.tokens(input: 0, output: 2)])
+    let none = SessionStatus(modelName: "opus-5.5")
+    #expect(StatusLineFormat.items(none, isOnline: true) == [.model("opus-5.5")])
+}
+
+@Test func statusLineTokensTooltipKeepsTheCost() {
+    // Issue #135: the cost stays off the line, in the tokens item's tooltip.
+    #expect(
+        StatusLineFormat.tokensTooltip(SessionStatus(inputTokens: 257_000, outputTokens: 2_400, cost: 0.29))
+            == "Cumulative cost $0.29"
+    )
+    // No cost reported: a plain label.
+    #expect(
+        StatusLineFormat.tokensTooltip(SessionStatus(inputTokens: 257_000, outputTokens: 2_400))
+            == "Cumulative input/output tokens"
+    )
+}
+
 @Test func statusLineCostFormatting() {
     #expect(StatusLineFormat.cost(0.29) == "$0.29")
     #expect(StatusLineFormat.cost(1.5758) == "$1.58")
@@ -225,9 +268,10 @@ private func row(_ fields: String) -> JSONValue {
     // No model either: nothing at all.
     #expect(StatusLineFormat.line(SessionStatus(), isOnline: true) == "")
 
-    // Cumulative usage never shows in the line (issue #42: tooltip only).
+    // Cumulative token counts show on the line (issue #135); the cost does
+    // not (tooltip only).
     let used = SessionStatus(modelName: "opus-5.5", inputTokens: 858, outputTokens: 2, cost: 0.01)
-    #expect(StatusLineFormat.line(used, isOnline: true) == "opus-5.5")
+    #expect(StatusLineFormat.line(used, isOnline: true) == "opus-5.5 · 858 in / 2 out")
 
     // Queued breakdown: counts of steering and follow-ups get their own items.
     let queued = SessionStatus(modelName: "opus-5.5", queuedCount: 3, steeringCount: 1, followUpCount: 2)

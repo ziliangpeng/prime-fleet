@@ -443,9 +443,10 @@ struct InputBarView: View {
 /// model and thinking level become switch menus (each behind a confirmation
 /// dialog — nothing is sent until the user confirms) and the subagents / cron
 /// items open read-only popovers. Issue #42 adds the read-only context item
-/// (`ctx 103k / 300k (34%)`, orange at >= 80%) whose tooltip holds the
-/// cumulative usage that used to be a line item. Offline entries show only
-/// what is known (the model) and their menus are disabled.
+/// (`ctx 103k / 300k (34%)`, orange at >= 80%) and issue #135 adds the
+/// cumulative token counts (`257k in / 2.4k out`); the cost stays in their
+/// tooltips. Offline entries show only what is known (the model) and their
+/// menus are disabled.
 struct StatusLineView: View {
     let viewModel: FleetViewModel
     let entry: SidebarEntry
@@ -483,6 +484,15 @@ struct StatusLineView: View {
             return "Context usage · cumulative \(usage)"
         }
         return "Context usage against the model's context window"
+    }
+
+    /// The tokens item's tooltip (issue #135): the cumulative cost, or a
+    /// plain label when the entry reported no cost.
+    private func tokensTooltip() -> String {
+        if let status = entry.status {
+            return StatusLineFormat.tokensTooltip(status)
+        }
+        return "Cumulative input/output tokens"
     }
 
     /// Line-level fallback tooltip holding cumulative usage when hovering the
@@ -637,6 +647,13 @@ struct StatusLineView: View {
             Text(item.text)
                 .foregroundStyle(stats.isWarning ? Color.orange : Color.secondary)
                 .help(contextTooltip())
+
+        case .tokens:
+            // Issue #135: cumulative token counts with monospaced digits;
+            // the cost stays in the tooltip.
+            Text(item.text)
+                .monospacedDigit()
+                .help(tokensTooltip())
 
         default:
             Text(item.text)
