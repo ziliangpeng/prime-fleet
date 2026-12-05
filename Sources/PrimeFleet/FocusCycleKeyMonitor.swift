@@ -111,9 +111,12 @@ final class FocusCycleKeyMonitor {
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             // `NSEvent` is not Sendable: pull the plain values out here and
-            // decide on the main actor.
+            // decide on the main actor. Only the four choice modifiers are
+            // kept: `deviceIndependentFlagsMask` also carries `.capsLock`,
+            // which would otherwise make every exact match here fail while
+            // Caps Lock is on (PR #120 review).
             let keyCode = Int(event.keyCode)
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
             let swallow = MainActor.assumeIsolated {
                 FocusCycleKeyMonitor.intercept(
                     keyCode: keyCode,
