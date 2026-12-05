@@ -1,0 +1,29 @@
+import Observation
+
+/// Reference-backed, observable keyboard-focus state for the main window
+/// (issue #123). The `NSEvent` local monitor for the Tab/Space/Return cycle
+/// cannot read the mic-button focus from a captured `FocusState.Binding`:
+/// inside the escaping monitor callback the binding reads back stale or
+/// `nil` (especially right after `window.makeFirstResponder(nil)` or with
+/// Full Keyboard Access off), so Space/Return on the mic never fired. The
+/// mic-button flag and the composer popover flag instead live in this plain
+/// observable object owned by `@State` in `MainWindowView`; both the key
+/// monitor and SwiftUI observe the same live instance, so the focus ring
+/// and the Space/Return handler can never disagree.
+@MainActor
+@Observable
+final class WindowFocusState {
+    /// Whether the mic/stop button owns keyboard focus in the Tab cycle:
+    /// true from `Tab` onto the button until focus moves to the composer or
+    /// the sidebar, the user clicks back into the text box, or the composer
+    /// disappears. Stays true while a recording runs, so a second
+    /// Space/Return stops and sends.
+    var isVoiceButtonFocused = false
+
+    /// Whether one of the composer's inline popovers (slash #94 or mention
+    /// #107) is open, kept by the input bar so the Tab-cycle key monitor can
+    /// leave the Tab to the popover's completion (issue #119). Lives here —
+    /// not in a `@State` bool behind a captured `Binding` — for the same
+    /// live-read reason as `isVoiceButtonFocused` (issue #123).
+    var isComposerPopoverOpen = false
+}

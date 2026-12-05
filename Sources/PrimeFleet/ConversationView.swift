@@ -11,6 +11,11 @@ struct ConversationView: View {
     /// Whether the composer's inline popover is open, forwarded from the
     /// input bar to the window's Tab-cycle key monitor (issue #119).
     var composerPopoverOpen: Binding<Bool>
+    /// Whether the mic/stop button owns the window's Tab-cycle focus
+    /// (issue #123), forwarded to the input bar so the accent focus ring is
+    /// driven by the same live `WindowFocusState` the Space/Return handler
+    /// reads — the ring and the key handling can never disagree.
+    var isVoiceButtonFocused: Bool
 
     var body: some View {
         if viewModel.isViewingSubagentChild {
@@ -40,7 +45,8 @@ struct ConversationView: View {
                     viewModel: viewModel,
                     entry: entry,
                     composerFocus: composerFocus,
-                    composerPopoverOpen: composerPopoverOpen
+                    composerPopoverOpen: composerPopoverOpen,
+                    isVoiceButtonFocused: isVoiceButtonFocused
                 )
             }
         } else {
