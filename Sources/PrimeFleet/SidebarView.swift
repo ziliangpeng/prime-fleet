@@ -197,6 +197,10 @@ struct SidebarView: View {
                             }
                         }
                         .listStyle(.sidebar)
+                        // Issue #136: Classic keeps the native sidebar
+                        // material (vibrancy); a skin hides it so the
+                        // column's painted surface shows through the rows.
+                        .scrollContentBackground(skin.id == .classic ? .automatic : .hidden)
                         .focused(sidebarFocus, equals: .sidebar)
                         .confirmationDialog(
                             "Retire \(viewModel.pendingRetireBot?.displayName ?? "")?",
@@ -242,7 +246,7 @@ struct SidebarView: View {
             // Issue #99: the archive Undo banner, at the sidebar's bottom
             // for its 5-second window.
             if let banner = viewModel.undoBanner {
-                Divider()
+                SkinHairline()
                 HStack(spacing: 6) {
                     Image(systemName: "archivebox")
                         .font(.caption)
@@ -264,7 +268,7 @@ struct SidebarView: View {
             // Issue #99: an inline line for a failed retire / reinstate /
             // archive / restore, dismissed by the user.
             if let lifecycleError = viewModel.lifecycleError {
-                Divider()
+                SkinHairline()
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(skin.statusWarning)
@@ -285,7 +289,7 @@ struct SidebarView: View {
             }
 
             if let failure = viewModel.rosterFailure {
-                Divider()
+                SkinHairline()
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(skin.statusWarning)
@@ -306,6 +310,10 @@ struct SidebarView: View {
                 .help(failure.description)
             }
         }
+        // The sidebar column's surface (issue #136): Classic keeps it
+        // transparent over the native vibrancy; a skin paints the whole
+        // column — header, rows and footers alike.
+        .background(skin.sidebarBackground)
     }
 
     private var retireDialogBinding: Binding<Bool> {

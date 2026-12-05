@@ -18,9 +18,20 @@ struct MainWindowView: View {
     /// `AppRuntime` so playback survives view-tree refreshes, passed down to
     /// the conversation pane's transcript.
     let voiceClipPlayer: VoiceClipPlayer
-    /// The active skin's tokens (issue #133): the sidebar column's width
-    /// bounds and the subagent panel's reserved leading width.
-    @Environment(\.fleetSkin) private var skin
+    /// The selected interface skin (issue #136), persisted via `@AppStorage`
+    /// so the View › Interface menu and this window observe the same
+    /// UserDefaults key instantly; an unknown stored value falls back to
+    /// Classic.
+    @AppStorage("primeFleet.selectedSkinID") private var selectedSkinIDRaw = FleetSkinID.classic.rawValue
+
+    /// The active skin's tokens (issue #136): resolved from the persisted
+    /// selection and injected into the window's whole tree below, so every
+    /// pane reads `@Environment(\.fleetSkin)` and a switch repaints live
+    /// over the same view tree (scroll position, drafts and voice playback
+    /// survive — no `.id()` teardown).
+    private var skin: FleetSkin {
+        (FleetSkinID(rawValue: selectedSkinIDRaw) ?? .classic).skin
+    }
 
     /// Below this window width the subagent panel stays hidden (issue #50).
     static let subagentPanelMinWindowWidth: CGFloat = 900
@@ -107,6 +118,11 @@ struct MainWindowView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            // The window's canvas (issue #136): Classic keeps it transparent
+            // over the native window chrome; a skin paints the whole window
+            // behind its panes, so every gap (the resize handle's strip, the
+            // composer's margins) lands on the skin's surface.
+            .background(skin.windowBackground)
             // A hidden panel ends any drag: without this a live drag width
             // captured before the panel hid (window narrowed below 900 pt,
             // or the user toggled the panel off mid-drag) would survive as
@@ -117,6 +133,10 @@ struct MainWindowView: View {
             }
         }
         .frame(minWidth: 740, minHeight: 480)
+        // Issue #136: the skin is injected once at the window's root. The
+        // tree below is never torn down on a switch — the environment value
+        // change re-renders in place.
+        .environment(\.fleetSkin, skin)
         .sheet(isPresented: $newSessionFlow.isPresented) {
             NewSessionSheetView(viewModel: viewModel, flow: newSessionFlow)
         }
@@ -145,6 +165,11 @@ struct MainWindowView: View {
             if entry == nil {
                 focusState.isVoiceButtonFocused = false
             }
+        }
+        // Issue #136: switching skins repaints the input bar; the mic
+        // button's focus flag does not survive as a stale accent ring.
+        .onChange(of: skin.id) { _, _ in
+            focusState.isVoiceButtonFocused = false
         }
         .onAppear {
             installFocusCycleMonitor()
@@ -233,7 +258,7 @@ private struct SubagentPanelResizeHandle: View {
 
     var body: some View {
         ZStack {
-            Divider()
+            SkinHairline()
             Rectangle()
                 .fill(.clear)
                 .frame(width: Self.hitWidth)

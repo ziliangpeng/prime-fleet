@@ -99,7 +99,7 @@ struct SubagentPanelView: View {
                 .padding(.bottom, 6)
             }
 
-            Divider()
+            SkinHairline()
 
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 List(selection: selectionBinding) {
@@ -108,6 +108,10 @@ struct SubagentPanelView: View {
                     }
                 }
                 .listStyle(.plain)
+                // Issue #136: Classic keeps the plain list's own backing;
+                // a skin hides it so the panel's painted surface (applied
+                // below the whole panel) shows through the rows.
+                .scrollContentBackground(skin.id == .classic ? .automatic : .hidden)
                 // Issue #50: arrows move the tree selection (the List's
                 // native behavior once it has focus); Return selects. The
                 // selected child shows in the main pane (issue #51), so

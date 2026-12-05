@@ -36,18 +36,18 @@ struct ConversationView: View {
                     ChildFallbackNoticeView(notice: notice) {
                         viewModel.clearChildViewNotice()
                     }
-                    Divider()
+                    SkinHairline()
                 }
-                ConversationHeaderView(
+                ConversationHeaderSlot(
                     entry: entry,
                     isWorking: viewModel.isSelectedEntryWorking,
                     isWaking: viewModel.isWaking(entry.key),
                     connectionState: viewModel.connectionState,
-                    isDemoMode: viewModel.isDemoMode
+                    isDemoMode: viewModel.isDemoMode,
+                    modelName: entry.status?.modelName
                 )
-                Divider()
                 contentBody(for: entry)
-                Divider()
+                SkinHairline()
                 InputBarView(
                     viewModel: viewModel,
                     entry: entry,
@@ -56,6 +56,11 @@ struct ConversationView: View {
                     isVoiceButtonFocused: isVoiceButtonFocused
                 )
             }
+            // The conversation pane's canvas (issue #136): Classic keeps it
+            // transparent over the window chrome; a skin paints the whole
+            // pane, so the header, banners and input-bar margins share the
+            // transcript's surface.
+            .background(skin.conversationBackground)
         } else {
             ContentUnavailableView("Nothing selected", systemImage: "message")
         }
@@ -178,7 +183,7 @@ struct ConversationView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
             .background(skin.statusWarning.opacity(0.1))
-            Divider()
+            SkinHairline()
 
         case let .error(reason):
             HStack(spacing: 8) {
@@ -199,61 +204,10 @@ struct ConversationView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
             .background(skin.statusWarning.opacity(0.1))
-            Divider()
+            SkinHairline()
 
         default:
             EmptyView()
-        }
-    }
-}
-
-private struct ConversationHeaderView: View {
-    @Environment(\.fleetSkin) private var skin
-    let entry: SidebarEntry
-    let isWorking: Bool
-    let isWaking: Bool
-    let connectionState: ConversationConnectionState
-    let isDemoMode: Bool
-
-    var body: some View {
-        HStack(spacing: 10) {
-            StatusDotView(isOnline: entry.isOnline)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(entry.displayName)
-                    .font(.headline)
-                    .italic(entry.isDisplayNameDerived)
-                Text(statusLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if isDemoMode {
-                Text("Fixtures Demo")
-                    .font(.caption2)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(skin.accent.opacity(0.14), in: Capsule())
-                    .foregroundStyle(skin.accent)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-    }
-
-    private var statusLabel: String {
-        if isWaking {
-            return "waking…"
-        }
-        if !entry.isOnline {
-            return "offline"
-        }
-        switch connectionState {
-        case .attaching: return "attaching…"
-        case .reconnecting: return "reconnecting…"
-        case .error: return "connection error"
-        case .offline: return "offline"
-        case .attached, .none:
-            return isWorking ? "online · working" : "online"
         }
     }
 }
