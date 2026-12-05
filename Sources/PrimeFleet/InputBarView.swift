@@ -14,8 +14,13 @@ struct InputBarView: View {
     let viewModel: FleetViewModel
     let entry: SidebarEntry
     /// The window's shared keyboard-focus binding (issue #94): the composer
-    /// registers as `.composer` so `Esc` can hand focus back to the sidebar.
+    /// registers as `.composer`, the mic/stop button as `.voiceButton`
+    /// (issue #119), so `Esc` can hand focus back to the sidebar.
     let composerFocus: FocusState<AppFocusTarget?>.Binding
+    /// Whether one of the composer's inline popovers (slash #94 or mention
+    /// #107) is open, reported up to the window: its Tab-cycle key monitor
+    /// leaves the Tab to the popover's completion (issue #119).
+    var composerPopoverOpen: Binding<Bool>
 
     @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
     @State private var isComposing: Bool = false
@@ -224,6 +229,10 @@ struct InputBarView: View {
         .onAppear {
             refreshSlashSession()
             refreshMentionSession()
+            syncPopoverOpenFlag()
+        }
+        .onDisappear {
+            composerPopoverOpen.wrappedValue = false
         }
         .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
             refreshSlashSession()
@@ -232,7 +241,13 @@ struct InputBarView: View {
         .onChange(of: entry) { _, _ in
             refreshSlashSession()
             refreshMentionSession()
+            syncPopoverOpenFlag()
         }
+        // The popover flag follows the sessions themselves (issue #119): the
+        // window's key monitor reads it on every Tab to decide whether the
+        // popover still owns the key.
+        .onChange(of: slashSession.isOpen) { _, _ in syncPopoverOpenFlag() }
+        .onChange(of: mentionSession.isOpen) { _, _ in syncPopoverOpenFlag() }
         .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
         .onChange(of: viewModel.availableThinkingLevels) { _, _ in refreshSlashSession() }
         .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
@@ -258,26 +273,30 @@ struct InputBarView: View {
     private var voiceControls: some View {
         switch viewModel.voiceInputState {
         case .idle:
-            Button {
-                viewModel.startVoiceRecording(for: entry)
-            } label: {
-                Image(systemName: "mic")
-            }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
-            .disabled(isWaking || isSending)
-            .help("Record a voice message, transcribe it, and send it")
+            voiceFocus(
+                Button {
+                    viewModel.startVoiceRecording(for: entry)
+                } label: {
+                    Image(systemName: "mic")
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .disabled(isWaking || isSending)
+                .help("Record a voice message, transcribe it, and send it")
+            )
 
         case let .recording(_, startedAt):
             HStack(spacing: 6) {
-                Button {
-                    Task { await viewModel.stopAndSendVoiceRecording() }
-                } label: {
-                    Image(systemName: "stop.circle.fill")
-                        .foregroundStyle(.red)
-                }
-                .buttonStyle(.borderless)
-                .help("Stop recording and send the transcript")
+                voiceFocus(
+                    Button {
+                        Task { await viewModel.stopAndSendVoiceRecording() }
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Stop recording and send the transcript")
+                )
                 TimelineView(.periodic(from: .now, by: 0.5)) { context in
                     Text(Self.elapsedLabel(from: startedAt, at: context.date))
                         .font(.system(.caption, design: .monospaced))
@@ -301,6 +320,30 @@ struct InputBarView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// The mic/stop button's keyboard-focus treatment (issue #119):
+    /// focusable and bound to `.voiceButton` in the window's Tab cycle,
+    /// with a clearly visible accent ring whenever the cycle stops here —
+    /// Space then records, or stops and sends (handled by the window's key
+    /// monitor). A mouse click keeps working exactly as before.
+    private func voiceFocus<Button: View>(_ button: Button) -> some View {
+        button
+            .padding(4)
+            .contentShape(Rectangle())
+            .focusable(true)
+            .focused(composerFocus, equals: .voiceButton)
+            .overlay {
+                if composerFocus.wrappedValue == .voiceButton {
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.accentColor, lineWidth: 2)
+                }
+            }
+    }
+
+    /// Reports the popover-open flag to the window (issue #119).
+    private func syncPopoverOpenFlag() {
+        composerPopoverOpen.wrappedValue = slashSession.isOpen || mentionSession.isOpen
     }
 
     /// `0:07`-style elapsed label for the recording timer (issue #115).
@@ -1088,14 +1131,6 @@ struct ComposerTextEditor: NSViewRepresentable {
             }
         }
     }
-}
-
-/// The window's keyboard-focus targets (issue #94): the composer (focused
-/// through the view model's focus request and tracked here so `Esc` can hand
-/// focus back) and the sidebar list.
-enum AppFocusTarget: Hashable {
-    case composer
-    case sidebar
 }
 
 /// The slash-command popover (issue #94): an inline list directly above the

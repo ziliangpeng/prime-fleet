@@ -1,0 +1,148 @@
+import AppKit
+import FleetCore
+
+/// Intercepts plain Tab / Shift+Tab for the window's focus cycle
+/// (composer → mic → sidebar, issue #119), plus Space / Return and Escape
+/// on the mic button.
+///
+/// A local `NSEvent` monitor for `.keyDown` sees each key event before
+/// `sendEvent` dispatches it, so the cycle works even while the composer
+/// `NSTextView` has focus (AppKit's key-view loop never claims the Tab) and
+/// regardless of System Settings "Keyboard navigation" (Full Keyboard
+/// Access) — the monitor, not AppKit focus, owns the cycle. Ctrl+Tab (the
+/// sidebar list toggle, #24) and any Cmd/Option combination pass through
+/// untouched, as does Tab while the composer's slash/mention popover is
+/// open or an input method has marked text: those keep their existing
+/// Tab-complete/accept behavior (issues #94, #107).
+@MainActor
+final class FocusCycleKeyMonitor {
+    private let tokens = MonitorTokens()
+
+    private final class MonitorTokens: @unchecked Sendable {
+        var eventMonitor: Any?
+    }
+
+    /// Handles one key-down event: true means swallow it, false lets AppKit
+    /// dispatch it as usual. The caller extracts the plain values first —
+    /// `NSEvent` is not `Sendable`, so it cannot cross into this main-actor
+    /// function.
+    static func intercept(
+        keyCode: Int,
+        flags: NSEvent.ModifierFlags,
+        currentFocus: () -> AppFocusTarget?,
+        setFocus: (AppFocusTarget) -> Void,
+        hasComposer: () -> Bool,
+        isComposerPopoverOpen: () -> Bool,
+        activateVoiceButton: () -> Void,
+        cancelVoiceRecordingIfActive: () -> Bool
+    ) -> Bool {
+        // Only while the app's main window itself is key and free of any
+        // sheet or modal session (the New Session sheet, alerts, the retire
+        // dialog): a sheet or alert becomes the key window in place of the
+        // main window, so the guard below keeps their Tab behavior intact.
+        guard let window = NSApp.keyWindow,
+            window === NSApp.mainWindow,
+            window.attachedSheet == nil,
+            NSApp.modalWindow == nil
+        else { return false }
+        let current = currentFocus()
+
+        // Tab (48) / backtab (25): plain Tab or Shift+Tab only. Anything
+        // else keeps its existing behavior.
+        if keyCode == 48 || keyCode == 25 {
+            let isPlainTab = keyCode == 48 && flags.isEmpty
+            let isShiftTab = flags == .shift
+            guard isPlainTab || isShiftTab else { return false }
+            // While the composer holds focus, its open popover or an active
+            // input-method session owns the Tab (issues #94, #107).
+            let composerTextView = window.firstResponder as? NSTextView
+            if current == .composer || composerTextView != nil {
+                if isComposerPopoverOpen() || (composerTextView?.hasMarkedText() ?? false) {
+                    return false
+                }
+            }
+            let target = isPlainTab
+                ? AppFocusCycle.next(from: current, hasComposer: hasComposer())
+                : AppFocusCycle.previous(from: current, hasComposer: hasComposer())
+            moveFocus(to: target, in: window, setFocus: setFocus)
+            // Swallow the event so AppKit neither inserts a tab nor runs
+            // its key-view focus move.
+            return true
+        }
+
+        guard current == .voiceButton, flags.isEmpty else { return false }
+        // Space (49) or Return (36): start a recording, or stop the running
+        // one, transcribe, and auto-send. Swallowed so AppKit never scrolls
+        // or activates the button a second time.
+        if keyCode == 49 || keyCode == 36 {
+            activateVoiceButton()
+            return true
+        }
+        // Escape (53) while recording discards it; otherwise it passes on.
+        if keyCode == 53, cancelVoiceRecordingIfActive() {
+            return true
+        }
+        return false
+    }
+
+    /// Applies one focus move (issue #119): the SwiftUI `@FocusState` does
+    /// the focusing; moving to the mic button also drops the window's first
+    /// responder first, so the composer's caret is really gone — with Full
+    /// Keyboard Access off the button may not become first responder, and a
+    /// live caret would otherwise still eat Space as typing.
+    private static func moveFocus(
+        to target: AppFocusTarget,
+        in window: NSWindow,
+        setFocus: (AppFocusTarget) -> Void
+    ) {
+        if target == .voiceButton {
+            window.makeFirstResponder(nil)
+        }
+        setFocus(target)
+    }
+
+    init(
+        currentFocus: @escaping () -> AppFocusTarget?,
+        setFocus: @escaping (AppFocusTarget) -> Void,
+        hasComposer: @escaping () -> Bool,
+        isComposerPopoverOpen: @escaping () -> Bool,
+        activateVoiceButton: @escaping () -> Void,
+        cancelVoiceRecordingIfActive: @escaping () -> Bool
+    ) {
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // `NSEvent` is not Sendable: pull the plain values out here and
+            // decide on the main actor.
+            let keyCode = Int(event.keyCode)
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let swallow = MainActor.assumeIsolated {
+                FocusCycleKeyMonitor.intercept(
+                    keyCode: keyCode,
+                    flags: flags,
+                    currentFocus: currentFocus,
+                    setFocus: setFocus,
+                    hasComposer: hasComposer,
+                    isComposerPopoverOpen: isComposerPopoverOpen,
+                    activateVoiceButton: activateVoiceButton,
+                    cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive
+                )
+            }
+            return swallow ? nil : event
+        }
+        tokens.eventMonitor = monitor
+    }
+
+    func stop() {
+        if let eventMonitor = tokens.eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            tokens.eventMonitor = nil
+        }
+    }
+
+    deinit {
+        // Safe from any thread once the monitor is no longer needed; matches
+        // the CommandKeyMonitor pattern.
+        if let eventMonitor = tokens.eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+        }
+    }
+}
