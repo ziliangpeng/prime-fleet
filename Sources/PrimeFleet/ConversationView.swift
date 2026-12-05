@@ -8,6 +8,9 @@ struct ConversationView: View {
     /// The window's shared keyboard-focus binding (issue #94), forwarded to
     /// the input bar so `Esc` can hand focus back to the sidebar.
     var composerFocus: FocusState<AppFocusTarget?>.Binding
+    /// Whether the composer's inline popover is open, forwarded from the
+    /// input bar to the window's Tab-cycle key monitor (issue #119).
+    var composerPopoverOpen: Binding<Bool>
 
     var body: some View {
         if viewModel.isViewingSubagentChild {
@@ -33,7 +36,12 @@ struct ConversationView: View {
                 Divider()
                 contentBody(for: entry)
                 Divider()
-                InputBarView(viewModel: viewModel, entry: entry, composerFocus: composerFocus)
+                InputBarView(
+                    viewModel: viewModel,
+                    entry: entry,
+                    composerFocus: composerFocus,
+                    composerPopoverOpen: composerPopoverOpen
+                )
             }
         } else {
             ContentUnavailableView("Nothing selected", systemImage: "message")

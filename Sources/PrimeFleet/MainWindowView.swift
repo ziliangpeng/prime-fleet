@@ -21,10 +21,19 @@ struct MainWindowView: View {
     /// The panel width while a resize drag is in progress (issue #64); nil
     /// when no drag runs, so the panel shows the persisted width.
     @State private var dragWidth: Double?
-    /// The window's keyboard focus (issue #94): the sidebar list and the
-    /// composer register here, so `Esc` in the composer can hand focus back
-    /// to the sidebar (and its arrow-key row navigation).
+    /// The window's keyboard focus (issue #94): the sidebar list, the
+    /// composer, and the mic button (issue #119) register here, so `Esc` in
+    /// the composer can hand focus back to the sidebar (and its arrow-key
+    /// row navigation).
     @FocusState private var appFocus: AppFocusTarget?
+    /// Whether the composer's inline popover is open, kept by the input bar
+    /// so the Tab-cycle key monitor can leave the Tab to the popover's
+    /// completion (issue #119).
+    @State private var isComposerPopoverOpen = false
+    /// The window's Tab / Space / Escape key monitor (issue #119). Owned
+    /// here (not in `AppRuntime`) because it drives this window's
+    /// `@FocusState` binding; installed once on appear.
+    @State private var focusCycleMonitor: FocusCycleKeyMonitor?
 
     var body: some View {
         GeometryReader { geo in
@@ -56,7 +65,11 @@ struct MainWindowView: View {
                     )
                         .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 320)
                 } detail: {
-                    ConversationView(viewModel: viewModel, composerFocus: $appFocus)
+                    ConversationView(
+                        viewModel: viewModel,
+                        composerFocus: $appFocus,
+                        composerPopoverOpen: $isComposerPopoverOpen
+                    )
                 }
                 .frame(maxWidth: .infinity)
 
@@ -87,6 +100,57 @@ struct MainWindowView: View {
         .sheet(isPresented: $newSessionFlow.isPresented) {
             NewSessionSheetView(viewModel: viewModel, flow: newSessionFlow)
         }
+        .onAppear {
+            installFocusCycleMonitor()
+        }
+        .onDisappear {
+            focusCycleMonitor?.stop()
+            focusCycleMonitor = nil
+        }
+    }
+
+    /// Installs the window's Tab-cycle key monitor (issue #119) once. The
+    /// closures read the live state at event time — the focus binding, the
+    /// popover flag, the composer's presence, and the voice state machine —
+    /// so the monitor never goes stale as the selection and views change.
+    private func installFocusCycleMonitor() {
+        guard focusCycleMonitor == nil else { return }
+        let focus = $appFocus
+        let popoverOpen = $isComposerPopoverOpen
+        focusCycleMonitor = FocusCycleKeyMonitor(
+            currentFocus: { focus.wrappedValue },
+            setFocus: { focus.wrappedValue = $0 },
+            hasComposer: {
+                // The composer is hidden while a subagent child is viewed
+                // (read-only, issue #51) and when nothing is selected; the
+                // cycle then collapses onto the sidebar (issue #119).
+                !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
+            },
+            isComposerPopoverOpen: { popoverOpen.wrappedValue },
+            activateVoiceButton: {
+                // Space/Return on the mic button (issue #119): start a
+                // recording, or stop the running one, transcribe, and
+                // auto-send. Matches the (disabled-while-busy) button.
+                guard let entry = viewModel.selectedEntry,
+                    !viewModel.isWaking(entry.key),
+                    !viewModel.isSending(entry.key)
+                else { return }
+                switch viewModel.voiceInputState {
+                case .idle:
+                    viewModel.startVoiceRecording(for: entry)
+                case .recording:
+                    Task { await viewModel.stopAndSendVoiceRecording() }
+                case .transcribing:
+                    break
+                }
+            },
+            cancelVoiceRecordingIfActive: {
+                // Escape on the mic button while recording (issue #119).
+                guard case .recording = viewModel.voiceInputState else { return false }
+                viewModel.cancelVoiceRecording()
+                return true
+            }
+        )
     }
 }
 

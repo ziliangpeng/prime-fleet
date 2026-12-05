@@ -1,0 +1,74 @@
+import Testing
+@testable import FleetCore
+
+// The Tab focus cycle (issue #119): three stops while a composer is visible
+// (composer → mic → sidebar → composer, reversed by Shift+Tab), collapsed
+// onto the sidebar when no composer is shown (read-only subagent child or
+// nothing selected). Pure logic, no AppKit.
+
+// MARK: - Forward cycle (Tab)
+
+@Test func nextWalksTheFullThreeStopCycle() {
+    #expect(AppFocusCycle.next(from: .composer, hasComposer: true) == .voiceButton)
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: true) == .sidebar)
+    #expect(AppFocusCycle.next(from: .sidebar, hasComposer: true) == .composer)
+    // And around again: three steps return to the start.
+    let around = AppFocusCycle.next(
+        from: AppFocusCycle.next(
+            from: AppFocusCycle.next(from: .composer, hasComposer: true),
+            hasComposer: true
+        ),
+        hasComposer: true
+    )
+    #expect(around == .composer)
+}
+
+@Test func nextFromNilEntersAtTheComposer() {
+    #expect(AppFocusCycle.next(from: nil, hasComposer: true) == .composer)
+}
+
+@Test func nextWithoutComposerLandsOnTheSidebar() {
+    #expect(AppFocusCycle.next(from: .composer, hasComposer: false) == .sidebar)
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: false) == .sidebar)
+    #expect(AppFocusCycle.next(from: .sidebar, hasComposer: false) == .sidebar)
+    #expect(AppFocusCycle.next(from: nil, hasComposer: false) == .sidebar)
+}
+
+// MARK: - Reverse cycle (Shift+Tab)
+
+@Test func previousWalksTheFullThreeStopCycle() {
+    #expect(AppFocusCycle.previous(from: .composer, hasComposer: true) == .sidebar)
+    #expect(AppFocusCycle.previous(from: .sidebar, hasComposer: true) == .voiceButton)
+    #expect(AppFocusCycle.previous(from: .voiceButton, hasComposer: true) == .composer)
+}
+
+@Test func previousFromNilEntersAtTheSidebar() {
+    #expect(AppFocusCycle.previous(from: nil, hasComposer: true) == .sidebar)
+}
+
+@Test func previousWithoutComposerLandsOnTheSidebar() {
+    #expect(AppFocusCycle.previous(from: .composer, hasComposer: false) == .sidebar)
+    #expect(AppFocusCycle.previous(from: .voiceButton, hasComposer: false) == .sidebar)
+    #expect(AppFocusCycle.previous(from: .sidebar, hasComposer: false) == .sidebar)
+    #expect(AppFocusCycle.previous(from: nil, hasComposer: false) == .sidebar)
+}
+
+// MARK: - The two directions agree
+
+@Test func nextAndPreviousAreEachOthersInverse() {
+    let stops: [AppFocusTarget] = [.composer, .voiceButton, .sidebar]
+    for stop in stops {
+        #expect(
+            AppFocusCycle.previous(
+                from: AppFocusCycle.next(from: stop, hasComposer: true),
+                hasComposer: true
+            ) == stop
+        )
+        #expect(
+            AppFocusCycle.next(
+                from: AppFocusCycle.previous(from: stop, hasComposer: true),
+                hasComposer: true
+            ) == stop
+        )
+    }
+}
