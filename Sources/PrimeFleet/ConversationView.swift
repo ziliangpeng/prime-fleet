@@ -300,7 +300,12 @@ struct ConversationTranscriptList: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                // Issue #113: eager `VStack`, not `LazyVStack` — on macOS 26
+                // the lazy prefetch machinery over dynamic-height rows with
+                // frequent streaming updates can enter a non-converging
+                // layout loop (100% CPU, runaway memory). The tail window
+                // keeps the mounted row count small enough to lay out eagerly.
+                VStack(alignment: .leading, spacing: 14) {
                     if items.isEmpty && pendingMessages.isEmpty && !isWorking && !isWaking {
                         Text("No messages in this session yet.")
                             .font(.callout)
@@ -324,16 +329,27 @@ struct ConversationTranscriptList: View {
                     // dimming (Every item) come from one O(n) pass over the
                     // mounted window — never the whole session (#71/#72).
                     let timestampLayout = TranscriptTimestamps.layout(for: windowedItems)
+                    // Issue #113: the row takes a precomputed spawn-line
+                    // outcome (not the status closure) and is `Equatable`,
+                    // so a streaming delta to the tail re-bodies only the
+                    // changed row, never the whole mounted window.
                     ForEach(Array(windowedItems.enumerated()), id: \.element.id) { index, item in
-                        ConversationItemRow(
+                        let spawnLineOutcome: SubagentOutcome?
+                        if case let .spawnLine(spawn) = item {
+                            spawnLineOutcome = spawnLineStatus(spawn)
+                        } else {
+                            spawnLineOutcome = nil
+                        }
+                        return ConversationItemRow(
                             item: item,
                             timestampMode: timestampMode,
                             dividerDate: timestampLayout.dividerBeforeItem[index],
                             gutterDimmed: timestampLayout.itemDimmed[index],
                             entryDimmed: timestampLayout.entryDimmed[index],
-                            spawnLineStatus: spawnLineStatus,
+                            spawnLineOutcome: spawnLineOutcome,
                             onOpenSpawnLine: onOpenSpawnLine
                         )
+                        .equatable()
                     }
 
                     if isWorking {
@@ -575,19 +591,35 @@ private struct PendingMessageBubble: View {
     }
 }
 
-private struct ConversationItemRow: View {
+private struct ConversationItemRow: View, Equatable {
     let item: ConversationItem
     /// Issue #76: how this item's timestamp is shown.
-    var timestampMode: TranscriptTimestampMode = .gaps
+    let timestampMode: TranscriptTimestampMode
     /// Gaps mode: the divider date preceding this item (`nil` = none).
-    var dividerDate: Date?
+    let dividerDate: Date?
     /// Every-item mode: whether the item's gutter time repeats the previous
     /// row's minute (rendered dimmer).
-    var gutterDimmed: Bool = false
+    let gutterDimmed: Bool
     /// Every-item mode: one dimmed flag per activity entry of this item.
-    var entryDimmed: [Bool] = []
-    var spawnLineStatus: (SpawnLineItem) -> SubagentOutcome? = { _ in nil }
-    var onOpenSpawnLine: (SpawnLineItem) -> Void = { _ in }
+    let entryDimmed: [Bool]
+    /// Issue #113: precomputed at the `ForEach` call site (the status
+    /// closure itself is not equatable, so it must not live here).
+    let spawnLineOutcome: SubagentOutcome?
+    /// Not compared in `==`: an action closure changes nothing the row
+    /// renders.
+    let onOpenSpawnLine: (SpawnLineItem) -> Void
+
+    /// `Equatable`'s requirement is nonisolated; every compared property is
+    /// an immutable `Sendable` value, so it can be read from any isolation
+    /// domain (the `View` conformance makes the struct main-actor isolated).
+    nonisolated static func == (lhs: ConversationItemRow, rhs: ConversationItemRow) -> Bool {
+        lhs.item == rhs.item
+            && lhs.timestampMode == rhs.timestampMode
+            && lhs.dividerDate == rhs.dividerDate
+            && lhs.gutterDimmed == rhs.gutterDimmed
+            && lhs.entryDimmed == rhs.entryDimmed
+            && lhs.spawnLineOutcome == rhs.spawnLineOutcome
+    }
 
     var body: some View {
         switch timestampMode {
@@ -636,7 +668,7 @@ private struct ConversationItemRow: View {
         case let .spawnLine(spawnLine):
             SpawnLineRow(
                 item: spawnLine,
-                status: spawnLineStatus(spawnLine),
+                status: spawnLineOutcome,
                 onOpen: onOpenSpawnLine,
                 timeTooltip: spawnLine.timestamp.map(TimestampText.tooltip)
             )

@@ -1,20 +1,27 @@
-/// Bottom-anchored render window for very long transcripts (issue #71).
+/// Bottom-anchored render window for very long transcripts (issues #71, #113).
 ///
-/// Mounting a multi-thousand-item session in one `LazyVStack` kept SwiftUI's
+/// Mounting a multi-thousand-item session in one lazy stack kept SwiftUI's
 /// lazy layout machinery working over the whole transcript on every change
 /// (the freeze in issue #71: `LazyStack.place(subviews:)` pegged at 100% of
-/// the main thread). The transcript renders only its tail; the hidden head
-/// stays in the model (ids stable), and a "Show earlier messages" control
-/// grows the window on demand.
+/// the main thread). The transcript renders only its tail in an eager
+/// `VStack` (issue #113: on macOS 26 a `LazyVStack` over dynamic-height rows
+/// with frequent streaming updates can enter a non-converging
+/// `signalPrefetch()`/layout feedback loop and accumulate gigabytes of
+/// AttributeGraph cache). The hidden head stays in the model (ids stable),
+/// and a "Show earlier messages" control grows the window on demand.
 public enum TranscriptWindow {
-    /// Items mounted in the lazy stack initially: enough to fill a tall
-    /// window several times over, small enough that layout stays cheap.
-    public static let initialSize = 300
+    /// Items mounted in the eager `VStack` initially: several screens of
+    /// history, small enough that layout of every mounted row stays cheap
+    /// even without lazy mounting (issue #113).
+    public static let initialSize = 80
 
-    /// The next window size after one "Show earlier messages" click: double
-    /// the current size, so repeated clicks reach the top in O(log n).
+    /// The next window size after one "Show earlier messages" click: the
+    /// current size plus a fixed `initialSize` step. Additive growth keeps
+    /// every click cheap (one `+80` batch of rows to lay out), instead of
+    /// exponential doubling whose later steps re-lay out thousands of rows
+    /// at once and feed the prefetch/layout loops behind issue #113.
     public static func grown(from size: Int) -> Int {
-        max(size * 2, size + initialSize)
+        max(size, 0) + initialSize
     }
 
     /// The visible slice of `items` for a window of `windowSize`: the last
@@ -48,7 +55,7 @@ public enum TranscriptWindow {
 /// older items above the pinned start while keeping the window's end fixed
 /// (ids are stable, so nothing on screen moves).
 public struct TranscriptWindowState: Equatable, Sendable {
-    /// Items mounted in the lazy stack.
+    /// Items mounted in the transcript stack.
     public private(set) var windowSize: Int
     /// The pinned start index while the user is not following; `nil` means
     /// bottom-anchored.
@@ -85,16 +92,18 @@ public struct TranscriptWindowState: Equatable, Sendable {
     }
 
     /// One "Show earlier messages" click. Bottom-anchored: the window grows
-    /// (prepending rows). Pinned: a window's worth of older items is
+    /// additively (prepending rows). Pinned: `initialSize` older items are
     /// revealed above the pinned start while the end stays fixed, so the
-    /// reading position never moves.
+    /// reading position never moves and every click reveals the same cheap
+    /// fixed batch (issue #113).
     public mutating func revealEarlier(itemCount: Int) {
         guard let start = pinnedStartIndex else {
             windowSize = TranscriptWindow.grown(from: windowSize)
             return
         }
         let clampedStart = min(start, max(0, itemCount))
-        let newStart = max(0, clampedStart - windowSize)
+        let step = TranscriptWindow.initialSize
+        let newStart = max(0, clampedStart - step)
         let revealed = clampedStart - newStart
         // Keep the end fixed: grow by exactly what was revealed above, and
         // never beyond the transcript.
