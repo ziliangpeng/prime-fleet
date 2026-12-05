@@ -35,8 +35,14 @@ public enum SubagentPanelWidth {
     /// points: at most `maximum`, but never wider than the space left beside
     /// the split view and the resize handle (`reservedLeadingWidth`), and
     /// never below `minimum`. The window applies this both while a drag runs
-    /// (the drag stops here) and when it renders a persisted width.
-    public static func maxWidth(windowWidth: Double) -> Double {
+    /// (the drag stops here) and when it renders a persisted width. The
+    /// reserved leading width is a parameter (issue #131) defaulting to the
+    /// Classic shell's value: a future skin with different leading columns
+    /// passes its own without reintroducing overflow.
+    public static func maxWidth(
+        windowWidth: Double,
+        reservedLeadingWidth: Double = Self.reservedLeadingWidth
+    ) -> Double {
         min(maximum, max(minimum, (windowWidth - reservedLeadingWidth).rounded()))
     }
 
@@ -44,8 +50,17 @@ public enum SubagentPanelWidth {
     /// points: the stored preference capped at what the window can fit. The
     /// stored preference itself is left as chosen — a narrower window shows
     /// a capped panel, and a later wider window shows the full stored width
-    /// again (the capping never rewrites `state.json` by itself).
-    public static func effective(_ stored: Double?, windowWidth: Double) -> Double {
-        min(effective(stored), maxWidth(windowWidth: windowWidth))
+    /// again (the capping never rewrites `state.json` by itself). The
+    /// reserved leading width parameter (issue #131) flows into the cap; it
+    /// defaults to the Classic shell's value.
+    public static func effective(
+        _ stored: Double?,
+        windowWidth: Double,
+        reservedLeadingWidth: Double = Self.reservedLeadingWidth
+    ) -> Double {
+        min(
+            effective(stored),
+            maxWidth(windowWidth: windowWidth, reservedLeadingWidth: reservedLeadingWidth)
+        )
     }
 }

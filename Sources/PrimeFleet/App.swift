@@ -12,6 +12,11 @@ final class AppRuntime {
     /// here for the whole app lifetime, so the monitor is installed once,
     /// not on every `SidebarView` init (#62).
     let commandKeyMonitor = CommandKeyMonitor()
+    /// The window's shared single-clip voice player (issue #127), hoisted
+    /// from the transcript list's `@State` to app level (issue #131): audio
+    /// playback survives any view-tree refresh or future skin switch, and
+    /// the player is passed down to whatever transcript is showing.
+    let voiceClipPlayer = VoiceClipPlayer()
     let startupError: String?
     private let demoEnvironment: DemoEnvironment?
     private var observers: [NSObjectProtocol] = []
@@ -136,7 +141,8 @@ struct PrimeFleetApp: App {
                 MainWindowView(
                     viewModel: viewModel,
                     newSessionFlow: runtime.newSessionFlow,
-                    commandKeyMonitor: runtime.commandKeyMonitor
+                    commandKeyMonitor: runtime.commandKeyMonitor,
+                    voiceClipPlayer: runtime.voiceClipPlayer
                 )
                     .onAppear {
                         runtime.start()

@@ -5,6 +5,11 @@ import SwiftUI
 /// sidebar row (bot or session; product.md P1, P5, P6).
 struct ConversationView: View {
     let viewModel: FleetViewModel
+    /// The app-level shared single-clip voice player (issue #131, hoisted
+    /// from the transcript list's `@State` per issue #127), passed to the
+    /// transcript and the subagent child view so playback survives view-tree
+    /// refreshes.
+    let voiceClipPlayer: VoiceClipPlayer
     /// The window's shared keyboard-focus binding (issue #94), forwarded to
     /// the input bar so `Esc` can hand focus back to the sidebar.
     var composerFocus: FocusState<AppFocusTarget?>.Binding
@@ -22,7 +27,7 @@ struct ConversationView: View {
             // Issue #51: the main pane follows the tree selection; a child
             // replaces the root conversation until the user goes back
             // (breadcrumb click, Cmd+[, or selecting the root in the panel).
-            SubagentChildView(viewModel: viewModel)
+            SubagentChildView(viewModel: viewModel, voiceClipPlayer: voiceClipPlayer)
         } else if let entry = viewModel.selectedEntry {
             VStack(spacing: 0) {
                 if let notice = viewModel.childViewNotice {
@@ -148,6 +153,7 @@ struct ConversationView: View {
                     pendingMessages: pending,
                     isWorking: viewModel.isSelectedEntryWorking,
                     isWaking: isWaking,
+                    voiceClipPlayer: voiceClipPlayer,
                     spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
                     onOpenSpawnLine: viewModel.openSpawnLine
                 )
@@ -268,6 +274,10 @@ struct ConversationTranscriptList: View {
     let pendingMessages: [PendingMessage]
     let isWorking: Bool
     let isWaking: Bool
+    /// The shared single-clip player of this transcript's voice clip
+    /// bubbles (issue #127), owned at app level since issue #131 so
+    /// playback survives view-tree refreshes and future skin switches.
+    var voiceClipPlayer: VoiceClipPlayer
     /// Issue #52: a spawn line's status from the tree model (one source) and
     /// its Open action. Defaults render the line without status and without
     /// a working Open (kept for any call site that has no tree at hand).
@@ -296,10 +306,6 @@ struct ConversationTranscriptList: View {
     /// instead of diffing whole item arrays (#62 semantics preserved).
     @State private var previousTailItem: ConversationItem?
     @State private var previousItemCount = 0
-    /// The shared single-clip player of this transcript's voice clip
-    /// bubbles (issue #127): starting one clip stops another.
-    @State private var voiceClipPlayer = VoiceClipPlayer()
-
     private let bottomID = "conversation-bottom-anchor"
 
     private var windowedItems: ArraySlice<ConversationItem> {

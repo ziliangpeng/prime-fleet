@@ -15,10 +15,14 @@ import FleetCore
 /// open or an input method has marked text: those keep their existing
 /// Tab-complete/accept behavior (issues #94, #107).
 ///
-/// Issue #123: the current focus is derived from live AppKit state plus the
-/// reference-backed `WindowFocusState`, never from a captured
+/// Issues #123, #131: the current focus is derived from live AppKit state
+/// plus the reference-backed `WindowFocusState`, never from a captured
 /// `FocusState.Binding` (which reads back stale or `nil` inside the escaping
-/// monitor callback, so Space/Return on the mic never fired).
+/// monitor callback, so Space/Return on the mic never fired). The composer
+/// check matches the composer's own `ComposerTextView` subclass, not any
+/// `NSTextView`: AppKit's field editors (for example the subagent panel's
+/// filter `TextField`) would otherwise be mistaken for the composer and get
+/// composer-specific Tab handling (issue #131).
 @MainActor
 final class FocusCycleKeyMonitor {
     private let tokens = MonitorTokens()
@@ -34,7 +38,6 @@ final class FocusCycleKeyMonitor {
     static func intercept(
         keyCode: Int,
         flags: NSEvent.ModifierFlags,
-        currentAppFocus: () -> AppFocusTarget?,
         setAppFocus: (AppFocusTarget) -> Void,
         focusState: WindowFocusState,
         hasComposer: () -> Bool,
@@ -50,11 +53,15 @@ final class FocusCycleKeyMonitor {
             window.attachedSheet == nil,
             NSApp.modalWindow == nil
         else { return false }
-        // The effective current focus (issue #123), derived from live
-        // AppKit state plus the reference-backed `WindowFocusState` — the
-        // captured `FocusState.Binding` reads back stale or `nil` inside
+        // The effective current focus (issues #123, #131), derived from
+        // live AppKit state plus the reference-backed `WindowFocusState` —
+        // a captured `FocusState.Binding` reads back stale or `nil` inside
         // this monitor, which is why Space/Return never fired on the mic.
-        let composerTextView = window.firstResponder as? NSTextView
+        // Only the composer's own `ComposerTextView` counts as the
+        // composer: a generic `NSTextView` match would also hit AppKit's
+        // field editors inside `TextField`s (the subagent panel's filter
+        // field) and wrongly apply composer Tab behavior there.
+        let composerTextView = window.firstResponder as? ComposerTextView
         let current: AppFocusTarget?
         if composerTextView != nil {
             current = .composer
@@ -64,7 +71,7 @@ final class FocusCycleKeyMonitor {
         } else if focusState.isVoiceButtonFocused {
             current = .voiceButton
         } else {
-            current = currentAppFocus()
+            current = focusState.appFocus
         }
 
         // Tab (48) / backtab (25): plain Tab or Shift+Tab only. Anything
@@ -135,7 +142,6 @@ final class FocusCycleKeyMonitor {
     }
 
     init(
-        currentAppFocus: @escaping () -> AppFocusTarget?,
         setAppFocus: @escaping (AppFocusTarget) -> Void,
         focusState: WindowFocusState,
         hasComposer: @escaping () -> Bool,
@@ -154,7 +160,6 @@ final class FocusCycleKeyMonitor {
                 FocusCycleKeyMonitor.intercept(
                     keyCode: keyCode,
                     flags: flags,
-                    currentAppFocus: currentAppFocus,
                     setAppFocus: setAppFocus,
                     focusState: focusState,
                     hasComposer: hasComposer,
