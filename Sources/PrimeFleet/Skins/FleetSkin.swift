@@ -4,18 +4,26 @@ import SwiftUI
 /// The registry of shipped skins (issue #133). PR 2 shipped the Classic
 /// skin; each skin PR adds one case and stays exhaustive (`switch` without
 /// `default:`), so a forgotten site is a compile error. Issue #136 adds
-/// Field Index and the View › Interface switcher on top.
+/// Field Index and the View › Interface switcher on top; issue #139 ships
+/// the remaining studio skins and makes Field Index the default.
 enum FleetSkinID: String, CaseIterable, Identifiable, Sendable {
-    case classic
     case fieldIndex
+    case atmosphericPrecision
+    case quietInstrument
+    case emberGraphite
+    case classic
 
     var id: String { rawValue }
 
-    /// The name shown wherever skins are listed (View › Interface, #136).
+    /// The name shown wherever skins are listed (View › Interface, #136; the
+    /// conversation header's picker, #139).
     var displayName: String {
         switch self {
-        case .classic: return "Classic"
         case .fieldIndex: return "Field Index"
+        case .atmosphericPrecision: return "Atmospheric Precision"
+        case .quietInstrument: return "Quiet Instrument"
+        case .emberGraphite: return "Ember & Graphite"
+        case .classic: return "Classic"
         }
     }
 
@@ -23,8 +31,11 @@ enum FleetSkinID: String, CaseIterable, Identifiable, Sendable {
     /// adding an id without tokens is a compile error, not a silent Classic.
     var skin: FleetSkin {
         switch self {
-        case .classic: return .classic
         case .fieldIndex: return .fieldIndex
+        case .atmosphericPrecision: return .atmosphericPrecision
+        case .quietInstrument: return .quietInstrument
+        case .emberGraphite: return .emberGraphite
+        case .classic: return .classic
         }
     }
 }
@@ -203,7 +214,7 @@ struct SkinHairline: View {
         switch skin.id {
         case .classic:
             Divider()
-        case .fieldIndex:
+        case .fieldIndex, .atmosphericPrecision, .quietInstrument, .emberGraphite:
             Rectangle()
                 .fill(skin.hairlineColor)
                 .frame(height: skin.hairlineWidth)

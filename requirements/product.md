@@ -313,16 +313,22 @@ session data is ever deleted.
   list archived sessions, each with a **Restore** button (the key leaves
   `archivedSessionKeys`).
 
-## P13. Interface skins — CONFIRMED (issue #136)
+## P13. Interface skins — CONFIRMED (issues #136, #139)
 
 - The app is one shell whose surfaces, colors and geometry come from an interface
   skin: the shell is shared, a skin is a pure token set (`FleetSkin`), and the
   `View › Interface` menu switches between the shipped skins at runtime.
-- `View › Interface` lists every skin (`Classic`, `Field Index`) with a checkmark
-  on the active one, plus `Cycle Interface` (`Cmd+Option+Shift+U`) for rapid
-  side-by-side comparison.
+- Five skins ship: **Field Index** (the default on a fresh launch), **Atmospheric
+  Precision**, **Quiet Instrument**, **Ember & Graphite**, and **Classic**.
+- `View › Interface` lists every skin with a checkmark on the active one, and a
+  top-level `Cycle Interface` item (`Cmd+Option+Shift+U`, right below the
+  submenu) steps through them for rapid side-by-side comparison.
+- A compact in-window skin picker on the conversation header's trailing edge (a
+  palette icon plus the active skin's name, listing all skins with a checkmark)
+  switches designs with one click from inside the window; it writes the same key
+  as the menu, so the two never disagree.
 - The choice persists across launches (`UserDefaults` key `primeFleet.selectedSkinID`;
-  an unknown stored value falls back to `Classic`) and applies live with zero
+  an unknown stored value falls back to `Field Index`) and applies live with zero
   restart: the switch repaints the whole window over the same single view tree
   (no teardown), so the scroll position, IME composition state, per-row drafts and
   active voice-clip playback all survive. A switch also resets the mic button's
@@ -333,6 +339,24 @@ session data is ever deleted.
   sidebar and subagent panel over a parchment canvas, a moss accent, archival amber
   warnings and terracotta errors, crisp 8 pt bubble/composer/clip geometry, a wider
   56 pt timestamp gutter, a roomier 244 pt sidebar, and a moss-tinted ledger header
-  strip over the conversation (status, `BOT`/`SESSION` badge, current model). All
-  colors are dynamic light/dark pairs declared in code as hex values; there are no
-  asset catalogs.
+  strip over the conversation (status, `BOT`/`SESSION` badge, current model).
+- **Atmospheric Precision** is a clean high-clarity studio palette: a cool slate
+  sidebar and inspector panel over a white canvas with slate hairlines, a vivid
+  cobalt accent, solid cobalt user bubbles with white text, generous 14 pt
+  bubble/clip and 12 pt composer geometry, a 50 pt timestamp gutter, a 238 pt
+  sidebar, and a clean white/slate precision header bar with a cobalt live dot,
+  capsule model pill and bottom hairline.
+- **Quiet Instrument** is a serene neutral palette: stone surfaces over charcoal,
+  a calm iris-indigo accent with a whisper-soft pinned tint, quiet neutral stone
+  user bubbles with primary text at 10 pt corners, calm green/amber/red semantic
+  colors, a 52 pt timestamp gutter, a 236 pt sidebar, and an ultra-quiet
+  monochrome instrument header strip with a muted iris dot and understated
+  metadata.
+- **Ember & Graphite** is a warm graphite studio palette: graphite sidebar and
+  panel over a warm gray canvas, a rich ember amber-copper accent, warm
+  ember-tinted user and voice bubbles with primary text at crisp 6 pt corners,
+  warm green/ember/red semantic colors, a 54 pt timestamp gutter, a 242 pt
+  sidebar, and a graphite cockpit header bar with a warm ember accent indicator
+  and monospaced uppercase metadata.
+- All skin colors are dynamic light/dark pairs declared in code as hex values;
+  there are no asset catalogs.
