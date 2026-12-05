@@ -65,6 +65,37 @@ private func makeTempDir(_ prefix: String) -> URL {
     #expect(SubagentPanelWidth.effective(5000, windowWidth: 900) == 299)
 }
 
+// MARK: - Custom reserved leading width (issue #131): future skins with
+// different leading columns pass their own; 601 (the Classic shell) stays
+// the default.
+
+@Test func maxWidthRespectsCustomReservedLeadingWidth() {
+    // The default stays the Classic shell's 601 pt.
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 1020) == 419)
+    // A skin with a narrower leading column (400 pt) leaves more room in the
+    // same window: 1020 - 400 = 620 pt, capped at the 480 pt maximum.
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 1020, reservedLeadingWidth: 400) == 480)
+    // A skin with a wider leading column (700 pt) leaves less room:
+    // 1020 - 700 = 320 pt of space.
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 1020, reservedLeadingWidth: 700) == 320)
+    // The minimum still applies no matter how wide the leading column is.
+    #expect(SubagentPanelWidth.maxWidth(windowWidth: 800, reservedLeadingWidth: 700) == 200)
+}
+
+@Test func effectiveRespectsCustomReservedLeadingWidth() {
+    // Defaults unchanged: 480 capped to 419 in a 1020 pt window.
+    #expect(SubagentPanelWidth.effective(480, windowWidth: 1020) == 419)
+    // A narrower leading column lifts the cap: the full 480 fits.
+    #expect(SubagentPanelWidth.effective(480, windowWidth: 1020, reservedLeadingWidth: 400) == 480)
+    // A wider leading column tightens the cap, also for the default and for
+    // out-of-range stored values.
+    #expect(SubagentPanelWidth.effective(480, windowWidth: 1020, reservedLeadingWidth: 700) == 320)
+    #expect(SubagentPanelWidth.effective(nil, windowWidth: 1020, reservedLeadingWidth: 700) == 260)
+    #expect(SubagentPanelWidth.effective(5000, windowWidth: 1020, reservedLeadingWidth: 700) == 320)
+    // A stored width that fits the tighter window is rendered unchanged.
+    #expect(SubagentPanelWidth.effective(300, windowWidth: 1020, reservedLeadingWidth: 700) == 300)
+}
+
 // MARK: - state.json decoding
 
 @Test func missingKeyDecodesAsNilSoOlderFilesKeepWorking() throws {

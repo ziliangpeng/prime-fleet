@@ -14,6 +14,10 @@ struct MainWindowView: View {
     /// App-lifetime Command-key tracker for the sidebar's shortcut badges
     /// (owned by `AppRuntime`, #62).
     let commandKeyMonitor: CommandKeyMonitor
+    /// The app-level shared single-clip voice player (issue #131): owned by
+    /// `AppRuntime` so playback survives view-tree refreshes, passed down to
+    /// the conversation pane's transcript.
+    let voiceClipPlayer: VoiceClipPlayer
 
     /// Below this window width the subagent panel stays hidden (issue #50).
     static let subagentPanelMinWindowWidth: CGFloat = 900
@@ -70,6 +74,7 @@ struct MainWindowView: View {
                 } detail: {
                     ConversationView(
                         viewModel: viewModel,
+                        voiceClipPlayer: voiceClipPlayer,
                         composerFocus: $appFocus,
                         composerPopoverOpen: $focusState.isComposerPopoverOpen,
                         isVoiceButtonFocused: focusState.isVoiceButtonFocused
@@ -107,7 +112,11 @@ struct MainWindowView: View {
         // Whenever the `@FocusState` moves to the composer or the sidebar
         // (programmatic focus, a mouse click on another control, Esc in the
         // composer), the mic button stops owning the cycle (issue #123).
+        // The value is also mirrored into the live `WindowFocusState`
+        // (issue #131), so the Tab-cycle key monitor reads it from the
+        // reference object instead of a captured `FocusState.Binding`.
         .onChange(of: appFocus) { _, newValue in
+            focusState.appFocus = newValue
             if newValue == .composer || newValue == .sidebar {
                 focusState.isVoiceButtonFocused = false
             }
@@ -136,17 +145,21 @@ struct MainWindowView: View {
     }
 
     /// Installs the window's Tab-cycle key monitor (issue #119) once. The
-    /// closures read the live state at event time — the focus binding, the
-    /// popover flag, the composer's presence, and the voice state machine —
-    /// so the monitor never goes stale as the selection and views change.
+    /// monitor reads the live state at event time — the `WindowFocusState`
+    /// reference (focus, popover flag), the composer's presence, and the
+    /// voice state machine — so it never goes stale as the selection and
+    /// views change; only focus *moves* go through the captured
+    /// `@FocusState` binding (writes are safe, issue #123).
     private func installFocusCycleMonitor() {
         guard focusCycleMonitor == nil else { return }
+        // The current focus reaches the monitor through the live
+        // `WindowFocusState` only (issue #131): the initial value is synced
+        // here, later changes through `.onChange(of: appFocus)`. No
+        // captured `FocusState.Binding` is read inside the `NSEvent`
+        // monitor anymore (issue #123).
+        focusState.appFocus = appFocus
         let focus = $appFocus
         focusCycleMonitor = FocusCycleKeyMonitor(
-            // Only the sidebar / nil fallback still reads the captured
-            // `@FocusState` binding; the mic button and the composer are
-            // derived from live AppKit state and `focusState` (issue #123).
-            currentAppFocus: { focus.wrappedValue },
             setAppFocus: { focus.wrappedValue = $0 },
             focusState: focusState,
             hasComposer: {

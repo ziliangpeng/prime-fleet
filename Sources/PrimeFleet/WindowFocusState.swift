@@ -1,3 +1,4 @@
+import FleetCore
 import Observation
 
 /// Reference-backed, observable keyboard-focus state for the main window
@@ -26,4 +27,11 @@ final class WindowFocusState {
     /// not in a `@State` bool behind a captured `Binding` — for the same
     /// live-read reason as `isVoiceButtonFocused` (issue #123).
     var isComposerPopoverOpen = false
+
+    /// The window's current `@FocusState` target, mirrored here by the
+    /// window shell on every change (issue #131): the Tab-cycle key monitor
+    /// reads this live instance — a captured `FocusState.Binding` reads
+    /// back stale or `nil` inside the `NSEvent` monitor (the issue #123
+    /// lesson), so the monitor now reads zero captured bindings.
+    var appFocus: AppFocusTarget? = nil
 }

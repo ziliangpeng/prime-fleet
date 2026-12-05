@@ -13,6 +13,9 @@ import SwiftUI
 /// the collapsible task prompt.
 struct SubagentChildView: View {
     let viewModel: FleetViewModel
+    /// The app-level shared single-clip voice player (issue #131): passed
+    /// down to the child transcript, same instance as the root transcript.
+    let voiceClipPlayer: VoiceClipPlayer
 
     @State private var isTaskExpanded = false
 
@@ -78,6 +81,7 @@ struct SubagentChildView: View {
                 pendingMessages: [],
                 isWorking: viewModel.childConversation.isWorking,
                 isWaking: false,
+                voiceClipPlayer: voiceClipPlayer,
                 // A child's own transcript can carry spawn lines for its
                 // children (grandchildren of the root); the root's tree and
                 // the same Open action serve them (issue #52).
