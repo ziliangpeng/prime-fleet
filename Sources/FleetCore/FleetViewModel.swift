@@ -114,12 +114,15 @@ public final class FleetViewModel {
     /// Thinking levels the selected session's snapshot reported
     /// (`state.availableThinkingLevels`); empty when the daemon sent none.
     public private(set) var availableThinkingLevels: [String] = []
-    /// Heartbeat jobs shown in the ⏱ popover (`cron_list`).
+    /// Heartbeat jobs of the selected entry (`cron_list`, active only): the
+    /// ⏱ popover's list and, since issue #111, the status bar's ⏱ item.
+    /// Fetched proactively on select/attach and on every
+    /// `heartbeats_changed` broadcast of an online entry.
     public private(set) var heartbeatJobs: [HeartbeatJob] = []
     public private(set) var isFetchingHeartbeats: Bool = false
     public private(set) var heartbeatError: String?
-    /// True while the ⏱ popover is shown: a `heartbeats_changed` broadcast
-    /// then refetches the list (issue #38).
+    /// True while the ⏱ popover is shown: opening it refetches the list and a
+    /// `heartbeats_changed` broadcast refetches it again (issue #38).
     public private(set) var isHeartbeatPopoverOpen: Bool = false
     /// Context size vs window of the selected entry (`get_session_stats`,
     /// issue #42); `nil` hides the status line's context item (older daemons,
@@ -1299,8 +1302,9 @@ public final class FleetViewModel {
         inputFocusRequestID &+= 1
     }
 
-    /// The ⏱ popover opened/closed. Opening fetches the session's heartbeats;
-    /// while open, a `heartbeats_changed` broadcast refetches them (#38).
+    /// The ⏱ popover opened/closed. Opening fetches the session's heartbeats
+    /// (refreshing `runCount`/`nextRunAt`/`lastRunAt`); while open, a
+    /// `heartbeats_changed` broadcast refetches them (#38).
     public func setHeartbeatPopoverOpen(_ isOpen: Bool) {
         isHeartbeatPopoverOpen = isOpen
         if isOpen {
@@ -1309,25 +1313,34 @@ public final class FleetViewModel {
     }
 
     /// Fetch the selected entry's heartbeats (`cron_list`, active jobs only).
+    /// Called proactively — on select/attach, like `loadContextStats()`
+    /// (issue #111) — and when the ⏱ popover opens. The result lands only on
+    /// the entry (and live session id) the fetch was started for, so a slow
+    /// response never leaks across a row switch or a rebirth. An older daemon
+    /// without `cron_list` leaves `heartbeatJobs` empty: the ⏱ item simply
+    /// stays hidden.
     public func loadHeartbeats() async {
         guard let statusController,
             let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId
         else {
             heartbeatJobs = []
+            heartbeatError = nil
             return
         }
         isFetchingHeartbeats = true
         defer { isFetchingHeartbeats = false }
         do {
             let jobs = try await statusController.heartbeats(activeSessionId: activeId)
-            if selectedEntry?.listID == entry.listID {
-                heartbeatJobs = jobs
-                heartbeatError = nil
+            guard selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId else {
+                return
             }
+            heartbeatJobs = jobs
+            heartbeatError = nil
         } catch {
-            if selectedEntry?.listID == entry.listID {
-                heartbeatError = String(describing: error)
+            guard selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId else {
+                return
             }
+            heartbeatError = String(describing: error)
         }
     }
 
@@ -1630,8 +1643,10 @@ public final class FleetViewModel {
         syncChildAttachment()
         // Selecting an online entry fetches its context size right away
         // (issue #42); the attach that follows refetches after the snapshot.
+        // Its heartbeats follow the same proactive fetch (issue #111).
         if let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil {
             Task { await loadContextStats() }
+            Task { await loadHeartbeats() }
         }
     }
 
@@ -2471,6 +2486,9 @@ public final class FleetViewModel {
             connectionState = .offline
             contextStatsGeneration &+= 1
             contextStats = nil
+            // Going offline drops the heartbeat fetch's result too (issue #111).
+            heartbeatJobs = []
+            heartbeatError = nil
             return
         }
 
@@ -2565,11 +2583,14 @@ public final class FleetViewModel {
                 self.markEntrySeen(SidebarEntryID(target.list, target.key))
                 result.handle.startDeliveringEvents()
                 // The context item follows the (possibly new) attached
-                // session (issue #42), including rebirths and reconnects.
+                // session (issue #42), including rebirths and reconnects;
+                // the ⏱ item's heartbeats follow the same refresh (issue
+                // #111).
                 await self.loadContextStats(
                     for: SidebarEntryID(target.list, target.key),
                     activeSessionId: target.activeSessionId
                 )
+                await self.loadHeartbeats()
             } catch {
                 guard let self, self.attachGeneration == generation, !Task.isCancelled else {
                     return
@@ -2594,10 +2615,13 @@ public final class FleetViewModel {
     ) {
         guard attachGeneration == generation, currentTarget == target else { return }
 
-        // A bare `heartbeats_changed` broadcast: refetch the ⏱ popover's list
-        // while it is open (issue #38). It is not a session transcript event.
+        // A bare `heartbeats_changed` broadcast: refetch the selected entry's
+        // heartbeats — the ⏱ popover's list while it is open (issue #38) and,
+        // since issue #111, the status bar's ⏱ item even with the popover
+        // closed, so created/deleted heartbeats appear and disappear live. It
+        // is not a session transcript event.
         if frame.type == "heartbeats_changed" {
-            if isHeartbeatPopoverOpen {
+            if isHeartbeatPopoverOpen || selectedEntry?.isOnline == true {
                 Task { await loadHeartbeats() }
             }
             return
@@ -2616,6 +2640,8 @@ public final class FleetViewModel {
             connectionState = .offline
             contextStatsGeneration &+= 1
             contextStats = nil
+            heartbeatJobs = []
+            heartbeatError = nil
             if let handle {
                 Task { await handle.detach() }
             }
@@ -2820,6 +2846,7 @@ public final class FleetViewModel {
             markEntrySeen(id)
             result.handle.startDeliveringEvents()
             await loadContextStats(for: id, activeSessionId: activeSessionId)
+            await loadHeartbeats()
         } catch {
             // Do not abort the send if pre-send attach failed; the post-wake roster
             // refresh or user retry will attach cleanly.
