@@ -34,13 +34,32 @@ extension FleetSkin {
         userBubbleText: FleetSkin.hexColor(light: "#FFFFFF", dark: "#FFFFFF"),
         voiceClipFill: FleetSkin.hexColor(light: "#E8EEFE", dark: "#232D4F"),
         codeBlockBackground: FleetSkin.hexColor(light: "#F6F7FA", dark: "#181C24"),
-        // Geometry: a 50 pt timestamp gutter, a 238 pt sidebar, generous 14 pt
-        // bubbles and clips, a 12 pt composer.
+        // Geometry: a 50 pt timestamp gutter, a 238 pt sidebar, the user
+        // pill's generous 18 pt radius (issue #143), 14 pt clips, a 12 pt
+        // composer editor (the outer floating card takes its own 16 pt
+        // radius, issue #143).
         sidebarIdealWidth: 238,
         reservedLeadingWidth: 609,
         timestampGutterWidth: 50,
-        messageCornerRadius: 14,
+        messageCornerRadius: 18,
         voiceClipCornerRadius: 14,
         composerCornerRadius: 12
     )
+}
+
+/// The Atmospheric Precision skin's structural palette (issue #143): the
+/// exact colors of the studio's structural slots — the elevated header bar,
+/// the sidebar's cobalt selection pill, and the activity cards' floating
+/// ground and slate border. These belong to the skin's structure, not its
+/// shared token set: Classic and the other skins never read them, so they
+/// live here next to the skin they style.
+enum AtmosphericPrecisionPalette {
+    /// The elevated header bar's crisp ground.
+    static let headerBackground = FleetSkin.hexColor(light: "#FFFFFF", dark: "#151821")
+    /// The sidebar's rounded 8 pt cobalt-tinted selection pill.
+    static let sidebarSelection = FleetSkin.hexColor(light: "#E6ECFE", dark: "#222B4C")
+    /// The activity card's soft floating ground.
+    static let activityCard = FleetSkin.hexColor(light: "#F7F8FB", dark: "#171B24")
+    /// The activity card's subtle 1 pt slate border.
+    static let activityBorder = FleetSkin.hexColor(light: "#D7DCE6", dark: "#2D3546")
 }

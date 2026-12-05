@@ -415,9 +415,10 @@ struct SidebarView: View {
 
 }
 
-/// A sidebar section's header (issue #141): Classic and the studio skins
-/// keep the native header look; Field Index renders its monospaced
-/// uppercase ledger head (`PINNED`, `RECENT`) in muted sage.
+/// A sidebar section's header (issues #141, #143): Classic, Atmospheric
+/// Precision and Quiet Instrument keep the native header look; Field Index
+/// renders its monospaced uppercase ledger head (`PINNED`, `RECENT`) in
+/// muted sage, and Ember & Graphite its monospaced uppercase cockpit head.
 private struct SidebarSectionHeader: View {
     @Environment(\.fleetSkin) private var skin
     let title: String
@@ -429,7 +430,12 @@ private struct SidebarSectionHeader: View {
                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                 .tracking(1.2)
                 .foregroundStyle(FieldIndexPalette.mutedSage)
-        case .classic, .atmosphericPrecision, .quietInstrument, .emberGraphite:
+        case .emberGraphite:
+            Text(title.uppercased())
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .tracking(1.2)
+                .foregroundStyle(.secondary)
+        case .classic, .atmosphericPrecision, .quietInstrument:
             Text(title)
         }
     }
@@ -462,7 +468,19 @@ private struct SidebarRowBackgroundModifier: ViewModifier {
             content.listRowBackground(
                 FieldIndexSidebarRowBackground(isSelected: isSelected, isPinned: isPinned)
             )
-        case .classic, .atmosphericPrecision, .quietInstrument, .emberGraphite:
+        case .atmosphericPrecision:
+            content.listRowBackground(
+                AtmosphericPrecisionSidebarRowBackground(isSelected: isSelected, isPinned: isPinned)
+            )
+        case .quietInstrument:
+            content.listRowBackground(
+                QuietInstrumentSidebarRowBackground(isSelected: isSelected, isPinned: isPinned)
+            )
+        case .emberGraphite:
+            content.listRowBackground(
+                EmberGraphiteSidebarRowBackground(isSelected: isSelected, isPinned: isPinned)
+            )
+        case .classic:
             if isPinned {
                 content.listRowBackground(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -507,6 +525,88 @@ private struct FieldIndexSidebarRowBackground: View {
     }
 }
 
+/// The Atmospheric Precision sidebar row's background (issue #143): the
+/// generous rounded 8 pt cobalt-tinted selection pill (`#E6ECFE` /
+/// `#222B4C`), the soft cobalt pinned tint at rest.
+private struct AtmosphericPrecisionSidebarRowBackground: View {
+    @Environment(\.fleetSkin) private var skin
+    let isSelected: Bool
+    let isPinned: Bool
+
+    var body: some View {
+        ZStack {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(AtmosphericPrecisionPalette.sidebarSelection)
+            } else if isPinned {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(skin.pinnedRowTint)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+    }
+}
+
+/// The Quiet Instrument sidebar row's background (issue #143): the serene
+/// rounded 6 pt neutral selection wash with a tiny 5 pt iris dot on the
+/// active row's trailing edge — no loud highlight bar.
+private struct QuietInstrumentSidebarRowBackground: View {
+    @Environment(\.fleetSkin) private var skin
+    let isSelected: Bool
+    let isPinned: Bool
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(QuietInstrumentPalette.sidebarSelectionWash)
+            } else if isPinned {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(skin.pinnedRowTint)
+            }
+            if isSelected {
+                Circle()
+                    .fill(skin.accent)
+                    .frame(width: 5, height: 5)
+                    .padding(.trailing, 8)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+    }
+}
+
+/// The Ember & Graphite sidebar row's background (issue #143): the dense
+/// active row's warm ember-tinted graphite fill at sharp 4 pt corners with
+/// a crisp 3 pt left ember bar, the warm pinned tint at rest.
+private struct EmberGraphiteSidebarRowBackground: View {
+    @Environment(\.fleetSkin) private var skin
+    let isSelected: Bool
+    let isPinned: Bool
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(EmberGraphitePalette.sidebarActiveFill)
+            } else if isPinned {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(skin.pinnedRowTint)
+            }
+            if isSelected {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(skin.accent)
+                    .frame(width: 3)
+                    .padding(.leading, 2)
+                    .padding(.vertical, 2)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 1)
+    }
+}
+
 private struct SidebarRowView: View {
     @Environment(\.fleetSkin) private var skin
     let entry: SidebarEntry
@@ -524,6 +624,23 @@ private struct SidebarRowView: View {
     /// (issue #99).
     @State private var isHovered = false
 
+    /// The row's vertical padding (issue #143): Atmospheric Precision takes
+    /// generous 36 pt rows and Ember & Graphite dense 28 pt rows; the other
+    /// skins keep the compact default.
+    private var rowVerticalPadding: CGFloat {
+        switch skin.id {
+        case .atmosphericPrecision: return 9
+        case .emberGraphite: return 5
+        case .classic, .fieldIndex, .quietInstrument: return 2
+        }
+    }
+
+    /// The row title's tint (issue #143): cobalt on Atmospheric Precision's
+    /// selected row; every other skin keeps the primary label color.
+    private var activeTitleStyle: Color {
+        skin.id == .atmosphericPrecision && isSelected ? skin.accent : .primary
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             StatusDotView(isOnline: entry.isOnline)
@@ -533,6 +650,7 @@ private struct SidebarRowView: View {
                 .truncationMode(.tail)
                 .italic(entry.isDisplayNameDerived)
                 .fontWeight(isUnread ? .semibold : .regular)
+                .foregroundStyle(activeTitleStyle)
 
             Spacer(minLength: 4)
 
@@ -587,7 +705,7 @@ private struct SidebarRowView: View {
                 ArchiveActionButton(entry: entry, viewModel: viewModel)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, rowVerticalPadding)
         .opacity(entry.isOnline ? 1.0 : 0.5)
         .onHover { hovering in
             isHovered = hovering

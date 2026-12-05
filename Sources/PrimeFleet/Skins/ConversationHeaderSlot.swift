@@ -288,9 +288,10 @@ private struct FieldIndexStatusDotView: View {
     }
 }
 
-/// The Atmospheric Precision header (issue #139): a clean white/slate
-/// precision bar — a cobalt live dot, the name and status caption, a crisp
-/// capsule model pill in the accent, closed by a subtle bottom hairline.
+/// The Atmospheric Precision header (issues #139, #143): a crisp elevated
+/// studio bar — a bold cobalt live dot, the name and status caption, a
+/// rounded cobalt-tinted status pill (`ONLINE` / `WORKING`), a capsule model
+/// chip, closed by a subtle bottom hairline.
 private struct AtmosphericPrecisionHeaderView: View {
     @Environment(\.fleetSkin) private var skin
     let entry: SidebarEntry
@@ -307,6 +308,12 @@ private struct AtmosphericPrecisionHeaderView: View {
             isOnline: entry.isOnline,
             connectionState: connectionState
         )
+    }
+
+    /// The status pill's word (issue #143).
+    private var statusPillText: String {
+        if isWorking || isWaking { return "WORKING" }
+        return entry.isOnline ? "ONLINE" : "OFFLINE"
     }
 
     var body: some View {
@@ -333,6 +340,15 @@ private struct AtmosphericPrecisionHeaderView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 12)
+            // The rounded cobalt-tinted status pill (issue #143).
+            Text(statusPillText)
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .tracking(1.0)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(skin.accent.opacity(0.12), in: Capsule())
+                .foregroundStyle(skin.accent)
             if let modelName {
                 Text(modelName)
                     .font(.caption)
@@ -355,7 +371,7 @@ private struct AtmosphericPrecisionHeaderView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(skin.sidebarBackground)
+        .background(AtmosphericPrecisionPalette.headerBackground)
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(skin.hairlineColor)
@@ -364,9 +380,10 @@ private struct AtmosphericPrecisionHeaderView: View {
     }
 }
 
-/// The Quiet Instrument header (issue #139): an ultra-quiet monochrome
-/// instrument strip — a muted iris dot, the name with an understated
-/// secondary status caption and model label, nothing louder.
+/// The Quiet Instrument header (issues #139, #143): an understated editorial
+/// strip — a small quiet iris status dot, the serif display title, and the
+/// status caption with the model as calm tertiary metadata, closed by a
+/// hairline.
 private struct QuietInstrumentHeaderView: View {
     @Environment(\.fleetSkin) private var skin
     let entry: SidebarEntry
@@ -387,35 +404,41 @@ private struct QuietInstrumentHeaderView: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            // The muted iris dot: soft accent when online, a fainter ring
-            // when offline.
+            // The small quiet iris dot: soft accent when online, a fainter
+            // ring when offline.
             if entry.isOnline {
                 Circle()
                     .fill(skin.accent.opacity(0.8))
-                    .frame(width: 8, height: 8)
+                    .frame(width: 7, height: 7)
                     .accessibilityLabel("Online")
             } else {
                 Circle()
                     .stroke(Color.secondary.opacity(0.6), lineWidth: 1.5)
-                    .frame(width: 8, height: 8)
+                    .frame(width: 7, height: 7)
                     .accessibilityLabel("Offline")
             }
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
+                // The serif display title (issue #143): the instrument's
+                // one typographic gesture.
                 Text(entry.displayName)
-                    .font(.headline)
+                    .font(.system(size: 19, weight: .regular, design: .serif))
                     .italic(entry.isDisplayNameDerived)
-                Text(statusLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 12)
-            if let modelName {
-                Text(modelName)
-                    .font(.caption)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(statusLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let modelName {
+                        Text(modelName)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
             }
+            Spacer(minLength: 12)
             if isDemoMode {
                 Text("Fixtures Demo")
                     .font(.caption2)
@@ -426,8 +449,8 @@ private struct QuietInstrumentHeaderView: View {
             }
             SkinPickerMenu()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 11)
         .background(skin.sidebarBackground)
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -437,9 +460,10 @@ private struct QuietInstrumentHeaderView: View {
     }
 }
 
-/// The Ember & Graphite header (issue #139): a graphite studio cockpit bar —
-/// a warm ember accent indicator bar on the leading edge, monospaced
-/// uppercase metadata, closed by a hairline.
+/// The Ember & Graphite header (issues #139, #143): a graphite cockpit bar
+/// topped by a 2.5 pt full-width ember accent stripe — a monospaced
+/// uppercase bracketed status tag (`[ONLINE]` / `[WORKING]` / `[OFFLINE]`),
+/// the bold title, a monospaced model badge, closed by a hairline.
 private struct EmberGraphiteHeaderView: View {
     @Environment(\.fleetSkin) private var skin
     let entry: SidebarEntry
@@ -458,47 +482,74 @@ private struct EmberGraphiteHeaderView: View {
         )
     }
 
+    /// The bracketed status tag's word (issue #143).
+    private var statusTagText: String {
+        if isWorking || isWaking { return "[WORKING]" }
+        return entry.isOnline ? "[ONLINE]" : "[OFFLINE]"
+    }
+
+    /// The bracketed status tag's tone: ember while working, warm green
+    /// while attached, quiet graphite while offline.
+    private var statusTagColor: Color {
+        if isWorking || isWaking { return skin.accent }
+        return entry.isOnline ? skin.statusOnline : Color.secondary
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
-            // The warm ember accent indicator: a small vertical ember bar,
-            // dimmed to graphite when offline.
-            RoundedRectangle(cornerRadius: 2)
-                .fill(entry.isOnline ? skin.accent : Color.secondary.opacity(0.5))
-                .frame(width: 4, height: 18)
-                .accessibilityLabel(entry.isOnline ? "Online" : "Offline")
-            VStack(alignment: .leading, spacing: 1) {
-                Text(entry.displayName)
-                    .font(.headline)
-                    .italic(entry.isDisplayNameDerived)
-                Text(statusLabel.uppercased())
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 12)
-            if let modelName {
-                Text(modelName.uppercased())
-                    .font(.system(.caption2, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(.secondary)
-            }
-            if isDemoMode {
-                Text("FIXTURES DEMO")
-                    .font(.system(.caption2, design: .monospaced))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(skin.accent.opacity(0.14), in: Capsule())
-                    .foregroundStyle(skin.accent)
-            }
-            SkinPickerMenu()
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(skin.sidebarBackground)
-        .overlay(alignment: .bottom) {
+        VStack(spacing: 0) {
+            // The 2.5 pt full-width ember accent stripe (issue #143): the
+            // cockpit bar's signature top rule.
             Rectangle()
-                .fill(skin.hairlineColor)
-                .frame(height: skin.hairlineWidth)
+                .fill(EmberGraphitePalette.headerStripe)
+                .frame(height: 2.5)
+            HStack(spacing: 10) {
+                Text(statusTagText)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .foregroundStyle(statusTagColor)
+                    .accessibilityLabel(entry.isOnline ? "Online" : "Offline")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.displayName)
+                        .font(.system(size: 15, weight: .bold))
+                        .italic(entry.isDisplayNameDerived)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(statusLabel.uppercased())
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 12)
+                if let modelName {
+                    Text(modelName.uppercased())
+                        .font(.system(.caption2, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            skin.accent.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        )
+                        .foregroundStyle(skin.accent)
+                }
+                if isDemoMode {
+                    Text("FIXTURES DEMO")
+                        .font(.system(.caption2, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(skin.accent.opacity(0.14), in: Capsule())
+                        .foregroundStyle(skin.accent)
+                }
+                SkinPickerMenu()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(EmberGraphitePalette.headerBar)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(skin.hairlineColor)
+                    .frame(height: skin.hairlineWidth)
+            }
         }
     }
 }

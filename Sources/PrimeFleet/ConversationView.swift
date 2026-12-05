@@ -47,7 +47,12 @@ struct ConversationView: View {
                     modelName: entry.status?.modelName
                 )
                 contentBody(for: entry)
-                SkinHairline()
+                // Issue #143: Atmospheric Precision's composer is a floating
+                // card over the canvas, so it takes no flush top rule; the
+                // other skins keep the divider above the input bar.
+                if skin.id != .atmosphericPrecision {
+                    SkinHairline()
+                }
                 InputBarView(
                     viewModel: viewModel,
                     entry: entry,
@@ -350,6 +355,12 @@ struct ConversationTranscriptList: View {
                         .frame(height: 16)
                         .id(bottomID)
                 }
+                // Issue #143: the studio reading columns — Atmospheric
+                // Precision centers a 740 pt column and Quiet Instrument a
+                // 680 pt column inside the full-width scroll document, so
+                // the scroll bar keeps its place at the window edge while
+                // the transcript reads like a centered page.
+                .modifier(TranscriptReadingColumn())
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
                 .background(
@@ -493,6 +504,30 @@ struct ConversationTranscriptList: View {
             .buttonStyle(.plain)
             .padding(.bottom, 12)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+/// The transcript's reading column (issue #143): Atmospheric Precision and
+/// Quiet Instrument center their transcript stacks in a fixed reading
+/// column (740 pt / 680 pt) inside the full-width scroll document — the
+/// column centers, the scroll bar stays at the window edge. Classic, Field
+/// Index and Ember & Graphite keep the full pane width.
+private struct TranscriptReadingColumn: ViewModifier {
+    @Environment(\.fleetSkin) private var skin
+
+    func body(content: Content) -> some View {
+        switch skin.id {
+        case .atmosphericPrecision:
+            content
+                .frame(maxWidth: 740)
+                .frame(maxWidth: .infinity, alignment: .center)
+        case .quietInstrument:
+            content
+                .frame(maxWidth: 680)
+                .frame(maxWidth: .infinity, alignment: .center)
+        case .classic, .fieldIndex, .emberGraphite:
+            content
         }
     }
 }
@@ -802,11 +837,30 @@ private struct UserMessageBubble: View {
     let item: UserMessageItem
 
     var body: some View {
+        // Issue #143: the studio user turns. Classic and Field Index keep
+        // the shared right-aligned bubble (Field Index with its ledger
+        // chrome); Atmospheric Precision takes the solid cobalt pill, Quiet
+        // Instrument the bubble-free editorial quote block, and Ember &
+        // Graphite the terminal-prompt box.
+        switch skin.id {
+        case .classic, .fieldIndex:
+            classicBody
+        case .atmosphericPrecision:
+            atmosphericBody
+        case .quietInstrument:
+            quietQuoteBody
+        case .emberGraphite:
+            emberPromptBody
+        }
+    }
+
+    /// The shared right-aligned bubble (unchanged): Field Index renders its
+    /// monospaced `YOU` eyebrow and asymmetric sage ledger corners on top
+    /// of it (issue #141).
+    private var classicBody: some View {
         HStack {
             Spacer(minLength: 60)
             VStack(alignment: .trailing, spacing: 3) {
-                // Field Index (issue #141): a compact monospaced `YOU`
-                // eyebrow above the asymmetric sage ledger bubble.
                 if skin.id == .fieldIndex {
                     Text("YOU")
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -822,6 +876,76 @@ private struct UserMessageBubble: View {
                     .overlay(bubbleBorder)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    /// The solid vivid cobalt pill (issue #143): right-aligned, generous
+    /// 18 pt corners, crisp white text and a subtle cobalt shadow.
+    private var atmosphericBody: some View {
+        HStack {
+            Spacer(minLength: 60)
+            Text(item.text)
+                .textSelection(.enabled)
+                .foregroundStyle(skin.userBubbleText)
+                .padding(.horizontal, skin.bubbleHorizontalPadding + 2)
+                .padding(.vertical, skin.bubbleVerticalPadding + 2)
+                .background(
+                    skin.userBubbleFill,
+                    in: RoundedRectangle(cornerRadius: skin.messageCornerRadius, style: .continuous)
+                )
+                .shadow(color: skin.accent.opacity(0.28), radius: 6, y: 2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The bubble-free editorial quote block (issue #143): left-aligned and
+    /// full-width on the quiet stone wash (`#F3F3F7` / `#22232C`) with a
+    /// crisp 2.5 pt left iris-indigo vertical rule — not a chat bubble.
+    private var quietQuoteBody: some View {
+        Text(item.text)
+            .textSelection(.enabled)
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                skin.userBubbleFill,
+                in: RoundedRectangle(cornerRadius: skin.messageCornerRadius, style: .continuous)
+            )
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.25, style: .continuous)
+                    .fill(skin.accent)
+                    .frame(width: 2.5)
+                    .padding(.vertical, 6)
+            }
+    }
+
+    /// The terminal-prompt box (issue #143): left-aligned and full-width, a
+    /// sharp 4 pt warm ember-tinted surface with a 3 pt left ember accent
+    /// bar and a monospaced `> USER` prefix header.
+    private var emberPromptBody: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("> USER")
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .tracking(1.0)
+                .foregroundStyle(skin.accent)
+            Text(item.text)
+                .textSelection(.enabled)
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    skin.userBubbleFill,
+                    in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                )
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(skin.accent)
+                        .frame(width: 3)
+                }
         }
     }
 
@@ -982,10 +1106,11 @@ private struct AssistantMessageView: View {
     let item: AssistantMessageItem
 
     var body: some View {
-        // Field Index (issue #141): the flat editorial assistant turn — a
-        // crisp monospaced `AGENT` eyebrow above the text, laid directly on
-        // the warm paper canvas with no bubble.
-        if skin.id == .fieldIndex {
+        switch skin.id {
+        case .fieldIndex:
+            // Field Index (issue #141): the flat editorial assistant turn —
+            // a crisp monospaced `AGENT` eyebrow above the text, laid
+            // directly on the warm paper canvas with no bubble.
             VStack(alignment: .leading, spacing: 4) {
                 Text("AGENT")
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -994,7 +1119,13 @@ private struct AssistantMessageView: View {
                 MarkdownBlocksView(blocks: item.blocks)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-        } else {
+        case .quietInstrument:
+            // Quiet Instrument (issue #143): the calm editorial read — the
+            // skin's relaxed 14.5 pt body with generous line spacing.
+            MarkdownBlocksView(blocks: item.blocks)
+                .lineSpacing(4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .classic, .atmosphericPrecision, .emberGraphite:
             MarkdownBlocksView(blocks: item.blocks)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1014,12 +1145,179 @@ private struct ActivityGroupView: View {
         // editorial ledger card — a 4 pt sage card with a 2.5 pt left moss
         // accent bar, a monospaced uppercase header (`TOOL` / `THINKING` /
         // `ACTIVITY` + duration) and the same expand/collapse behavior.
+        // Issue #143: the studio activities — Atmospheric Precision's clean
+        // floating card, Quiet Instrument's whisper-quiet timeline rail,
+        // and Ember & Graphite's recessed console well.
         switch skin.id {
         case .fieldIndex:
             fieldIndexBody
-        case .classic, .atmosphericPrecision, .quietInstrument, .emberGraphite:
+        case .atmosphericPrecision:
+            atmosphericCardBody
+        case .quietInstrument:
+            quietRailBody
+        case .emberGraphite:
+            emberWellBody
+        case .classic:
             defaultBody
         }
+    }
+
+    /// The clean floating card (issue #143): a 10 pt rounded card on the
+    /// soft studio ground with a subtle 1 pt slate border, the default
+    /// header and expand machinery.
+    private var atmosphericCardBody: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                isExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(groupHeaderLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if group.entries.contains(where: \.isRunning) {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    if group.entries.contains(where: \.isError) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(skin.statusError)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                expandedEntries
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(AtmosphericPrecisionPalette.activityCard)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(AtmosphericPrecisionPalette.activityBorder, lineWidth: 1)
+        )
+    }
+
+    /// The whisper-quiet timeline rail (issue #143): no card fill or border
+    /// — a thin 1.5 pt vertical hairline on the left with the muted
+    /// monospaced caption beside it.
+    private var quietRailBody: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Rectangle()
+                .fill(QuietInstrumentPalette.timelineRail)
+                .frame(width: 1.5)
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    isExpanded.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        Text(groupHeaderLabel)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if group.entries.contains(where: \.isRunning) {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        if group.entries.contains(where: \.isError) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(skin.statusError)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if isExpanded {
+                    expandedEntries
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 4)
+    }
+
+    /// The recessed console well (issue #143): the dark-well ground
+    /// (`#E8E8EC` / `#131317`) at sharp 4 pt corners with a crisp 1 pt
+    /// border, the monospaced `▸ TOOL` / `▸ THINK` / `▸ ACTIVITY` header
+    /// with the ember chevron and trailing duration.
+    private var emberWellBody: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                isExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(skin.accent)
+                    Text("\u{25B8} \(cockpitHeaderWord)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if group.entries.contains(where: \.isRunning) {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    if group.entries.contains(where: \.isError) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(skin.statusError)
+                    }
+                    Spacer(minLength: 4)
+                    if let duration = group.duration {
+                        Text(DurationFormat.format(duration))
+                            .font(.system(.caption2, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(skin.accent)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                expandedEntries
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(EmberGraphitePalette.consoleWell)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(skin.composerBorder, lineWidth: 1)
+        )
+    }
+
+    /// The cockpit well's header word (issue #143): `TOOL` when the run
+    /// executed tools, `THINK` for a thinking-only run, `ACTIVITY`
+    /// otherwise.
+    private var cockpitHeaderWord: String {
+        if group.toolCount > 0 { return "TOOL" }
+        if group.entries.contains(where: { entry in
+            if case .thinking = entry.kind { return true }
+            return false
+        }) { return "THINK" }
+        return "ACTIVITY"
     }
 
     private var defaultBody: some View {

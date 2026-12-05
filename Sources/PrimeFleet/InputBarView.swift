@@ -46,24 +46,9 @@ struct InputBarView: View {
     @State private var pendingCursorUTF16: Int? = nil
 
     /// Whether the composer's editor currently owns keyboard focus — the
-    /// Field Index dock's focus cue (issue #141).
+    /// studio focus cues read it (issues #141, #143).
     private var isComposerFocused: Bool {
         composerFocus.wrappedValue == .composer
-    }
-
-    /// The editor box's border color (issue #141): the moss accent while the
-    /// composer is focused on Field Index; the skin's resting border
-    /// otherwise.
-    private var composerBorderColor: AnyShapeStyle {
-        skin.id == .fieldIndex && isComposerFocused
-            ? AnyShapeStyle(skin.accent)
-            : AnyShapeStyle(skin.composerBorder)
-    }
-
-    /// The editor box's border width (issue #141): 1.25 pt for Field Index's
-    /// focused moss border, 1 pt otherwise.
-    private var composerBorderWidth: CGFloat {
-        skin.id == .fieldIndex && isComposerFocused ? 1.25 : 1
     }
 
     private var draftBinding: Binding<String> {
@@ -178,18 +163,14 @@ struct InputBarView: View {
                 .focused(composerFocus, equals: .composer)
                 .frame(height: editorHeight)
             }
-            .background(
-                skin.composerBackground,
-                in: RoundedRectangle(cornerRadius: skin.composerCornerRadius)
-            )
-            // Issue #141: on Field Index the editor box's border takes the
-            // moss accent at 1.25 pt while the composer is focused — the
-            // composer's dock cue; the other skins keep their constant 1 pt
-            // border.
-            .overlay(
-                RoundedRectangle(cornerRadius: skin.composerCornerRadius)
-                    .stroke(composerBorderColor, lineWidth: composerBorderWidth)
-            )
+            // Issue #143: the editor box's chrome is a structural slot —
+            // Classic and Field Index keep their boxes (issues #133, #141),
+            // Atmospheric Precision draws none (the outer floating card is
+            // the input surface), Quiet Instrument takes the hairline frame
+            // with the calm iris focus stroke, and Ember & Graphite the
+            // sharp console box with the ember focus border and `>` prompt
+            // glyph.
+            .modifier(ComposerEditorBoxChrome(isFocused: isComposerFocused))
             // The slash popover (issue #94): an inline list directly above
             // the input box, never an anchored system popover.
             .overlay(alignment: .topLeading) {
@@ -263,17 +244,13 @@ struct InputBarView: View {
 
             StatusLineView(viewModel: viewModel, entry: entry)
         }
-        .padding(.horizontal, skin.composerPadding.width)
-        .padding(.vertical, skin.composerPadding.height)
-        // Issue #141: Field Index docks the composer in its soft sage
-        // archival footer (the pane's `SkinHairline` above this bar draws the
-        // dock's crisp top rule); the other skins keep the system bar
-        // material.
-        .background(
-            skin.id == .fieldIndex
-                ? AnyShapeStyle(FieldIndexPalette.dockBackground)
-                : AnyShapeStyle(.bar)
-        )
+        // Issue #143: the input bar's dock is a structural slot — Classic
+        // keeps the system bar material and Field Index its archival sage
+        // dock (issue #141); Atmospheric Precision floats the composer in a
+        // rounded card over the canvas, Quiet Instrument centers a calm
+        // 680 pt column on the canvas, and Ember & Graphite docks it in the
+        // graphite console.
+        .modifier(ComposerDockChrome(isFocused: isComposerFocused))
         // The slash session follows the draft and its sources (issue #94):
         // every text change re-parses; model, thinking and skill lists arrive
         // asynchronously; the row itself (online state) changes with the
@@ -484,6 +461,144 @@ struct InputBarView: View {
     }
 }
 
+/// The input bar's outer dock chrome (issue #143): Classic keeps the system
+/// bar material; Field Index keeps its soft sage archival footer (issue
+/// #141); Atmospheric Precision floats the whole composer in a rounded card
+/// over the canvas (16 pt radius, 16 pt horizontal inset, 10 pt bottom
+/// margin, subtle drop shadow, cobalt focus ring); Quiet Instrument centers
+/// a calm 680 pt column straight on the canvas; Ember & Graphite docks the
+/// composer in its graphite console.
+private struct ComposerDockChrome: ViewModifier {
+    @Environment(\.fleetSkin) private var skin
+    /// Whether the composer's editor owns keyboard focus — the studio focus
+    /// rings read it.
+    let isFocused: Bool
+
+    func body(content: Content) -> some View {
+        switch skin.id {
+        case .classic:
+            content
+                .padding(.horizontal, skin.composerPadding.width)
+                .padding(.vertical, skin.composerPadding.height)
+                .background(.bar)
+        case .fieldIndex:
+            content
+                .padding(.horizontal, skin.composerPadding.width)
+                .padding(.vertical, skin.composerPadding.height)
+                .background(FieldIndexPalette.dockBackground)
+        case .atmosphericPrecision:
+            content
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(
+                    skin.composerBackground,
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(
+                            isFocused ? AnyShapeStyle(skin.accent) : AnyShapeStyle(skin.composerBorder),
+                            lineWidth: isFocused ? 1.5 : 1
+                        )
+                )
+                .shadow(color: Color.black.opacity(0.16), radius: 10, y: 4)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+        case .quietInstrument:
+            content
+                .frame(maxWidth: 680)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+        case .emberGraphite:
+            content
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(EmberGraphitePalette.consoleDock)
+        }
+    }
+}
+
+/// The composer editor box's chrome (issues #141, #143): Classic keeps its
+/// constant 1 pt border; Field Index takes the moss accent at 1.25 pt while
+/// focused; Atmospheric Precision draws no box at all (the outer floating
+/// card is the input surface); Quiet Instrument takes the hairline frame
+/// with the calm iris focus stroke; Ember & Graphite takes the sharp console
+/// box with the 2 pt ember focus border and the monospaced `>` prompt glyph
+/// on its leading edge.
+private struct ComposerEditorBoxChrome: ViewModifier {
+    @Environment(\.fleetSkin) private var skin
+    let isFocused: Bool
+
+    func body(content: Content) -> some View {
+        switch skin.id {
+        case .classic:
+            content
+                .background(
+                    skin.composerBackground,
+                    in: RoundedRectangle(cornerRadius: skin.composerCornerRadius)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: skin.composerCornerRadius)
+                        .stroke(skin.composerBorder, lineWidth: 1)
+                )
+        case .fieldIndex:
+            content
+                .background(
+                    skin.composerBackground,
+                    in: RoundedRectangle(cornerRadius: skin.composerCornerRadius)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: skin.composerCornerRadius)
+                        .stroke(
+                            isFocused ? AnyShapeStyle(skin.accent) : AnyShapeStyle(skin.composerBorder),
+                            lineWidth: isFocused ? 1.25 : 1
+                        )
+                )
+        case .atmosphericPrecision:
+            content
+        case .quietInstrument:
+            content
+                .background(
+                    skin.composerBackground,
+                    in: RoundedRectangle(cornerRadius: skin.composerCornerRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: skin.composerCornerRadius, style: .continuous)
+                        .stroke(
+                            isFocused ? AnyShapeStyle(skin.accent) : AnyShapeStyle(skin.composerBorder),
+                            lineWidth: isFocused ? 1.25 : 1
+                        )
+                )
+        case .emberGraphite:
+            content
+                .padding(.leading, 16)
+                .background(
+                    skin.composerBackground,
+                    in: RoundedRectangle(cornerRadius: skin.composerCornerRadius, style: .continuous)
+                )
+                .overlay(alignment: .leading) {
+                    // The monospaced `>` prompt glyph on the console box's
+                    // leading edge (issue #143).
+                    Text(">")
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(skin.accent)
+                        .padding(.leading, 5)
+                        .padding(.top, 8)
+                        .allowsHitTesting(false)
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: skin.composerCornerRadius, style: .continuous)
+                        .stroke(
+                            isFocused ? AnyShapeStyle(skin.accent) : AnyShapeStyle(skin.composerBorder),
+                            lineWidth: isFocused ? 2 : 1
+                        )
+                )
+        }
+    }
+}
+
 /// The status line under the input bar (product.md P5). Issue #32 renders it
 /// read-only from the daemon `list` row; issue #38 makes it interactive: the
 /// model and thinking level become switch menus (each behind a confirmation
@@ -603,11 +718,12 @@ struct StatusLineView: View {
                 }
                 Spacer(minLength: 0)
             }
-            // Issue #141: Field Index reads the status line in its crisp
-            // monospaced ledger typography; the other skins keep the system
+            // Issues #141, #143: Field Index reads the status line in its
+            // crisp monospaced ledger typography and Ember & Graphite in its
+            // monospaced console line; the other skins keep the system
             // caption.
             .font(
-                skin.id == .fieldIndex
+                skin.id == .fieldIndex || skin.id == .emberGraphite
                     ? .system(.caption2, design: .monospaced)
                     : .caption2
             )
