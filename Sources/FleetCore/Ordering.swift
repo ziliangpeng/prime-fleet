@@ -186,9 +186,6 @@ public struct AppState: Equatable, Sendable {
     /// the panel was resizable). The raw value is stored; readers clamp it
     /// into `SubagentPanelWidth`'s range.
     public var subagentPanelWidth: Double?
-    /// How the transcript shows timestamps (issue #76): centered gap
-    /// dividers (default) or a per-item left gutter.
-    public var timestampMode: TranscriptTimestampMode
     /// Session keys the user archived from the Sessions list (issue #99),
     /// most recent first. They stay out of the active list (Pinned/Recent)
     /// and feed the Archived footer until restored.
@@ -207,7 +204,6 @@ public struct AppState: Equatable, Sendable {
         sidebarList: SidebarListKind = .bots,
         subagentPanelOpenedAt: [String: Date] = [:],
         subagentPanelWidth: Double? = nil,
-        timestampMode: TranscriptTimestampMode = .gaps,
         archivedSessionKeys: [String] = [],
         voiceInput: VoiceInputConfig? = nil
     ) {
@@ -221,7 +217,6 @@ public struct AppState: Equatable, Sendable {
         self.sidebarList = sidebarList
         self.subagentPanelOpenedAt = subagentPanelOpenedAt
         self.subagentPanelWidth = subagentPanelWidth
-        self.timestampMode = timestampMode
         self.archivedSessionKeys = archivedSessionKeys
         self.voiceInput = voiceInput
     }
@@ -238,7 +233,6 @@ extension AppState: Codable {
         case subagentPanelOpenedAt
         case version
         case subagentPanelWidth
-        case timestampMode
         case archivedSessionKeys
         case voiceInput
     }
@@ -268,11 +262,9 @@ extension AppState: Codable {
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
         subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
         subagentPanelWidth = try c.decodeIfPresent(Double.self, forKey: .subagentPanelWidth)
-        // Issue #76: tolerant decode — a missing key, an unknown value or a
-        // wrong type (hand-edited file) all fall back to the default instead
-        // of failing the whole state file.
-        let rawMode = (try? c.decodeIfPresent(String.self, forKey: .timestampMode)) ?? nil
-        timestampMode = rawMode.flatMap(TranscriptTimestampMode.init(rawValue:)) ?? .gaps
+        // A legacy `"timestampMode"` key (issue #76, removed by #124) is not
+        // in `CodingKeys`, so `KeyedDecodingContainer` ignores it: old
+        // `state.json` files load cleanly without it.
         // Issue #99: tolerant like the rest — a missing or wrongly typed
         // key degrades to "nothing archived" instead of failing the state.
         archivedSessionKeys = (try? c.decodeIfPresent([String].self, forKey: .archivedSessionKeys)) ?? []
@@ -295,7 +287,6 @@ extension AppState: Codable {
         try c.encode(sidebarList, forKey: .sidebarList)
         try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
         try c.encodeIfPresent(subagentPanelWidth, forKey: .subagentPanelWidth)
-        try c.encode(timestampMode, forKey: .timestampMode)
         if !archivedSessionKeys.isEmpty {
             try c.encode(archivedSessionKeys, forKey: .archivedSessionKeys)
         }

@@ -147,8 +147,7 @@ struct ConversationView: View {
                     isWorking: viewModel.isSelectedEntryWorking,
                     isWaking: isWaking,
                     spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
-                    onOpenSpawnLine: viewModel.openSpawnLine,
-                    timestampMode: viewModel.timestampMode
+                    onOpenSpawnLine: viewModel.openSpawnLine
                 )
             }
         }
@@ -272,9 +271,6 @@ struct ConversationTranscriptList: View {
     /// a working Open (kept for any call site that has no tree at hand).
     var spawnLineStatus: (SpawnLineItem) -> SubagentOutcome? = { _ in nil }
     var onOpenSpawnLine: (SpawnLineItem) -> Void = { _ in }
-    /// Issue #76: how timestamps are shown — centered gap dividers (default)
-    /// or a per-item left gutter.
-    var timestampMode: TranscriptTimestampMode = .gaps
 
     /// Pure follow/at-bottom state (see `ConversationFollowState`).
     @State private var follow = ConversationFollowState()
@@ -339,9 +335,9 @@ struct ConversationTranscriptList: View {
                         .padding(.bottom, 6)
                     }
 
-                    // Issue #76: divider placement (Gaps) and same-minute
-                    // dimming (Every item) come from one O(n) pass over the
-                    // mounted window — never the whole session (#71/#72).
+                    // Issue #76: same-minute dimming comes from one O(n)
+                    // pass over the mounted window — never the whole session
+                    // (#71/#72).
                     let timestampLayout = TranscriptTimestamps.layout(for: windowedItems)
                     // Issue #113: the row takes a precomputed spawn-line
                     // outcome (not the status closure) and is `Equatable`,
@@ -356,8 +352,6 @@ struct ConversationTranscriptList: View {
                         }
                         return ConversationItemRow(
                             item: item,
-                            timestampMode: timestampMode,
-                            dividerDate: timestampLayout.dividerBeforeItem[index],
                             gutterDimmed: timestampLayout.itemDimmed[index],
                             entryDimmed: timestampLayout.entryDimmed[index],
                             spawnLineOutcome: spawnLineOutcome,
@@ -607,14 +601,10 @@ private struct PendingMessageBubble: View {
 
 private struct ConversationItemRow: View, Equatable {
     let item: ConversationItem
-    /// Issue #76: how this item's timestamp is shown.
-    let timestampMode: TranscriptTimestampMode
-    /// Gaps mode: the divider date preceding this item (`nil` = none).
-    let dividerDate: Date?
-    /// Every-item mode: whether the item's gutter time repeats the previous
-    /// row's minute (rendered dimmer).
+    /// Issue #76: whether the item's gutter time repeats the previous row's
+    /// minute (rendered dimmer).
     let gutterDimmed: Bool
-    /// Every-item mode: one dimmed flag per activity entry of this item.
+    /// Issue #76: one dimmed flag per activity entry of this item.
     let entryDimmed: [Bool]
     /// Issue #113: precomputed at the `ForEach` call site (the status
     /// closure itself is not equatable, so it must not live here).
@@ -628,35 +618,19 @@ private struct ConversationItemRow: View, Equatable {
     /// domain (the `View` conformance makes the struct main-actor isolated).
     nonisolated static func == (lhs: ConversationItemRow, rhs: ConversationItemRow) -> Bool {
         lhs.item == rhs.item
-            && lhs.timestampMode == rhs.timestampMode
-            && lhs.dividerDate == rhs.dividerDate
             && lhs.gutterDimmed == rhs.gutterDimmed
             && lhs.entryDimmed == rhs.entryDimmed
             && lhs.spawnLineOutcome == rhs.spawnLineOutcome
     }
 
     var body: some View {
-        switch timestampMode {
-        case .gaps:
-            // Design D (issue #76): a faint centered divider before the
-            // first item and after idle gaps; hovering anywhere on an item
-            // shows its exact time.
-            VStack(alignment: .leading, spacing: 10) {
-                if let dividerDate {
-                    GapDividerView(date: dividerDate)
-                }
-                rowContent
-                    .modifier(TimestampTooltip(date: item.timestamp))
-            }
-        case .everyItem:
-            // Design A (issue #76): a narrow left gutter with the item's
-            // own time, aligned to its first line; the gutter carries the
-            // hover tooltip.
-            HStack(alignment: .top, spacing: 8) {
-                GutterTimeView(date: item.timestamp, dimmed: gutterDimmed)
-                rowContent
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+        // Design A (issue #76): a narrow left gutter with the item's own
+        // time, aligned to its first line; the gutter carries the hover
+        // tooltip.
+        HStack(alignment: .top, spacing: 8) {
+            GutterTimeView(date: item.timestamp, dimmed: gutterDimmed)
+            rowContent
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -672,7 +646,6 @@ private struct ConversationItemRow: View, Equatable {
         case let .activityGroup(group):
             ActivityGroupView(
                 group: group,
-                timestampMode: timestampMode,
                 entryDimmed: entryDimmed
             )
         case let .compaction(compaction):
@@ -687,35 +660,6 @@ private struct ConversationItemRow: View, Equatable {
                 timeTooltip: spawnLine.timestamp.map(TimestampText.tooltip)
             )
         }
-    }
-}
-
-/// The faint centered gap divider of Gaps mode (design D, issue #76): a
-/// ~10 pt tertiary `14:32` between two hairlines, shown before the first
-/// item of the transcript window and before any item more than 5 minutes
-/// after the previous row. A timestamp on a different day also shows its
-/// date (`Dec 1, 14:32`; issue #93). Hovering it shows the exact time.
-private struct GapDividerView: View {
-    let date: Date
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Rectangle()
-                .fill(Color.primary.opacity(0.12))
-                .frame(height: 1)
-            Text(TimestampText.clock(date))
-                .font(.system(size: 10))
-                .monospacedDigit()
-                .foregroundStyle(.tertiary)
-                .fixedSize()
-            Rectangle()
-                .fill(Color.primary.opacity(0.12))
-                .frame(height: 1)
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 30)
-        .padding(.top, 2)
-        .help(Text(TimestampText.tooltip(date)))
     }
 }
 
@@ -746,20 +690,6 @@ private struct GutterTimeView: View {
         .minimumScaleFactor(0.5)
         .frame(width: 46, alignment: .trailing)
         .padding(.top, 5)
-    }
-}
-
-/// Issue #76: the hover tooltip with an item's exact time (weekday, date,
-/// seconds); no modifier when the item has no timestamp.
-private struct TimestampTooltip: ViewModifier {
-    let date: Date?
-
-    func body(content: Content) -> some View {
-        if let date {
-            content.help(Text(TimestampText.tooltip(date)))
-        } else {
-            content
-        }
     }
 }
 
@@ -890,10 +820,7 @@ private struct AssistantMessageView: View {
 
 private struct ActivityGroupView: View {
     let group: ActivityGroup
-    /// Issue #76: whether tool rows show a `+12s` duration (Gaps) or their
-    /// own gutter time (Every item).
-    var timestampMode: TranscriptTimestampMode = .gaps
-    /// Issue #76: one same-minute dimmed flag per entry (Every item mode).
+    /// Issue #76: one same-minute dimmed flag per entry.
     var entryDimmed: [Bool] = []
     @State private var isExpanded = false
     @State private var expandedEntryIDs: Set<String> = []
@@ -928,7 +855,6 @@ private struct ActivityGroupView: View {
                     ForEach(Array(group.entries.enumerated()), id: \.element.id) { index, entry in
                         ActivityEntryRow(
                             entry: entry,
-                            timestampMode: timestampMode,
                             dimmed: index < entryDimmed.count ? entryDimmed[index] : false,
                             isExpanded: expandedEntryIDs.contains(entry.id),
                             onToggle: {
@@ -941,10 +867,9 @@ private struct ActivityGroupView: View {
                         )
                     }
                 }
-                // Issue #76: in Every-item mode the entries' own gutter
-                // column provides the indent, so all gutter times line up
-                // in one column with the items above.
-                .padding(.leading, timestampMode == .everyItem ? 0 : 14)
+                // Issue #76: the entries' own gutter column provides the
+                // indent, so all gutter times line up in one column with
+                // the items above.
             }
         }
     }
@@ -959,20 +884,15 @@ private struct ActivityGroupView: View {
 
 private struct ActivityEntryRow: View {
     let entry: ActivityEntry
-    /// Issue #76: `+12s` tool durations (Gaps) or a per-row gutter time
-    /// (Every item).
-    var timestampMode: TranscriptTimestampMode = .gaps
     /// Issue #76: whether this row's gutter time repeats the previous row's
-    /// minute (rendered dimmer; Every item mode).
+    /// minute (rendered dimmer).
     var dimmed: Bool = false
     let isExpanded: Bool
     let onToggle: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            if timestampMode == .everyItem {
-                GutterTimeView(date: entry.timestamp, dimmed: dimmed)
-            }
+            GutterTimeView(date: entry.timestamp, dimmed: dimmed)
             entryContent
         }
     }
@@ -999,14 +919,7 @@ private struct ActivityEntryRow: View {
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
                     if let duration = entry.duration {
-                        // Issue #76: Gaps mode marks tool-row durations with
-                        // a leading plus (`+12s`); Every item keeps the plain
-                        // form next to the row's own gutter time.
-                        Text(
-                            timestampMode == .gaps
-                                ? ToolDurationFormat.format(duration)
-                                : DurationFormat.format(duration)
-                        )
+                        Text(DurationFormat.format(duration))
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                             .monospacedDigit()
@@ -1014,7 +927,6 @@ private struct ActivityEntryRow: View {
                 }
             }
             .buttonStyle(.plain)
-            .modifier(TimestampTooltip(date: entry.timestamp))
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 4) {

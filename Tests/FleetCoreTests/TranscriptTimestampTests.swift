@@ -2,11 +2,11 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// Transcript timestamp display (issue #76): gap divider placement (the 5
-// minute threshold and the first item), same-minute dimming, tool-row
-// duration formatting, mode persistence with tolerant decode, and the
-// spawn-line timestamp the terminal notice carries. All data is fake; no
-// real daemon is ever contacted.
+// Transcript timestamp display (issues #76, #124): same-minute dimming of
+// the per-item left gutter, the gutter/tooltip time formats, the legacy
+// `timestampMode` state key that must be ignored, and the spawn-line
+// timestamp the terminal notice carries. All data is fake; no real daemon
+// is ever contacted.
 
 // MARK: - Helpers
 
@@ -37,116 +37,7 @@ private func group(_ id: String, _ entries: [ActivityEntry]) -> ConversationItem
     .activityGroup(ActivityGroup(id: id, entries: entries))
 }
 
-private func compactionItem(at iso: String?) -> ConversationItem {
-    .compaction(CompactionItem(id: "c-1", timestamp: iso.map(date)))
-}
-
-// MARK: - Gap divider placement (Gaps mode)
-
-@Test func firstTimestampedItemGetsADivider() {
-    let layout = TranscriptTimestamps.layout(for: [
-        userItem("hello", at: "2026-03-01T14:02:11Z"),
-        assistantItem("hi", at: "2026-03-01T14:02:15Z"),
-    ])
-    // Before the first item of the window, always (and with its own time).
-    #expect(layout.dividerBeforeItem[0] == date("2026-03-01T14:02:11Z"))
-    // 4 s later: no divider.
-    #expect(layout.dividerBeforeItem[1] == nil)
-}
-
-@Test func dividerOnlyAfterMoreThanFiveIdleMinutes() {
-    let base = "2026-03-01T14:00:00Z"
-    // Exactly 5 minutes: no divider (strictly more than the threshold).
-    var layout = TranscriptTimestamps.layout(for: [
-        userItem("a", at: base),
-        assistantItem("b", at: "2026-03-01T14:05:00Z"),
-    ])
-    #expect(layout.dividerBeforeItem[1] == nil)
-
-    // One second past 5 minutes: divider with the later item's time.
-    layout = TranscriptTimestamps.layout(for: [
-        userItem("a", at: base),
-        assistantItem("b", at: "2026-03-01T14:05:01Z"),
-    ])
-    #expect(layout.dividerBeforeItem[1] == date("2026-03-01T14:05:01Z"))
-}
-
-@Test func itemsWithoutTimestampsShowAndGapNothing() {
-    let layout = TranscriptTimestamps.layout(for: [
-        userItem("a", at: "2026-03-01T14:00:00Z"),
-        // No timestamp: no divider, no gutter time, no clock advance.
-        assistantItem("silent", at: nil),
-        // Still within 5 minutes of the first item.
-        assistantItem("b", at: "2026-03-01T14:04:00Z"),
-        // A window whose first item has no timestamp: its divider waits for
-        // the first timestamped item.
-    ])
-    #expect(layout.dividerBeforeItem[0] != nil)
-    #expect(layout.dividerBeforeItem[1] == nil)
-    #expect(layout.dividerBeforeItem[2] == nil)
-    #expect(layout.itemDimmed[1] == false)
-}
-
-@Test func firstTimestampedItemAfterTimestamplessHeadGetsTheDivider() {
-    let layout = TranscriptTimestamps.layout(for: [
-        assistantItem("no time", at: nil),
-        userItem("a", at: "2026-03-01T14:00:00Z"),
-        assistantItem("b", at: "2026-03-01T14:01:00Z"),
-    ])
-    #expect(layout.dividerBeforeItem[0] == nil)
-    #expect(layout.dividerBeforeItem[1] == date("2026-03-01T14:00:00Z"))
-    #expect(layout.dividerBeforeItem[2] == nil)
-}
-
-@Test func toolRowsAdvanceTheClockButNeverGetADivider() {
-    // A group's entries are rows: the gap after the group is measured from
-    // its last tool, not from the group's own header time.
-    let layout = TranscriptTimestamps.layout(for: [
-        userItem("a", at: "2026-03-01T14:00:00Z"),
-        group("g1", [
-            toolEntry("t1", at: "2026-03-01T14:00:10Z"),
-            toolEntry("t2", at: "2026-03-01T14:00:20Z"),
-        ]),
-        // 5:01 after the group's start but only 4:51 after its last tool
-        // (t2): the divider rule uses the last row, so no divider here.
-        assistantItem("b", at: "2026-03-01T14:05:11Z"),
-        // 5:19 after b: divider.
-        assistantItem("c", at: "2026-03-01T14:10:30Z"),
-    ])
-    #expect(layout.dividerBeforeItem[0] == date("2026-03-01T14:00:00Z"))
-    #expect(layout.dividerBeforeItem[1] == nil)
-    #expect(layout.dividerBeforeItem[2] == nil)
-    #expect(layout.dividerBeforeItem[3] == date("2026-03-01T14:10:30Z"))
-}
-
-@Test func dividerBeforeAGroupUsesTheGroupsOwnTime() {
-    let layout = TranscriptTimestamps.layout(for: [
-        userItem("a", at: "2026-03-01T14:00:00Z"),
-        group("g1", [
-            toolEntry("t1", at: "2026-03-01T14:20:10Z"),
-        ]),
-    ])
-    // The group's item timestamp is its first entry's time; the divider in
-    // front of it carries that time.
-    #expect(layout.dividerBeforeItem[1] == date("2026-03-01T14:20:10Z"))
-}
-
-@Test func layoutIsIndexAlignedWithAWindowedSlice() {
-    // Issue #71: the layout covers only the mounted window (a suffix
-    // slice), and its arrays index from zero within that slice.
-    let items: [ConversationItem] = [
-        userItem("1", at: "2026-03-01T13:00:00Z"),
-        userItem("2", at: "2026-03-01T13:01:00Z"),
-        userItem("3", at: "2026-03-01T14:00:00Z"),
-    ]
-    let window = items.suffix(2)
-    let layout = TranscriptTimestamps.layout(for: window)
-    #expect(layout.dividerBeforeItem.count == 2)
-    #expect(layout.dividerBeforeItem[0] == date("2026-03-01T13:01:00Z"))
-    #expect(layout.dividerBeforeItem[1] == date("2026-03-01T14:00:00Z"))
-}
-
-// MARK: - Same-minute dimming (Every item mode)
+// MARK: - Same-minute dimming
 
 @Test func repeatedMinutesAreDimmedAcrossItemsAndEntries() {
     let layout = TranscriptTimestamps.layout(for: [
@@ -179,6 +70,23 @@ private func compactionItem(at iso: String?) -> ConversationItem {
         assistantItem("b", at: "2026-03-01T14:02:30Z"),
     ])
     #expect(layout.itemDimmed == [false, false, true])
+}
+
+@Test func layoutIsIndexAlignedWithAWindowedSlice() {
+    // Issue #71: the layout covers only the mounted window (a suffix
+    // slice), and its arrays index from zero within that slice.
+    let items: [ConversationItem] = [
+        userItem("1", at: "2026-03-01T13:00:00Z"),
+        userItem("2", at: "2026-03-01T13:01:00Z"),
+        userItem("3", at: "2026-03-01T14:00:00Z"),
+    ]
+    let window = items.suffix(2)
+    let layout = TranscriptTimestamps.layout(for: window)
+    #expect(layout.itemDimmed.count == 2)
+    #expect(layout.entryDimmed.count == 2)
+    // Within the window, the first row is never dimmed; the second repeats
+    // no minute of the mounted rows before it.
+    #expect(layout.itemDimmed == [false, false])
 }
 
 // MARK: - Clock text: the date on other days (issue #93)
@@ -252,21 +160,7 @@ private func yearMonthDayTime(_ date: Date) -> String {
     #expect(TimestampText.clock(later, now: now, calendar: utcCalendar) == monthDayTime(later))
 }
 
-// MARK: - Tool-row duration formatting
-
-@Test func toolDurationsCarryAPlusAndPadSeconds() {
-    #expect(ToolDurationFormat.format(12) == "+12s")
-    #expect(ToolDurationFormat.format(0.4) == "<1s")
-    #expect(ToolDurationFormat.format(59.4) == "+59s")
-    // 65 s -> `1m 05s` with the plus, seconds zero-padded.
-    #expect(ToolDurationFormat.format(65) == "+1m 05s")
-    #expect(ToolDurationFormat.format(60) == "+1m 00s")
-    #expect(ToolDurationFormat.format(7_380) == "+2h 03m")
-    // Negative durations clamp to zero.
-    #expect(ToolDurationFormat.format(-5) == "<1s")
-}
-
-// MARK: - Mode persistence
+// MARK: - Legacy state files (issue #124)
 
 private func temporaryStateURL() -> URL {
     FileManager.default.temporaryDirectory
@@ -274,42 +168,33 @@ private func temporaryStateURL() -> URL {
         .appendingPathComponent("state.json")
 }
 
-@Test func timestampModeDefaultsToGapsAndRoundTrips() throws {
-    let store = StateStore(url: temporaryStateURL())
-    // A state file from before issue #76: no key, default Gaps.
-    try FileManager.default.createDirectory(
-        at: store.url.deletingLastPathComponent(),
-        withIntermediateDirectories: true
-    )
-    try #"{"version": 2}"#.data(using: .utf8)!.write(to: store.url)
-    #expect(store.load().timestampMode == .gaps)
-
-    // Round trip through the store.
-    var state = AppState()
-    state.timestampMode = .everyItem
-    try store.save(state)
-    #expect(store.load().timestampMode == .everyItem)
-}
-
-@Test func timestampModeDecodesTolerantly() throws {
+@Test func legacyTimestampModeKeyDecodesCleanly() throws {
+    // A `state.json` written before issue #124 carries a `"timestampMode"`
+    // key. The key is gone from `AppState`'s `CodingKeys`, so
+    // `KeyedDecodingContainer` ignores it — the file loads cleanly with the
+    // rest of the state intact, whatever value (or type) it holds.
     let store = StateStore(url: temporaryStateURL())
     try FileManager.default.createDirectory(
         at: store.url.deletingLastPathComponent(),
         withIntermediateDirectories: true
     )
-    for bad in [#"{ "version": 2, "timestampMode": "fancy" }"#,
-                #"{ "version": 2, "timestampMode": 7 }"#] {
-        try bad.data(using: .utf8)!.write(to: store.url)
-        // An unknown or wrongly typed value falls back to Gaps; the rest of
-        // the state still loads (never a reset to empty).
+    for legacy in [#"{ "version": 2, "timestampMode": "gaps" }"#,
+                   #"{ "version": 2, "timestampMode": "everyItem" }"#,
+                   #"{ "version": 2, "timestampMode": 7 }"#] {
+        try legacy.data(using: .utf8)!.write(to: store.url)
         let loaded = store.load()
-        #expect(loaded.timestampMode == .gaps)
         #expect(loaded == AppState())
     }
+}
 
-    try #"{ "version": 2, "timestampMode": "everyItem" }"#.data(using: .utf8)!
-        .write(to: store.url)
-    #expect(store.load().timestampMode == .everyItem)
+@Test func timestampModeIsNoLongerPersisted() throws {
+    // Saving the current state never writes a `"timestampMode"` key.
+    let store = StateStore(url: temporaryStateURL())
+    var state = AppState()
+    state.pinned = ["bot-alpha"]
+    try store.save(state)
+    let raw = try String(contentsOf: store.url, encoding: .utf8)
+    #expect(!raw.contains("timestampMode"))
 }
 
 // MARK: - Spawn-line timestamps
