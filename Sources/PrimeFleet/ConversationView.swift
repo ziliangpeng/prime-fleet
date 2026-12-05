@@ -532,7 +532,12 @@ private struct PendingMessageBubble: View {
             VStack(alignment: .trailing, spacing: 3) {
                 Text(pending.text)
                     .textSelection(.enabled)
-                    .foregroundStyle(skin.userBubbleText)
+                    // Pending drafts render on a light translucent surface
+                    // with a dashed border (not the skin's solid user-bubble
+                    // fill), so the text stays primary: a skin whose
+                    // userBubbleText is white (Atmospheric Precision light)
+                    // would be invisible here.
+                    .foregroundStyle(.primary)
                     .padding(.horizontal, skin.bubbleHorizontalPadding)
                     .padding(.vertical, skin.bubbleVerticalPadding)
                     .background(

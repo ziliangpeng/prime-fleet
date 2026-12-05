@@ -178,13 +178,14 @@ struct PrimeFleetApp: App {
 private struct ViewCommands: Commands {
     let viewModel: FleetViewModel?
 
-    /// The selected interface skin (issue #136): the same UserDefaults key
-    /// `MainWindowView` observes, so the menu's writes repaint the window
-    /// instantly (and menu checkmarks track changes made elsewhere).
-    @AppStorage("primeFleet.selectedSkinID") private var selectedSkinRaw = FleetSkinID.classic.rawValue
+    /// The selected interface skin (issues #136, #139): the same UserDefaults
+    /// key `MainWindowView` and the header picker observe, so the menu's
+    /// writes repaint the window instantly (and menu checkmarks track
+    /// changes made elsewhere). Field Index is the default (issue #139).
+    @AppStorage("primeFleet.selectedSkinID") private var selectedSkinRaw = FleetSkinID.fieldIndex.rawValue
 
     private var selectedSkinID: FleetSkinID {
-        FleetSkinID(rawValue: selectedSkinRaw) ?? .classic
+        FleetSkinID(rawValue: selectedSkinRaw) ?? .fieldIndex
     }
 
     var body: some Commands {
@@ -205,9 +206,11 @@ private struct ViewCommands: Commands {
 
             Divider()
 
-            // Issue #136: View › Interface. Every shipped skin is listed
-            // with a checkmark on the active one; Cycle Interface steps
-            // through them for rapid side-by-side comparison.
+            // Issues #136, #139: View › Interface. Every shipped skin is
+            // listed with a checkmark on the active one. Cycle Interface
+            // sits at the View menu's top level (right below the submenu,
+            // issue #139) so macOS reliably dispatches its
+            // Cmd+Option+Shift+U key equivalent.
             Menu("Interface") {
                 ForEach(FleetSkinID.allCases) { skinID in
                     Button {
@@ -221,14 +224,14 @@ private struct ViewCommands: Commands {
                         }
                     }
                 }
-                Divider()
-                Button("Cycle Interface") {
-                    let all = FleetSkinID.allCases
-                    let index = all.firstIndex(of: selectedSkinID) ?? 0
-                    selectedSkinRaw = all[(index + 1) % all.count].rawValue
-                }
-                .keyboardShortcut("u", modifiers: [.command, .option, .shift])
             }
+
+            Button("Cycle Interface") {
+                let all = FleetSkinID.allCases
+                let index = all.firstIndex(of: selectedSkinID) ?? 0
+                selectedSkinRaw = all[(index + 1) % all.count].rawValue
+            }
+            .keyboardShortcut("u", modifiers: [.command, .option, .shift])
         }
     }
 }

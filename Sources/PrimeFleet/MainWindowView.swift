@@ -18,11 +18,11 @@ struct MainWindowView: View {
     /// `AppRuntime` so playback survives view-tree refreshes, passed down to
     /// the conversation pane's transcript.
     let voiceClipPlayer: VoiceClipPlayer
-    /// The selected interface skin (issue #136), persisted via `@AppStorage`
-    /// so the View › Interface menu and this window observe the same
-    /// UserDefaults key instantly; an unknown stored value falls back to
-    /// Classic.
-    @AppStorage("primeFleet.selectedSkinID") private var selectedSkinIDRaw = FleetSkinID.classic.rawValue
+    /// The selected interface skin (issues #136, #139), persisted via
+    /// `@AppStorage` so the View › Interface menu, the header picker and
+    /// this window observe the same UserDefaults key instantly; Field Index
+    /// is the default and an unknown stored value falls back to it.
+    @AppStorage("primeFleet.selectedSkinID") private var selectedSkinIDRaw = FleetSkinID.fieldIndex.rawValue
 
     /// The active skin's tokens (issue #136): resolved from the persisted
     /// selection and injected into the window's whole tree below, so every
@@ -30,7 +30,7 @@ struct MainWindowView: View {
     /// over the same view tree (scroll position, drafts and voice playback
     /// survive — no `.id()` teardown).
     private var skin: FleetSkin {
-        (FleetSkinID(rawValue: selectedSkinIDRaw) ?? .classic).skin
+        (FleetSkinID(rawValue: selectedSkinIDRaw) ?? .fieldIndex).skin
     }
 
     /// Below this window width the subagent panel stays hidden (issue #50).
