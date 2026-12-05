@@ -88,6 +88,26 @@ struct InputBarView: View {
                 }
             }
 
+            if let voiceError = viewModel.voiceInputError {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.caption)
+                    Text(voiceError)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 8)
+                    Button {
+                        viewModel.clearVoiceInputError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss voice input error")
+                }
+                .foregroundStyle(.red)
+            }
+
             ZStack(alignment: .topLeading) {
                 if viewModel.draft(for: entry.key).isEmpty && !isComposing {
                     Text(placeholderText)
@@ -178,6 +198,8 @@ struct InputBarView: View {
 
                 Spacer(minLength: 8)
 
+                voiceControls
+
                 Button {
                     submit(.steer)
                 } label: {
@@ -226,6 +248,65 @@ struct InputBarView: View {
                 Task { await viewModel.loadSkillCommands() }
             }
         }
+    }
+
+    /// The mic / stop / transcribing controls of voice input (issue #115).
+    /// A recording belongs to one row at a time, so while one is in flight
+    /// its controls replace the mic button on every row's input bar — the
+    /// transcript still goes to the row the mic was pressed on.
+    @ViewBuilder
+    private var voiceControls: some View {
+        switch viewModel.voiceInputState {
+        case .idle:
+            Button {
+                viewModel.startVoiceRecording(for: entry)
+            } label: {
+                Image(systemName: "mic")
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .disabled(isWaking || isSending)
+            .help("Record a voice message, transcribe it, and send it")
+
+        case let .recording(_, startedAt):
+            HStack(spacing: 6) {
+                Button {
+                    Task { await viewModel.stopAndSendVoiceRecording() }
+                } label: {
+                    Image(systemName: "stop.circle.fill")
+                        .foregroundStyle(.red)
+                }
+                .buttonStyle(.borderless)
+                .help("Stop recording and send the transcript")
+                TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                    Text(Self.elapsedLabel(from: startedAt, at: context.date))
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.red)
+                }
+                Button {
+                    viewModel.cancelVoiceRecording()
+                } label: {
+                    Image(systemName: "xmark.circle")
+                }
+                .buttonStyle(.borderless)
+                .help("Discard the recording without sending")
+            }
+
+        case .transcribing:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Transcribing…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// `0:07`-style elapsed label for the recording timer (issue #115).
+    private static func elapsedLabel(from start: Date, at now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start).rounded()))
+        return "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
     }
 
     /// Recompute the slash popover's pure state from the current draft and

@@ -20,5 +20,7 @@
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Prime Fleet records short voice clips to transcribe them into messages for your sessions. Recordings are temporary and deleted right after transcription.</string>
 </dict>
 </plist>

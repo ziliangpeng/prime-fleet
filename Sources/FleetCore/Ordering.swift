@@ -120,6 +120,40 @@ extension SidebarListState: Codable {
     }
 }
 
+/// User-configured voice input settings (issue #115), persisted under
+/// `voiceInput` in the state file. Everything is user-supplied: no endpoint,
+/// model or secret is hardcoded in the app.
+public struct VoiceInputConfig: Codable, Equatable, Sendable {
+    /// OpenAI-compatible `POST /v1/audio/transcriptions` endpoint,
+    /// e.g. `https://api.example.com/v1/audio/transcriptions`.
+    public var endpointURL: String
+    /// Transcription model name, e.g. `whisper-1`.
+    public var model: String
+    /// Optional command whose trimmed stdout is the Bearer token. A value
+    /// without whitespace runs as the executable directly; anything else
+    /// runs via `/bin/sh -c`.
+    public var apiKeyCommand: String?
+    /// Optional environment variable holding the Bearer token, used when
+    /// `apiKeyCommand` is nil.
+    public var apiKeyEnvVar: String?
+    /// Optional transcription hint, sent as the multipart `prompt` field.
+    public var prompt: String?
+
+    public init(
+        endpointURL: String,
+        model: String,
+        apiKeyCommand: String? = nil,
+        apiKeyEnvVar: String? = nil,
+        prompt: String? = nil
+    ) {
+        self.endpointURL = endpointURL
+        self.model = model
+        self.apiKeyCommand = apiKeyCommand
+        self.apiKeyEnvVar = apiKeyEnvVar
+        self.prompt = prompt
+    }
+}
+
 /// Persisted app state (architecture.md A6). Both sidebar lists are stored
 /// as `SidebarListState` objects (`bots` and `sessions`); the flat
 /// `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields of version 1 files
@@ -159,6 +193,8 @@ public struct AppState: Equatable, Sendable {
     /// most recent first. They stay out of the active list (Pinned/Recent)
     /// and feed the Archived footer until restored.
     public var archivedSessionKeys: [String]
+    /// Voice input settings (issue #115); nil disables the mic button.
+    public var voiceInput: VoiceInputConfig?
 
     public init(
         version: Int = currentVersion,
@@ -172,7 +208,8 @@ public struct AppState: Equatable, Sendable {
         subagentPanelOpenedAt: [String: Date] = [:],
         subagentPanelWidth: Double? = nil,
         timestampMode: TranscriptTimestampMode = .gaps,
-        archivedSessionKeys: [String] = []
+        archivedSessionKeys: [String] = [],
+        voiceInput: VoiceInputConfig? = nil
     ) {
         self.version = version
         self.pinned = pinned
@@ -186,6 +223,7 @@ public struct AppState: Equatable, Sendable {
         self.subagentPanelWidth = subagentPanelWidth
         self.timestampMode = timestampMode
         self.archivedSessionKeys = archivedSessionKeys
+        self.voiceInput = voiceInput
     }
 }
 
@@ -202,6 +240,7 @@ extension AppState: Codable {
         case subagentPanelWidth
         case timestampMode
         case archivedSessionKeys
+        case voiceInput
     }
 
     /// Tolerates missing keys (the file is user-editable) but stays strict
@@ -237,6 +276,9 @@ extension AppState: Codable {
         // Issue #99: tolerant like the rest — a missing or wrongly typed
         // key degrades to "nothing archived" instead of failing the state.
         archivedSessionKeys = (try? c.decodeIfPresent([String].self, forKey: .archivedSessionKeys)) ?? []
+        // Issue #115: tolerant like the rest — a missing or wrongly typed
+        // key degrades to "voice input off" instead of failing the state.
+        voiceInput = (try? c.decodeIfPresent(VoiceInputConfig.self, forKey: .voiceInput)) ?? nil
     }
 
     /// Writes only the unified form (issue #11): both lists as objects, the
@@ -257,6 +299,7 @@ extension AppState: Codable {
         if !archivedSessionKeys.isEmpty {
             try c.encode(archivedSessionKeys, forKey: .archivedSessionKeys)
         }
+        try c.encodeIfPresent(voiceInput, forKey: .voiceInput)
     }
 }
 
