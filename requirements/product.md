@@ -91,11 +91,12 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - A read-only status line under the input bar shows what the selected bot or session is running:
   model (`model.name`, falling back to `model.id`), thinking level, current activity detail
   (compacting, quota parked, running bash, running tools, streaming — the most specific one),
-  running subagents, registered cron, queued messages (plus steering / follow-up counts) and the
-  context size against the model's context window (`ctx 103k / 300k (34%)`; token counts in k/M).
-  At >= 80% of the window the context item uses a warning color. The cumulative usage
-  (`257k in / 2.4k out · $0.29`, cost with two decimals) is not a line item; it shows in the
-  context item's tooltip. Items that are false or empty are left out; an offline entry shows only
+  running subagents, registered cron, queued messages (plus steering / follow-up counts), the
+  cumulative input/output token counts (`257k in / 2.4k out`, token counts in k/M, shown next to
+  the context item whenever at least one side is non-zero) and the context size against the
+  model's context window (`ctx 103k / 300k (34%)`). At >= 80% of the window the context item uses
+  a warning color. The cumulative cost (`$0.29`, two decimals) is not a line item; it shows in the
+  context and token items' tooltips. Items that are false or empty are left out; an offline entry shows only
   what is known (the model) or nothing. Most items come from the daemon `list` row the roster
   refresh already fetched and update with the refresh cadence (P2); the context item comes from a
   read-only session-scoped `get_session_stats` request, fetched when an entry is selected/attached
