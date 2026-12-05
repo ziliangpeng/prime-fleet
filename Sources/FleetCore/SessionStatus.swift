@@ -156,8 +156,11 @@ public enum StatusLineItem: Equatable, Sendable {
     /// running descendants) and toggles the panel, without one it keeps the
     /// legacy `⑂ subagents` label from `hasRunningSubagents`.
     case subagents(SubagentLineInfo?)
-    /// Registered cron (heartbeats); opens the heartbeats popover (issue #38).
-    case cron
+    /// Heartbeats / registered cron; opens the heartbeats popover (issue
+    /// #38). The label is the text after ⏱: `demo-check (*/5 * * * *)` for a
+    /// fetched `rlm_heartbeat` job, `2 heartbeats` for several, or the bare
+    /// `cron` when only the roster row's flag is known (issue #111).
+    case cron(String)
     case queued(Int)
     case steering(Int)
     case followUps(Int)
@@ -176,7 +179,7 @@ public enum StatusLineItem: Equatable, Sendable {
                 return "⑂ \(info.runningCount)"
             }
             return "⑂ subagents"
-        case .cron: return "⏱ cron"
+        case let .cron(label): return "⏱ \(label)"
         case let .queued(count): return "\(count) queued"
         case let .steering(count): return "\(count) steering"
         case let .followUps(count): return count == 1 ? "1 follow-up" : "\(count) follow-ups"
@@ -196,20 +199,23 @@ public enum StatusLineFormat {
         _ status: SessionStatus,
         context: ContextStats? = nil,
         subagents: SubagentLineInfo? = nil,
+        heartbeats: [HeartbeatJob] = [],
         isOnline: Bool
     ) -> String {
-        items(status, context: context, subagents: subagents, isOnline: isOnline)
+        items(status, context: context, subagents: subagents, heartbeats: heartbeats, isOnline: isOnline)
             .map(\.text).joined(separator: " · ")
     }
 
     /// The status line's items in display order (issue #32; issue #38 makes
     /// the model, thinking, subagents and cron items interactive; issue #42
     /// adds the context item when a `get_session_stats` response provided it;
-    /// issue #50 lets the roster's subagent tree drive the ⑂ item).
+    /// issue #50 lets the roster's subagent tree drive the ⑂ item; issue #111
+    /// lets fetched heartbeat jobs drive the ⏱ item).
     public static func items(
         _ status: SessionStatus,
         context: ContextStats? = nil,
         subagents: SubagentLineInfo? = nil,
+        heartbeats: [HeartbeatJob] = [],
         isOnline: Bool
     ) -> [StatusLineItem] {
         var items: [StatusLineItem] = []
@@ -235,8 +241,10 @@ public enum StatusLineFormat {
         } else if status.hasRunningSubagents {
             items.append(.subagents(nil))
         }
-        if status.hasRegisteredCronJob {
-            items.append(.cron)
+        if !heartbeats.isEmpty {
+            items.append(.cron(heartbeatLabel(heartbeats)))
+        } else if status.hasRegisteredCronJob {
+            items.append(.cron("cron"))
         }
         if status.queuedCount > 0 {
             items.append(.queued(status.queuedCount))
@@ -251,6 +259,24 @@ public enum StatusLineFormat {
             items.append(.context(context))
         }
         return items
+    }
+
+    /// The ⏱ item's label for fetched heartbeat jobs (issue #111): one job
+    /// shows its label and schedule, several collapse into a count. Agent-owned
+    /// `rlm_heartbeat` jobs reach the status bar this way even though the
+    /// roster row reports `hasRegisteredCronJob: false`.
+    public static func heartbeatLabel(_ heartbeats: [HeartbeatJob]) -> String {
+        guard heartbeats.count == 1, let job = heartbeats.first else {
+            return "\(heartbeats.count) heartbeats"
+        }
+        let label = job.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let schedule = job.scheduleExpression?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch (label.isEmpty, schedule.isEmpty) {
+        case (false, false): return "\(label) (\(schedule))"
+        case (false, true): return label
+        case (true, false): return "heartbeat (\(schedule))"
+        case (true, true): return "heartbeat"
+        }
     }
 
     /// The context item's text: `ctx 103k / 300k (34%)` (issue #42), token

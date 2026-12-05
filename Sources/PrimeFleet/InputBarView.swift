@@ -328,6 +328,7 @@ struct StatusLineView: View {
                 status,
                 context: viewModel.contextStats,
                 subagents: viewModel.selectedSubagentLineInfo,
+                heartbeats: viewModel.heartbeatJobs,
                 isOnline: entry.isOnline
             )
         }
@@ -516,15 +517,18 @@ struct StatusLineView: View {
             )
             .help(subagentsTooltip(info))
 
-        case .cron:
+        case .cron(_):
+            // Issue #111: active heartbeats (fetched proactively) render in
+            // accent color so they stand out like active subagents; the bare
+            // `⏱ cron` of a roster-only flag stays secondary.
             Button {
                 isHeartbeatPopoverShown = true
             } label: {
                 Text(item.text)
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help("Registered heartbeats (cron)")
+            .foregroundStyle(viewModel.heartbeatJobs.isEmpty ? Color.secondary : Color.accentColor)
+            .help("Active heartbeats — click for details")
             .popover(isPresented: $isHeartbeatPopoverShown, arrowEdge: .top) {
                 HeartbeatsPopoverView(viewModel: viewModel)
             }

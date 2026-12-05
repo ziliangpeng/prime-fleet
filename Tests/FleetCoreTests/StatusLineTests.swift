@@ -141,6 +141,65 @@ private func row(_ fields: String) -> JSONValue {
     )
 }
 
+@Test func statusLineHeartbeatItemFollowsFetchedJobs() {
+    // Agent-owned `rlm_heartbeat` jobs leave `hasRegisteredCronJob` false on
+    // the roster row; the fetched jobs still drive the ⏱ item (issue #111).
+    let status = SessionStatus(modelName: "opus-5.5", thinkingLevel: "off")
+
+    // One job: label and schedule, label only, schedule only, neither —
+    // surrounding whitespace trimmed.
+    let both = HeartbeatJob(label: "  build-watch  ", scheduleExpression: "\n*/5 * * * * ")
+    #expect(
+        StatusLineFormat.items(status, heartbeats: [both], isOnline: true)
+            == [.model("opus-5.5"), .thinking("off"), .cron("build-watch (*/5 * * * *)")]
+    )
+    #expect(
+        StatusLineFormat.items(status, heartbeats: [HeartbeatJob(label: "build-watch")], isOnline: true)
+            == [.model("opus-5.5"), .thinking("off"), .cron("build-watch")]
+    )
+    #expect(
+        StatusLineFormat.items(status, heartbeats: [HeartbeatJob(scheduleExpression: "*/5 * * * *")], isOnline: true)
+            == [.model("opus-5.5"), .thinking("off"), .cron("heartbeat (*/5 * * * *)")]
+    )
+    #expect(
+        StatusLineFormat.items(status, heartbeats: [HeartbeatJob(label: "  ")], isOnline: true)
+            == [.model("opus-5.5"), .thinking("off"), .cron("heartbeat")]
+    )
+
+    // Several jobs collapse into a count.
+    let many = [
+        HeartbeatJob(label: "build-watch", scheduleExpression: "*/5 * * * *"),
+        HeartbeatJob(label: "poll-check", scheduleExpression: "0 * * * *")
+    ]
+    #expect(
+        StatusLineFormat.items(status, heartbeats: many, isOnline: true)
+            == [.model("opus-5.5"), .thinking("off"), .cron("2 heartbeats")]
+    )
+    #expect(
+        StatusLineFormat.line(status, heartbeats: many, isOnline: true)
+            == "opus-5.5 · thinking off · ⏱ 2 heartbeats"
+    )
+
+    // Fetched jobs win over the roster flag; the flag alone keeps the bare
+    // `⏱ cron`; without either, no item at all.
+    let flagged = SessionStatus(modelName: "opus-5.5", hasRegisteredCronJob: true)
+    #expect(
+        StatusLineFormat.items(flagged, heartbeats: [HeartbeatJob(label: "poll-check")], isOnline: true)
+            == [.model("opus-5.5"), .cron("poll-check")]
+    )
+    #expect(
+        StatusLineFormat.items(flagged, isOnline: true) == [.model("opus-5.5"), .cron("cron")]
+    )
+    #expect(
+        StatusLineFormat.items(status, isOnline: true) == [.model("opus-5.5"), .thinking("off")]
+    )
+
+    // Offline drops the heartbeat item like every other runtime item.
+    #expect(
+        StatusLineFormat.items(flagged, heartbeats: many, isOnline: false) == [.model("opus-5.5")]
+    )
+}
+
 @Test func statusLineTokenUnits() {
     #expect(StatusLineFormat.tokenCount(858) == "858")
     #expect(StatusLineFormat.tokenCount(2_400) == "2.4k")

@@ -98,6 +98,8 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
     private let lock = NSLock()
     private var models: [AvailableModel] = []
     private var jobs: [HeartbeatJob] = []
+    private var jobsBySession: [String: [HeartbeatJob]] = [:]
+    private var heartbeatsDelayNanosBySession: [String: UInt64] = [:]
     private var children: [SubagentChild] = []
     private var stats: ContextStats?
     private var statsBySession: [String: ContextStats] = [:]
@@ -172,9 +174,12 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
     }
 
     func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] {
-        let (jobs, failure) = lock.withLock {
+        let (jobs, failure, delay) = lock.withLock {
             recordedHeartbeats.append(activeSessionId)
-            return (self.jobs, queryFailure)
+            return (jobsBySession[activeSessionId] ?? self.jobs, queryFailure, heartbeatsDelayNanosBySession[activeSessionId] ?? 0)
+        }
+        if delay > 0 {
+            try? await Task.sleep(nanoseconds: delay)
         }
         if let failure { throw refusal("cron_list", failure) }
         return jobs
@@ -201,6 +206,16 @@ private final class FakeStatusController: SessionStatusController, @unchecked Se
     /// Serve context stats for one session only (default `stats` for the rest).
     func setStats(_ stats: ContextStats?, for activeSessionId: String) {
         lock.withLock { statsBySession[activeSessionId] = stats }
+    }
+
+    /// Serve heartbeat jobs for one session only (default `jobs` for the rest).
+    func setJobs(_ jobs: [HeartbeatJob], for activeSessionId: String) {
+        lock.withLock { jobsBySession[activeSessionId] = jobs }
+    }
+
+    /// Delay one session's `cron_list` response (slow-fetch tests).
+    func setHeartbeatsDelay(_ nanos: UInt64, for activeSessionId: String) {
+        lock.withLock { heartbeatsDelayNanosBySession[activeSessionId] = nanos }
     }
 
     func modelsFetchCount() -> Int { lock.withLock { recordedModels.count } }
@@ -498,7 +513,7 @@ private func makeStatusViewModel(
     #expect(items.contains(.thinking("off")))
     #expect(items.contains(.activity("running bash")))
     #expect(items.contains(.subagents(nil)))
-    #expect(items.contains(.cron))
+    #expect(items.contains(.cron("cron")))
     // The plain line is still the item texts joined.
     #expect(
         StatusLineFormat.line(status, isOnline: true) == items.map(\.text).joined(separator: " · ")
@@ -1003,9 +1018,9 @@ private func makeStatusViewModel(
     vm.stop()
 }
 
-// MARK: - View-model: heartbeat popover
+// MARK: - View-model: heartbeats in the status bar (issues #38, #111)
 
-@Test @MainActor func heartbeatPopoverFetchesOnOpenAndRefetchesOnChangeBroadcast() async throws {
+@Test @MainActor func heartbeatsFetchProactivelyAndFollowChangeBroadcastsLive() async throws {
     let dir = makeTempDir("pf-vm-popovers")
     let lister = CountingLister(sessions: [
         DaemonSessionInfo(
@@ -1051,11 +1066,16 @@ private func makeStatusViewModel(
     vm.select("bot-alpha")
     _ = await waitUntil { vm.connectionState == .attached }
 
-    // Heartbeats popover: fetch on open.
-    vm.setHeartbeatPopoverOpen(true)
-    _ = await waitUntil { status.heartbeatFetchCount() == 1 }
-    #expect(vm.heartbeatJobs.count == 1)
+    // Selecting the online row already fetched its heartbeats proactively
+    // (issue #111) — the roster row above reports no registered cron job.
+    _ = await waitUntil { vm.heartbeatJobs.count == 1 }
+    #expect(vm.isHeartbeatPopoverOpen == false)
     #expect(vm.heartbeatJobs.first?.label == "demo-check")
+
+    // Heartbeats popover: opening it refetches (run counts stay fresh).
+    let beforeOpen = status.heartbeatFetchCount()
+    vm.setHeartbeatPopoverOpen(true)
+    _ = await waitUntil { status.heartbeatFetchCount() > beforeOpen }
 
     // A bare heartbeats_changed broadcast refetches while the popover is open.
     let fetchesBefore = status.heartbeatFetchCount()
@@ -1064,15 +1084,93 @@ private func makeStatusViewModel(
     )
     _ = await waitUntil { status.heartbeatFetchCount() == fetchesBefore + 1 }
 
-    // With the popover closed, the same broadcast does not fetch.
+    // With the popover closed, the same broadcast still refetches: the status
+    // bar's ⏱ item follows live (issue #111). The daemon reports the job gone.
     vm.setHeartbeatPopoverOpen(false)
     let closedCount = status.heartbeatFetchCount()
+    status.setJobs([], for: "live-alpha-1")
     attacher.handle()?.sendEvent(
         DaemonEventFrame(type: "heartbeats_changed", value: jsonValue(#"{"type":"heartbeats_changed"}"#))
     )
-    try? await Task.sleep(nanoseconds: 150_000_000)
-    #expect(status.heartbeatFetchCount() == closedCount)
+    _ = await waitUntil { status.heartbeatFetchCount() > closedCount }
+    _ = await waitUntil { vm.heartbeatJobs.isEmpty }
 
+    // Closing the session clears the heartbeats right away (issue #111): the
+    // roster stops listing the worker, so the row goes offline for good.
+    lister.setSessions([])
+    attacher.handle()?.sendEvent(
+        DaemonEventFrame(
+            type: "session_closed",
+            value: jsonValue(#"{"type":"session_closed","activeSessionId":"live-alpha-1","reason":"evicted"}"#)
+        )
+    )
+    _ = await waitUntil { vm.connectionState == .offline }
+    #expect(vm.heartbeatJobs.isEmpty)
+    #expect(vm.heartbeatError == nil)
+
+    vm.stop()
+}
+
+@Test @MainActor func switchingRowsDoesNotLeakASlowHeartbeatFetch() async throws {
+    let dir = makeTempDir("pf-vm-heartbeat-leak")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "live-beta-1",
+            sessionId: "fake-session-beta",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-glm-5.3", thinkingLevel: "low")
+        ),
+    ])
+    let status = FakeStatusController()
+    status.setJobs(
+        [HeartbeatJob(label: "alpha-watch", scheduleExpression: "*/5 * * * *")],
+        for: "live-alpha-1"
+    )
+    status.setJobs(
+        [HeartbeatJob(label: "beta-watch", scheduleExpression: "0 * * * *")],
+        for: "live-beta-1"
+    )
+    status.setHeartbeatsDelay(300_000_000, for: "live-alpha-1")
+    let fleetFile = writeFleetJSON(
+        dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"}
+            """#
+    )
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeAttacher(snapshots: [
+            "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil),
+            "live-beta-1": snapshotWithThinkingLevels(sessionId: "live-beta-1", levels: nil),
+        ]),
+        statusController: status
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+
+    // bot-alpha's slow `cron_list` (fired by the select) is in flight when
+    // the user switches to bot-beta.
+    _ = await waitUntil { status.heartbeatFetchCount() >= 1 }
+    vm.select("bot-beta")
+    _ = await waitUntil { vm.connectionState == .attached }
+
+    // bot-beta's own fetch answers quickly; bot-alpha's late response must
+    // never land on bot-beta's status line (issue #111).
+    _ = await waitUntil { vm.heartbeatJobs.map(\.label) == ["beta-watch"] }
+    try? await Task.sleep(nanoseconds: 500_000_000)
+    #expect(vm.heartbeatJobs.map(\.label) == ["beta-watch"])
+    #expect(vm.heartbeatError == nil)
     vm.stop()
 }
 
