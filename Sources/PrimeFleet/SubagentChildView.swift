@@ -82,10 +82,7 @@ struct SubagentChildView: View {
                 // children (grandchildren of the root); the root's tree and
                 // the same Open action serve them (issue #52).
                 spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
-                onOpenSpawnLine: viewModel.openSpawnLine,
-                // Issue #76: the read-only child transcript follows the same
-                // timestamp display as the root conversation.
-                timestampMode: viewModel.timestampMode
+                onOpenSpawnLine: viewModel.openSpawnLine
             )
         }
     }

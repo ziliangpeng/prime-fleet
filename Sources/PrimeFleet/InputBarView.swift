@@ -517,9 +517,6 @@ struct StatusLineView: View {
     }
 
     var body: some View {
-        // Issue #76: the line always renders now — the clock menu at its end
-        // switches the transcript's timestamp display and must stay reachable
-        // even when an entry has no status items at all (offline rows).
         VStack(alignment: .leading, spacing: 3) {
             if let error = viewModel.statusActionError {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -545,7 +542,6 @@ struct StatusLineView: View {
                     itemView(for: item)
                 }
                 Spacer(minLength: 0)
-                timestampModeMenu
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
@@ -576,32 +572,6 @@ struct StatusLineView: View {
                 }
             }
         }
-    }
-
-    /// The tiny clock menu at the end of the status line (issue #76): picks
-    /// how the transcript shows timestamps — Gaps (default) or Every item —
-    /// with a checkmark on the current mode; persisted in `state.json`.
-    private var timestampModeMenu: some View {
-        Menu {
-            ForEach(TranscriptTimestampMode.allCases, id: \.self) { mode in
-                Button {
-                    viewModel.setTimestampMode(mode)
-                } label: {
-                    if mode == viewModel.timestampMode {
-                        Label(mode.title, systemImage: "checkmark")
-                    } else {
-                        Text(mode.title)
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: "clock")
-                .font(.caption2)
-        }
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .foregroundStyle(.secondary)
-        .help("Timestamp display: \(viewModel.timestampMode.title) — \(viewModel.timestampMode.summary)")
     }
 
     /// Refetch the model list when the selected row or its live session changes.
