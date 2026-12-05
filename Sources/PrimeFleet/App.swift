@@ -178,6 +178,15 @@ struct PrimeFleetApp: App {
 private struct ViewCommands: Commands {
     let viewModel: FleetViewModel?
 
+    /// The selected interface skin (issue #136): the same UserDefaults key
+    /// `MainWindowView` observes, so the menu's writes repaint the window
+    /// instantly (and menu checkmarks track changes made elsewhere).
+    @AppStorage("primeFleet.selectedSkinID") private var selectedSkinRaw = FleetSkinID.classic.rawValue
+
+    private var selectedSkinID: FleetSkinID {
+        FleetSkinID(rawValue: selectedSkinRaw) ?? .classic
+    }
+
     var body: some Commands {
         CommandMenu("View") {
             Button("Show Subagents") {
@@ -193,6 +202,33 @@ private struct ViewCommands: Commands {
                 viewModel?.goToParentSubagentNode()
             }
             .keyboardShortcut("[", modifiers: [.command])
+
+            Divider()
+
+            // Issue #136: View › Interface. Every shipped skin is listed
+            // with a checkmark on the active one; Cycle Interface steps
+            // through them for rapid side-by-side comparison.
+            Menu("Interface") {
+                ForEach(FleetSkinID.allCases) { skinID in
+                    Button {
+                        selectedSkinRaw = skinID.rawValue
+                    } label: {
+                        HStack {
+                            Text(skinID.displayName)
+                            if skinID == selectedSkinID {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button("Cycle Interface") {
+                    let all = FleetSkinID.allCases
+                    let index = all.firstIndex(of: selectedSkinID) ?? 0
+                    selectedSkinRaw = all[(index + 1) % all.count].rawValue
+                }
+                .keyboardShortcut("u", modifiers: [.command, .option, .shift])
+            }
         }
     }
 }

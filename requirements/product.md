@@ -311,3 +311,27 @@ session data is ever deleted.
   bottom of the Sessions list a collapsed `Archived (N)` row that expands to
   list archived sessions, each with a **Restore** button (the key leaves
   `archivedSessionKeys`).
+
+## P13. Interface skins — CONFIRMED (issue #136)
+
+- The app is one shell whose surfaces, colors and geometry come from an interface
+  skin: the shell is shared, a skin is a pure token set (`FleetSkin`), and the
+  `View › Interface` menu switches between the shipped skins at runtime.
+- `View › Interface` lists every skin (`Classic`, `Field Index`) with a checkmark
+  on the active one, plus `Cycle Interface` (`Cmd+Option+Shift+U`) for rapid
+  side-by-side comparison.
+- The choice persists across launches (`UserDefaults` key `primeFleet.selectedSkinID`;
+  an unknown stored value falls back to `Classic`) and applies live with zero
+  restart: the switch repaints the whole window over the same single view tree
+  (no teardown), so the scroll position, IME composition state, per-row drafts and
+  active voice-clip playback all survive. A switch also resets the mic button's
+  focus flag, so no stale mic focus ring lingers.
+- **Classic** is the native macOS look — system sidebar vibrancy, system dividers,
+  system accent — and stays visually unchanged in both light and dark mode.
+- **Field Index** is an archival paper & moss-green ledger palette: a warm sage
+  sidebar and subagent panel over a parchment canvas, a moss accent, archival amber
+  warnings and terracotta errors, crisp 8 pt bubble/composer/clip geometry, a wider
+  56 pt timestamp gutter, a roomier 244 pt sidebar, and a moss-tinted ledger header
+  strip over the conversation (status, `BOT`/`SESSION` badge, current model). All
+  colors are dynamic light/dark pairs declared in code as hex values; there are no
+  asset catalogs.

@@ -1,19 +1,30 @@
 import AppKit
 import SwiftUI
 
-/// The registry of shipped skins (issue #133). PR 2 ships the Classic skin
-/// only; the skin PRs that follow add one case per skin and stay exhaustive
-/// (`switch` without `default:`), so a forgotten site is a compile error.
+/// The registry of shipped skins (issue #133). PR 2 shipped the Classic
+/// skin; each skin PR adds one case and stays exhaustive (`switch` without
+/// `default:`), so a forgotten site is a compile error. Issue #136 adds
+/// Field Index and the View › Interface switcher on top.
 enum FleetSkinID: String, CaseIterable, Identifiable, Sendable {
     case classic
+    case fieldIndex
 
     var id: String { rawValue }
 
-    /// The name shown wherever skins are listed (the picker lands with the
-    /// skin PRs).
+    /// The name shown wherever skins are listed (View › Interface, #136).
     var displayName: String {
         switch self {
         case .classic: return "Classic"
+        case .fieldIndex: return "Field Index"
+        }
+    }
+
+    /// The skin's token set (issue #136). Exhaustive like every skin site:
+    /// adding an id without tokens is a compile error, not a silent Classic.
+    var skin: FleetSkin {
+        switch self {
+        case .classic: return .classic
+        case .fieldIndex: return .fieldIndex
         }
     }
 }
@@ -32,6 +43,11 @@ enum FleetSkinID: String, CaseIterable, Identifiable, Sendable {
 /// carries scalar descriptors and the editor builds the font on the main
 /// actor.
 struct FleetSkin: Equatable, Sendable {
+    /// Which skin these tokens belong to (issue #136): the few structural
+    /// branches that cannot be pure data (the conversation header slot, the
+    /// sidebar list's native material) switch on it exhaustively.
+    var id: FleetSkinID = .classic
+
     // MARK: - Surfaces & chrome
 
     /// The window content's background. Classic keeps the system window
@@ -150,6 +166,48 @@ struct FleetSkin: Equatable, Sendable {
         Color(nsColor: NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
         })
+    }
+
+    /// A light/dark-adaptive color declared as the exact hex RGB values of
+    /// the skin's palette (issue #136): `hexColor(light: "#FAFBF6", dark:
+    /// "#171E1B")` — the values read as themselves, no asset catalog.
+    static func hexColor(light: String, dark: String) -> Color {
+        color(
+            light: nsColor(hex: light) ?? .black,
+            dark: nsColor(hex: dark) ?? .black
+        )
+    }
+
+    /// `#RRGGBB` (the `#` optional) as an `NSColor`; nil for anything
+    /// malformed. A skin palette typo therefore falls back to black —
+    /// wrong and visible — instead of crashing at draw time.
+    static func nsColor(hex: String) -> NSColor? {
+        let value = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+        guard value.count == 6, let rgb = UInt64(value, radix: 16) else { return nil }
+        let red = Double((rgb >> 16) & 0xFF) / 255
+        let green = Double((rgb >> 8) & 0xFF) / 255
+        let blue = Double(rgb & 0xFF) / 255
+        return NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
+    }
+}
+
+/// A hairline divider driven by the active skin (issue #136): Classic keeps
+/// the system `Divider` (its look is the native material, not just
+/// `separatorColor`), while a skin that ships its own hairline token paints
+/// it as a plain rectangle. The switch stays exhaustive so a new skin must
+/// decide.
+struct SkinHairline: View {
+    @Environment(\.fleetSkin) private var skin
+
+    var body: some View {
+        switch skin.id {
+        case .classic:
+            Divider()
+        case .fieldIndex:
+            Rectangle()
+                .fill(skin.hairlineColor)
+                .frame(height: skin.hairlineWidth)
+        }
     }
 }
 
