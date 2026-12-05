@@ -287,6 +287,21 @@ struct InputBarView: View {
 
         case let .recording(_, startedAt):
             HStack(spacing: 6) {
+                Button {
+                    viewModel.cancelVoiceRecording()
+                } label: {
+                    Image(systemName: "xmark.circle")
+                }
+                .buttonStyle(.borderless)
+                .help("Discard the recording without sending")
+                TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                    Text(Self.elapsedLabel(from: startedAt, at: context.date))
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.red)
+                }
+                // The stop button stays in the mic button's rightmost slot
+                // (just left of Send, issue #121), so the row's right edge
+                // does not shift when a recording starts or stops.
                 voiceFocus(
                     Button {
                         Task { await viewModel.stopAndSendVoiceRecording() }
@@ -297,18 +312,6 @@ struct InputBarView: View {
                     .buttonStyle(.borderless)
                     .help("Stop recording and send the transcript")
                 )
-                TimelineView(.periodic(from: .now, by: 0.5)) { context in
-                    Text(Self.elapsedLabel(from: startedAt, at: context.date))
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.red)
-                }
-                Button {
-                    viewModel.cancelVoiceRecording()
-                } label: {
-                    Image(systemName: "xmark.circle")
-                }
-                .buttonStyle(.borderless)
-                .help("Discard the recording without sending")
             }
 
         case .transcribing:
