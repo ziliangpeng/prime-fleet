@@ -1,0 +1,713 @@
+import AppKit
+import FleetCore
+import SwiftUI
+
+/// The Quiet Instrument sidebar (issue #149): the design's stone column —
+/// the Bots / Sessions segmented switcher with live counts, the "+" new
+/// session button, Pinned rows on a whisper-soft accent wash, Recent rows
+/// below, and the Retired / Archived recovery footers — all bespoke rows in
+/// a plain scroll view, so the 30 pt row geometry, the 7 pt corner radius,
+/// the status dots, badges and hover washes render exactly as drawn. The
+/// list registers as the window's `.sidebar` focus target, so Esc from the
+/// composer and the Tab cycle keep working, and the arrow keys move the
+/// selection between rows and switch lists.
+struct QuietInstrumentSidebarView: View {
+    let context: SkinRootContext
+
+    private var viewModel: FleetViewModel { context.viewModel }
+
+    /// Whether the Retired / Archived footers are expanded; collapsed at
+    /// rest, per app run (Classic's rule, issue #99).
+    @State private var isRetiredExpanded = false
+    @State private var isArchivedExpanded = false
+
+    /// The selected row's index in the visible list's ordered rows (pinned
+    /// first, then recent), for the arrow-key navigation; `-1` when the
+    /// selection is not in the visible list.
+    private var selectedRowIndex: Int {
+        let key = viewModel.selectedKey
+        let ordered = viewModel.pinnedEntries + viewModel.recentEntries
+        return ordered.firstIndex { $0.key == key } ?? -1
+    }
+
+    /// The Bots count for the switcher: every active bot row, even while the
+    /// Sessions list is visible.
+    private var botsCount: Int { viewModel.activeBots.count }
+
+    /// The Sessions count for the switcher.
+    private var sessionsCount: Int {
+        viewModel.pinnedEntries.count + viewModel.recentEntries.count
+    }
+
+    private var hasVisibleRows: Bool {
+        !viewModel.pinnedEntries.isEmpty || !viewModel.recentEntries.isEmpty
+    }
+
+    /// The footer rows of the visible list (issue #99).
+    private var hasFooterRows: Bool {
+        viewModel.visibleList == .bots
+            ? !viewModel.retiredBots.isEmpty
+            : !viewModel.archivedSessions.isEmpty
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            switcherRow
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+
+            listBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            banners
+
+            footer
+        }
+        .background(QuietInstrumentPalette.sidebar)
+        .confirmationDialog(
+            "Retire \(viewModel.pendingRetireBot?.displayName ?? "")?",
+            isPresented: retireDialogBinding,
+            titleVisibility: .visible
+        ) {
+            Button("Retire", role: .destructive) {
+                // Capture synchronously (Classic's #87 pattern): the
+                // dialog's dismissal cancels `pendingRetireBot` before a
+                // deferred Task would read it.
+                let bot = viewModel.pendingRetireBot
+                Task { await viewModel.confirmRetireBot(bot) }
+            }
+            Button("Cancel", role: .cancel) {
+                viewModel.cancelRetireBot()
+            }
+        } message: {
+            Text(
+                "Stops any live worker, hides the bot from Bots, and keeps all files and history — 0 tokens."
+            )
+        }
+    }
+
+    // MARK: - Switcher
+
+    /// The segmented switcher and the "+" button row: the chip track with
+    /// two equal segments carrying live counts, and the 26×24 pt plus button
+    /// (plain click quick-creates, Option-click opens the options sheet).
+    private var switcherRow: some View {
+        HStack(spacing: 6) {
+            QuietSegmentedSwitcher(
+                selection: Binding(
+                    get: { viewModel.visibleList },
+                    set: { viewModel.setVisibleList($0) }
+                ),
+                leftTitle: "Bots",
+                leftCount: botsCount,
+                rightTitle: "Sessions",
+                rightCount: sessionsCount
+            )
+            .frame(maxWidth: .infinity)
+
+            Button {
+                if isOptionClick {
+                    context.presentNewSessionOptions()
+                } else {
+                    context.startNewSession()
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(QuietInstrumentPalette.chip)
+            )
+            .foregroundStyle(QuietInstrumentPalette.ink2)
+            .help("New session (⌥-click for options)")
+        }
+    }
+
+    /// Whether the click that triggered the current button action had the
+    /// Option key held (Classic's #49 detection).
+    private var isOptionClick: Bool {
+        let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+        return flags.intersection(.deviceIndependentFlagsMask).contains(.option)
+    }
+
+    // MARK: - List
+
+    @ViewBuilder
+    private var listBody: some View {
+        if viewModel.hasLoadedRoster && !hasVisibleRows && !hasFooterRows {
+            emptyState
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                        VStack(alignment: .leading, spacing: 0) {
+                            if !viewModel.pinnedEntries.isEmpty {
+                                sectionHeader("Pinned")
+                                VStack(spacing: 0) {
+                                    ForEach(viewModel.pinnedEntries, id: \.key) { entry in
+                                        row(entry, now: timeline.date)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(QuietInstrumentPalette.pinWash)
+                                )
+                            }
+
+                            sectionHeader("Recent")
+                            ForEach(viewModel.recentEntries, id: \.key) { entry in
+                                row(entry, now: timeline.date)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 8)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .focusable(true)
+            .focused(context.sidebarFocus, equals: .sidebar)
+            .focusEffectDisabled()
+            // Left / Right switch the visible list while the sidebar owns
+            // keyboard focus (Classic's issue #26 rule); Up / Down move the
+            // row selection through the visible list's ordered rows.
+            .onKeyPress(.leftArrow) {
+                guard viewModel.visibleList != .bots else { return .ignored }
+                viewModel.setVisibleList(.bots)
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                guard viewModel.visibleList != .sessions else { return .ignored }
+                viewModel.setVisibleList(.sessions)
+                return .handled
+            }
+            .onKeyPress(.upArrow) {
+                moveSelection(-1)
+            }
+            .onKeyPress(.downArrow) {
+                moveSelection(1)
+            }
+        }
+    }
+
+    /// Moves the selection one row up/down through the visible list's
+    /// ordered rows (the same ordering the Cmd+1…9 shortcuts address).
+    private func moveSelection(_ delta: Int) -> KeyPress.Result {
+        let index = selectedRowIndex + delta
+        guard index >= 0, viewModel.entry(atSidebarIndex: index) != nil else {
+            return .ignored
+        }
+        viewModel.select(atSidebarIndex: index)
+        return .handled
+    }
+
+    /// A section label: 11 pt semibold ink-3.
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(QuietInstrumentPalette.ink3)
+            .padding(.horizontal, 8)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// One sidebar row (issue #149): the 7 pt status dot, the name (italic
+    /// when derived, semibold while unread), the failure / unread badges,
+    /// the working spinner or the relative time, the hover-revealed retire
+    /// / archive action, and the Cmd+1…9 badge while Command is held.
+    private func row(_ entry: SidebarEntry, now: Date) -> some View {
+        QuietSidebarRow(
+            entry: entry,
+            isSelected: viewModel.selectedKey == entry.key,
+            isWorking: viewModel.isWorking(entry),
+            isUnread: viewModel.isUnread(entry.key),
+            hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
+            isPinned: viewModel.isPinned(entry.key),
+            lastActivityText: entry.lastActivityAt.map { RelativeTime.format($0, relativeTo: now) },
+            shortcutNumber: context.commandKeyMonitor.isCommandHeld
+                ? viewModel.shortcutNumber(for: entry) : nil,
+            onSelect: { viewModel.select(entry.key) },
+            onPinToggle: {
+                if viewModel.isPinned(entry.key) {
+                    viewModel.unpin(entry.key)
+                } else {
+                    viewModel.pin(entry.key)
+                }
+            },
+            onRetireOrArchive: {
+                if entry.kind == .bots {
+                    viewModel.requestRetireBot(entry.key)
+                } else {
+                    Task { await viewModel.archiveSession(entry.key) }
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var emptyState: some View {
+        switch viewModel.visibleList {
+        case .bots:
+            Text("No active bots")
+                .font(.callout)
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+        case .sessions:
+            Text("No other sessions")
+                .font(.callout)
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+        }
+    }
+
+    // MARK: - Banners
+
+    /// The archive undo banner and the inline error lines above the footer
+    /// (issues #99, P2–P4), in the design's quiet caption treatment.
+    @ViewBuilder
+    private var banners: some View {
+        if let banner = viewModel.undoBanner {
+            HStack(spacing: 8) {
+                Text("Archived \(banner.name)")
+                    .font(.system(size: 12))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Undo") {
+                    viewModel.undoArchiveSession()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(QuietInstrumentPalette.accent)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(QuietInstrumentPalette.ink)
+            )
+            .foregroundStyle(QuietInstrumentPalette.window)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 6)
+        }
+
+        if let lifecycleError = viewModel.lifecycleError {
+            QuietHairline()
+            bannerRow(
+                systemImage: "exclamationmark.triangle.fill",
+                tint: QuietInstrumentPalette.amber,
+                text: lifecycleError,
+                actionTitle: "Dismiss",
+                action: { viewModel.dismissLifecycleError() }
+            )
+        }
+
+        if let failure = viewModel.rosterFailure {
+            QuietHairline()
+            bannerRow(
+                systemImage: "exclamationmark.triangle.fill",
+                tint: QuietInstrumentPalette.amber,
+                text: rosterFailureTitle(failure),
+                actionTitle: "Retry",
+                action: { Task { await viewModel.refreshNow() } }
+            )
+            .help(failure.description)
+        }
+    }
+
+    private func bannerRow(
+        systemImage: String,
+        tint: Color,
+        text: String,
+        actionTitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+                .font(.system(size: 11))
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(QuietInstrumentPalette.ink2)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button(actionTitle, action: action)
+                .buttonStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundStyle(QuietInstrumentPalette.accent)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func rosterFailureTitle(_ failure: RosterFailure) -> String {
+        switch failure {
+        case .daemonUnreachable: return "daemon unreachable"
+        case .fleetFileUnreadable: return "fleet.json unreadable"
+        case .cliNotFound: return "prime-agent CLI not found — set PRIME_FLEET_CLI"
+        }
+    }
+
+    // MARK: - Footer
+
+    /// The collapsed Retired (Bots) / Archived (Sessions) recovery footer
+    /// (issue #99): a chevron header row that toggles expansion, then the
+    /// rows with their Reinstate / Restore mini buttons.
+    @ViewBuilder
+    private var footer: some View {
+        let isBots = viewModel.visibleList == .bots
+        let entries = isBots ? viewModel.retiredBots : []
+        let archived = isBots ? [] : viewModel.archivedSessions
+        let count = isBots ? entries.count : archived.count
+
+        if count > 0 {
+            QuietHairline()
+            VStack(alignment: .leading, spacing: 0) {
+                footerHeader(
+                    title: "\(isBots ? "Retired" : "Archived") (\(count))",
+                    isExpanded: isBots ? isRetiredExpanded : isArchivedExpanded
+                ) {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        if isBots {
+                            isRetiredExpanded.toggle()
+                        } else {
+                            isArchivedExpanded.toggle()
+                        }
+                    }
+                }
+
+                if isBots ? isRetiredExpanded : isArchivedExpanded {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(entries, id: \.name) { bot in
+                            footerRow(
+                                name: bot.name,
+                                action: { Task { await viewModel.reinstateBot(bot.name) } },
+                                actionTitle: "Reinstate"
+                            )
+                        }
+                        ForEach(archived, id: \.key) { entry in
+                            footerRow(
+                                name: entry.displayName,
+                                action: { viewModel.restoreArchivedSession(entry.key) },
+                                actionTitle: "Restore"
+                            )
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
+    }
+
+    private func footerHeader(
+        title: String,
+        isExpanded: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        QuietFooterHeader(title: title, isExpanded: isExpanded, action: action)
+    }
+
+    /// One footer row: a hollow dot, the ink-3 name, and the mini action
+    /// button (chip at rest, accent while hovered, per the design).
+    private func footerRow(
+        name: String,
+        action: @escaping () -> Void,
+        actionTitle: String
+    ) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .stroke(QuietInstrumentPalette.ink4, lineWidth: 1.25)
+                .frame(width: 7, height: 7)
+            Text(name)
+                .font(.system(size: 12))
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            QuietMiniButton(title: actionTitle, action: action)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+    }
+
+    private var retireDialogBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.pendingRetireBot != nil },
+            set: { shown in
+                if !shown { viewModel.cancelRetireBot() }
+            }
+        )
+    }
+}
+
+/// The design's segmented switcher (issue #149): a 7 pt corner-radius chip
+/// track with two equal segments; the active segment lifts onto the window
+/// surface with a hairline and a soft shadow, the inactive one stays ink-2
+/// on the chip. The live count rides each title in tabular digits.
+struct QuietSegmentedSwitcher: View {
+    @Binding var selection: SidebarListKind
+    let leftTitle: String
+    let leftCount: Int
+    let rightTitle: String
+    let rightCount: Int
+
+    var body: some View {
+        HStack(spacing: 2) {
+            segment(.bots, title: leftTitle, count: leftCount)
+            segment(.sessions, title: rightTitle, count: rightCount)
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(QuietInstrumentPalette.chip)
+        )
+    }
+
+    private func segment(_ kind: SidebarListKind, title: String, count: Int) -> some View {
+        Button {
+            selection = kind
+        } label: {
+            HStack(spacing: 3) {
+                Text(title)
+                    .font(.system(size: 12))
+                Text("\(count)")
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(QuietInstrumentPalette.ink3)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(
+            selection == kind ? QuietInstrumentPalette.ink : QuietInstrumentPalette.ink2
+        )
+        .background(
+            Group {
+                if selection == kind {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(QuietInstrumentPalette.window)
+                        .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(QuietInstrumentPalette.line, lineWidth: 1)
+                        )
+                }
+            }
+        )
+        .help(kind == .bots ? "Show bots (⌘⇧[)" : "Show sessions (⌘⇧])")
+    }
+}
+
+/// The recovery footer's disclosure header (issue #149): the rotating
+/// chevron and the title on a hover-washed 6 pt row.
+private struct QuietFooterHeader: View {
+    let title: String
+    let isExpanded: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9))
+                    .foregroundStyle(QuietInstrumentPalette.ink3)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                Text(title)
+                    .font(.system(size: 12))
+                    .foregroundStyle(QuietInstrumentPalette.ink2)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(isHovered ? QuietInstrumentPalette.hover : Color.clear)
+        )
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// One Quiet Instrument sidebar row (issue #149): 30 pt tall, 7 pt corner
+/// radius, hover wash, accent-soft selection wash; contents per the design —
+/// dot, name, badges, spinner or time, hover-revealed archive action, and
+/// the Cmd badge.
+struct QuietSidebarRow: View {
+    let entry: SidebarEntry
+    let isSelected: Bool
+    let isWorking: Bool
+    let isUnread: Bool
+    let hasSubagentFailure: Bool
+    let isPinned: Bool
+    let lastActivityText: String?
+    let shortcutNumber: Int?
+    let onSelect: () -> Void
+    let onPinToggle: () -> Void
+    let onRetireOrArchive: () -> Void
+
+    @State private var isHovered = false
+
+    private var isSelectedRow: Bool { isSelected }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            statusDot
+
+            Text(entry.displayName)
+                .font(.system(size: 12.5))
+                .italic(entry.isDisplayNameDerived)
+                .fontWeight(isUnread ? .semibold : .regular)
+                .foregroundStyle(
+                    entry.isDisplayNameDerived
+                        ? QuietInstrumentPalette.ink2
+                        : QuietInstrumentPalette.ink
+                )
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 0)
+
+            if hasSubagentFailure {
+                Circle()
+                    .fill(QuietInstrumentPalette.red)
+                    .frame(width: 6, height: 6)
+                    .help("A subagent failed — open the subagent panel (⌥⌘I)")
+            }
+
+            if isUnread {
+                Circle()
+                    .fill(QuietInstrumentPalette.accent)
+                    .frame(width: 6, height: 6)
+                    .help("Unread")
+            }
+
+            if isWorking {
+                QuietSpinner()
+                    .help("working")
+            } else if !isHovered && !isSelectedRow, let lastActivityText {
+                Text(lastActivityText)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(QuietInstrumentPalette.ink3)
+            }
+
+            if isHovered || isSelectedRow {
+                Image(systemName: "archivebox")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(QuietInstrumentPalette.ink2)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Rectangle())
+                    .onTapGesture { onRetireOrArchive() }
+                    .help(entry.kind == .bots ? "Retire bot" : "Archive session")
+            }
+
+            if let shortcutNumber {
+                Text("⌘\(shortcutNumber)")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .monospacedDigit()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(QuietInstrumentPalette.ink)
+                    )
+                    .foregroundStyle(QuietInstrumentPalette.window)
+                    .help("Jump to this row with ⌘\(shortcutNumber)")
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 30)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(rowBackground)
+        )
+        .onTapGesture { onSelect() }
+        .onHover { isHovered = $0 }
+        .contextMenu {
+            if isPinned {
+                Button("Unpin", action: onPinToggle)
+            } else {
+                Button("Pin", action: onPinToggle)
+            }
+            if entry.kind == .bots {
+                Button("Retire Bot…", action: onRetireOrArchive)
+            } else {
+                Button("Archive Session", action: onRetireOrArchive)
+            }
+        }
+    }
+
+    private var rowBackground: Color {
+        if isSelectedRow { return QuietInstrumentPalette.selection }
+        if isHovered { return QuietInstrumentPalette.hover }
+        return .clear
+    }
+
+    /// The row's status dot: the alive green with its soft glow ring when
+    /// online, a hollow ink-4 ring when offline.
+    @ViewBuilder
+    private var statusDot: some View {
+        if entry.isOnline {
+            Circle()
+                .fill(QuietInstrumentPalette.green)
+                .frame(width: 7, height: 7)
+                .background(
+                    Circle()
+                        .stroke(QuietInstrumentPalette.green.opacity(0.22), lineWidth: 2.5)
+                        .frame(width: 8, height: 8)
+                )
+                .help("online")
+        } else {
+            Circle()
+                .stroke(QuietInstrumentPalette.ink4, lineWidth: 1.25)
+                .frame(width: 7, height: 7)
+                .help("offline")
+        }
+    }
+}
+
+/// The footer rows' mini action button (issue #149): an 11 pt chip at rest,
+/// the accent with white text while hovered.
+struct QuietMiniButton: View {
+    let title: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isHovered ? AnyShapeStyle(QuietInstrumentPalette.accent) : AnyShapeStyle(QuietInstrumentPalette.chip))
+                )
+                .foregroundStyle(isHovered ? QuietInstrumentPalette.window : QuietInstrumentPalette.ink)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(QuietInstrumentPalette.line, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}

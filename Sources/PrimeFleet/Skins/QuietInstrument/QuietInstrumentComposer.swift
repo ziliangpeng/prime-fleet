@@ -1,0 +1,1084 @@
+import AppKit
+import FleetCore
+import SwiftUI
+
+/// The Quiet Instrument composer (issue #149): the 12 pt corner-radius card
+/// with the hairline border and the accent focus halo, the AppKit-backed
+/// `ComposerTextEditor` (Return sends as steer, Option+Return as follow-up,
+/// Shift+Return a newline, IME-safe), the key cue, the mic and send buttons,
+/// the recording state with its live wave, and the quiet status line of
+/// clickable segments underneath — model menu, thinking menu, activity, the
+/// cumulative token counts, `ctx`, and the subagent toggle.
+struct QuietInstrumentComposerView: View {
+    let context: SkinRootContext
+    let entry: SidebarEntry
+    var composerPopoverOpen: Binding<Bool>
+
+    private var viewModel: FleetViewModel { context.viewModel }
+
+    @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
+    @State private var isComposing: Bool = false
+    /// The slash-command popover's pure state machine (issue #94).
+    @State private var slashSession = SlashCommandSession()
+    /// The `@` bot-mention popover's pure state machine (issue #107).
+    @State private var mentionSession = BotMentionSession()
+    /// The composer's caret as a UTF-16 offset, for the mention parser.
+    @State private var cursorUTF16: Int = 0
+    /// A caret position to apply with the next programmatic draft update.
+    @State private var pendingCursorUTF16: Int? = nil
+    /// The recording's live wave bars (issue #149): one random-height bar
+    /// per 0.1 s, capped like the design's scrolling strip.
+    @State private var liveWave: [CGFloat] = []
+    /// Whether the mic button is hovered (its hover wash).
+    @State private var isMicHovered = false
+
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { viewModel.draft(for: entry.key) },
+            set: { viewModel.setDraft($0, for: entry.key) }
+        )
+    }
+
+    private var isWaking: Bool { viewModel.isWaking(entry.key) }
+    private var isSending: Bool { viewModel.isSending(entry.key) }
+    private var canSend: Bool { viewModel.canSendDraft(for: entry.key) }
+
+    private var isRecording: Bool {
+        if case .recording = viewModel.voiceInputState { return true }
+        return false
+    }
+
+    private var recordingStartedAt: Date? {
+        if case let .recording(_, startedAt) = viewModel.voiceInputState { return startedAt }
+        return nil
+    }
+
+    private var isComposerFocused: Bool {
+        context.composerFocus.wrappedValue == .composer
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let error = viewModel.sendError(for: entry.key) {
+                errorRow(error) { viewModel.clearSendError(for: entry.key) }
+            }
+
+            if isWaking {
+                HStack(spacing: 6) {
+                    QuietSpinner()
+                    Text("waking…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(QuietInstrumentPalette.ink3)
+                }
+                .padding(.bottom, 6)
+            }
+
+            if let voiceError = viewModel.voiceInputError {
+                errorRow(voiceError) { viewModel.clearVoiceInputError() }
+            }
+
+            if let slashError = slashSession.inlineError {
+                Text(slashError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(QuietInstrumentPalette.red)
+                    .padding(.bottom, 4)
+            }
+
+            composerCard
+
+            QuietInstrumentStatusLine(context: context, entry: entry)
+                .padding(.top, 6)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .onAppear {
+            refreshSlashSession()
+            refreshMentionSession()
+            syncPopoverOpenFlag()
+        }
+        .onDisappear {
+            composerPopoverOpen.wrappedValue = false
+        }
+        .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
+            refreshSlashSession()
+            refreshMentionSession()
+        }
+        .onChange(of: entry) { _, _ in
+            refreshSlashSession()
+            refreshMentionSession()
+            syncPopoverOpenFlag()
+        }
+        .onChange(of: slashSession.isOpen) { _, _ in syncPopoverOpenFlag() }
+        .onChange(of: mentionSession.isOpen) { _, _ in syncPopoverOpenFlag() }
+        .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
+        .onChange(of: viewModel.availableThinkingLevels) { _, _ in refreshSlashSession() }
+        .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
+        .onChange(of: cursorUTF16) { _, _ in refreshMentionSession() }
+        .onChange(of: viewModel.activeBots) { _, _ in refreshMentionSession() }
+        .onChange(of: slashSession.isOpen) { _, open in
+            if open {
+                Task { await viewModel.loadSkillCommands() }
+            }
+        }
+        // The live wave follows the recording (issue #115's timer, restyled):
+        // bars accumulate while the recording runs, then the strip resets.
+        .task(id: recordingStartedAt) {
+            guard let startedAt = recordingStartedAt else {
+                liveWave = []
+                return
+            }
+            liveWave = []
+            while !Task.isCancelled {
+                liveWave.append(4 + CGFloat.random(in: 0...18))
+                if liveWave.count > 70 { liveWave.removeFirst() }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    // MARK: - Composer card
+
+    private var composerCard: some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            if isRecording {
+                recordingRow
+                    .frame(maxWidth: .infinity)
+            } else {
+                ZStack(alignment: .topLeading) {
+                    if viewModel.draft(for: entry.key).isEmpty && !isComposing {
+                        Text(placeholderText)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(QuietInstrumentPalette.ink3)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 7)
+                            .allowsHitTesting(false)
+                    }
+
+                    ComposerTextEditor(
+                        text: draftBinding,
+                        dynamicHeight: $editorHeight,
+                        isComposing: $isComposing,
+                        isDisabled: isWaking || isSending,
+                        focusToken: viewModel.inputFocusRequestID,
+                        fontSize: 13.5,
+                        fontWeight: .regular,
+                        textColor: QuietInstrumentPalette.ink,
+                        inset: CGSize(width: 4, height: 7),
+                        slashSession: $slashSession,
+                        mentionSession: $mentionSession,
+                        cursorUTF16: $cursorUTF16,
+                        pendingCursorUTF16: $pendingCursorUTF16,
+                        onMentionAccept: acceptMention,
+                        onSubmit: submit,
+                        onSlashOutcome: applySlashOutcome,
+                        onEscapeUnfocus: { context.composerFocus.wrappedValue = .sidebar }
+                    )
+                    .focused(context.composerFocus, equals: .composer)
+                    .frame(height: editorHeight)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if !isRecording {
+                Text(ComposerHint.hint(isBusy: viewModel.isSelectedEntryWorking))
+                    .font(.system(size: 11))
+                    .foregroundStyle(QuietInstrumentPalette.ink3)
+                    .lineLimit(1)
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 9)
+                    .help(
+                        "Return sends as steer (delivered into the running turn); "
+                            + "Option+Return sends as follow-up (queued behind it). "
+                            + "Shift+Return inserts a newline."
+                    )
+
+                micButton
+
+                sendButton
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(QuietInstrumentPalette.window)
+        )
+        // The resting hairline and the focused halo: 1 pt accent line with a
+        // 4 pt accent-soft ring around it (the design's focus shadow).
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    isComposerFocused
+                        ? QuietInstrumentPalette.accentLine
+                        : QuietInstrumentPalette.line,
+                    lineWidth: 1
+                )
+        )
+        .background(
+            Group {
+                if isComposerFocused {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(QuietInstrumentPalette.accentSoft, lineWidth: 4)
+                        .padding(-3)
+                }
+            }
+        )
+        // The inline popovers sit above the card's top-left corner (issues
+        // #94, #107): the mention popover wins while it is open.
+        .overlay(alignment: .bottomLeading) {
+            if mentionSession.isOpen {
+                QuietComposerPopover(
+                    header: "Mention a bot",
+                    items: mentionPopoverItems,
+                    selectedIndex: mentionSession.selectedIndex,
+                    onSelect: { index in
+                        mentionSession.select(index)
+                        acceptMention()
+                    },
+                    onHoverSelect: { index in
+                        mentionSession.select(index)
+                    }
+                )
+                .offset(
+                    y: -(QuietComposerPopover.totalHeight(rowCount: mentionPopoverItems.count) + 8)
+                )
+            } else if slashSession.isOpen {
+                QuietComposerPopover(
+                    header: slashPopoverHeader,
+                    items: slashPopoverItems,
+                    selectedIndex: slashSession.selectedIndex,
+                    onSelect: { index in
+                        slashSession.select(index)
+                        applySlashOutcome(slashSession.accept())
+                    },
+                    onHoverSelect: { index in
+                        slashSession.select(index)
+                    }
+                )
+                .offset(
+                    y: -(QuietComposerPopover.totalHeight(rowCount: slashPopoverItems.count) + 8)
+                )
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: isComposerFocused)
+    }
+
+    /// The mic / stop button (issues #115, #119, #149): 30×30 pt, 8 pt
+    /// corners; the accent-red stop treatment while a recording runs. It is
+    /// the Tab cycle's `.voiceButton` stop, so Space records and stops, and
+    /// the accent ring follows the live `WindowFocusState` flag (issue #123).
+    private var micButton: some View {
+        Button {
+            if isRecording {
+                Task { await viewModel.stopAndSendVoiceRecording() }
+            } else {
+                viewModel.startVoiceRecording(for: entry)
+            }
+        } label: {
+            Image(systemName: isRecording ? "stop.fill" : "mic")
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(micBackground)
+        )
+        .foregroundStyle(isRecording ? Color.white : QuietInstrumentPalette.ink2)
+        .disabled(!isRecording && (isWaking || isSending))
+        .help(
+            isRecording
+                ? "Stop recording, keep the clip, and send its transcript"
+                : "Record a voice message, transcribe it, and send it (Tab, then Space)"
+        )
+        .onHover { isMicHovered = $0 }
+        .padding(1)
+        .contentShape(Rectangle())
+        .focusable(true)
+        .focused(context.composerFocus, equals: .voiceButton)
+        .overlay {
+            if context.focusState.isVoiceButtonFocused
+                || context.composerFocus.wrappedValue == .voiceButton
+            {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(QuietInstrumentPalette.accent, lineWidth: 2)
+                    .padding(-2)
+            }
+        }
+    }
+
+    private var micBackground: Color {
+        if isRecording { return QuietInstrumentPalette.red }
+        if isMicHovered { return QuietInstrumentPalette.hover }
+        return .clear
+    }
+
+    /// The send button: the accent square with the up arrow.
+    private var sendButton: some View {
+        Button {
+            submit(.steer)
+        } label: {
+            Image(systemName: "arrow.up")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(QuietInstrumentPalette.accent)
+        )
+        .opacity(canSend ? 1 : 0.4)
+        .disabled(!canSend)
+        .help("Send as steer (↩) · Option+Return sends as follow-up")
+    }
+
+    // MARK: - Recording row
+
+    /// The recording state (issue #115, restyled): the cancel chip, the red
+    /// elapsed clock with its pulsing dot, and the scrolling live wave —
+    /// the editor and the cue hide while it runs.
+    private var recordingRow: some View {
+        HStack(spacing: 8) {
+            Button {
+                viewModel.cancelVoiceRecording()
+            } label: {
+                Text("Cancel ×")
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(QuietInstrumentPalette.chip)
+                    )
+                    .foregroundStyle(QuietInstrumentPalette.ink2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Discard the recording without sending")
+
+            if let startedAt = recordingStartedAt {
+                TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
+                    HStack(spacing: 6) {
+                        QuietPulsingDot(color: QuietInstrumentPalette.red)
+                        Text(Self.elapsedLabel(from: startedAt, at: timeline.date))
+                            .font(.system(size: 13))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(QuietInstrumentPalette.red)
+                }
+            }
+
+            HStack(alignment: .center, spacing: 2) {
+                ForEach(Array(liveWave.enumerated()), id: \.offset) { _, height in
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(QuietInstrumentPalette.red.opacity(0.6))
+                        .frame(width: 3, height: height)
+                }
+            }
+            .frame(height: 22)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .clipped()
+        }
+    }
+
+    /// `0:07`-style elapsed label (issue #115's format).
+    private static func elapsedLabel(from start: Date, at now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start).rounded()))
+        return "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
+    }
+
+    // MARK: - Popover sessions
+
+    private var slashPopoverHeader: String {
+        switch slashSession.mode {
+        case .model: return "Switch model"
+        case .thinking: return "Set thinking level"
+        default: return "Commands"
+        }
+    }
+
+    private var slashPopoverItems: [QuietComposerPopover.Item] {
+        slashSession.items.map { item in
+            QuietComposerPopover.Item(
+                id: item.id,
+                mono: popoverLabel(for: item),
+                detail: popoverDetail(for: item)
+            )
+        }
+    }
+
+    /// Level-1 rows show the command with its leading `/`; level-2 rows show
+    /// the item title as typed (Classic's #94 labels).
+    private func popoverLabel(for item: SlashCommandItem) -> String {
+        switch item.kind {
+        case .modelCommand, .thinkingCommand, .skill: return "/\(item.title)"
+        case .model, .thinking: return item.title
+        }
+    }
+
+    private func popoverDetail(for item: SlashCommandItem) -> String? {
+        var parts: [String] = []
+        switch item.kind {
+        case .modelCommand, .thinkingCommand:
+            parts.append(item.detail ?? "")
+            if !slashSession.isOnline {
+                parts.append("offline")
+            }
+        case .skill, .model:
+            parts.append(item.detail ?? "")
+        case .thinking:
+            return nil
+        }
+        let joined = parts.filter { !$0.isEmpty }.joined(separator: " — ")
+        return joined.isEmpty ? nil : joined
+    }
+
+    private var mentionPopoverItems: [QuietComposerPopover.Item] {
+        mentionSession.items.map { candidate in
+            QuietComposerPopover.Item(
+                id: candidate.id,
+                mono: "@\(candidate.name)",
+                detail: candidate.isOnline ? "online" : "offline",
+                isOnline: candidate.isOnline
+            )
+        }
+    }
+
+    private func syncPopoverOpenFlag() {
+        composerPopoverOpen.wrappedValue = slashSession.isOpen || mentionSession.isOpen
+    }
+
+    private func refreshSlashSession() {
+        slashSession.update(
+            text: viewModel.draft(for: entry.key),
+            catalog: SlashCommandCatalog(skills: viewModel.skillCommands),
+            models: viewModel.availableModels,
+            thinkingLevels: viewModel.supportedThinkingLevels,
+            isOnline: entry.isOnline
+        )
+    }
+
+    private func refreshMentionSession() {
+        let bots = viewModel.activeBots
+            .filter { entry.kind != .bots || $0.key != entry.key }
+            .map { BotMentionCandidate(name: $0.key, isOnline: $0.isOnline) }
+        mentionSession.update(
+            text: viewModel.draft(for: entry.key),
+            cursorUTF16: cursorUTF16,
+            bots: bots
+        )
+    }
+
+    private func acceptMention() {
+        guard let replacement = mentionSession.accept(in: viewModel.draft(for: entry.key)) else {
+            return
+        }
+        cursorUTF16 = replacement.cursorUTF16
+        pendingCursorUTF16 = replacement.cursorUTF16
+        viewModel.setDraft(replacement.text, for: entry.key)
+    }
+
+    private func applySlashOutcome(_ outcome: SlashCommandOutcome) {
+        switch outcome {
+        case .none:
+            break
+        case let .draft(text):
+            viewModel.setDraft(text, for: entry.key)
+        case let .switchModel(model):
+            viewModel.setDraft("", for: entry.key)
+            Task { await viewModel.switchModel(to: model) }
+        case let .setThinking(level):
+            viewModel.setDraft("", for: entry.key)
+            Task { await viewModel.setThinkingLevel(to: level) }
+        case .offline:
+            break
+        }
+    }
+
+    private var placeholderText: String {
+        let noun = entry.kind.rowNoun.lowercased()
+        if entry.isOnline {
+            return "Message \(entry.displayName)…"
+        }
+        return "Message \(entry.displayName) (wakes offline \(noun))…"
+    }
+
+    private func submit(_ mode: SendMode) {
+        guard canSend else { return }
+        let targetKey = entry.key
+        Task {
+            await viewModel.sendMessage(for: targetKey, mode: mode)
+        }
+    }
+
+    /// One inline error line above the composer with its dismiss button.
+    @ViewBuilder
+    private func errorRow(_ text: String, onDismiss: @escaping () -> Void) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 11))
+            Text(text)
+                .font(.system(size: 11.5))
+                .textSelection(.enabled)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10))
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss error")
+        }
+        .foregroundStyle(QuietInstrumentPalette.red)
+        .padding(.bottom, 6)
+    }
+}
+
+/// The pulsing status dot (issue #149): the recording clock's red dot that
+/// breathes at 1 Hz.
+struct QuietPulsingDot: View {
+    var color: Color = QuietInstrumentPalette.red
+
+    @State private var isDimmed = false
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: 8, height: 8)
+            .opacity(isDimmed ? 0.3 : 1)
+            .animation(.easeInOut(duration: 0.5).repeatForever(autoreverses: true), value: isDimmed)
+            .onAppear { isDimmed = true }
+    }
+}
+
+/// The composer's inline popover (issues #94, #107, #149): the 360 pt
+/// chrome card above the composer's top-left corner — a small header, then
+/// the rows with their monospaced command column and secondary detail; the
+/// selected row takes the accent with white text, and hovering a row moves
+/// the selection so Return always accepts what is under the pointer.
+struct QuietComposerPopover: View {
+    struct Item: Identifiable {
+        let id: String
+        let mono: String
+        let detail: String?
+        var isOnline: Bool? = nil
+    }
+
+    let header: String
+    let items: [Item]
+    let selectedIndex: Int
+    /// Accepts the row (click or Return): completes the command or mention.
+    let onSelect: (Int) -> Void
+    /// Moves the selection without accepting (hover), so Return always
+    /// accepts the row under the pointer.
+    var onHoverSelect: (Int) -> Void = { _ in }
+
+    static let rowHeight: CGFloat = 28
+    static let maxVisibleRows = 8
+    static let verticalPadding: CGFloat = 6
+    static let headerHeight: CGFloat = 20
+
+    static func listHeight(rowCount: Int) -> CGFloat {
+        CGFloat(min(max(rowCount, 1), maxVisibleRows)) * rowHeight + verticalPadding * 2
+    }
+
+    /// The popover's total rendered height, so the caller can offset it
+    /// cleanly above the composer card.
+    static func totalHeight(rowCount: Int) -> CGFloat {
+        headerHeight + 2 + listHeight(rowCount: rowCount)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(header)
+                .font(.system(size: 11))
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+                .padding(.horizontal, 8)
+                .frame(height: Self.headerHeight, alignment: .leading)
+
+            if items.isEmpty {
+                Text("No matches")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(QuietInstrumentPalette.ink3)
+                    .padding(.horizontal, 8)
+                    .frame(height: Self.rowHeight, alignment: .leading)
+                    .padding(.vertical, Self.verticalPadding)
+            } else {
+                ScrollView {
+                    ScrollViewReader { proxy in
+                        VStack(spacing: 0) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                row(item, index: index)
+                                    .id(item.id)
+                            }
+                        }
+                        .padding(.vertical, Self.verticalPadding)
+                        .onAppear { scrollToSelection(proxy) }
+                        .onChange(of: selectedIndex) { _, _ in scrollToSelection(proxy) }
+                    }
+                }
+                .frame(height: Self.listHeight(rowCount: items.count))
+            }
+        }
+        .padding(5)
+        .frame(width: 360, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(QuietInstrumentPalette.chrome)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(QuietInstrumentPalette.line, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+    }
+
+    @ViewBuilder
+    private func row(_ item: Item, index: Int) -> some View {
+        let isSelected = index == selectedIndex
+        HStack(spacing: 10) {
+            if let isOnline = item.isOnline {
+                QuietStatusDot(isOnline: isOnline)
+            }
+            Text(item.mono)
+                .font(.system(size: 12, design: .monospaced))
+                .frame(minWidth: 90, alignment: .leading)
+            if let detail = item.detail {
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(isSelected ? Color.white.opacity(0.8) : QuietInstrumentPalette.ink3)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: Self.rowHeight)
+        .contentShape(Rectangle())
+        .background(
+            Group {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(QuietInstrumentPalette.accent)
+                }
+            }
+        )
+        .foregroundStyle(isSelected ? Color.white : QuietInstrumentPalette.ink)
+        // Hovering moves the selection (the design's behavior), so Return
+        // accepts the row under the pointer; the click accepts immediately.
+        .onHover { hovering in
+            if hovering, index != selectedIndex { onHoverSelect(index) }
+        }
+        .onTapGesture { onSelect(index) }
+    }
+
+    private func scrollToSelection(_ proxy: ScrollViewProxy) {
+        guard items.indices.contains(selectedIndex) else { return }
+        proxy.scrollTo(items[selectedIndex].id, anchor: .center)
+    }
+}
+
+// MARK: - Status line
+
+/// The status line (issue #149): one row of quiet, clickable segments — the
+/// model and thinking menus, the activity detail, the cumulative token
+/// counts, the `ctx` readout (amber at 80%+), and the subagent toggle. Only
+/// state earns color; the rest stays ink-3.
+struct QuietInstrumentStatusLine: View {
+    let context: SkinRootContext
+    let entry: SidebarEntry
+
+    private var viewModel: FleetViewModel { context.viewModel }
+
+    @State private var isHeartbeatPopoverShown = false
+
+    private var items: [StatusLineItem] {
+        if let status = entry.status {
+            return StatusLineFormat.items(
+                status,
+                context: viewModel.contextStats,
+                subagents: viewModel.selectedSubagentLineInfo,
+                heartbeats: viewModel.heartbeatJobs,
+                isOnline: entry.isOnline
+            )
+        }
+        var fallback: [StatusLineItem] = []
+        if let subagents = viewModel.selectedSubagentLineInfo {
+            fallback.append(.subagents(subagents))
+        }
+        if entry.isOnline, let contextStats = viewModel.contextStats {
+            fallback.append(.context(contextStats))
+        }
+        return fallback
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let error = viewModel.statusActionError {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 10))
+                    Text(error)
+                        .font(.system(size: 11.5))
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Button {
+                        viewModel.clearStatusActionError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss error")
+                }
+                .foregroundStyle(QuietInstrumentPalette.red)
+            }
+
+            HStack(spacing: 4) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    itemView(for: item)
+                }
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 11.5))
+            .foregroundStyle(QuietInstrumentPalette.ink3)
+            .help(lineUsageTooltip)
+            .task(id: statusLoadKey) {
+                if entry.isOnline {
+                    await viewModel.loadAvailableModels()
+                }
+            }
+            .confirmationDialog(
+                modelConfirmationTitle,
+                isPresented: Binding(
+                    get: { viewModel.pendingModelSwitch != nil },
+                    set: { if !$0 { viewModel.cancelModelSwitch() } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Switch model") {
+                    // Capture synchronously at tap time (Classic's #87
+                    // pattern): the dismissal cancels the pending switch
+                    // before a deferred Task could read it.
+                    let pending = viewModel.pendingModelSwitch
+                    Task { await viewModel.confirmModelSwitch(pending) }
+                }
+                Button("Cancel", role: .cancel) {
+                    viewModel.cancelModelSwitch()
+                }
+            }
+        }
+    }
+
+    /// Refetch the model list when the selected row or its live session
+    /// changes (Classic's load key).
+    private var statusLoadKey: String {
+        "\(entry.listID.list.rawValue)/\(entry.listID.key)/\(entry.activeSessionId ?? "-")"
+    }
+
+    /// The context-window warning (issue #89): only this case still
+    /// confirms a model switch.
+    private var modelConfirmationTitle: String {
+        guard let pending = viewModel.pendingModelSwitch else { return "" }
+        let from = pending.fromModelName ?? "current model"
+        let tokens = pending.contextTokens.map { "\($0) tokens" } ?? "the current context"
+        let window = pending.targetContextWindow.map { "\($0) tokens" } ?? "its context window"
+        return "Switch \(pending.entryName) from \(from) to \(pending.toModel.displayName)? "
+            + "\(tokens) exceeds \(pending.toModel.displayName)'s context window (\(window))."
+    }
+
+    private var lineUsageTooltip: String {
+        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
+            return "Cumulative usage: \(usage)"
+        }
+        return ""
+    }
+
+    private func contextTooltip() -> String {
+        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
+            return "Context usage · cumulative \(usage)"
+        }
+        return "Context usage against the model's context window"
+    }
+
+    private func tokensTooltip() -> String {
+        if let status = entry.status {
+            return StatusLineFormat.tokensTooltip(status)
+        }
+        return "Cumulative input/output tokens"
+    }
+
+    private func subagentsTooltip(_ info: SubagentLineInfo?) -> String {
+        var lines: [String] = []
+        if let info, !info.runningNames.isEmpty {
+            lines.append("Running: " + info.runningNames.joined(separator: ", "))
+        }
+        if info?.hasUnopenedFailure == true {
+            lines.append("A subagent failed")
+        }
+        lines.append("Show the subagent tree (⌘⌥I)")
+        return lines.joined(separator: "\n")
+    }
+
+    @ViewBuilder
+    private func itemView(for item: StatusLineItem) -> some View {
+        switch item {
+        case let .model(name):
+            if entry.isOnline {
+                modelMenu(currentName: name)
+            } else {
+                segmentText(name)
+            }
+
+        case let .thinking(level):
+            if entry.isOnline {
+                thinkingMenu(currentLevel: level)
+            } else {
+                segmentText(item.text)
+            }
+
+        case .subagents(let info):
+            Button {
+                viewModel.toggleSubagentPanel()
+            } label: {
+                Text(item.text)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(
+                info?.hasUnopenedFailure == true
+                    ? QuietInstrumentPalette.red
+                    : (info?.runningCount ?? 0) > 0
+                        ? QuietInstrumentPalette.accent
+                        : QuietInstrumentPalette.ink3
+            )
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(
+                        info?.hasUnopenedFailure == true
+                            ? QuietInstrumentPalette.red.opacity(0.12)
+                            : (info?.runningCount ?? 0) > 0
+                                ? QuietInstrumentPalette.accentSoft
+                                : Color.clear
+                    )
+            )
+            .help(subagentsTooltip(info))
+
+        case .cron:
+            Button {
+                isHeartbeatPopoverShown = true
+            } label: {
+                Text(item.text)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(
+                viewModel.heartbeatJobs.isEmpty
+                    ? QuietInstrumentPalette.ink3
+                    : QuietInstrumentPalette.accent
+            )
+            .help("Active heartbeats — click for details")
+            .popover(isPresented: $isHeartbeatPopoverShown, arrowEdge: .top) {
+                QuietHeartbeatsPopover(viewModel: viewModel)
+            }
+
+        case let .context(stats):
+            Text(item.text)
+                .monospacedDigit()
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(stats.isWarning ? QuietInstrumentPalette.amber.opacity(0.12) : Color.clear)
+                )
+                .foregroundStyle(
+                    stats.isWarning ? QuietInstrumentPalette.amber : QuietInstrumentPalette.ink3
+                )
+                .help(contextTooltip())
+
+        case .tokens:
+            Text(item.text)
+                .monospacedDigit()
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .help(tokensTooltip())
+
+        case .activity, .queued, .steering, .followUps:
+            segmentText(item.text)
+        }
+    }
+
+    /// One non-interactive segment: quiet text on the 5 pt chip shape.
+    private func segmentText(_ text: String) -> some View {
+        Text(text)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .lineLimit(1)
+    }
+
+    private func modelMenu(currentName: String) -> some View {
+        Menu {
+            if viewModel.availableModels.isEmpty {
+                Section(viewModel.isFetchingModels ? "Loading models…" : "No models reported") {}
+            }
+            ForEach(viewModel.availableModels, id: \.modelID) { model in
+                Button {
+                    Task { await viewModel.switchModel(to: model) }
+                } label: {
+                    HStack {
+                        Text(model.displayName)
+                        if viewModel.isCurrentModel(model) {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if viewModel.isFetchingModels {
+                    QuietSpinner(size: 9)
+                }
+                Text(currentName)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.visible)
+        .fixedSize()
+        .disabled(!entry.isOnline)
+        .help("Switch model")
+    }
+
+    private func thinkingMenu(currentLevel: String) -> some View {
+        Menu {
+            ForEach(viewModel.supportedThinkingLevels, id: \.rawValue) { level in
+                Button {
+                    Task { await viewModel.setThinkingLevel(to: level) }
+                } label: {
+                    HStack {
+                        Text(level.label)
+                        if level.rawValue == currentLevel {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Text("thinking \(currentLevel)")
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.visible)
+        .fixedSize()
+        .disabled(!entry.isOnline)
+        .help("Switch thinking level")
+    }
+}
+
+/// The heartbeats popover (issue #38, restyled): the selected session's
+/// registered `rlm_heartbeat` jobs on the design's chrome card.
+private struct QuietHeartbeatsPopover: View {
+    let viewModel: FleetViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Heartbeats")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(QuietInstrumentPalette.ink)
+                if viewModel.isFetchingHeartbeats {
+                    QuietSpinner(size: 9)
+                }
+                Spacer(minLength: 0)
+            }
+            if let error = viewModel.heartbeatError {
+                Text(error)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(QuietInstrumentPalette.red)
+                    .lineLimit(3)
+            } else if viewModel.heartbeatJobs.isEmpty && !viewModel.isFetchingHeartbeats {
+                Text("No active heartbeats.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(QuietInstrumentPalette.ink3)
+            } else {
+                ForEach(Array(viewModel.heartbeatJobs.enumerated()), id: \.offset) { index, job in
+                    QuietHeartbeatRow(job: job)
+                    if index < viewModel.heartbeatJobs.count - 1 {
+                        QuietHairline()
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 340, alignment: .leading)
+        .onAppear {
+            viewModel.setHeartbeatPopoverOpen(true)
+        }
+        .onDisappear {
+            viewModel.setHeartbeatPopoverOpen(false)
+        }
+    }
+}
+
+private struct QuietHeartbeatRow: View {
+    let job: HeartbeatJob
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(job.label ?? "heartbeat")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(QuietInstrumentPalette.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(job.scheduleExpression ?? "")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(QuietInstrumentPalette.ink3)
+            }
+            HStack(spacing: 8) {
+                if let status = job.status {
+                    Text(status)
+                }
+                if let mode = job.deliveryMode {
+                    Text(mode)
+                }
+                if job.runCount > 0 {
+                    Text("\(job.runCount) runs")
+                }
+                if let next = job.nextRunAt {
+                    Text("next \(RelativeTime.format(next))")
+                }
+                if let last = job.lastRunAt {
+                    Text("last \(RelativeTime.format(last))")
+                }
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(QuietInstrumentPalette.ink3)
+            if let prompt = job.prompt {
+                Text(prompt)
+                    .font(.system(size: 11))
+                    .foregroundStyle(QuietInstrumentPalette.ink4)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+}
