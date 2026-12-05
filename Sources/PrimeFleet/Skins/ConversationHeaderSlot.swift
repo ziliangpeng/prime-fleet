@@ -142,12 +142,15 @@ struct ConversationHeaderView: View {
     }
 }
 
-/// The Field Index ledger header strip (issue #136): a moss-tinted archival
-/// strip over the conversation pane carrying the ledger's running head —
-/// status dot and caption, the list-kind badge (`BOT` / `SESSION`), and the
-/// current model — closed by its own bottom hairline.
+/// The Field Index bookplate header banner (issues #136, #141): the
+/// signature deep forest archival banner over the conversation pane — dark
+/// `#263329` in BOTH light and dark mode on purpose, an intentionally dark
+/// archival bookplate. A monospaced uppercase eyebrow carries the live
+/// status (`BOT · ONLINE · WORKING`), the display title takes the ledger's
+/// 22 pt running head, and a monospaced deck line reads the model and
+/// state, closed by the banner's own bottom hairline. The trailing skin
+/// picker is restyled light so it stays crisp on the dark banner.
 private struct FieldIndexLedgerHeaderView: View {
-    @Environment(\.fleetSkin) private var skin
     let entry: SidebarEntry
     let isWorking: Bool
     let isWaking: Bool
@@ -164,49 +167,123 @@ private struct FieldIndexLedgerHeaderView: View {
         )
     }
 
-    var body: some View {
-        HStack(spacing: 10) {
-            StatusDotView(isOnline: entry.isOnline)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(entry.displayName)
-                    .font(.headline)
-                    .italic(entry.isDisplayNameDerived)
-                Text(statusLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Text(entry.kind == .bots ? "BOT" : "SESSION")
-                .font(.caption2)
-                .monospaced()
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(skin.accent.opacity(0.14), in: Capsule())
-                .foregroundStyle(skin.accent)
-            Spacer(minLength: 12)
-            if let modelName {
-                Text(modelName)
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(.secondary)
-            }
-            if isDemoMode {
-                Text("Fixtures Demo")
-                    .font(.caption2)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(skin.accent.opacity(0.14), in: Capsule())
-                    .foregroundStyle(skin.accent)
-            }
-            SkinPickerMenu()
+    /// The eyebrow's running head: the list kind and the live status, both
+    /// uppercase (`BOT · ONLINE · WORKING`, `SESSION · OFFLINE`).
+    private var eyebrowText: String {
+        "\(entry.kind == .bots ? "BOT" : "SESSION") · \(statusLabel.uppercased())"
+    }
+
+    /// The banner's tone for the status dot: online green while attached,
+    /// archival amber while waking / attaching / reconnecting, terracotta
+    /// red on connection errors, a hollow deck-colored ring while offline.
+    private var statusTone: FieldIndexStatusTone {
+        if isWaking { return .warning }
+        if !entry.isOnline { return .offline }
+        switch connectionState {
+        case .attaching, .reconnecting: return .warning
+        case .error: return .error
+        case .offline: return .offline
+        case .attached, .none: return .online
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(skin.pinnedRowTint)
+    }
+
+    /// The deck line: the model name and the status caption when known.
+    private var deckLine: String {
+        if let modelName, !modelName.isEmpty {
+            return "\(modelName) · \(statusLabel)"
+        }
+        return statusLabel
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                FieldIndexStatusDotView(tone: statusTone)
+                Text(eyebrowText)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .tracking(1.2)
+                    .foregroundStyle(FieldIndexPalette.headerEyebrow)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(entry.displayName)
+                        .font(.system(size: 22, weight: .semibold))
+                        .tracking(-0.5)
+                        .foregroundStyle(FieldIndexPalette.headerTitle)
+                        .italic(entry.isDisplayNameDerived)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(deckLine)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(FieldIndexPalette.headerDeck)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 12)
+                if isDemoMode {
+                    Text("FIXTURES DEMO")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .tracking(1.2)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16)))
+                        .foregroundStyle(FieldIndexPalette.headerTitle)
+                }
+                SkinPickerMenu(isOnDarkBanner: true)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(FieldIndexPalette.headerBackground)
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(skin.hairlineColor)
-                .frame(height: skin.hairlineWidth)
+                .fill(FieldIndexPalette.headerHairline)
+                .frame(height: 1)
+        }
+    }
+}
+
+/// The tone the Field Index banner's status dot paints (issue #141): one
+/// enum instead of scattering the tone decision over the dot's fill.
+private enum FieldIndexStatusTone {
+    case online
+    case warning
+    case error
+    case offline
+}
+
+/// The Field Index banner's status dot (issue #141): a compact colored dot
+/// on the dark bookplate — green while attached, amber while in flight,
+/// terracotta on errors, and a hollow deck-colored ring while offline.
+private struct FieldIndexStatusDotView: View {
+    @Environment(\.fleetSkin) private var skin
+    let tone: FieldIndexStatusTone
+
+    var body: some View {
+        switch tone {
+        case .online:
+            Circle()
+                .fill(skin.statusOnline)
+                .frame(width: 7, height: 7)
+                .accessibilityLabel("Online")
+        case .warning:
+            Circle()
+                .fill(skin.statusWarning)
+                .frame(width: 7, height: 7)
+                .accessibilityLabel("Busy")
+        case .error:
+            Circle()
+                .fill(skin.statusError)
+                .frame(width: 7, height: 7)
+                .accessibilityLabel("Connection error")
+        case .offline:
+            Circle()
+                .stroke(FieldIndexPalette.headerDeck, lineWidth: 1.5)
+                .frame(width: 7, height: 7)
+                .accessibilityLabel("Offline")
         }
     }
 }
@@ -434,6 +511,10 @@ private struct EmberGraphiteHeaderView: View {
 /// repaints live.
 private struct SkinPickerMenu: View {
     @AppStorage("primeFleet.selectedSkinID") private var selectedSkinRaw = FleetSkinID.fieldIndex.rawValue
+    /// Whether the menu sits on a dark banner (Field Index's forest
+    /// bookplate, issue #141): the label turns light `#EDF3E2` on a
+    /// translucent white capsule, so it stays crisp on the dark banner.
+    var isOnDarkBanner: Bool = false
 
     private var selectedSkinID: FleetSkinID {
         FleetSkinID(rawValue: selectedSkinRaw) ?? .fieldIndex
@@ -454,6 +535,28 @@ private struct SkinPickerMenu: View {
                 }
             }
         } label: {
+            menuLabel
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Switch interface skin")
+    }
+
+    @ViewBuilder
+    private var menuLabel: some View {
+        if isOnDarkBanner {
+            HStack(spacing: 5) {
+                Image(systemName: "paintpalette")
+                Text(selectedSkinID.displayName)
+            }
+            .font(.caption)
+            .foregroundStyle(FieldIndexPalette.headerTitle)
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color.white.opacity(0.08)))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+        } else {
             HStack(spacing: 5) {
                 Image(systemName: "paintpalette")
                 Text(selectedSkinID.displayName)
@@ -462,8 +565,5 @@ private struct SkinPickerMenu: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .help("Switch interface skin")
     }
 }

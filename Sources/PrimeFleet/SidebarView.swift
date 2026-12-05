@@ -98,7 +98,7 @@ struct SidebarView: View {
                     TimelineView(.periodic(from: .now, by: 30)) { context in
                         List(selection: selectionBinding) {
                             if !viewModel.pinnedEntries.isEmpty {
-                                Section("Pinned") {
+                                Section {
                                     ForEach(viewModel.pinnedEntries, id: \.key) { entry in
                                         SidebarRowView(
                                             entry: entry,
@@ -112,9 +112,10 @@ struct SidebarView: View {
                                             viewModel: viewModel
                                         )
                                         .tag(entry.key)
-                                        .listRowBackground(
-                                            pinnedRowBackground(isSelected: viewModel.selectedKey == entry.key)
-                                        )
+                                        .modifier(SidebarRowBackgroundModifier(
+                                            isSelected: viewModel.selectedKey == entry.key,
+                                            isPinned: true
+                                        ))
                                         .contextMenu {
                                             Button("Unpin") {
                                                 viewModel.unpin(entry.key)
@@ -125,11 +126,13 @@ struct SidebarView: View {
                                     .onMove { source, destination in
                                         viewModel.movePinned(fromOffsets: source, toOffset: destination)
                                     }
+                                } header: {
+                                    SidebarSectionHeader(title: "Pinned")
                                 }
                             }
 
                             if !viewModel.recentEntries.isEmpty {
-                                Section("Recent") {
+                                Section {
                                     ForEach(viewModel.recentEntries, id: \.key) { entry in
                                         SidebarRowView(
                                             entry: entry,
@@ -143,6 +146,10 @@ struct SidebarView: View {
                                             viewModel: viewModel
                                         )
                                         .tag(entry.key)
+                                        .modifier(SidebarRowBackgroundModifier(
+                                            isSelected: viewModel.selectedKey == entry.key,
+                                            isPinned: false
+                                        ))
                                         .contextMenu {
                                             Button("Pin") {
                                                 viewModel.pin(entry.key)
@@ -150,6 +157,8 @@ struct SidebarView: View {
                                             retireOrArchiveMenuItem(for: entry)
                                         }
                                     }
+                                } header: {
+                                    SidebarSectionHeader(title: "Recent")
                                 }
                             }
 
@@ -396,20 +405,6 @@ struct SidebarView: View {
         return flags.intersection(.deviceIndependentFlagsMask).contains(.option)
     }
 
-    /// The pinned tint pill's horizontal inset, mirroring the native sidebar
-    /// selection pill so an unpinned row's tint aligns with where the
-    /// selection highlight sits. macOS exposes no API for that inset; this
-    /// documents the one magic number instead of hiding it in the modifier
-    /// chain (#62).
-    private static let selectionPillInset: CGFloat = 10
-
-    private func pinnedRowBackground(isSelected: Bool) -> some View {
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(isSelected ? Color.clear : skin.pinnedRowTint)
-            .padding(.horizontal, Self.selectionPillInset)
-            .padding(.vertical, 1)
-    }
-
     private func failureBannerTitle(_ failure: RosterFailure) -> String {
         switch failure {
         case .daemonUnreachable: return "daemon unreachable"
@@ -418,6 +413,98 @@ struct SidebarView: View {
         }
     }
 
+}
+
+/// A sidebar section's header (issue #141): Classic and the studio skins
+/// keep the native header look; Field Index renders its monospaced
+/// uppercase ledger head (`PINNED`, `RECENT`) in muted sage.
+private struct SidebarSectionHeader: View {
+    @Environment(\.fleetSkin) private var skin
+    let title: String
+
+    var body: some View {
+        switch skin.id {
+        case .fieldIndex:
+            Text(title.uppercased())
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .tracking(1.2)
+                .foregroundStyle(FieldIndexPalette.mutedSage)
+        case .classic, .atmosphericPrecision, .quietInstrument, .emberGraphite:
+            Text(title)
+        }
+    }
+}
+
+/// The sidebar row's background (issue #141). Classic and the studio skins
+/// keep the native row treatment — Classic's recent rows get no custom
+/// background at all, so the native selection pill stays — while Field
+/// Index paints its ledger row: the sage selection wash with a 2.5 pt left
+/// moss accent bar when selected (drawing its own highlight so the default
+/// blue pill never clashes; the list's keyboard ↑/↓ and click selection are
+/// untouched), or the subtle pinned wash at rest. The selection state
+/// arrives from the list's binding, so the custom highlight can never
+/// disagree with it.
+private struct SidebarRowBackgroundModifier: ViewModifier {
+    @Environment(\.fleetSkin) private var skin
+    let isSelected: Bool
+    let isPinned: Bool
+
+    /// The tint pill's horizontal inset, mirroring the native sidebar
+    /// selection pill so a row's tint aligns with where the selection
+    /// highlight sits. macOS exposes no API for that inset; this documents
+    /// the one magic number instead of hiding it in the modifier chain
+    /// (#62).
+    private static let selectionPillInset: CGFloat = 10
+
+    func body(content: Content) -> some View {
+        switch skin.id {
+        case .fieldIndex:
+            content.listRowBackground(
+                FieldIndexSidebarRowBackground(isSelected: isSelected, isPinned: isPinned)
+            )
+        case .classic, .atmosphericPrecision, .quietInstrument, .emberGraphite:
+            if isPinned {
+                content.listRowBackground(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isSelected ? Color.clear : skin.pinnedRowTint)
+                        .padding(.horizontal, Self.selectionPillInset)
+                        .padding(.vertical, 1)
+                )
+            } else {
+                content
+            }
+        }
+    }
+}
+
+/// The Field Index sidebar row's ledger background (issue #141): the sage
+/// selection wash (`#DCE6CE` / `#35462F`) with a 2.5 pt left moss accent
+/// bar at a 5 pt corner radius when selected, the subtle pinned wash at
+/// rest, nothing on an unpinned unselected row.
+private struct FieldIndexSidebarRowBackground: View {
+    @Environment(\.fleetSkin) private var skin
+    let isSelected: Bool
+    let isPinned: Bool
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            if isSelected {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(FieldIndexPalette.sidebarSelectionWash)
+            } else if isPinned {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(skin.pinnedRowTint)
+            }
+            if isSelected {
+                RoundedRectangle(cornerRadius: 1.25, style: .continuous)
+                    .fill(skin.accent)
+                    .frame(width: 2.5)
+                    .padding(.vertical, 2)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 1)
+    }
 }
 
 private struct SidebarRowView: View {
