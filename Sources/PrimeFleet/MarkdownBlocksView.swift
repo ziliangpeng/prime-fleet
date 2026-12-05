@@ -4,6 +4,7 @@ import SwiftUI
 /// Renders block-level Markdown from `FleetCore.MarkdownParser` with selectable
 /// inline formatting (requirements/product.md P5).
 struct MarkdownBlocksView: View {
+    @Environment(\.fleetSkin) private var skin
     let blocks: [MarkdownBlock]
 
     var body: some View {
@@ -21,6 +22,7 @@ struct MarkdownBlocksView: View {
         switch block {
         case let .paragraph(text):
             Text(MarkdownParser.inlineAttributedString(text))
+                .font(skin.bodyFont)
                 .fixedSize(horizontal: false, vertical: true)
 
         case let .heading(level, text):
@@ -37,6 +39,7 @@ struct MarkdownBlocksView: View {
                         Text("•")
                             .foregroundStyle(.secondary)
                         Text(MarkdownParser.inlineAttributedString(item.text))
+                            .font(skin.bodyFont)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(item.depth) * 16)
@@ -52,6 +55,7 @@ struct MarkdownBlocksView: View {
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                         Text(MarkdownParser.inlineAttributedString(item.text))
+                            .font(skin.bodyFont)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(item.depth) * 16)
@@ -68,13 +72,16 @@ struct MarkdownBlocksView: View {
                 }
                 ScrollView(.horizontal, showsIndicators: true) {
                     Text(code)
-                        .font(.system(.callout, design: .monospaced))
+                        .font(skin.codeFont)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+            .background(
+                skin.codeBlockBackground,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
 
         case let .table(table):
             MarkdownTableView(table: table)

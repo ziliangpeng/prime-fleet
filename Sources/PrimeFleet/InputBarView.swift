@@ -27,6 +27,9 @@ struct InputBarView: View {
     /// the ring matches the key monitor even when the `@FocusState` binding
     /// itself has not caught up.
     var isVoiceButtonFocused: Bool
+    /// The active skin's tokens (issue #133): the composer's surface, font,
+    /// inset and colors.
+    @Environment(\.fleetSkin) private var skin
 
     @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
     @State private var isComposing: Bool = false
@@ -86,7 +89,7 @@ struct InputBarView: View {
                     .buttonStyle(.plain)
                     .help("Dismiss error")
                 }
-                .foregroundStyle(.red)
+                .foregroundStyle(skin.statusError)
             }
 
             if isWaking {
@@ -116,16 +119,19 @@ struct InputBarView: View {
                     .buttonStyle(.plain)
                     .help("Dismiss voice input error")
                 }
-                .foregroundStyle(.red)
+                .foregroundStyle(skin.statusError)
             }
 
             ZStack(alignment: .topLeading) {
                 if viewModel.draft(for: entry.key).isEmpty && !isComposing {
                     Text(placeholderText)
-                        .font(.body)
+                        // The placeholder renders with the skin's composer
+                        // font and inset-derived padding (issue #133), so it
+                        // stays on the typed text's baseline in every skin.
+                        .font(skin.composerFont)
                         .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, skin.composerPlaceholderPadding.width)
+                        .padding(.vertical, skin.composerPlaceholderPadding.height)
                         .allowsHitTesting(false)
                 }
 
@@ -135,6 +141,10 @@ struct InputBarView: View {
                     isComposing: $isComposing,
                     isDisabled: isWaking || isSending,
                     focusToken: viewModel.inputFocusRequestID,
+                    fontSize: skin.composerFontSize,
+                    fontWeight: skin.composerFontWeight,
+                    textColor: skin.composerTextColor,
+                    inset: skin.composerInset,
                     slashSession: $slashSession,
                     mentionSession: $mentionSession,
                     cursorUTF16: $cursorUTF16,
@@ -147,10 +157,13 @@ struct InputBarView: View {
                 .focused(composerFocus, equals: .composer)
                 .frame(height: editorHeight)
             }
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .background(
+                skin.composerBackground,
+                in: RoundedRectangle(cornerRadius: skin.composerCornerRadius)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+                RoundedRectangle(cornerRadius: skin.composerCornerRadius)
+                    .stroke(skin.composerBorder, lineWidth: 1)
             )
             // The slash popover (issue #94): an inline list directly above
             // the input box, never an anchored system popover.
@@ -225,8 +238,8 @@ struct InputBarView: View {
 
             StatusLineView(viewModel: viewModel, entry: entry)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, skin.composerPadding.width)
+        .padding(.vertical, skin.composerPadding.height)
         .background(.bar)
         // The slash session follows the draft and its sources (issue #94):
         // every text change re-parses; model, thinking and skill lists arrive
@@ -306,7 +319,7 @@ struct InputBarView: View {
                 TimelineView(.periodic(from: .now, by: 0.5)) { context in
                     Text(Self.elapsedLabel(from: startedAt, at: context.date))
                         .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(skin.statusError)
                 }
                 // The stop button stays in the mic button's rightmost slot
                 // (just left of Send, issue #121), so the row's right edge
@@ -316,7 +329,7 @@ struct InputBarView: View {
                         Task { await viewModel.stopAndSendVoiceRecording() }
                     } label: {
                         Image(systemName: "stop.circle.fill")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(skin.statusError)
                     }
                     .buttonStyle(.borderless)
                     .help("Stop recording, keep the clip, and send its transcript")
@@ -342,7 +355,7 @@ struct InputBarView: View {
             .overlay {
                 if isVoiceButtonFocused || composerFocus.wrappedValue == .voiceButton {
                     RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.accentColor, lineWidth: 2)
+                        .stroke(skin.accent, lineWidth: 2)
                 }
             }
     }
@@ -447,6 +460,7 @@ struct InputBarView: View {
 /// cumulative usage that used to be a line item. Offline entries show only
 /// what is known (the model) and their menus are disabled.
 struct StatusLineView: View {
+    @Environment(\.fleetSkin) private var skin
     let viewModel: FleetViewModel
     let entry: SidebarEntry
 
@@ -612,8 +626,8 @@ struct StatusLineView: View {
             .buttonStyle(.plain)
             .foregroundStyle(
                 info?.hasUnopenedFailure == true
-                    ? Color.red
-                    : (info?.runningCount ?? 0) > 0 ? Color.accentColor : Color.secondary
+                    ? skin.statusError
+                    : (info?.runningCount ?? 0) > 0 ? skin.accent : Color.secondary
             )
             .help(subagentsTooltip(info))
 
@@ -627,7 +641,7 @@ struct StatusLineView: View {
                 Text(item.text)
             }
             .buttonStyle(.plain)
-            .foregroundStyle(viewModel.heartbeatJobs.isEmpty ? Color.secondary : Color.accentColor)
+            .foregroundStyle(viewModel.heartbeatJobs.isEmpty ? Color.secondary : skin.accent)
             .help("Active heartbeats — click for details")
             .popover(isPresented: $isHeartbeatPopoverShown, arrowEdge: .top) {
                 HeartbeatsPopoverView(viewModel: viewModel)
@@ -635,7 +649,7 @@ struct StatusLineView: View {
 
         case let .context(stats):
             Text(item.text)
-                .foregroundStyle(stats.isWarning ? Color.orange : Color.secondary)
+                .foregroundStyle(stats.isWarning ? skin.statusWarning : Color.secondary)
                 .help(contextTooltip())
 
         default:
@@ -830,6 +844,15 @@ struct ComposerTextEditor: NSViewRepresentable {
     @Binding var isComposing: Bool
     var isDisabled: Bool
     var focusToken: UInt64
+    /// The composer's skin style (issue #133): font size and weight, text
+    /// color and text-container inset, from `FleetSkin`. Applied in
+    /// `makeNSView` and again in `updateNSView` — but only when a value
+    /// actually changed, so a skin switch reflows the height while a normal
+    /// update pass never does.
+    var fontSize: CGFloat
+    var fontWeight: NSFont.Weight
+    var textColor: Color
+    var inset: CGSize
     /// The slash popover's state (issue #94); the coordinator drives it from
     /// the key events and the view renders it.
     @Binding var slashSession: SlashCommandSession
@@ -873,10 +896,7 @@ struct ComposerTextEditor: NSViewRepresentable {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.drawsBackground = false
-        textView.font = NSFont.preferredFont(forTextStyle: .body)
-        textView.textColor = NSColor.labelColor
-        textView.insertionPointColor = NSColor.labelColor
-        textView.textContainerInset = NSSize(width: 6, height: 7)
+        applyStyle(to: textView)
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(
             width: 0,
@@ -890,10 +910,38 @@ struct ComposerTextEditor: NSViewRepresentable {
 
         scrollView.documentView = textView
         context.coordinator.textView = textView
+        context.coordinator.appliedStyle = currentStyle
         DispatchQueue.main.async {
             context.coordinator.recalculateHeight()
         }
         return scrollView
+    }
+
+    /// The style values currently requested by the skin, as the snapshot
+    /// `updateNSView` compares against what was last applied.
+    private var currentStyle: AppliedStyle {
+        AppliedStyle(fontSize: fontSize, fontWeight: fontWeight, textColor: textColor, inset: inset)
+    }
+
+    /// Applies the skin style to the backing text view. The `NSFont` is
+    /// built here on the main actor from the skin's scalar tokens (`NSFont`
+    /// itself is not `Sendable`, so `FleetSkin` carries only descriptors).
+    private func applyStyle(to textView: ComposerTextView) {
+        textView.font = NSFont.systemFont(ofSize: fontSize, weight: fontWeight)
+        let color = NSColor(textColor)
+        textView.textColor = color
+        textView.insertionPointColor = color
+        textView.textContainerInset = NSSize(width: inset.width, height: inset.height)
+    }
+
+    /// The style snapshot compared between updates (issue #133): plain
+    /// `Equatable`, `Sendable` values, so a change — a skin switch — is
+    /// detected exactly and nothing else reflows the height.
+    struct AppliedStyle: Equatable {
+        var fontSize: CGFloat
+        var fontWeight: NSFont.Weight
+        var textColor: Color
+        var inset: CGSize
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
@@ -903,6 +951,17 @@ struct ComposerTextEditor: NSViewRepresentable {
         let shouldBeEditable = !isDisabled
         if textView.isEditable != shouldBeEditable {
             textView.isEditable = shouldBeEditable
+        }
+
+        // Issue #133: a style change (a skin switch) re-applies the font,
+        // colors and inset and reflows the height; equal styles never touch
+        // the text view, so the normal update pass cannot loop the layout.
+        if context.coordinator.appliedStyle != currentStyle {
+            context.coordinator.appliedStyle = currentStyle
+            applyStyle(to: textView)
+            DispatchQueue.main.async {
+                context.coordinator.recalculateHeight()
+            }
         }
 
         if context.coordinator.lastFocusToken != focusToken {
@@ -946,6 +1005,9 @@ struct ComposerTextEditor: NSViewRepresentable {
         weak var textView: ComposerTextView?
         var isProgrammaticUpdate = false
         var lastFocusToken: UInt64 = 0
+        /// The style last applied to the text view (issue #133); `nil` until
+        /// `makeNSView` records its initial application.
+        var appliedStyle: AppliedStyle?
 
         init(parent: ComposerTextEditor) {
             self.parent = parent
@@ -1115,6 +1177,7 @@ struct ComposerTextEditor: NSViewRepresentable {
 /// rows of online-only commands carry an offline note while the entry is
 /// offline.
 struct SlashCommandPopoverView: View {
+    @Environment(\.fleetSkin) private var skin
     let items: [SlashCommandItem]
     let mode: SlashCommandMode
     let selectedIndex: Int
@@ -1234,7 +1297,7 @@ struct SlashCommandPopoverView: View {
         .contentShape(Rectangle())
         .background(
             isSelected
-                ? RoundedRectangle(cornerRadius: 5).fill(Color.accentColor.opacity(0.18))
+                ? RoundedRectangle(cornerRadius: 5).fill(skin.accent.opacity(0.18))
                 : nil
         )
         .onTapGesture { onSelect(index) }
@@ -1277,6 +1340,7 @@ struct SlashCommandPopoverView: View {
 /// bot's online status dot and `@<name>`; a click accepts the row. The
 /// session only opens with a non-empty list, so there is no empty state.
 struct BotMentionPopoverView: View {
+    @Environment(\.fleetSkin) private var skin
     let items: [BotMentionCandidate]
     let selectedIndex: Int
     let onSelect: (Int) -> Void
@@ -1360,7 +1424,7 @@ struct BotMentionPopoverView: View {
         .contentShape(Rectangle())
         .background(
             isSelected
-                ? RoundedRectangle(cornerRadius: 5).fill(Color.accentColor.opacity(0.18))
+                ? RoundedRectangle(cornerRadius: 5).fill(skin.accent.opacity(0.18))
                 : nil
         )
         .onTapGesture { onSelect(index) }

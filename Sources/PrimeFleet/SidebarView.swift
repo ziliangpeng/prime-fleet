@@ -16,7 +16,9 @@ struct SidebarView: View {
     /// registers as `.sidebar`, so an `Esc` in the composer can hand focus
     /// back and the arrow keys navigate the rows again.
     var sidebarFocus: FocusState<AppFocusTarget?>.Binding
-    @Environment(\.colorScheme) private var colorScheme
+    /// The active skin's tokens (issue #133): the pinned row tint and the
+    /// status colors.
+    @Environment(\.fleetSkin) private var skin
     /// Whether the Retired / Archived footers are expanded (issue #99);
     /// collapsed at rest, per app run.
     @State private var isRetiredExpanded = false
@@ -265,7 +267,7 @@ struct SidebarView: View {
                 Divider()
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(skin.statusWarning)
                         .font(.caption)
                     Text(lifecycleError)
                         .font(.caption)
@@ -286,7 +288,7 @@ struct SidebarView: View {
                 Divider()
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(skin.statusWarning)
                         .font(.caption)
                     Text(failureBannerTitle(failure))
                         .font(.caption)
@@ -386,10 +388,6 @@ struct SidebarView: View {
         return flags.intersection(.deviceIndependentFlagsMask).contains(.option)
     }
 
-    private var pinnedRowTint: Color {
-        Color.blue.opacity(colorScheme == .dark ? 0.18 : 0.12)
-    }
-
     /// The pinned tint pill's horizontal inset, mirroring the native sidebar
     /// selection pill so an unpinned row's tint aligns with where the
     /// selection highlight sits. macOS exposes no API for that inset; this
@@ -399,7 +397,7 @@ struct SidebarView: View {
 
     private func pinnedRowBackground(isSelected: Bool) -> some View {
         RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(isSelected ? Color.clear : pinnedRowTint)
+            .fill(isSelected ? Color.clear : skin.pinnedRowTint)
             .padding(.horizontal, Self.selectionPillInset)
             .padding(.vertical, 1)
     }
@@ -415,6 +413,7 @@ struct SidebarView: View {
 }
 
 private struct SidebarRowView: View {
+    @Environment(\.fleetSkin) private var skin
     let entry: SidebarEntry
     /// The list's selected row keeps its archive action visible (issue #99).
     let isSelected: Bool
@@ -469,7 +468,7 @@ private struct SidebarRowView: View {
 
             if isUnread {
                 Circle()
-                    .fill(Color.accentColor)
+                    .fill(skin.accent)
                     .frame(width: 7, height: 7)
                     .accessibilityLabel("Unread")
             }
@@ -566,12 +565,13 @@ private struct ArchiveActionButton: View {
 }
 
 struct StatusDotView: View {
+    @Environment(\.fleetSkin) private var skin
     let isOnline: Bool
 
     var body: some View {
         if isOnline {
             Circle()
-                .fill(Color.green)
+                .fill(skin.statusOnline)
                 .frame(width: 8, height: 8)
                 .accessibilityLabel("Online")
         } else {

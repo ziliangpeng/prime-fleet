@@ -10,6 +10,7 @@ import SwiftUI
 /// selection, Return selects, and the selected child shows in the main pane
 /// (issue #51).
 struct SubagentPanelView: View {
+    @Environment(\.fleetSkin) private var skin
     let viewModel: FleetViewModel
 
     /// Parent ids whose "+ N finished" fold is expanded.
@@ -54,6 +55,9 @@ struct SubagentPanelView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // The panel's surface (issue #133): Classic keeps it transparent
+        // over the window chrome; a skin paints it here.
+        .background(skin.subagentPanelBackground)
     }
 
     @ViewBuilder
@@ -191,6 +195,7 @@ private struct SubagentTreeRowView: View {
 }
 
 private struct SubagentTreeNodeRow: View {
+    @Environment(\.fleetSkin) private var skin
     let node: SubagentNode
     let now: Date
 
@@ -201,7 +206,7 @@ private struct SubagentTreeNodeRow: View {
                 .lineLimit(1)
                 // Long worker names keep their head and tail (issue #50).
                 .truncationMode(.middle)
-                .foregroundStyle(node.outcome == .error ? Color.red : Color.primary)
+                .foregroundStyle(node.outcome == .error ? skin.statusError : Color.primary)
             Spacer(minLength: 4)
             if let model = node.modelName {
                 Text(model)
@@ -225,15 +230,16 @@ private struct SubagentTreeNodeRow: View {
 /// running, secondary idle/finished, red error), fill carries the worker
 /// (filled = loaded, hollow = unloaded).
 struct SubagentStatusDotView: View {
+    @Environment(\.fleetSkin) private var skin
     let outcome: SubagentOutcome
     let workerLoaded: Bool
 
     private var color: Color {
         switch outcome {
-        case .running: return .green
+        case .running: return skin.statusOnline
         case .idle: return .secondary
         case .done, .cancelled: return .secondary
-        case .error: return .red
+        case .error: return skin.statusError
         }
     }
 

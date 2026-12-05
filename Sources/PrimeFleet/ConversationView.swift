@@ -21,6 +21,8 @@ struct ConversationView: View {
     /// driven by the same live `WindowFocusState` the Space/Return handler
     /// reads — the ring and the key handling can never disagree.
     var isVoiceButtonFocused: Bool
+    /// The active skin's tokens (issue #133): status colors and surfaces.
+    @Environment(\.fleetSkin) private var skin
 
     var body: some View {
         if viewModel.isViewingSubagentChild {
@@ -175,13 +177,13 @@ struct ConversationView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
-            .background(Color.orange.opacity(0.1))
+            .background(skin.statusWarning.opacity(0.1))
             Divider()
 
         case let .error(reason):
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(skin.statusWarning)
                     .font(.caption)
                 Text(reason)
                     .font(.caption)
@@ -196,7 +198,7 @@ struct ConversationView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
-            .background(Color.orange.opacity(0.1))
+            .background(skin.statusWarning.opacity(0.1))
             Divider()
 
         default:
@@ -206,6 +208,7 @@ struct ConversationView: View {
 }
 
 private struct ConversationHeaderView: View {
+    @Environment(\.fleetSkin) private var skin
     let entry: SidebarEntry
     let isWorking: Bool
     let isWaking: Bool
@@ -229,8 +232,8 @@ private struct ConversationHeaderView: View {
                     .font(.caption2)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+                    .background(skin.accent.opacity(0.14), in: Capsule())
+                    .foregroundStyle(skin.accent)
             }
         }
         .padding(.horizontal, 16)
@@ -264,6 +267,7 @@ private struct ConversationHeaderView: View {
 /// selected. Internal (not private): the subagent child view reuses it for
 /// the read-only child transcript (issue #51).
 struct ConversationTranscriptList: View {
+    @Environment(\.fleetSkin) private var skin
     let entryName: String
     let sessionId: String
     let items: [ConversationItem]
@@ -446,6 +450,9 @@ struct ConversationTranscriptList: View {
                 newMessagesButton(proxy: proxy)
             }
             .animation(.easeOut(duration: 0.2), value: follow.hasNewMessages)
+            // The conversation pane's surface (issue #133): Classic keeps it
+            // transparent over the window chrome; a skin paints it here.
+            .background(skin.conversationBackground)
             .onAppear {
                 follow.resume()
                 scrollToBottom(proxy)
@@ -560,6 +567,7 @@ private struct ShowEarlierMessagesButton: View {
 }
 
 private struct PendingMessageBubble: View {
+    @Environment(\.fleetSkin) private var skin
     let pending: PendingMessage
     let isWorking: Bool
     let isWaking: Bool
@@ -570,13 +578,17 @@ private struct PendingMessageBubble: View {
             VStack(alignment: .trailing, spacing: 3) {
                 Text(pending.text)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(skin.userBubbleText)
+                    .padding(.horizontal, skin.bubbleHorizontalPadding)
+                    .padding(.vertical, skin.bubbleVerticalPadding)
+                    .background(
+                        skin.accent.opacity(0.09),
+                        in: RoundedRectangle(cornerRadius: skin.messageCornerRadius)
+                    )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12)
+                        RoundedRectangle(cornerRadius: skin.messageCornerRadius)
                             .strokeBorder(
-                                Color.accentColor.opacity(0.35),
+                                skin.accent.opacity(0.35),
                                 style: StrokeStyle(lineWidth: 1, dash: [4, 3])
                             )
                     )
@@ -689,6 +701,7 @@ private struct ConversationItemRow: View, Equatable {
 /// also shows its date (issue #93): the label stays on one line, scaling
 /// down to fit the fixed column instead of clipping or wrapping.
 private struct GutterTimeView: View {
+    @Environment(\.fleetSkin) private var skin
     let date: Date?
     let dimmed: Bool
 
@@ -702,12 +715,12 @@ private struct GutterTimeView: View {
                 Text("")
             }
         }
-        .font(.system(size: 10))
+        .font(.system(size: skin.timestampFontSize))
         .monospacedDigit()
         .foregroundStyle(dimmed ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.tertiary))
         .lineLimit(1)
         .minimumScaleFactor(0.5)
-        .frame(width: 46, alignment: .trailing)
+        .frame(width: skin.timestampGutterWidth, alignment: .trailing)
         .padding(.top, 5)
     }
 }
@@ -718,6 +731,7 @@ private struct GutterTimeView: View {
 /// as clicking its tree row — and is disabled while there is no node to
 /// select. No live duration.
 private struct SpawnLineRow: View {
+    @Environment(\.fleetSkin) private var skin
     let item: SpawnLineItem
     let status: SubagentOutcome?
     let onOpen: (SpawnLineItem) -> Void
@@ -737,14 +751,14 @@ private struct SpawnLineRow: View {
                 if let status {
                     Text("·")
                     Text(Self.statusLabel(status))
-                        .foregroundStyle(status == .error ? Color.red : Color.secondary)
+                        .foregroundStyle(status == .error ? skin.statusError : Color.secondary)
                 }
                 Spacer(minLength: 8)
                 Text("Open ›")
                     .foregroundStyle(
                         status == nil
                             ? AnyShapeStyle(Color.primary.opacity(0.35))
-                            : AnyShapeStyle(Color.accentColor)
+                            : AnyShapeStyle(skin.accent)
                     )
             }
             .font(.callout)
@@ -813,6 +827,7 @@ private struct StartPromptRow: View {
 }
 
 private struct UserMessageBubble: View {
+    @Environment(\.fleetSkin) private var skin
     let item: UserMessageItem
 
     var body: some View {
@@ -820,9 +835,13 @@ private struct UserMessageBubble: View {
             Spacer(minLength: 60)
             Text(item.text)
                 .textSelection(.enabled)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(skin.userBubbleText)
+                .padding(.horizontal, skin.bubbleHorizontalPadding)
+                .padding(.vertical, skin.bubbleVerticalPadding)
+                .background(
+                    skin.userBubbleFill,
+                    in: RoundedRectangle(cornerRadius: skin.messageCornerRadius)
+                )
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -835,6 +854,7 @@ private struct UserMessageBubble: View {
 /// `transcribed 1.4s` caption. Transcription itself is silent background
 /// work: the bubble never shows any "Transcribing…" text.
 private struct VoiceClipBubbleView: View {
+    @Environment(\.fleetSkin) private var skin
     let clip: VoiceClipItem
     let player: VoiceClipPlayer
 
@@ -876,9 +896,12 @@ private struct VoiceClipBubbleView: View {
                         .lineLimit(1)
                         .frame(minWidth: 78, alignment: .trailing)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, skin.bubbleHorizontalPadding)
+                .padding(.vertical, skin.bubbleVerticalPadding)
+                .background(
+                    skin.voiceClipFill,
+                    in: RoundedRectangle(cornerRadius: skin.voiceClipCornerRadius)
+                )
 
                 if let transcription = clip.transcriptionDuration {
                     Text("transcribed \(Self.formatDuration(transcription))")
@@ -916,7 +939,7 @@ private struct VoiceClipBubbleView: View {
     private func barColor(at index: Int) -> Color {
         guard !clip.waveform.isEmpty else { return Color.secondary.opacity(0.5) }
         let progress = playbackFraction * Double(clip.waveform.count)
-        return Double(index) < progress ? Color.accentColor : Color.secondary.opacity(0.55)
+        return Double(index) < progress ? skin.accent : Color.secondary.opacity(0.55)
     }
 
     private var durationLabel: String {
@@ -949,6 +972,7 @@ private struct AssistantMessageView: View {
 }
 
 private struct ActivityGroupView: View {
+    @Environment(\.fleetSkin) private var skin
     let group: ActivityGroup
     /// Issue #76: one same-minute dimmed flag per entry.
     var entryDimmed: [Bool] = []
@@ -974,7 +998,7 @@ private struct ActivityGroupView: View {
                     if group.entries.contains(where: \.isError) {
                         Image(systemName: "exclamationmark.circle.fill")
                             .font(.caption2)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(skin.statusError)
                     }
                 }
             }
@@ -1013,6 +1037,7 @@ private struct ActivityGroupView: View {
 }
 
 private struct ActivityEntryRow: View {
+    @Environment(\.fleetSkin) private var skin
     let entry: ActivityEntry
     /// Issue #76: whether this row's gutter time repeats the previous row's
     /// minute (rendered dimmer).
@@ -1040,7 +1065,7 @@ private struct ActivityEntryRow: View {
                     } else if entry.isError {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption2)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(skin.statusError)
                     }
                     Text(entry.title)
                         .font(.system(.caption, design: .monospaced))
@@ -1083,6 +1108,7 @@ private struct ActivityEntryRow: View {
 }
 
 private struct CompactionDividerView: View {
+    @Environment(\.fleetSkin) private var skin
     let item: CompactionItem
 
     var body: some View {
@@ -1091,7 +1117,7 @@ private struct CompactionDividerView: View {
                 .fill(Color.secondary.opacity(0.25))
                 .frame(height: 1)
             Text(label)
-                .font(.caption)
+                .font(skin.metaFont)
                 .foregroundStyle(.secondary)
                 .fixedSize()
             Rectangle()
@@ -1110,6 +1136,7 @@ private struct CompactionDividerView: View {
 }
 
 private struct ErrorLineView: View {
+    @Environment(\.fleetSkin) private var skin
     let item: ErrorItem
 
     var body: some View {
@@ -1120,7 +1147,7 @@ private struct ErrorLineView: View {
                 .font(.callout)
                 .textSelection(.enabled)
         }
-        .foregroundStyle(.red)
+        .foregroundStyle(skin.statusError)
         .padding(.vertical, 2)
     }
 }
