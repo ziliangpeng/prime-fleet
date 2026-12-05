@@ -47,6 +47,11 @@
 /// a deleted viewed child falls back to its parent with a notice. Nothing is
 /// ever sent to a child.
 ///
+/// Issue #115 adds click-to-record voice input to the composer: the mic
+/// records a 16 kHz WAV clip, a user-configured OpenAI-compatible endpoint
+/// transcribes it, and the transcript auto-sends to the row the mic was
+/// pressed on — never touching the user's unsent draft.
+///
 /// Issue #99 adds the zero-token lifecycle actions: Retire Bot (a confirmed
 /// `fleet.json` edit plus a best-effort daemon `kill` of the live worker)
 /// and Archive Session (a `state.json` key plus the same best-effort kill),
@@ -98,6 +103,24 @@ public final class FleetViewModel {
     public private(set) var sendErrorByEntry: [SidebarEntryID: String] = [:]
     public private(set) var sendingEntries: Set<SidebarEntryID> = []
     public let isDemoMode: Bool
+
+    // MARK: - Voice input state (issue #115)
+
+    /// The voice input's state machine (issue #115): idle → recording for
+    /// one row → transcribing for it → idle. The recording's target row is
+    /// captured at start, so the transcript goes to the row the mic was
+    /// pressed on even if the user switches rows while speaking.
+    public private(set) var voiceInputState: VoiceInputState = .idle
+    /// Error of the last voice input (missing config, recording failure,
+    /// empty transcript, transcription or auto-send failure); shown inline
+    /// under the composer with a dismiss button (issue #115).
+    public private(set) var voiceInputError: String?
+    /// Recording engine behind the mic button (issue #115); injected so
+    /// tests can substitute a fake.
+    public let voiceRecorder: any VoiceRecording
+    /// Transcription client (issue #115); injected so tests can substitute
+    /// a fake.
+    public let voiceTranscriber: any VoiceTranscribing
 
     // MARK: - Status-line action state (issue #38)
 
@@ -260,6 +283,12 @@ public final class FleetViewModel {
     }
 
     private var currentTarget: AttachTarget?
+    /// The row the current voice recording belongs to (issue #115); the
+    /// observable state only carries its key for the UI.
+    private var voiceTarget: SidebarEntry?
+    /// The temporary WAV of the current voice recording (issue #115),
+    /// deleted on every exit path (sent, cancelled, failed).
+    private var voiceAudioURL: URL?
     private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
@@ -272,6 +301,8 @@ public final class FleetViewModel {
         rosterService: RosterService,
         attacher: any SessionAttacher,
         sender: any SessionSender = DaemonSessionSender(),
+        voiceRecorder: any VoiceRecording = AVFoundationVoiceRecorder(),
+        voiceTranscriber: any VoiceTranscribing = OpenAIVoiceTranscriber(),
         creator: any SessionCreator = DaemonSessionCreator(),
         statusController: (any SessionStatusController)? = nil,
         fleetStore: FleetStore? = nil,
@@ -293,6 +324,8 @@ public final class FleetViewModel {
         self.rosterService = rosterService
         self.attacher = attacher
         self.sender = sender
+        self.voiceRecorder = voiceRecorder
+        self.voiceTranscriber = voiceTranscriber
         self.creator = creator
         self.statusController = statusController
         self.fleetStore = fleetStore
@@ -791,17 +824,42 @@ public final class FleetViewModel {
         // Read-only guard: nothing is ever sent to a subagent child
         // (issue #51) — even if a caller bypasses the read-only composer.
         guard !isViewingSubagentChild else { return }
-        let list = visibleList
-        let id = SidebarEntryID(list, key)
-        guard let entry = entriesByList[list]?[key] else { return }
-        guard !sendingEntries.contains(id), !wakeCoordinator.isWaking(id) else { return }
-
         let originalDraft = draft(for: key)
         let messageText = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !messageText.isEmpty else { return }
+        _ = await deliverMessage(
+            messageText,
+            mode: mode,
+            list: visibleList,
+            key: key,
+            draftToRestoreOnFailure: originalDraft
+        )
+    }
+
+    /// The one send pipeline shared by the composer (#43) and the voice
+    /// input's auto-send (issue #115): delivers `messageText` to the
+    /// `list`/`key` row exactly like a typed draft — waking offline rows,
+    /// attaching, recording `lastSentAt`, updating Recent order — without
+    /// reading or touching the draft itself. The voice path sends its
+    /// transcript while the user's half-written draft stays in the box;
+    /// `draftToRestoreOnFailure` is the composer path's consumed draft,
+    /// restored when its send fails. Returns false when no send was even
+    /// attempted (row missing, or a send/wake already in flight for it).
+    private func deliverMessage(
+        _ messageText: String,
+        mode: SendMode,
+        list: SidebarListKind,
+        key: String,
+        draftToRestoreOnFailure: String?
+    ) async -> Bool {
+        let id = SidebarEntryID(list, key)
+        guard let entry = entriesByList[list]?[key] else { return false }
+        guard !sendingEntries.contains(id), !wakeCoordinator.isWaking(id) else { return false }
 
         sendErrorByEntry.removeValue(forKey: id)
-        draftsByEntry.removeValue(forKey: id)
+        if draftToRestoreOnFailure != nil {
+            draftsByEntry.removeValue(forKey: id)
+        }
         sendingEntries.insert(id)
 
         let baseline = computePendingBaseline(for: id, text: messageText)
@@ -866,11 +924,121 @@ public final class FleetViewModel {
             wakeCoordinator.endWake(id)
             sendingEntries.remove(id)
             removePendingMessage(id: pending.id, for: id)
-            if draftsByEntry[id]?.isEmpty ?? true {
+            if let originalDraft = draftToRestoreOnFailure, draftsByEntry[id]?.isEmpty ?? true {
                 draftsByEntry[id] = originalDraft
             }
             sendErrorByEntry[id] = String(describing: error)
         }
+        return true
+    }
+
+    // MARK: - Voice input actions (issue #115)
+
+    /// Starts recording the mic for one sidebar row (issue #115). Requires
+    /// `state.voiceInput`; a missing config surfaces an actionable error
+    /// instead of a silent no-op, and a second start while a recording or
+    /// transcription is in flight is refused.
+    public func startVoiceRecording(for entry: SidebarEntry) {
+        guard voiceInputState == .idle else {
+            voiceInputError = VoiceInputError.alreadyActive.errorDescription
+            return
+        }
+        guard state.voiceInput != nil else {
+            voiceInputError = VoiceInputError.notConfigured.errorDescription
+            return
+        }
+        do {
+            voiceAudioURL = try voiceRecorder.startRecording()
+        } catch {
+            setVoiceInputError(error)
+            return
+        }
+        voiceTarget = entry
+        voiceInputError = nil
+        voiceInputState = .recording(targetKey: entry.key, startedAt: now())
+    }
+
+    /// Discards the current recording (issue #115): stops the mic, deletes
+    /// the temporary WAV, returns to idle — no transcription, no send.
+    public func cancelVoiceRecording() {
+        guard case .recording = voiceInputState else { return }
+        voiceRecorder.cancelRecording()
+        if let url = voiceAudioURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        voiceTarget = nil
+        voiceAudioURL = nil
+        voiceInputState = .idle
+    }
+
+    /// Stops the current recording and sends its transcript to the row the
+    /// mic was pressed on (issue #115): transcribe → delete the temporary
+    /// WAV → auto-send the trimmed text through the regular send pipeline
+    /// (`deliverMessage`), which wakes offline rows and never touches the
+    /// user's unsent draft. An empty transcript or any failure surfaces
+    /// `voiceInputError` and sends nothing.
+    public func stopAndSendVoiceRecording() async {
+        guard case let .recording(targetKey, _) = voiceInputState, let target = voiceTarget else {
+            return
+        }
+        let audioURL: URL
+        do {
+            audioURL = try voiceRecorder.stopRecording()
+        } catch {
+            voiceInputState = .idle
+            voiceTarget = nil
+            voiceAudioURL = nil
+            setVoiceInputError(error)
+            return
+        }
+        voiceAudioURL = audioURL
+        voiceInputState = .transcribing(targetKey: targetKey)
+        // Every exit path deletes the temporary WAV and returns to idle.
+        defer {
+            try? FileManager.default.removeItem(at: audioURL)
+            voiceInputState = .idle
+            voiceTarget = nil
+            voiceAudioURL = nil
+        }
+        do {
+            guard let config = state.voiceInput else {
+                throw VoiceInputError.notConfigured
+            }
+            let transcript = try await voiceTranscriber.transcribe(audioURL: audioURL, config: config)
+            let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else {
+                throw VoiceInputError.emptyTranscription
+            }
+            guard entriesByList[target.kind]?[target.key] != nil else {
+                throw VoiceInputError.targetMissing
+            }
+            // The auto-send keeps any unsent draft in the box: the
+            // transcript goes out as its own message (issue #115).
+            guard await deliverMessage(
+                text,
+                mode: .steer,
+                list: target.kind,
+                key: target.key,
+                draftToRestoreOnFailure: nil
+            ) else {
+                throw VoiceInputError.sendBusy
+            }
+        } catch {
+            setVoiceInputError(error)
+        }
+    }
+
+    /// Clears the inline voice input error (issue #115).
+    public func clearVoiceInputError() {
+        voiceInputError = nil
+    }
+
+    /// Surfaces a voice input error as user-facing text (issue #115): a
+    /// `VoiceInputError` renders its `errorDescription`, anything else its
+    /// plain description.
+    private func setVoiceInputError(_ error: Error) {
+        voiceInputError = (error as? VoiceInputError)?.errorDescription
+            ?? String(describing: error)
     }
 
     /// The one wake implementation, shared by send-on-offline (P6), the
