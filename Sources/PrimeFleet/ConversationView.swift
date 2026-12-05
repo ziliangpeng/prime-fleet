@@ -936,10 +936,10 @@ private struct ActivityGroupView: View {
     }
 
     private var groupHeaderLabel: String {
-        if let duration = group.duration {
-            return "\(group.summary) (\(DurationFormat.format(duration)))"
-        }
-        return group.summary
+        // Issue #116: thinking and tool durations are split inside the
+        // summary (`ran 3 tools 2.1s · thinking 16.4s`); no trailing total is
+        // appended on top of the split.
+        group.summaryWithDurations
     }
 }
 
