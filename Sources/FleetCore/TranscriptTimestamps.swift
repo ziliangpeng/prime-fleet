@@ -18,6 +18,7 @@ public extension ConversationItem {
         case let .compaction(item): return item.timestamp
         case let .error(item): return item.timestamp
         case let .spawnLine(item): return item.timestamp
+        case let .voiceClip(item): return item.timestamp
         }
     }
 }

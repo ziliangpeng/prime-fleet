@@ -152,6 +152,17 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   `Esc` dismisses the popover for the current token without unfocusing the composer; typing on
   re-opens it. None of the keys are intercepted while an input method has active marked text. The
   mention is plain text — no special wire protocol or routing.
+- Voice input (issues #115, #127): the mic button in the input bar records a 16 kHz WAV clip for one
+  row; Stop (or Space/Return on the focused mic button) immediately shows the recording as a
+  right-aligned **voice clip bubble** in the chat — a Play/Pause button, a clickable 24-bar waveform
+  (click a position to seek and play), and the clip duration (`0:08`, or `0:03 / 0:08` while playing) —
+  and the input bar returns to the idle mic button at once. Transcription runs silently in the
+  background: no "Transcribing…" state is ever shown. When it finishes, the transcript is sent as a
+  normal user message to the row the mic was pressed on (waking it if offline, never touching the
+  unsent draft), and the clip shows a compact `transcribed 1.4s` caption. A failed or empty
+  transcription shows the inline voice error and keeps the playable clip. Clips persist across
+  restarts (bounded to the 200 most recent) and stay playable after switching rows; Esc while
+  recording discards it without transcribing.
 - `Cmd+K` focuses the composer; with an empty draft it inserts `/` so the slash popover
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
   (keeping the text); with the popover closed it unfocuses the composer and returns focus

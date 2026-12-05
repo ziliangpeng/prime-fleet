@@ -26,22 +26,20 @@ public protocol VoiceTranscribing {
     func transcribe(audioURL: URL, config: VoiceInputConfig) async throws -> String
 }
 
-/// The voice input's state machine (issue #115): the mic starts a recording
-/// for one sidebar row (captured by `targetKey`), Stop transcribes it, and
-/// the transcript auto-sends to that same row even if the user switched
-/// rows while speaking.
+/// The voice input's state machine (issues #115, #127): the mic starts a
+/// recording for one sidebar row (captured by `targetKey`), and Stop saves
+/// a playable clip and returns to idle at once — transcription runs as
+/// silent background work with no state of its own, so the input bar never
+/// shows a "Transcribing…" placeholder.
 public enum VoiceInputState: Equatable, Sendable {
     case idle
     case recording(targetKey: String, startedAt: Date)
-    case transcribing(targetKey: String)
 
-    /// The key of the row the current recording/transcription belongs to,
-    /// nil when idle.
+    /// The key of the row the current recording belongs to, nil when idle.
     public var targetKey: String? {
         switch self {
         case .idle: return nil
         case let .recording(key, _): return key
-        case let .transcribing(key): return key
         }
     }
 }

@@ -1,0 +1,243 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// Unit tests for issue #127: the pure 16-bit PCM WAV analysis (duration +
+// normalized waveform bars, graceful degradation on bad data), the
+// `VoiceClipStore` round-trip (save, reload, transcription duration, eviction
+// cap with file deletion), and the chronological merge of voice clips into
+// projected conversation items. Everything runs against temp directories; no
+// real application support is ever touched.
+
+private func makeTempDir(_ prefix: String = "pf-voiceclip") -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func isoDate(_ raw: String) -> Date {
+    ISO8601DateFormatter().date(from: raw)!
+}
+
+/// Builds a synthetic 16-bit PCM WAV (issue #127): a minimal RIFF file with
+/// one `fmt ` and one `data` chunk holding `samples` interleaved per
+/// `channels`. Shared with the view model voice tests.
+func makeWavData(samples: [Int16], sampleRate: Int = 16_000, channels: Int = 1) -> Data {
+    var data = Data()
+    func appendUInt32(_ value: UInt32) {
+        withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+    }
+    func appendUInt16(_ value: UInt16) {
+        withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+    }
+    let dataSize = samples.count * 2 * channels
+    data.append(contentsOf: Array("RIFF".utf8))
+    appendUInt32(UInt32(36 + dataSize))
+    data.append(contentsOf: Array("WAVE".utf8))
+    data.append(contentsOf: Array("fmt ".utf8))
+    appendUInt32(16)
+    appendUInt16(1)  // PCM
+    appendUInt16(UInt16(channels))
+    appendUInt32(UInt32(sampleRate))
+    appendUInt32(UInt32(sampleRate * channels * 2))  // byte rate
+    appendUInt16(UInt16(channels * 2))  // block align
+    appendUInt16(16)  // bits per sample
+    data.append(contentsOf: Array("data".utf8))
+    appendUInt32(UInt32(dataSize))
+    for sample in samples {
+        appendUInt16(UInt16(bitPattern: sample))
+    }
+    return data
+}
+
+private func clipItem(
+    id: String,
+    timestamp: Date,
+    transcriptionDuration: TimeInterval? = nil
+) -> VoiceClipItem {
+    VoiceClipItem(
+        id: id,
+        audioURL: URL(fileURLWithPath: "/tmp/voice-clips/\(id).wav"),
+        duration: 8,
+        waveform: Array(repeating: 0.5, count: VoiceClipStore.waveformBarCount),
+        timestamp: timestamp,
+        transcriptionDuration: transcriptionDuration
+    )
+}
+
+// MARK: - WAV analysis
+
+@Test func wavAnalysisReadsDurationAndNormalizedWaveform() {
+    // One second at 16 kHz: the first half at amplitude 16000, the second
+    // at 8000 — the loud half normalizes to 1.0, the quiet half to 0.5.
+    let loud = Array(repeating: Int16(16_000), count: 8_000)
+    let quiet = Array(repeating: Int16(8_000), count: 8_000)
+    let analysis = WAVAudio.analyze(makeWavData(samples: loud + quiet), barCount: 24)
+
+    #expect(abs(analysis.duration - 1.0) < 0.001)
+    #expect(analysis.waveform.count == 24)
+    #expect(analysis.waveform[0] == 1.0)
+    #expect(abs(analysis.waveform[23] - 0.5) < 0.01)
+    #expect(analysis.waveform.allSatisfy { $0 >= WAVAudio.minimumBar && $0 <= 1.0 })
+}
+
+@Test func wavAnalysisClampsSilentBarsToTheVisibleMinimum() {
+    // A silent first half next to a loud second half: the silent bars clamp
+    // to the minimum so every bar stays visible (issue #127).
+    let silent = Array(repeating: Int16(0), count: 8_000)
+    let loud = Array(repeating: Int16(20_000), count: 8_000)
+    let analysis = WAVAudio.analyze(makeWavData(samples: silent + loud), barCount: 24)
+
+    #expect(abs(analysis.duration - 1.0) < 0.001)
+    #expect(analysis.waveform[0] == WAVAudio.minimumBar)
+    #expect(analysis.waveform[23] == 1.0)
+}
+
+@Test func wavAnalysisDegradesGracefullyOnBadData() {
+    let bad = [
+        Data("not a wav at all".utf8),
+        Data(),
+        Data([0x52, 0x49, 0x46]),  // truncated below a header
+    ]
+    for data in bad {
+        let analysis = WAVAudio.analyze(data, barCount: 24)
+        #expect(analysis.duration == 0)
+        #expect(analysis.waveform == Array(repeating: WAVAudio.minimumBar, count: 24))
+    }
+    // A non-PCM format is refused the same way (flat, zero duration).
+    let floatWav = makeWavData(samples: [1_000, -1_000])
+    // Rewrite the format tag to IEEE float (3): the parser must not treat
+    // the payload as 16-bit PCM.
+    var patched = floatWav
+    patched[20] = 3
+    patched[21] = 0
+    let analysis = WAVAudio.analyze(patched, barCount: 4)
+    #expect(analysis.duration == 0)
+    #expect(analysis.waveform.count == 4)
+}
+
+// MARK: - VoiceClipStore
+
+@Test func storeSavesAndReloadsClipsPerTargetKey() throws {
+    let dir = makeTempDir()
+    let store = VoiceClipStore(baseDirectory: dir)
+    let wav = makeWavData(samples: Array(repeating: Int16(12_000), count: 8_000))  // 0.5 s
+
+    let first = try store.save(wavData: wav, targetKey: "bot-alpha", timestamp: isoDate("2026-02-01T10:00:00Z"))
+    let second = try store.save(wavData: wav, targetKey: "bot-alpha", timestamp: isoDate("2026-02-01T10:01:00Z"))
+    _ = try store.save(wavData: wav, targetKey: "bot-beta", timestamp: isoDate("2026-02-01T10:02:00Z"))
+
+    // The audio files live under voice-clips/ next to the state directory.
+    #expect(FileManager.default.fileExists(atPath: first.audioURL.path))
+    #expect(first.audioURL.deletingLastPathComponent().lastPathComponent == "voice-clips")
+
+    // A fresh store instance reloads the clips from index.json, oldest
+    // first, with duration and waveform intact.
+    let reloaded = VoiceClipStore(baseDirectory: dir).clips(forKey: "bot-alpha")
+    #expect(reloaded.map(\.id) == [first.id, second.id])
+    #expect(abs(reloaded[0].duration - 0.5) < 0.001)
+    #expect(reloaded[0].waveform.count == VoiceClipStore.waveformBarCount)
+    #expect(reloaded[0].transcriptionDuration == nil)
+    #expect(VoiceClipStore(baseDirectory: dir).clips(forKey: "bot-beta").count == 1)
+    #expect(VoiceClipStore(baseDirectory: dir).clips(forKey: "bot-gamma").isEmpty)
+}
+
+@Test func storePersistsTranscriptionDurationAcrossInstances() throws {
+    let dir = makeTempDir()
+    let store = VoiceClipStore(baseDirectory: dir)
+    let clip = try store.save(
+        wavData: makeWavData(samples: Array(repeating: Int16(9_000), count: 4_000)),
+        targetKey: "bot-alpha",
+        timestamp: isoDate("2026-02-01T11:00:00Z")
+    )
+
+    #expect(store.updateTranscriptionDuration(clipID: clip.id, duration: 1.4))
+    // An unknown clip id reports failure instead of corrupting the index.
+    #expect(!store.updateTranscriptionDuration(clipID: "missing", duration: 2.0))
+
+    let reloaded = VoiceClipStore(baseDirectory: dir).clips(forKey: "bot-alpha")
+    #expect(reloaded.count == 1)
+    #expect(reloaded[0].transcriptionDuration == 1.4)
+}
+
+@Test func storeEvictsOldestClipsPastTheCapAndDeletesTheirFiles() throws {
+    let dir = makeTempDir()
+    let store = VoiceClipStore(baseDirectory: dir, maxClips: 2)
+    let wav = makeWavData(samples: Array(repeating: Int16(12_000), count: 4_000))
+
+    let oldest = try store.save(wavData: wav, targetKey: "bot-alpha", timestamp: isoDate("2026-02-01T12:00:00Z"))
+    let middle = try store.save(wavData: wav, targetKey: "bot-alpha", timestamp: isoDate("2026-02-01T12:01:00Z"))
+    let newest = try store.save(wavData: wav, targetKey: "bot-beta", timestamp: isoDate("2026-02-01T12:02:00Z"))
+
+    // The cap holds across target keys: the two most recent clips survive.
+    #expect(!FileManager.default.fileExists(atPath: oldest.audioURL.path))
+    #expect(FileManager.default.fileExists(atPath: middle.audioURL.path))
+    #expect(FileManager.default.fileExists(atPath: newest.audioURL.path))
+    #expect(VoiceClipStore(baseDirectory: dir).clips(forKey: "bot-alpha").map(\.id) == [middle.id])
+    #expect(VoiceClipStore(baseDirectory: dir).clips(forKey: "bot-beta").map(\.id) == [newest.id])
+}
+
+// MARK: - Chronological merge
+
+@Test func mergePlacesEachClipBeforeTheFirstItemAtOrAfterItsTimestamp() {
+    let base: [ConversationItem] = [
+        .user(UserMessageItem(id: "u1", text: "old", timestamp: isoDate("2026-02-01T10:00:00Z"))),
+        .user(UserMessageItem(id: "u2", text: "new", timestamp: isoDate("2026-02-01T10:05:00Z"))),
+    ]
+    let clip = clipItem(id: "c1", timestamp: isoDate("2026-02-01T10:03:00Z"))
+
+    let merged = VoiceClipMerge.items(clips: [clip], into: base)
+    #expect(merged.map(\.id) == ["u1", "c1", "u2"])
+}
+
+@Test func mergeAppendsTheClipAtTheEndWhenNoItemFollows() {
+    let base: [ConversationItem] = [
+        .user(UserMessageItem(id: "u1", text: "old", timestamp: isoDate("2026-02-01T10:00:00Z"))),
+    ]
+    let clip = clipItem(id: "c1", timestamp: isoDate("2026-02-01T10:03:00Z"))
+
+    #expect(VoiceClipMerge.items(clips: [clip], into: base).map(\.id) == ["u1", "c1"])
+    // An empty transcript shows the clip on its own.
+    #expect(VoiceClipMerge.items(clips: [clip], into: []).map(\.id) == ["c1"])
+}
+
+@Test func mergePassesItemsWithoutATimestampThroughInOrder() {
+    // Items without a timestamp never stop the search: the clip lands after
+    // them and before the next timestamped item (issue #127).
+    let base: [ConversationItem] = [
+        .user(UserMessageItem(id: "u1", text: "no time", timestamp: nil)),
+        .user(UserMessageItem(id: "u2", text: "timed", timestamp: isoDate("2026-02-01T10:05:00Z"))),
+    ]
+    let clip = clipItem(id: "c1", timestamp: isoDate("2026-02-01T10:03:00Z"))
+
+    #expect(VoiceClipMerge.items(clips: [clip], into: base).map(\.id) == ["u1", "c1", "u2"])
+
+    // With nothing timestamped after the clip, it lands at the very end.
+    let untimestamped: [ConversationItem] = [
+        .user(UserMessageItem(id: "u1", text: "no time", timestamp: nil)),
+    ]
+    #expect(VoiceClipMerge.items(clips: [clip], into: untimestamped).map(\.id) == ["u1", "c1"])
+}
+
+@Test func mergeSortsMultipleClipsAndKeepsEqualTimestampsStable() {
+    let base: [ConversationItem] = [
+        .user(UserMessageItem(id: "u1", text: "boundary", timestamp: isoDate("2026-02-01T10:05:00Z"))),
+    ]
+    // Handed over out of order; a clip recorded exactly at the item's
+    // timestamp still precedes it (the item's timestamp is >= the clip's).
+    let late = clipItem(id: "late", timestamp: isoDate("2026-02-01T10:06:00Z"))
+    let early = clipItem(id: "early", timestamp: isoDate("2026-02-01T10:01:00Z"))
+    let boundary = clipItem(id: "boundary", timestamp: isoDate("2026-02-01T10:05:00Z"))
+
+    let merged = VoiceClipMerge.items(clips: [late, early, boundary], into: base)
+    #expect(merged.map(\.id) == ["early", "boundary", "u1", "late"])
+    #expect(merged[1] == .voiceClip(boundary))
+}
+
+@Test func mergeWithoutClipsReturnsTheBaseItems() {
+    let base: [ConversationItem] = [
+        .user(UserMessageItem(id: "u1", text: "only", timestamp: nil)),
+    ]
+    #expect(VoiceClipMerge.items(clips: [], into: base) == base)
+}

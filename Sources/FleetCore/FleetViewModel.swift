@@ -52,6 +52,13 @@
 /// transcribes it, and the transcript auto-sends to the row the mic was
 /// pressed on — never touching the user's unsent draft.
 ///
+/// Issue #127 turns each recording into a playable voice clip bubble: the
+/// WAV is saved into a `VoiceClipStore` (bounded, restart-surviving), the
+/// clip appears in the chat at once with duration and waveform, the input
+/// bar returns to idle immediately, and transcription runs silently in the
+/// background — recording the elapsed time on the clip and delivering the
+/// transcript when it finishes.
+///
 /// Issue #99 adds the zero-token lifecycle actions: Retire Bot (a confirmed
 /// `fleet.json` edit plus a best-effort daemon `kill` of the live worker)
 /// and Archive Session (a `state.json` key plus the same best-effort kill),
@@ -104,11 +111,11 @@ public final class FleetViewModel {
     public private(set) var sendingEntries: Set<SidebarEntryID> = []
     public let isDemoMode: Bool
 
-    // MARK: - Voice input state (issue #115)
+    // MARK: - Voice input state (issues #115, #127)
 
-    /// The voice input's state machine (issue #115): idle → recording for
-    /// one row → transcribing for it → idle. The recording's target row is
-    /// captured at start, so the transcript goes to the row the mic was
+    /// The voice input's state machine (issues #115, #127): idle →
+    /// recording for one row → idle. The recording's target row is captured
+    /// at start, so the clip and its transcript go to the row the mic was
     /// pressed on even if the user switches rows while speaking.
     public private(set) var voiceInputState: VoiceInputState = .idle
     /// Error of the last voice input (missing config, recording failure,
@@ -121,6 +128,25 @@ public final class FleetViewModel {
     /// Transcription client (issue #115); injected so tests can substitute
     /// a fake.
     public let voiceTranscriber: any VoiceTranscribing
+    /// Voice clip persistence (issue #127); defaults to the directory
+    /// holding `state.json` so clips live next to the app state. Injected
+    /// so tests use a temp directory.
+    public let voiceClipStore: VoiceClipStore
+    /// Voice clips recorded for each sidebar row key (issue #127): merged
+    /// chronologically into `conversationItems` for the selected row and
+    /// reloaded from the store whenever the selection changes, so clips
+    /// stay playable across row switches and app restarts.
+    public private(set) var voiceClipsByKey: [String: [VoiceClipItem]] = [:]
+    /// Monotonic revision of `voiceClipsByKey` (issue #127), bumped on every
+    /// clip change; `conversationItemsRevision` combines it with the
+    /// conversation model's own revision so views observe both through one
+    /// integer.
+    public private(set) var voiceClipsRevision: UInt64 = 0
+    /// Background transcription tasks of saved voice clips (issue #127),
+    /// one per clip. `awaitPendingVoiceTranscriptions()` awaits them, so
+    /// tests verify the post-transcription state deterministically without
+    /// sleeping.
+    public private(set) var voiceTranscriptionTasks: [Task<Void, Never>] = []
 
     // MARK: - Status-line action state (issue #38)
 
@@ -284,6 +310,10 @@ public final class FleetViewModel {
     /// The temporary WAV of the current voice recording (issue #115),
     /// deleted on every exit path (sent, cancelled, failed).
     private var voiceAudioURL: URL?
+    /// The row key whose clips are currently loaded from the store (issue
+    /// #127); the selection-sync only reloads when this changes, so roster
+    /// refreshes never re-read the clip index.
+    private var loadedVoiceClipsKey: String?
     private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
@@ -298,6 +328,7 @@ public final class FleetViewModel {
         sender: any SessionSender = DaemonSessionSender(),
         voiceRecorder: any VoiceRecording = AVFoundationVoiceRecorder(),
         voiceTranscriber: any VoiceTranscribing = OpenAIVoiceTranscriber(),
+        voiceClipStore: VoiceClipStore? = nil,
         creator: any SessionCreator = DaemonSessionCreator(),
         statusController: (any SessionStatusController)? = nil,
         fleetStore: FleetStore? = nil,
@@ -321,6 +352,11 @@ public final class FleetViewModel {
         self.sender = sender
         self.voiceRecorder = voiceRecorder
         self.voiceTranscriber = voiceTranscriber
+        // The clip store defaults to the directory holding `state.json`
+        // (issue #127), so it follows the same state-file location the
+        // caller picked without a second parameter to keep in sync.
+        self.voiceClipStore = voiceClipStore
+            ?? VoiceClipStore(baseDirectory: store.url.deletingLastPathComponent())
         self.creator = creator
         self.statusController = statusController
         self.fleetStore = fleetStore
@@ -426,6 +462,24 @@ public final class FleetViewModel {
     public var selectedEntry: SidebarEntry? {
         guard let key = selectedKey else { return nil }
         return entriesByList[visibleList]?[key]
+    }
+
+    /// The selected row's transcript merged with its voice clips (issue
+    /// #127): the conversation model's own projection with the row's clips
+    /// interleaved chronologically. Reads both observable sources, so clip
+    /// and transcript changes both re-render the transcript view.
+    public var conversationItems: [ConversationItem] {
+        let base = conversation.items
+        guard let key = selectedKey else { return base }
+        guard let clips = voiceClipsByKey[key], !clips.isEmpty else { return base }
+        return VoiceClipMerge.items(clips: clips, into: base)
+    }
+
+    /// Revision of `conversationItems` (issue #127): the conversation
+    /// model's revision plus the voice clip revision, so a view observing
+    /// one integer sees both transcript and clip changes.
+    public var conversationItemsRevision: UInt64 {
+        conversation.itemsRevision + voiceClipsRevision
     }
 
     /// Returns the visible row at the 0-based top-to-bottom sidebar index (Pinned
@@ -573,6 +627,7 @@ public final class FleetViewModel {
         // dwell (#83).
         wakeCoordinator.select(entry: selectedEntry)
         syncStatusActionState()
+        syncVoiceClipsForSelection()
         syncAttachmentForSelection(forceReconnect: false)
     }
 
@@ -604,6 +659,7 @@ public final class FleetViewModel {
         // timer and its cancel rules.
         wakeCoordinator.select(entry: key.flatMap { entriesByList[list]?[$0] })
         syncStatusActionState()
+        syncVoiceClipsForSelection()
         syncAttachmentForSelection(forceReconnect: false)
     }
 
@@ -965,14 +1021,19 @@ public final class FleetViewModel {
         voiceInputState = .idle
     }
 
-    /// Stops the current recording and sends its transcript to the row the
-    /// mic was pressed on (issue #115): transcribe → delete the temporary
-    /// WAV → auto-send the trimmed text through the regular send pipeline
-    /// (`deliverMessage`), which wakes offline rows and never touches the
-    /// user's unsent draft. An empty transcript or any failure surfaces
-    /// `voiceInputError` and sends nothing.
+    /// Stops the current recording and shows it as a playable voice clip
+    /// (issues #115, #127): the WAV is saved into the voice clip store, the
+    /// clip appears in the chat right away, and the input bar returns to
+    /// idle immediately — transcription runs as a background task with no
+    /// visible "Transcribing…" state. When the transcription finishes, the
+    /// clip gains its `transcribed Ns` duration and the trimmed transcript
+    /// is auto-sent to the row the mic was pressed on through the regular
+    /// send pipeline (`deliverMessage`), which wakes offline rows and never
+    /// touches the user's unsent draft. A failure or empty transcript
+    /// surfaces `voiceInputError` and sends nothing, but the playable clip
+    /// stays.
     public func stopAndSendVoiceRecording() async {
-        guard case let .recording(targetKey, _) = voiceInputState, let target = voiceTarget else {
+        guard case .recording = voiceInputState, let target = voiceTarget else {
             return
         }
         let audioURL: URL
@@ -986,19 +1047,80 @@ public final class FleetViewModel {
             return
         }
         voiceAudioURL = audioURL
-        voiceInputState = .transcribing(targetKey: targetKey)
-        // Every exit path deletes the temporary WAV and returns to idle.
-        defer {
+
+        // Save the clip (issue #127): the WAV moves from the temporary
+        // location into the store, where it survives restarts and eviction
+        // only at the store's own cap. The temporary file is deleted on
+        // every path past the recorder stop.
+        let clip: VoiceClipItem
+        do {
+            clip = try voiceClipStore.save(
+                wavData: try Data(contentsOf: audioURL),
+                targetKey: target.key,
+                timestamp: now()
+            )
+        } catch {
             try? FileManager.default.removeItem(at: audioURL)
             voiceInputState = .idle
             voiceTarget = nil
             voiceAudioURL = nil
+            setVoiceInputError(error)
+            return
         }
+        try? FileManager.default.removeItem(at: audioURL)
+
+        // The clip is visible at once (issue #127) and the state machine is
+        // idle again; the projection merges the clip into the selected
+        // row's items through `conversationItems`.
+        voiceTarget = nil
+        voiceAudioURL = nil
+        voiceInputState = .idle
+        voiceClipsByKey[target.key, default: []].append(clip)
+        voiceClipsRevision &+= 1
+
+        // Transcription is silent background work (issue #127): a task per
+        // clip, tracked so tests can await it deterministically.
+        voiceTranscriptionTasks.append(
+            Task { [weak self] in
+                await self?.transcribeAndDeliver(clip: clip, target: target)
+            }
+        )
+    }
+
+    /// Awaits every pending voice transcription task (issue #127), oldest
+    /// first. Tests call this to verify the post-transcription state —
+    /// clip durations, delivered transcripts, surfaced errors — without
+    /// flaky sleeping on the background tasks.
+    public func awaitPendingVoiceTranscriptions() async {
+        var next = 0
+        while next < voiceTranscriptionTasks.count {
+            let task = voiceTranscriptionTasks[next]
+            next += 1
+            _ = await task.value
+        }
+    }
+
+    /// The background half of the voice stop flow (issue #127): transcribe
+    /// the saved clip, record the elapsed wall time on it (in memory and in
+    /// the store, so the caption survives restarts), and deliver the
+    /// trimmed transcript as a genuine user message to the recorded row.
+    /// The playable clip is never removed — a failure only surfaces
+    /// `voiceInputError`.
+    private func transcribeAndDeliver(clip: VoiceClipItem, target: SidebarEntry) async {
+        let startedAt = now()
         do {
             guard let config = state.voiceInput else {
                 throw VoiceInputError.notConfigured
             }
-            let transcript = try await voiceTranscriber.transcribe(audioURL: audioURL, config: config)
+            let transcript = try await voiceTranscriber.transcribe(audioURL: clip.audioURL, config: config)
+            let elapsed = now().timeIntervalSince(startedAt)
+            // The transcription itself succeeded, so its duration is shown
+            // even when the transcript turns out empty.
+            updateVoiceClip(clipID: clip.id, targetKey: target.key) {
+                $0.transcriptionDuration = elapsed
+            }
+            voiceClipStore.updateTranscriptionDuration(clipID: clip.id, duration: elapsed)
+
             let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else {
                 throw VoiceInputError.emptyTranscription
@@ -1020,6 +1142,29 @@ public final class FleetViewModel {
         } catch {
             setVoiceInputError(error)
         }
+    }
+
+    /// Updates one in-memory clip (issue #127) and bumps the revision so
+    /// the merged transcript re-renders.
+    private func updateVoiceClip(clipID: String, targetKey: String, mutate: (inout VoiceClipItem) -> Void) {
+        guard var clips = voiceClipsByKey[targetKey],
+            let position = clips.firstIndex(where: { $0.id == clipID })
+        else { return }
+        mutate(&clips[position])
+        voiceClipsByKey[targetKey] = clips
+        voiceClipsRevision &+= 1
+    }
+
+    /// Loads the selected row's clips from the store (issue #127). Guarded
+    /// by the loaded key, so it is cheap to call from every selection
+    /// change and roster refresh; a clip recorded mid-session for the
+    /// selected row is appended directly and never reloaded away.
+    private func syncVoiceClipsForSelection() {
+        let key = selectedKeys[visibleList]
+        guard key != loadedVoiceClipsKey else { return }
+        loadedVoiceClipsKey = key
+        guard let key else { return }
+        voiceClipsByKey[key] = voiceClipStore.clips(forKey: key)
     }
 
     /// Clears the inline voice input error (issue #115).
@@ -2479,6 +2624,9 @@ public final class FleetViewModel {
                 stateChanged = true
             }
         }
+        // The selected row's voice clips load once per selection change
+        // (issue #127): the guard inside skips the unchanged refreshes.
+        syncVoiceClipsForSelection()
 
         // Update unread indicators across both lists.
         for list in SidebarListKind.allCases {

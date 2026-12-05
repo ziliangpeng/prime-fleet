@@ -42,13 +42,17 @@ private final class FakeVoiceRecorder: VoiceRecording {
     var startError: Error?
     var stopError: Error?
     private(set) var recordedFiles: [URL] = []
+    /// The WAV bytes a started recording produces (issue #127): one second
+    /// of 16-bit PCM at 16 kHz, so saved clips carry a real duration and
+    /// waveform.
+    var wavData: Data = makeWavData(samples: Array(repeating: Int16(12_000), count: 16_000))
 
     func startRecording() throws -> URL {
         startCount += 1
         if let startError { throw startError }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("pf-voice-fake-\(UUID().uuidString).wav")
-        try Data("fake audio".utf8).write(to: url)
+        try wavData.write(to: url)
         recordedFiles.append(url)
         return url
     }
@@ -74,10 +78,35 @@ private final class FakeVoiceTranscriber: VoiceTranscribing {
 
     private(set) var calls: [Call] = []
     var result: Result<String, Error> = .success("")
+    /// Invoked inside each `transcribe` call (issue #127): lets a test move
+    /// an injected clock forward while the "request" is in flight, so the
+    /// measured transcription duration is exact.
+    var onCall: (() -> Void)?
 
     func transcribe(audioURL: URL, config: VoiceInputConfig) async throws -> String {
         calls.append(Call(audioPath: audioURL.path, model: config.model, prompt: config.prompt))
+        onCall?()
         return try result.get()
+    }
+}
+
+/// A mutable wall clock for the view model's `now` injection (issue #127):
+/// the measured transcription duration comes from `now()` deltas, so tests
+/// advance this clock inside the fake transcriber instead of sleeping.
+private final class FakeClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ date: Date) {
+        current = date
+    }
+
+    func now() -> Date {
+        lock.withLock { current }
+    }
+
+    func advance(_ seconds: TimeInterval) {
+        lock.withLock { current = current.addingTimeInterval(seconds) }
     }
 }
 
@@ -140,7 +169,9 @@ private func makeVoiceViewModel(
     recorder: FakeVoiceRecorder,
     transcriber: FakeVoiceTranscriber,
     sender: FakeVoiceSender,
-    withVoiceInput: Bool
+    withVoiceInput: Bool,
+    voiceClipStore: VoiceClipStore? = nil,
+    now: (@Sendable () -> Date)? = nil
 ) async -> FleetViewModel {
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
@@ -181,7 +212,9 @@ private func makeVoiceViewModel(
         attacher: UnusedAttacher(),
         sender: sender,
         voiceRecorder: recorder,
-        voiceTranscriber: transcriber
+        voiceTranscriber: transcriber,
+        voiceClipStore: voiceClipStore,
+        now: now ?? { Date() }
     )
     await vm.refreshNow()
     return vm
@@ -392,11 +425,32 @@ private func makeVoiceViewModel(
     vm.setDraft("Beta draft", for: "bot-beta")
 
     await vm.stopAndSendVoiceRecording()
+    // The clip is visible at once and the input bar is idle again, before
+    // the background transcription has delivered anything (issue #127).
     #expect(vm.voiceInputState == .idle)
     #expect(recorder.stopCount == 1)
+    #expect(vm.voiceInputError == nil)
+    let immediateClips = vm.conversationItems.filter {
+        if case .voiceClip = $0 { return true }
+        return false
+    }
+    #expect(immediateClips.count == 1)
+    if case let .voiceClip(clip) = immediateClips.first {
+        #expect(clip.transcriptionDuration == nil)
+        // The saved clip carries the recorded WAV's real duration and the
+        // store's waveform bars.
+        #expect(abs(clip.duration - 1.0) < 0.001)
+        #expect(clip.waveform.count == VoiceClipStore.waveformBarCount)
+    }
+
+    await vm.awaitPendingVoiceTranscriptions()
+    #expect(vm.voiceInputState == .idle)
     #expect(transcriber.calls.count == 1)
     #expect(transcriber.calls[0].model == "whisper-1")
     #expect(transcriber.calls[0].prompt == nil)
+    // The background transcription reads the clip saved in the store, not
+    // the recorder's temporary file (issue #127).
+    #expect(transcriber.calls[0].audioPath.contains("voice-clips"))
     #expect(sender.recordedSends() == [
         FakeVoiceSender.SendCall(
             activeSessionId: "live-alpha",
@@ -410,8 +464,11 @@ private func makeVoiceViewModel(
     #expect(vm.voiceInputError == nil)
     // The send recorded the row's lastSentAt like a typed send would.
     #expect(vm.state.lastSentAt["bot-alpha"] != nil)
-    // The temporary WAV was deleted.
+    // The temporary WAV was deleted; the stored clip file survives it.
     #expect(recorder.recordedFiles.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+    if case let .voiceClip(clip) = immediateClips.first {
+        #expect(FileManager.default.fileExists(atPath: clip.audioURL.path))
+    }
 }
 
 @Test @MainActor func cancelDiscardsAudioWithoutTranscribingOrSending() async {
@@ -455,10 +512,22 @@ private func makeVoiceViewModel(
     vm.startVoiceRecording(for: vm.visibleEntries[0])
 
     await vm.stopAndSendVoiceRecording()
+    await vm.awaitPendingVoiceTranscriptions()
     #expect(vm.voiceInputState == .idle)
     #expect(transcriber.calls.count == 1)
     #expect(sender.recordedSends().isEmpty)
     #expect(vm.voiceInputError != nil)
+    // The playable clip stays (issue #127) — with its transcription
+    // duration, since the transcription itself succeeded, just emptily.
+    let clips = vm.conversationItems.filter {
+        if case .voiceClip = $0 { return true }
+        return false
+    }
+    #expect(clips.count == 1)
+    if case let .voiceClip(clip) = clips.first {
+        #expect(clip.transcriptionDuration != nil)
+        #expect(FileManager.default.fileExists(atPath: clip.audioURL.path))
+    }
     #expect(recorder.recordedFiles.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
 }
 
@@ -478,10 +547,23 @@ private func makeVoiceViewModel(
     vm.startVoiceRecording(for: vm.visibleEntries[0])
 
     await vm.stopAndSendVoiceRecording()
+    // The clip is already visible and playable although the transcription
+    // is still failing in the background (issue #127).
     #expect(vm.voiceInputState == .idle)
+    await vm.awaitPendingVoiceTranscriptions()
     #expect(transcriber.calls.count == 1)
     #expect(sender.recordedSends().isEmpty)
     #expect(vm.voiceInputError == "Transcription failed: HTTP 500")
+    // The playable clip stays; a failed transcription records no duration.
+    let failedClips = vm.conversationItems.filter {
+        if case .voiceClip = $0 { return true }
+        return false
+    }
+    #expect(failedClips.count == 1)
+    if case let .voiceClip(clip) = failedClips.first {
+        #expect(clip.transcriptionDuration == nil)
+        #expect(FileManager.default.fileExists(atPath: clip.audioURL.path))
+    }
 
     // The state machine recovers cleanly: a new recording can start.
     transcriber.result = .success("Second try works")
@@ -489,6 +571,7 @@ private func makeVoiceViewModel(
     #expect(vm.voiceInputState != .idle)
     #expect(vm.voiceInputError == nil)
     await vm.stopAndSendVoiceRecording()
+    await vm.awaitPendingVoiceTranscriptions()
     #expect(sender.recordedSends().map(\.message) == ["Second try works"])
     #expect(vm.voiceInputState == .idle)
     #expect(recorder.recordedFiles.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
@@ -532,4 +615,138 @@ private func makeVoiceViewModel(
     #expect(vm.voiceInputError == "Recording failed: stop glitch")
     #expect(transcriber.calls.isEmpty)
     #expect(sender.recordedSends().isEmpty)
+}
+
+// MARK: - Voice clip flow (issue #127)
+
+private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
+    items.compactMap {
+        if case let .voiceClip(clip) = $0 { return clip }
+        return nil
+    }
+}
+
+@Test @MainActor func stopShowsClipImmediatelyThenBackgroundTranscriptionRecordsExactDuration() async throws {
+    let dir = makeTempDir("pf-voice-clipflow")
+    let recorder = FakeVoiceRecorder()
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .success("Hello from a fake bot.")
+    let sender = FakeVoiceSender()
+    // The fake transcriber moves the injected clock forward by exactly 1.4 s
+    // while "the request" is in flight, so the measured transcription
+    // duration is exact — no sleeping (issue #127).
+    let clock = FakeClock(isoDate("2026-02-01T12:00:00Z"))
+    transcriber.onCall = { clock.advance(1.4) }
+    let vm = await makeVoiceViewModel(
+        dir: dir,
+        recorder: recorder,
+        transcriber: transcriber,
+        sender: sender,
+        withVoiceInput: true,
+        now: { clock.now() }
+    )
+    let alpha = vm.visibleEntries.first { $0.key == "bot-alpha" }!
+    vm.startVoiceRecording(for: alpha)
+
+    await vm.stopAndSendVoiceRecording()
+    // Immediate state (issue #127): idle input bar, playable clip visible,
+    // no error, nothing transcribed or sent yet.
+    #expect(vm.voiceInputState == .idle)
+    #expect(vm.voiceInputError == nil)
+    #expect(transcriber.calls.isEmpty)
+    #expect(sender.recordedSends().isEmpty)
+    let immediate = voiceClips(in: vm.conversationItems)
+    #expect(immediate.count == 1)
+    #expect(immediate[0].transcriptionDuration == nil)
+
+    await vm.awaitPendingVoiceTranscriptions()
+    // Post-transcription state: the clip carries the exact elapsed duration
+    // and the transcript was delivered as a user message.
+    let finished = voiceClips(in: vm.conversationItems)
+    #expect(finished.count == 1)
+    // `Date` arithmetic at epoch magnitude rounds to ~1e-7, so the exact
+    // 1.4 s the fake clock advanced is compared with a tight tolerance.
+    #expect(abs((finished[0].transcriptionDuration ?? -1) - 1.4) < 0.001)
+    #expect(sender.recordedSends().map(\.message) == ["Hello from a fake bot."])
+    #expect(vm.voiceInputError == nil)
+
+    // The duration is persisted in the store, so it survives a reload.
+    let reloaded = VoiceClipStore(baseDirectory: dir).clips(forKey: "bot-alpha")
+    #expect(reloaded.count == 1)
+    #expect(abs((reloaded[0].transcriptionDuration ?? -1) - 1.4) < 0.001)
+    #expect(reloaded[0].id == finished[0].id)
+}
+
+@Test @MainActor func voiceClipsReloadFromTheStoreOnSelectionAndRestart() async throws {
+    let dir = makeTempDir("pf-voice-reload")
+    let recorder = FakeVoiceRecorder()
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .success("Restart survivor")
+    let sender = FakeVoiceSender()
+    let clock = FakeClock(isoDate("2026-02-01T12:00:00Z"))
+    transcriber.onCall = { clock.advance(0.8) }
+
+    let first = await makeVoiceViewModel(
+        dir: dir,
+        recorder: recorder,
+        transcriber: transcriber,
+        sender: sender,
+        withVoiceInput: true,
+        now: { clock.now() }
+    )
+    let alpha = first.visibleEntries.first { $0.key == "bot-alpha" }!
+    first.startVoiceRecording(for: alpha)
+    await first.stopAndSendVoiceRecording()
+    await first.awaitPendingVoiceTranscriptions()
+    #expect(voiceClips(in: first.conversationItems).count == 1)
+
+    // A second view model over the same state directory (an app restart)
+    // reloads the selected row's clips from the store (issue #127).
+    let second = await makeVoiceViewModel(
+        dir: dir,
+        recorder: recorder,
+        transcriber: transcriber,
+        sender: sender,
+        withVoiceInput: true
+    )
+    let reloaded = voiceClips(in: second.conversationItems)
+    #expect(reloaded.count == 1)
+    #expect(abs((reloaded[0].transcriptionDuration ?? -1) - 0.8) < 0.001)
+    #expect(FileManager.default.fileExists(atPath: reloaded[0].audioURL.path))
+
+    // Switching rows hides the clip; switching back shows it again.
+    second.select("bot-beta")
+    #expect(voiceClips(in: second.conversationItems).isEmpty)
+    second.select("bot-alpha")
+    #expect(voiceClips(in: second.conversationItems).count == 1)
+}
+
+@Test @MainActor func clipRecordedForAnUnselectedRowAppearsOnlyThere() async throws {
+    let dir = makeTempDir("pf-voice-otherview")
+    let recorder = FakeVoiceRecorder()
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .success("Sent to the recorded row")
+    let sender = FakeVoiceSender()
+    let vm = await makeVoiceViewModel(
+        dir: dir,
+        recorder: recorder,
+        transcriber: transcriber,
+        sender: sender,
+        withVoiceInput: true
+    )
+    let alpha = vm.visibleEntries.first { $0.key == "bot-alpha" }!
+    let beta = vm.visibleEntries.first { $0.key == "bot-beta" }!
+
+    // The mic was pressed on alpha; the user reads beta while speaking.
+    vm.startVoiceRecording(for: alpha)
+    vm.select(beta.key)
+    await vm.stopAndSendVoiceRecording()
+    await vm.awaitPendingVoiceTranscriptions()
+
+    // The clip (and the transcript) belong to alpha, not to the viewed row.
+    #expect(voiceClips(in: vm.conversationItems).isEmpty)
+    #expect(sender.recordedSends().map(\.message) == ["Sent to the recorded row"])
+    #expect(sender.recordedSends().first?.activeSessionId == "live-alpha")
+    vm.select(alpha.key)
+    #expect(voiceClips(in: vm.conversationItems).count == 1)
 }

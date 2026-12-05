@@ -271,10 +271,13 @@ struct InputBarView: View {
         }
     }
 
-    /// The mic / stop / transcribing controls of voice input (issue #115).
-    /// A recording belongs to one row at a time, so while one is in flight
+    /// The mic / stop controls of voice input (issues #115, #127). A
+    /// recording belongs to one row at a time, so while one is in flight
     /// its controls replace the mic button on every row's input bar — the
-    /// transcript still goes to the row the mic was pressed on.
+    /// clip and its transcript still go to the row the mic was pressed on.
+    /// Stopping returns straight to the idle mic button: transcription runs
+    /// silently in the background (issue #127), with no "Transcribing…"
+    /// state here.
     @ViewBuilder
     private var voiceControls: some View {
         switch viewModel.voiceInputState {
@@ -316,17 +319,8 @@ struct InputBarView: View {
                             .foregroundStyle(.red)
                     }
                     .buttonStyle(.borderless)
-                    .help("Stop recording and send the transcript")
+                    .help("Stop recording, keep the clip, and send its transcript")
                 )
-            }
-
-        case .transcribing:
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Transcribing…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
     }
