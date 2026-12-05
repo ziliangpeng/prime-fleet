@@ -867,14 +867,15 @@ private struct VoiceClipBubbleView: View {
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
-                        .frame(minWidth: 58, alignment: .trailing)
+                        .lineLimit(1)
+                        .frame(minWidth: 78, alignment: .trailing)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
 
                 if let transcription = clip.transcriptionDuration {
-                    Text("transcribed \(Self.transcriptionLabel(transcription))")
+                    Text("transcribed \(Self.formatDuration(transcription))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -914,20 +915,15 @@ private struct VoiceClipBubbleView: View {
 
     private var durationLabel: String {
         if isClipLoaded {
-            return "\(Self.clockLabel(player.currentTime)) / \(Self.clockLabel(clip.duration))"
+            return "\(Self.formatDuration(player.currentTime)) / \(Self.formatDuration(clip.duration))"
         }
-        return Self.clockLabel(clip.duration)
+        return Self.formatDuration(clip.duration)
     }
 
-    /// `0:08`-style whole-second clock label.
-    static func clockLabel(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded(.down)))
-        return "\(total / 60):\(String(format: "%02d", total % 60))"
-    }
-
-    /// Compact transcription duration caption (issue #127): one decimal
-    /// under a minute (`1.4s`), whole minutes and seconds above (`1m 12s`).
-    static func transcriptionLabel(_ seconds: TimeInterval) -> String {
+    /// Compact duration label shared by the clip bubble and its
+    /// transcription caption (issue #129): one decimal under a minute
+    /// (`8.4s`), whole minutes and seconds above (`1m 12s`).
+    static func formatDuration(_ seconds: TimeInterval) -> String {
         let clamped = max(0, seconds)
         if clamped < 60 {
             return String(format: "%.1fs", clamped)
