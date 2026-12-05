@@ -45,6 +45,27 @@ struct InputBarView: View {
     /// jumping to the end of the text.
     @State private var pendingCursorUTF16: Int? = nil
 
+    /// Whether the composer's editor currently owns keyboard focus — the
+    /// Field Index dock's focus cue (issue #141).
+    private var isComposerFocused: Bool {
+        composerFocus.wrappedValue == .composer
+    }
+
+    /// The editor box's border color (issue #141): the moss accent while the
+    /// composer is focused on Field Index; the skin's resting border
+    /// otherwise.
+    private var composerBorderColor: AnyShapeStyle {
+        skin.id == .fieldIndex && isComposerFocused
+            ? AnyShapeStyle(skin.accent)
+            : AnyShapeStyle(skin.composerBorder)
+    }
+
+    /// The editor box's border width (issue #141): 1.25 pt for Field Index's
+    /// focused moss border, 1 pt otherwise.
+    private var composerBorderWidth: CGFloat {
+        skin.id == .fieldIndex && isComposerFocused ? 1.25 : 1
+    }
+
     private var draftBinding: Binding<String> {
         Binding(
             get: { viewModel.draft(for: entry.key) },
@@ -161,9 +182,13 @@ struct InputBarView: View {
                 skin.composerBackground,
                 in: RoundedRectangle(cornerRadius: skin.composerCornerRadius)
             )
+            // Issue #141: on Field Index the editor box's border takes the
+            // moss accent at 1.25 pt while the composer is focused — the
+            // composer's dock cue; the other skins keep their constant 1 pt
+            // border.
             .overlay(
                 RoundedRectangle(cornerRadius: skin.composerCornerRadius)
-                    .stroke(skin.composerBorder, lineWidth: 1)
+                    .stroke(composerBorderColor, lineWidth: composerBorderWidth)
             )
             // The slash popover (issue #94): an inline list directly above
             // the input box, never an anchored system popover.
@@ -240,7 +265,15 @@ struct InputBarView: View {
         }
         .padding(.horizontal, skin.composerPadding.width)
         .padding(.vertical, skin.composerPadding.height)
-        .background(.bar)
+        // Issue #141: Field Index docks the composer in its soft sage
+        // archival footer (the pane's `SkinHairline` above this bar draws the
+        // dock's crisp top rule); the other skins keep the system bar
+        // material.
+        .background(
+            skin.id == .fieldIndex
+                ? AnyShapeStyle(FieldIndexPalette.dockBackground)
+                : AnyShapeStyle(.bar)
+        )
         // The slash session follows the draft and its sources (issue #94):
         // every text change re-parses; model, thinking and skill lists arrive
         // asynchronously; the row itself (online state) changes with the
@@ -570,7 +603,14 @@ struct StatusLineView: View {
                 }
                 Spacer(minLength: 0)
             }
-            .font(.caption2)
+            // Issue #141: Field Index reads the status line in its crisp
+            // monospaced ledger typography; the other skins keep the system
+            // caption.
+            .font(
+                skin.id == .fieldIndex
+                    ? .system(.caption2, design: .monospaced)
+                    : .caption2
+            )
             .foregroundStyle(.secondary)
             .help(lineUsageTooltip)
             .task(id: statusLoadKey) {

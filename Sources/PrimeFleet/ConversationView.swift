@@ -583,6 +583,11 @@ private struct PendingMessageBubble: View {
 }
 
 private struct ConversationItemRow: View, Equatable {
+    /// The active skin (issue #141): read here (and in the subviews) from
+    /// the environment, never stored — the environment is not part of the
+    /// `Equatable` fast path, so a skin switch re-bodies the row while a
+    /// streaming delta still only re-bodies the changed row.
+    @Environment(\.fleetSkin) private var skin
     let item: ConversationItem
     /// Issue #76: whether the item's gutter time repeats the previous row's
     /// minute (rendered dimmer).
@@ -614,9 +619,16 @@ private struct ConversationItemRow: View, Equatable {
     var body: some View {
         // Design A (issue #76): a narrow left gutter with the item's own
         // time, aligned to its first line; the gutter carries the hover
-        // tooltip.
+        // tooltip. Field Index (issue #141) rules the ledger off with a
+        // subtle vertical hairline between the timestamp column and the
+        // transcript body.
         HStack(alignment: .top, spacing: 8) {
             GutterTimeView(date: item.timestamp, dimmed: gutterDimmed)
+            if skin.id == .fieldIndex {
+                Rectangle()
+                    .fill(skin.hairlineColor.opacity(0.55))
+                    .frame(width: skin.hairlineWidth)
+            }
             rowContent
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -792,16 +804,60 @@ private struct UserMessageBubble: View {
     var body: some View {
         HStack {
             Spacer(minLength: 60)
-            Text(item.text)
-                .textSelection(.enabled)
-                .foregroundStyle(skin.userBubbleText)
-                .padding(.horizontal, skin.bubbleHorizontalPadding)
-                .padding(.vertical, skin.bubbleVerticalPadding)
-                .background(
-                    skin.userBubbleFill,
-                    in: RoundedRectangle(cornerRadius: skin.messageCornerRadius)
+            VStack(alignment: .trailing, spacing: 3) {
+                // Field Index (issue #141): a compact monospaced `YOU`
+                // eyebrow above the asymmetric sage ledger bubble.
+                if skin.id == .fieldIndex {
+                    Text("YOU")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundStyle(FieldIndexPalette.mutedSage)
+                }
+                Text(item.text)
+                    .textSelection(.enabled)
+                    .foregroundStyle(skin.userBubbleText)
+                    .padding(.horizontal, skin.bubbleHorizontalPadding)
+                    .padding(.vertical, skin.bubbleVerticalPadding)
+                    .background(bubbleShape)
+                    .overlay(bubbleBorder)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// The bubble's fill shape: the skin's symmetric rounded rectangle, or
+    /// Field Index's asymmetric ledger corners (issue #141) — a flat
+    /// bottom-right corner where the turn meets the paper. `AnyShape`
+    /// because the two skins' shapes are different concrete types.
+    private var bubbleShape: AnyShape {
+        if skin.id == .fieldIndex {
+            AnyShape(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 11,
+                    bottomLeadingRadius: 11,
+                    bottomTrailingRadius: 3,
+                    topTrailingRadius: 11,
+                    style: .continuous
                 )
-                .fixedSize(horizontal: false, vertical: true)
+            )
+        } else {
+            AnyShape(RoundedRectangle(cornerRadius: skin.messageCornerRadius))
+        }
+    }
+
+    /// Field Index's subtle 1 pt moss bubble border (issue #141); the other
+    /// skins keep their borderless fill.
+    @ViewBuilder
+    private var bubbleBorder: some View {
+        if skin.id == .fieldIndex {
+            UnevenRoundedRectangle(
+                topLeadingRadius: 11,
+                bottomLeadingRadius: 11,
+                bottomTrailingRadius: 3,
+                topTrailingRadius: 11,
+                style: .continuous
+            )
+            .strokeBorder(FieldIndexPalette.userBubbleBorder, lineWidth: 1)
         }
     }
 }
@@ -922,11 +978,26 @@ private struct VoiceClipBubbleView: View {
 }
 
 private struct AssistantMessageView: View {
+    @Environment(\.fleetSkin) private var skin
     let item: AssistantMessageItem
 
     var body: some View {
-        MarkdownBlocksView(blocks: item.blocks)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        // Field Index (issue #141): the flat editorial assistant turn — a
+        // crisp monospaced `AGENT` eyebrow above the text, laid directly on
+        // the warm paper canvas with no bubble.
+        if skin.id == .fieldIndex {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("AGENT")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .tracking(1.0)
+                    .foregroundStyle(FieldIndexPalette.mutedSage)
+                MarkdownBlocksView(blocks: item.blocks)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            MarkdownBlocksView(blocks: item.blocks)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -939,6 +1010,19 @@ private struct ActivityGroupView: View {
     @State private var expandedEntryIDs: Set<String> = []
 
     var body: some View {
+        // Field Index (issue #141): the collapsed activity renders as an
+        // editorial ledger card — a 4 pt sage card with a 2.5 pt left moss
+        // accent bar, a monospaced uppercase header (`TOOL` / `THINKING` /
+        // `ACTIVITY` + duration) and the same expand/collapse behavior.
+        switch skin.id {
+        case .fieldIndex:
+            fieldIndexBody
+        case .classic, .atmosphericPrecision, .quietInstrument, .emberGraphite:
+            defaultBody
+        }
+    }
+
+    private var defaultBody: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 isExpanded.toggle()
@@ -964,25 +1048,91 @@ private struct ActivityGroupView: View {
             .buttonStyle(.plain)
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(group.entries.enumerated()), id: \.element.id) { index, entry in
-                        ActivityEntryRow(
-                            entry: entry,
-                            dimmed: index < entryDimmed.count ? entryDimmed[index] : false,
-                            isExpanded: expandedEntryIDs.contains(entry.id),
-                            onToggle: {
-                                if expandedEntryIDs.contains(entry.id) {
-                                    expandedEntryIDs.remove(entry.id)
-                                } else {
-                                    expandedEntryIDs.insert(entry.id)
-                                }
-                            }
-                        )
+                expandedEntries
+            }
+        }
+    }
+
+    /// The Field Index ledger card (issue #141): the sage card ground with
+    /// its left moss accent bar and hairline border, the monospaced
+    /// uppercase header with the group's total duration, the same
+    /// expand/collapse machinery as the default body.
+    private var fieldIndexBody: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                isExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(FieldIndexPalette.mutedSage)
+                    Text(ledgerHeaderLabel)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .tracking(1.0)
+                        .foregroundStyle(FieldIndexPalette.mutedSage)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if group.entries.contains(where: \.isRunning) {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    if group.entries.contains(where: \.isError) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(skin.statusError)
+                    }
+                    Spacer(minLength: 4)
+                    if let duration = group.duration {
+                        Text(DurationFormat.format(duration))
+                            .font(.system(.caption2, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(FieldIndexPalette.mutedSage)
                     }
                 }
-                // Issue #76: the entries' own gutter column provides the
-                // indent, so all gutter times line up in one column with
-                // the items above.
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                expandedEntries
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(FieldIndexPalette.activityCard)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(skin.hairlineColor, lineWidth: skin.hairlineWidth)
+        )
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 1.25, style: .continuous)
+                .fill(skin.accent)
+                .frame(width: 2.5)
+                .padding(.vertical, 6)
+        }
+    }
+
+    /// The expanded entries, shared by both bodies (issue #76: the entries'
+    /// own gutter column provides the indent, so all gutter times line up in
+    /// one column with the items above).
+    private var expandedEntries: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(group.entries.enumerated()), id: \.element.id) { index, entry in
+                ActivityEntryRow(
+                    entry: entry,
+                    dimmed: index < entryDimmed.count ? entryDimmed[index] : false,
+                    isExpanded: expandedEntryIDs.contains(entry.id),
+                    onToggle: {
+                        if expandedEntryIDs.contains(entry.id) {
+                            expandedEntryIDs.remove(entry.id)
+                        } else {
+                            expandedEntryIDs.insert(entry.id)
+                        }
+                    }
+                )
             }
         }
     }
@@ -992,6 +1142,18 @@ private struct ActivityGroupView: View {
         // summary (`ran 3 tools 2.1s · thinking 16.4s`); no trailing total is
         // appended on top of the split.
         group.summaryWithDurations
+    }
+
+    /// The Field Index card's header word (issue #141): `TOOL` when the run
+    /// executed tools, `THINKING` for a thinking-only run, `ACTIVITY`
+    /// otherwise; the group's total duration rides on the trailing edge.
+    private var ledgerHeaderLabel: String {
+        if group.toolCount > 0 { return "TOOL" }
+        if group.entries.contains(where: { entry in
+            if case .thinking = entry.kind { return true }
+            return false
+        }) { return "THINKING" }
+        return "ACTIVITY"
     }
 }
 
