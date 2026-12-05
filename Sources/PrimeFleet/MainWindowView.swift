@@ -2,12 +2,14 @@ import AppKit
 import FleetCore
 import SwiftUI
 
-/// Two-pane main window: sidebar on the left, conversation and input bar on the right (P1).
-/// Hosts the New Session sheet (issue #27), opened from the sidebar's "+" and
-/// the Sidebar menu's "New Session" (Cmd+N). Issue #50 adds the subagent tree
-/// panel as a trailing column on the right, hidden below a minimum window
-/// width (~900 pt); issue #64 makes the panel user-resizable through a drag
-/// handle on its leading edge.
+/// The main window shell (P1): hosts the New Session sheet (issue #27),
+/// the window-level key monitors, and the per-skin root router (issue
+/// #144). The shell owns everything that must survive a skin switch —
+/// `AppRuntime`-level state, the `VoiceClipPlayer`, the `WindowFocusState`,
+/// the `FocusCycleKeyMonitor`, `NewSessionSheetView`, the modal dialogs and
+/// the persisted skin id — and hands the live window state to the active
+/// skin's root view through a `SkinRootContext`, so a skin owns its whole
+/// layout inside the window canvas without the shell re-rendering it.
 struct MainWindowView: View {
     let viewModel: FleetViewModel
     @Bindable var newSessionFlow: NewSessionFlow
@@ -26,19 +28,13 @@ struct MainWindowView: View {
 
     /// The active skin's tokens (issue #136): resolved from the persisted
     /// selection and injected into the window's whole tree below, so every
-    /// pane reads `@Environment(\.fleetSkin)` and a switch repaints live
-    /// over the same view tree (scroll position, drafts and voice playback
-    /// survive — no `.id()` teardown).
+    /// pane reads `@Environment(\.fleetSkin)`. Switching skins swaps the
+    /// routed root view (issue #144); drafts live in the view model and
+    /// voice playback in the app-level player, so they survive the swap.
     private var skin: FleetSkin {
         (FleetSkinID(rawValue: selectedSkinIDRaw) ?? .fieldIndex).skin
     }
 
-    /// Below this window width the subagent panel stays hidden (issue #50).
-    static let subagentPanelMinWindowWidth: CGFloat = 900
-
-    /// The panel width while a resize drag is in progress (issue #64); nil
-    /// when no drag runs, so the panel shows the persisted width.
-    @State private var dragWidth: Double?
     /// The window's keyboard focus (issue #94): the sidebar list, the
     /// composer, and the mic button (issue #119) register here, so `Esc` in
     /// the composer can hand focus back to the sidebar (and its arrow-key
@@ -56,86 +52,49 @@ struct MainWindowView: View {
     /// `@FocusState` binding; installed once on appear.
     @State private var focusCycleMonitor: FocusCycleKeyMonitor?
 
-    var body: some View {
-        GeometryReader { geo in
-            let panelFits = geo.size.width >= Self.subagentPanelMinWindowWidth
-            // Read in the body so the window tracks the flag and re-renders
-            // when it changes (a read inside a Binding closure alone is not
-            // observed).
-            let panelWanted = viewModel.isSubagentPanelVisible
-            let panelShown = panelFits && panelWanted
-            // The widest width the panel may take in this window: the split
-            // view keeps its ~587 pt minimum, so a wider panel overflows the
-            // HStack and clips the sidebar and the panel (PR #68 review).
-            let panelMaxWidth = SubagentPanelWidth.maxWidth(
-                windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
-            )
-            // The rendered width: the stored preference capped for this
-            // window (the stored value itself stays as chosen for wider
-            // windows); a drag in progress shows its live width, capped by
-            // the same limit so the panel never overflows mid-drag.
-            let panelWidth = dragWidth ?? SubagentPanelWidth.effective(
-                viewModel.subagentPanelWidth,
-                windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
-            )
-            HStack(spacing: 0) {
-                NavigationSplitView {
-                    SidebarView(
-                        viewModel: viewModel,
-                        newSessionFlow: newSessionFlow,
-                        commandKeyMonitor: commandKeyMonitor,
-                        sidebarFocus: $appFocus
-                    )
-                        .navigationSplitViewColumnWidth(
-                            min: skin.sidebarMinWidth,
-                            ideal: skin.sidebarIdealWidth,
-                            max: skin.sidebarMaxWidth
-                        )
-                } detail: {
-                    ConversationView(
-                        viewModel: viewModel,
-                        voiceClipPlayer: voiceClipPlayer,
-                        composerFocus: $appFocus,
-                        composerPopoverOpen: $focusState.isComposerPopoverOpen,
-                        isVoiceButtonFocused: focusState.isVoiceButtonFocused
-                    )
-                }
-                .frame(maxWidth: .infinity)
+    /// The shared window state handed to the active skin's root view
+    /// (issue #144): one struct, so a skin root sees everything the shell
+    /// keeps alive across a skin switch (model, runtime state, voice
+    /// player, live focus, focus binding) plus small helpers.
+    private var rootContext: SkinRootContext {
+        SkinRootContext(
+            viewModel: viewModel,
+            newSessionFlow: newSessionFlow,
+            commandKeyMonitor: commandKeyMonitor,
+            voiceClipPlayer: voiceClipPlayer,
+            focusState: focusState,
+            appFocus: $appFocus
+        )
+    }
 
-                if panelShown {
-                    SubagentPanelResizeHandle(
-                        committedWidth: viewModel.subagentPanelWidth,
-                        onResize: { dragWidth = min(SubagentPanelWidth.normalized($0), panelMaxWidth) },
-                        onEnd: { width in
-                            dragWidth = nil
-                            viewModel.setSubagentPanelWidth(width)
-                        }
-                    )
-                    SubagentPanelView(viewModel: viewModel)
-                        .frame(width: panelWidth)
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-            // The window's canvas (issue #136): Classic keeps it transparent
-            // over the native window chrome; a skin paints the whole window
-            // behind its panes, so every gap (the resize handle's strip, the
-            // composer's margins) lands on the skin's surface.
-            .background(skin.windowBackground)
-            // A hidden panel ends any drag: without this a live drag width
-            // captured before the panel hid (window narrowed below 900 pt,
-            // or the user toggled the panel off mid-drag) would survive as
-            // a stale value and apply when the panel comes back (PR #68
-            // review). The handle resets its own drag anchor on disappear.
-            .onChange(of: panelShown) { _, shown in
-                if !shown { dragWidth = nil }
-            }
+    /// The window's content: routed by the active skin id, exhaustively
+    /// (no `default:`), so a new skin without a root view is a compile
+    /// error, not a silent Classic (issue #144). Each root gets the same
+    /// context; a bespoke layout renders entirely inside its own file, so
+    /// parallel mockup implementations cannot conflict with each other.
+    @ViewBuilder
+    private var skinRoot: some View {
+        switch skin.id {
+        case .fieldIndex:
+            FieldIndexRootView(context: rootContext)
+        case .atmosphericPrecision:
+            AtmosphericPrecisionRootView(context: rootContext)
+        case .quietInstrument:
+            QuietInstrumentRootView(context: rootContext)
+        case .emberGraphite:
+            EmberGraphiteRootView(context: rootContext)
+        case .classic:
+            ClassicRootView(context: rootContext)
         }
-        .frame(minWidth: 740, minHeight: 480)
-        // Issue #136: the skin is injected once at the window's root. The
-        // tree below is never torn down on a switch — the environment value
-        // change re-renders in place.
+    }
+
+    var body: some View {
+        skinRoot
+            .frame(minWidth: 740, minHeight: 480)
+        // Issue #136: the skin is injected once at the window's root, so
+        // every pane below reads `@Environment(\.fleetSkin)`. Switching
+        // skins swaps the routed root view (issue #144); the shell —
+        // runtime, monitors, sheets, voice player — stays mounted.
         .environment(\.fleetSkin, skin)
         .sheet(isPresented: $newSessionFlow.isPresented) {
             NewSessionSheetView(viewModel: viewModel, flow: newSessionFlow)
@@ -227,78 +186,5 @@ struct MainWindowView: View {
                 return true
             }
         )
-    }
-}
-
-/// The drag handle on the subagent panel's leading edge (issue #64): a thin
-/// divider-like strip the user drags horizontally to resize the panel.
-/// Dragging left widens, dragging right narrows. The cursor becomes the
-/// horizontal-resize arrow while it hovers the strip (`.onHover` — no global
-/// event monitors, no permission prompts). The drag's live width flows back
-/// through `onResize`; `onEnd` commits it, so `state.json` is written once
-/// per drag, not on every move.
-private struct SubagentPanelResizeHandle: View {
-    /// The panel's persisted width. It does not change while a drag runs
-    /// (only `onEnd` writes it), so it is a stable anchor for the delta.
-    let committedWidth: Double
-    /// Applies a raw width while the drag is in progress (already clamped
-    /// by the caller).
-    let onResize: (Double) -> Void
-    /// Commits the final width when the drag ends.
-    let onEnd: (Double) -> Void
-
-    /// The committed width captured at the drag's start.
-    @State private var startWidth: Double?
-    /// Whether the resize cursor is currently pushed (issue #73).
-    @State private var isCursorPushed = false
-
-    /// The hit strip's width. The visible line stays a hairline `Divider`;
-    /// a wider invisible strip is easier to land the pointer on (issue #73).
-    private static let hitWidth: CGFloat = 14
-
-    var body: some View {
-        ZStack {
-            SkinHairline()
-            Rectangle()
-                .fill(.clear)
-                .frame(width: Self.hitWidth)
-                .contentShape(Rectangle())
-        }
-        .frame(width: Self.hitWidth)
-        .help("Drag to resize the subagents panel")
-        .onHover { hovering in
-            // push/pop keeps the system's cursor stack balanced, so the
-            // arrow comes back when the pointer leaves the strip.
-            isCursorPushed = hovering
-            hovering ? NSCursor.resizeLeftRight.push() : NSCursor.pop()
-        }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { value in
-                    if startWidth == nil { startWidth = committedWidth }
-                    // The panel is the trailing column: dragging left
-                    // (negative width delta) widens it by that amount.
-                    onResize((startWidth ?? committedWidth) - value.translation.width)
-                }
-                .onEnded { value in
-                    let finalWidth = (startWidth ?? committedWidth) - value.translation.width
-                    startWidth = nil
-                    onEnd(finalWidth)
-                }
-        )
-        // The panel — and with it the handle — can leave the view tree while
-        // a drag runs (window narrowed below 900 pt, panel toggled off), so
-        // the gesture never gets its end event: drop the anchor here or the
-        // next drag would start from the stale one (PR #68 review).
-        // If the strip disappears while hovered, `onHover(false)` never
-        // fires and the pushed resize cursor would linger: pop it here
-        // (issue #73).
-        .onDisappear {
-            startWidth = nil
-            if isCursorPushed {
-                NSCursor.pop()
-                isCursorPushed = false
-            }
-        }
     }
 }
