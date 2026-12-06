@@ -562,8 +562,13 @@ private func makeVoiceViewModel(
         recorder: recorder,
         transcriber: transcriber,
         sender: sender,
-        withVoiceInput: true
+        withVoiceInput: true,
+        attacher: EmptyTranscriptAttacher()
     )
+    // The row's (empty) transcript must be loaded first: clips are held
+    // back while the initial load is still in flight (issue #157).
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
     vm.startVoiceRecording(for: vm.visibleEntries[0])
 
     await vm.stopAndSendVoiceRecording()
@@ -597,8 +602,13 @@ private func makeVoiceViewModel(
         recorder: recorder,
         transcriber: transcriber,
         sender: sender,
-        withVoiceInput: true
+        withVoiceInput: true,
+        attacher: EmptyTranscriptAttacher()
     )
+    // The row's (empty) transcript must be loaded first: clips are held
+    // back while the initial load is still in flight (issue #157).
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
     vm.startVoiceRecording(for: vm.visibleEntries[0])
 
     await vm.stopAndSendVoiceRecording()
