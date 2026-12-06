@@ -520,7 +520,7 @@ struct AtmosphericPrecisionVoiceBubble: View {
                             .lineLimit(1)
                     }
                     if let transcription = clip.transcriptionDuration {
-                        Text("transcribed \(AtmosphericPrecisionVoiceBubble.formatDuration(transcription))")
+                        Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
                             .font(.system(size: 10.5, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(AtmosphericPrecisionPalette.voiceMetaText)
@@ -587,25 +587,10 @@ struct AtmosphericPrecisionVoiceBubble: View {
 
     private var durationLabel: String {
         if isClipLoaded {
-            return "\(Self.formatClock(player.currentTime)) / \(Self.formatClock(clip.duration))"
+            return "\(VoiceClipDurationFormat.format(player.currentTime))"
+                + " / \(VoiceClipDurationFormat.format(clip.duration))"
         }
-        return Self.formatClock(clip.duration)
-    }
-
-    /// `0:08`-style clock label for the bubble's meta line.
-    private static func formatClock(_ seconds: TimeInterval) -> String {
-        let total = Int(max(0, seconds).rounded())
-        return "\(total / 60):\(String(format: "%02d", total % 60))"
-    }
-
-    /// `1.3s`-style transcription caption, shared with the classic bubble.
-    static func formatDuration(_ seconds: TimeInterval) -> String {
-        let clamped = max(0, seconds)
-        if clamped < 60 {
-            return String(format: "%.1fs", clamped)
-        }
-        let total = Int(clamped.rounded())
-        return "\(total / 60)m \(total % 60)s"
+        return VoiceClipDurationFormat.format(clip.duration)
     }
 }
 

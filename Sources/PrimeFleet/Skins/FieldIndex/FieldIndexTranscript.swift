@@ -528,7 +528,7 @@ private struct FieldIndexVoiceClipBubble: View {
                         .frame(minWidth: 60, alignment: .trailing)
                 }
                 if let transcription = clip.transcriptionDuration {
-                    Text(String(format: "transcribed %.1fs", transcription))
+                    Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(FieldIndexPalette.mutedSage)
                 }
@@ -575,20 +575,10 @@ private struct FieldIndexVoiceClipBubble: View {
 
     private var durationLabel: String {
         if isClipLoaded {
-            return "\(Self.formatPosition(player.currentTime)) / \(Self.formatDuration(clip.duration))"
+            return "\(VoiceClipDurationFormat.format(player.currentTime))"
+                + " / \(VoiceClipDurationFormat.format(clip.duration))"
         }
-        return Self.formatDuration(clip.duration)
-    }
-
-    /// The play-position form (`0:07`).
-    private static func formatPosition(_ seconds: TimeInterval) -> String {
-        let total = Int(max(0, seconds).rounded())
-        return "\(total / 60):\(String(format: "%02d", total % 60))"
-    }
-
-    /// The study's duration form (`12` seconds stays `0:12`).
-    private static func formatDuration(_ seconds: TimeInterval) -> String {
-        formatPosition(seconds)
+        return VoiceClipDurationFormat.format(clip.duration)
     }
 }
 

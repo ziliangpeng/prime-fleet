@@ -150,6 +150,25 @@ public enum VoiceClipMerge {
     }
 }
 
+/// The compact duration format shared by every skin's voice clip bubble
+/// (issue #160): one decimal under a minute (`8.4s`), whole minutes and
+/// seconds at or above (`1m 12s`). Both the clip length/playback position
+/// and the transcription duration use it, so the two durations on one
+/// bubble always match. Values within a rounding step of a minute (59.95s
+/// or more) take the minutes form, so the label never reads `60.0s`.
+public enum VoiceClipDurationFormat {
+    /// Formats a duration in seconds: `4.1s` under a minute, `1m 12s` at or
+    /// above. Negative values clamp to `0.0s`.
+    public static func format(_ seconds: TimeInterval) -> String {
+        let clamped = max(0, seconds)
+        if clamped < 59.95 {
+            return String(format: "%.1fs", clamped)
+        }
+        let total = Int(clamped.rounded())
+        return "\(total / 60)m \(total % 60)s"
+    }
+}
+
 /// Local persistence of recorded voice clips (issue #127). A value type on
 /// purpose: every call reads or writes `voice-clips/index.json` outright,
 /// so the store has no shared mutable state and is trivially `Sendable`.
