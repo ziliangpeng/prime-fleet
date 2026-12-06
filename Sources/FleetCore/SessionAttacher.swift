@@ -9,6 +9,25 @@ import Foundation
 public protocol AttachedSessionHandle: Sendable {
     func startDeliveringEvents()
     func detach() async
+    /// Synchronous, bounded polite detach for process-exit paths (#170): the
+    /// `detach` frame must be flushed to the daemon socket before the app
+    /// quits, so the call cannot just schedule an async task.
+    func detachBlocking(timeout: TimeInterval)
+}
+
+extension AttachedSessionHandle {
+    /// Default bounded synchronous detach: run the async `detach()` on a
+    /// detached task and wait at most `timeout` seconds for it. Test fakes
+    /// only implement `detach()` and get this for free; anything slower than
+    /// the bound is abandoned, never deadlocking the caller (#170).
+    public func detachBlocking(timeout: TimeInterval) {
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            await self.detach()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + timeout)
+    }
 }
 
 /// The outcome of attaching to one session: the initial snapshot plus the live handle.
@@ -101,6 +120,11 @@ public struct DaemonSessionAttacher: SessionAttacher {
             return AttachResult(snapshot: snapshot, handle: handle)
         } catch {
             gate.cancel()
+            // Best-effort polite detach before closing the socket (#170): a
+            // no-op if the daemon never registered the attach, and a cleanup
+            // of the routed attach if it did (the failed attach may have
+            // already subscribed server-side).
+            _ = try? await client.detach(activeSessionId: activeSessionId, timeout: 0.3)
             client.disconnect()
             throw error
         }
@@ -205,5 +229,33 @@ private final class DaemonAttachedHandle: AttachedSessionHandle, @unchecked Send
         // Best-effort polite detach with a short timeout, then always close the socket.
         _ = try? await client.detach(activeSessionId: activeSessionId, timeout: 1.0)
         client.disconnect()
+    }
+
+    /// Synchronous quit path (#170): send the polite `detach` and close the
+    /// socket, bounded by `timeout`, so the frame is flushed before the app
+    /// process exits. `DaemonClient` runs entirely on background queues and
+    /// reader threads — never the main actor — so waiting here from the main
+    /// thread cannot deadlock; the semaphore bound caps the wait if the
+    /// daemon is unresponsive. Guarded by the same `detached` flag as
+    /// `detach()`, so a double call is a no-op.
+    func detachBlocking(timeout: TimeInterval) {
+        let alreadyDetached = lock.withLock { () -> Bool in
+            if detached { return true }
+            detached = true
+            return false
+        }
+        guard !alreadyDetached else { return }
+        gate.cancel()
+        let done = DispatchSemaphore(value: 0)
+        let client = self.client
+        let activeSessionId = self.activeSessionId
+        Task.detached {
+            // Best-effort polite detach with the caller's bound, then always
+            // close the socket.
+            _ = try? await client.detach(activeSessionId: activeSessionId, timeout: timeout)
+            client.disconnect()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + timeout)
     }
 }

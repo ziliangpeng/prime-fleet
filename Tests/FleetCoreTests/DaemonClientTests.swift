@@ -266,6 +266,41 @@ final class StalledReadDaemon: FakeSocketDaemon, @unchecked Sendable {
     #expect(messages.contains { $0.hasPrefix("second-") && $0.count == 300_007 })
 }
 
+@Test func daemonAttachedHandleDetachBlockingFlushesDetachOverSocket() async throws {
+    // The quit path (#170): `DaemonAttachedHandle.detachBlocking` must send
+    // the polite `detach` command over the socket and close cleanly, bounded
+    // by its timeout — no scheduled Task that never runs before exit.
+    let server = try FakeDaemonServer()
+    defer { server.stop() }
+
+    let attacher = DaemonSessionAttacher(socketPath: server.socketPath)
+    let result = try await attacher.attach(
+        activeSessionId: "fake-1",
+        resumeCursor: nil,
+        onEvent: { _ in },
+        onDisconnect: {}
+    )
+    result.handle.startDeliveringEvents()
+
+    let started = Date()
+    result.handle.detachBlocking(timeout: 2)
+    // Completed within the bound (not abandoned to the timeout).
+    #expect(Date().timeIntervalSince(started) < 2)
+
+    // The `detach` command reached the daemon before the socket closed.
+    let detachCommands = server.commands().filter {
+        $0["command"]?["type"]?.stringValue == "detach"
+    }
+    #expect(detachCommands.count == 1)
+    #expect(detachCommands.first?["command"]?["activeSessionId"]?.stringValue == "fake-1")
+
+    // A second blocking detach is a no-op: no duplicate command.
+    result.handle.detachBlocking(timeout: 2)
+    #expect(server.commands().filter {
+        $0["command"]?["type"]?.stringValue == "detach"
+    }.count == 1)
+}
+
 @Test func discoveryReadsFakeCliStatusReport() throws {
     let fixtureCLI = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent() // FleetCoreTests

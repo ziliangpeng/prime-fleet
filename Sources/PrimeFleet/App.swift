@@ -104,8 +104,11 @@ final class AppRuntime {
                 object: nil,
                 queue: .main
             ) { _ in
-                Task { @MainActor in
-                    vm.stop()
+                // Synchronous on purpose (#170): a scheduled Task would never
+                // run before the process exits, so the polite `detach` frames
+                // must be flushed here, bounded by `stopBlocking`'s timeout.
+                MainActor.assumeIsolated {
+                    vm.stopBlocking()
                     demo?.stop()
                     self.listToggleMonitor?.stop()
                     self.newSessionKeyMonitor?.stop()
