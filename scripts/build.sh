@@ -1,5 +1,23 @@
 #!/bin/bash
-# Build a release PrimeFleet.app (ad-hoc signed). --install copies it to ~/Applications.
+# Build a release PrimeFleet.app (code-signed). --install copies it to ~/Applications.
+#
+# Signing identity resolution (stable across rebuilds when possible):
+#   1. $PRIMEFLEET_CODESIGN_IDENTITY, if set.
+#   2. A Keychain identity named "PrimeFleet Local Dev", if it exists and is valid.
+#   3. Ad-hoc ("-") otherwise (CI, fresh checkouts).
+#
+# Why: an ad-hoc signature anchors to the binary's cdhash, so every rebuild invalidates
+# it and macOS TCC re-prompts for Microphone permission. A stable identity keeps the
+# designated requirement constant, so the grant survives rebuilds.
+#
+# One-time optional setup (no admin/sudo needed) — create a self-signed Code Signing
+# certificate named "PrimeFleet Local Dev" in your login keychain:
+#   1. Open Keychain Access, menu: Keychain Access > Certificate Assistant > Create a Certificate...
+#   2. Name: "PrimeFleet Local Dev"; Identity Type: "Self Signed Root";
+#      Certificate Type: "Code Signing"; uncheck "Let me override defaults".
+#   3. Create. (Leave it in the login keychain; do not configure a trust policy.)
+# After this, builds sign with that identity automatically and TCC preserves the
+# Microphone permission across rebuilds. Without it, behavior is unchanged (ad-hoc).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for arg in "$@"; do
@@ -10,6 +28,15 @@ for arg in "$@"; do
 done
 DEST="${1:-}"
 
+# Resolve the signing identity: env override > "PrimeFleet Local Dev" in the keychain > ad-hoc.
+if [[ -n "${PRIMEFLEET_CODESIGN_IDENTITY:-}" ]]; then
+    SIGN_IDENTITY="$PRIMEFLEET_CODESIGN_IDENTITY"
+elif security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"PrimeFleet Local Dev"'; then
+    SIGN_IDENTITY="PrimeFleet Local Dev"
+else
+    SIGN_IDENTITY="-"
+fi
+
 swift build -c release
 
 APP=".build/PrimeFleet.app"
@@ -18,7 +45,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/PrimeFleet "$APP/Contents/MacOS/PrimeFleet"
 cp Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-codesign --force --sign - "$APP"
+codesign --force --sign "$SIGN_IDENTITY" "$APP"
+echo "Signed with: $SIGN_IDENTITY"
 
 if [[ "$DEST" == "--install" ]]; then
     INSTALL_DIR="${HOME}/Applications"
