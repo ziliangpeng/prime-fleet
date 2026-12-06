@@ -37,3 +37,24 @@ public enum AppFocusCycle {
         }
     }
 }
+
+/// Which Tab press a key-down event is for the focus cycle (issues #119,
+/// #165), testable without AppKit: the app layer reduces an `NSEvent` to a
+/// virtual keyCode plus two modifier facts and asks this enum to classify.
+public enum FocusCycleTab: Equatable, Sendable {
+    /// Plain Tab (no choice modifier held): cycles forward.
+    case plain
+    /// Shift+Tab (Shift is the only choice modifier held): cycles backward.
+    case shift
+
+    /// Classifies a key-down event, or returns `nil` when it is not a
+    /// focus-cycle Tab. Both plain Tab and Shift+Tab always arrive as
+    /// virtual keyCode 48 (`kVK_Tab`); no other keyCode is ever Tab —
+    /// notably 25, which is `kVK_ANSI_9` (the "9"/"(" key), not the
+    /// `NSBackTabCharacter` value 0x19 (issue #165). Tab with Ctrl, Option
+    /// or Command held passes through (`nil`) too.
+    public static func kind(keyCode: Int, shift: Bool, hasOtherModifiers: Bool) -> FocusCycleTab? {
+        guard keyCode == 48, !hasOtherModifiers else { return nil }
+        return shift ? .shift : .plain
+    }
+}

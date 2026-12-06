@@ -53,6 +53,29 @@ import Testing
     #expect(AppFocusCycle.previous(from: nil, hasComposer: false) == .sidebar)
 }
 
+// MARK: - Tab classification (issue #165)
+
+// Both plain Tab and Shift+Tab always arrive as virtual keyCode 48
+// (`kVK_Tab`), so that is the only keyCode the focus cycle intercepts.
+
+@Test func tabIsAlwaysKeyCode48() {
+    #expect(FocusCycleTab.kind(keyCode: 48, shift: false, hasOtherModifiers: false) == .plain)
+    #expect(FocusCycleTab.kind(keyCode: 48, shift: true, hasOtherModifiers: false) == .shift)
+}
+
+@Test func ansi9KeyIsNeverATab() {
+    // Virtual keyCode 25 is `kVK_ANSI_9` — the "9" key, "(" with Shift —
+    // not the `NSBackTabCharacter` value 0x19: it must never be intercepted
+    // as a focus-cycle Tab, with or without Shift (issue #165).
+    #expect(FocusCycleTab.kind(keyCode: 25, shift: false, hasOtherModifiers: false) == nil)
+    #expect(FocusCycleTab.kind(keyCode: 25, shift: true, hasOtherModifiers: false) == nil)
+}
+
+@Test func tabWithOtherModifiersPassesThrough() {
+    #expect(FocusCycleTab.kind(keyCode: 48, shift: false, hasOtherModifiers: true) == nil)
+    #expect(FocusCycleTab.kind(keyCode: 48, shift: true, hasOtherModifiers: true) == nil)
+}
+
 // MARK: - The two directions agree
 
 @Test func nextAndPreviousAreEachOthersInverse() {
