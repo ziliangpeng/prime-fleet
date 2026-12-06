@@ -19,6 +19,8 @@ struct FieldIndexSidebarColumn: View {
 
     @State private var isRetiredExpanded = false
     @State private var isArchivedExpanded = false
+    /// The pinned row a drag currently hovers (the reorder target).
+    @State private var dragOverKey: String?
 
     private var recoverableCount: Int {
         viewModel.visibleList == .bots
@@ -155,13 +157,7 @@ struct FieldIndexSidebarColumn: View {
                             noneRow
                         } else {
                             ForEach(viewModel.pinnedEntries, id: \.key) { entry in
-                                FieldIndexSidebarRow(
-                                    entry: entry,
-                                    isSelected: viewModel.selectedKey == entry.key,
-                                    viewModel: viewModel,
-                                    commandKeyMonitor: commandKeyMonitor,
-                                    now: Date()
-                                )
+                                row(entry, isPinned: true)
                             }
                         }
                     }
@@ -175,13 +171,7 @@ struct FieldIndexSidebarColumn: View {
                             noneRow
                         } else {
                             ForEach(viewModel.recentEntries, id: \.key) { entry in
-                                FieldIndexSidebarRow(
-                                    entry: entry,
-                                    isSelected: viewModel.selectedKey == entry.key,
-                                    viewModel: viewModel,
-                                    commandKeyMonitor: commandKeyMonitor,
-                                    now: Date()
-                                )
+                                row(entry, isPinned: false)
                             }
                         }
                     }
@@ -284,6 +274,35 @@ struct FieldIndexSidebarColumn: View {
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
+    /// One sidebar row: the hand-drawn row wrapped with the pinned
+    /// drag-to-reorder wiring (issue #159) — pinned rows drag and accept
+    /// pinned drops, recent rows never enter a drag session.
+    private func row(_ entry: SidebarEntry, isPinned: Bool) -> some View {
+        FieldIndexSidebarRow(
+            entry: entry,
+            isSelected: viewModel.selectedKey == entry.key,
+            viewModel: viewModel,
+            commandKeyMonitor: commandKeyMonitor,
+            now: Date()
+        )
+        .modifier(FieldIndexPinnedDragModifier(
+            entryKey: entry.key,
+            isPinned: isPinned,
+            viewModel: viewModel,
+            onDragOver: { over in
+                dragOverKey = over ? entry.key : nil
+            }
+        ))
+        .overlay(alignment: .top) {
+            if dragOverKey == entry.key {
+                Rectangle()
+                    .fill(skin.accent)
+                    .frame(height: 2)
+                    .padding(.horizontal, 6)
+            }
+        }
     }
 
     /// ↑/↓ move the selection through the visible list (wraps at the ends).
@@ -654,6 +673,40 @@ struct FieldIndexSidebarRow: View {
         }
         .buttonStyle(.plain)
         .help(entry.kind == .bots ? "Retire \(entry.displayName)" : "Archive \(entry.displayName)")
+    }
+}
+
+/// Drag-to-reorder wiring for the study's pinned rows (issue #159), the
+/// same contract as the Atmospheric Precision sidebar: pinned rows are
+/// draggable and accept drops from other pinned rows, forwarding the
+/// reorder to the shared `movePinned` action. Recent rows never enter a
+/// drag session.
+private struct FieldIndexPinnedDragModifier: ViewModifier {
+    let entryKey: String
+    let isPinned: Bool
+    let viewModel: FleetViewModel
+    let onDragOver: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if isPinned {
+            content
+                .draggable(entryKey)
+                .dropDestination(for: String.self) { keys, _ in
+                    onDragOver(false)
+                    guard let dragged = keys.first,
+                        dragged != entryKey,
+                        let from = viewModel.pinnedEntries.firstIndex(where: { $0.key == dragged }),
+                        let to = viewModel.pinnedEntries.firstIndex(where: { $0.key == entryKey })
+                    else { return false }
+                    let destination = from < to ? to + 1 : to
+                    viewModel.movePinned(fromOffsets: IndexSet(integer: from), toOffset: destination)
+                    return true
+                } isTargeted: { over in
+                    onDragOver(over)
+                }
+        } else {
+            content
+        }
     }
 }
 

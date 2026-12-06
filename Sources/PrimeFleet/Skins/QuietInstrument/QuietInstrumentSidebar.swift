@@ -20,6 +20,8 @@ struct QuietInstrumentSidebarView: View {
     /// rest, per app run (Classic's rule, issue #99).
     @State private var isRetiredExpanded = false
     @State private var isArchivedExpanded = false
+    /// The pinned row a drag currently hovers (the reorder target).
+    @State private var dragOverKey: String?
 
     /// The selected row's index in the visible list's ordered rows (pinned
     /// first, then recent), for the arrow-key navigation; `-1` when the
@@ -224,6 +226,7 @@ struct QuietInstrumentSidebarView: View {
     /// when derived, semibold while unread), the failure / unread badges,
     /// the working spinner or the relative time, the hover-revealed retire
     /// / archive action, and the Cmd+1…9 badge while Command is held.
+    /// Pinned rows drag to reorder inside the Pinned wash (issue #159).
     private func row(_ entry: SidebarEntry, now: Date) -> some View {
         QuietSidebarRow(
             entry: entry,
@@ -251,6 +254,22 @@ struct QuietInstrumentSidebarView: View {
                 }
             }
         )
+        .modifier(QuietInstrumentPinnedDragModifier(
+            entryKey: entry.key,
+            isPinned: viewModel.isPinned(entry.key),
+            viewModel: viewModel,
+            onDragOver: { over in
+                dragOverKey = over ? entry.key : nil
+            }
+        ))
+        .overlay(alignment: .top) {
+            if dragOverKey == entry.key {
+                Rectangle()
+                    .fill(QuietInstrumentPalette.accent)
+                    .frame(height: 2)
+                    .padding(.horizontal, 6)
+            }
+        }
     }
 
     @ViewBuilder
@@ -539,6 +558,40 @@ private struct QuietFooterHeader: View {
                 .fill(isHovered ? QuietInstrumentPalette.hover : Color.clear)
         )
         .onHover { isHovered = $0 }
+    }
+}
+
+/// Drag-to-reorder wiring for the pinned rows (issue #159), the same
+/// contract as the Atmospheric Precision sidebar: pinned rows are
+/// draggable and accept drops from other pinned rows, forwarding the
+/// reorder to the shared `movePinned` action. Recent rows never enter a
+/// drag session.
+private struct QuietInstrumentPinnedDragModifier: ViewModifier {
+    let entryKey: String
+    let isPinned: Bool
+    let viewModel: FleetViewModel
+    let onDragOver: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if isPinned {
+            content
+                .draggable(entryKey)
+                .dropDestination(for: String.self) { keys, _ in
+                    onDragOver(false)
+                    guard let dragged = keys.first,
+                        dragged != entryKey,
+                        let from = viewModel.pinnedEntries.firstIndex(where: { $0.key == dragged }),
+                        let to = viewModel.pinnedEntries.firstIndex(where: { $0.key == entryKey })
+                    else { return false }
+                    let destination = from < to ? to + 1 : to
+                    viewModel.movePinned(fromOffsets: IndexSet(integer: from), toOffset: destination)
+                    return true
+                } isTargeted: { over in
+                    onDragOver(over)
+                }
+        } else {
+            content
+        }
     }
 }
 
