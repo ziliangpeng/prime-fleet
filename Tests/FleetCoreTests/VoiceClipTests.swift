@@ -8,6 +8,12 @@ import Testing
 // cap with file deletion), and the chronological merge of voice clips into
 // projected conversation items. Everything runs against temp directories; no
 // real application support is ever touched.
+//
+// Issue #169 adds the configurable clips directory and retention cap: the
+// `state.json` round-trip of the two new optional fields, the tilde-aware
+// directory resolver, save/reload in a configured custom directory, custom
+// `voiceClipsMaxCount` pruning, and the view model wiring that reads both
+// settings when no clip store was injected.
 
 private func makeTempDir(_ prefix: String = "pf-voiceclip") -> URL {
     let url = FileManager.default.temporaryDirectory
@@ -267,4 +273,200 @@ private func clipItem(
 
 @Test func durationFormatClampsNegativeDurationsToZero() {
     #expect(VoiceClipDurationFormat.format(-3.2) == "0.0s")
+}
+
+// MARK: - Configured clips directory and cap (issue #169)
+
+private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    let payload = "{\"version\": 1, \"bots\": [\(botsJSON)]}"
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private final class ClipConfigLister: SessionLister, @unchecked Sendable {
+    func listSessions() async throws -> [DaemonSessionInfo] { [] }
+}
+
+/// The view model never attaches in these tests, so the attacher only needs
+/// to exist.
+private struct UnreachableAttacher: SessionAttacher, @unchecked Sendable {
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        throw DaemonClient.ClientError.daemonRefusal("attach", "unreachable")
+    }
+}
+
+@Test func stateRoundTripsVoiceClipsSettings() throws {
+    let dir = makeTempDir()
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+
+    try store.save(AppState(voiceClipsDirectory: "~/clips", voiceClipsMaxCount: 42))
+    let loaded = store.load()
+    #expect(loaded.voiceClipsDirectory == "~/clips")
+    #expect(loaded.voiceClipsMaxCount == 42)
+}
+
+@Test func stateWithoutVoiceClipsSettingsLoadsDefaultsAndWritesNone() throws {
+    let dir = makeTempDir()
+    let url = dir.appendingPathComponent("state.json")
+    // A pre-#169 state file: no voice clip keys at all.
+    try Data(
+        """
+        {"version": 2, "bots": {"pinned": [], "lastSentAt": {}, "lastSeenAt": {}, "selected": null}}
+        """.utf8
+    ).write(to: url)
+    let state = StateStore(url: url).load()
+    #expect(state.voiceClipsDirectory == nil)
+    #expect(state.voiceClipsMaxCount == nil)
+
+    // A wrongly typed key degrades to the default instead of failing the state.
+    try Data(
+        """
+        {"version": 2, "bots": {"pinned": []}, "voiceClipsDirectory": 5, "voiceClipsMaxCount": "many"}
+        """.utf8
+    ).write(to: url)
+    let degraded = StateStore(url: url).load()
+    #expect(degraded.voiceClipsDirectory == nil)
+    #expect(degraded.voiceClipsMaxCount == nil)
+
+    // A default state saves without the two keys, so old files stay old.
+    try StateStore(url: url).save(AppState())
+    let raw = try String(contentsOf: url, encoding: .utf8)
+    #expect(!raw.contains("voiceClips"))
+}
+
+@Test func resolveClipsDirectoryFallsBackWhenUnconfiguredOrBlank() {
+    let base = makeTempDir()
+    let fallback = base.appendingPathComponent("voice-clips", isDirectory: true)
+    #expect(
+        VoiceClipStore.resolveClipsDirectory(configuredPath: nil, fallbackBaseDirectory: base).path
+            == fallback.path)
+    for blank in ["", "  ", "\t\n"] {
+        #expect(
+            VoiceClipStore.resolveClipsDirectory(configuredPath: blank, fallbackBaseDirectory: base).path
+                == fallback.path)
+    }
+}
+
+@Test func resolveClipsDirectoryExpandsTildeAndTrimsWhitespace() {
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    #expect(
+        VoiceClipStore.resolveClipsDirectory(
+            configuredPath: "~/clips", fallbackBaseDirectory: makeTempDir()
+        ).path == home.appendingPathComponent("clips", isDirectory: true).path)
+    #expect(
+        VoiceClipStore.resolveClipsDirectory(
+            configuredPath: "  ~/clips  ", fallbackBaseDirectory: makeTempDir()
+        ).path == home.appendingPathComponent("clips", isDirectory: true).path)
+    #expect(
+        VoiceClipStore.resolveClipsDirectory(
+            configuredPath: "~", fallbackBaseDirectory: makeTempDir()
+        ).path == home.path)
+}
+
+@Test func resolveClipsDirectoryUsesACustomPathAsGiven() {
+    let custom = makeTempDir()
+    #expect(
+        VoiceClipStore.resolveClipsDirectory(
+            configuredPath: custom.path, fallbackBaseDirectory: makeTempDir()
+        ).path == custom.path)
+}
+
+@Test func storeSavesAndReloadsClipsInConfiguredCustomDirectory() throws {
+    let stateDir = makeTempDir()
+    let custom = makeTempDir("pf-customclips")
+    let resolved = VoiceClipStore.resolveClipsDirectory(
+        configuredPath: "  \(custom.path)  ", fallbackBaseDirectory: stateDir
+    )
+    let store = VoiceClipStore(clipsDirectory: resolved, maxClips: 50)
+    let wav = makeWavData(samples: Array(repeating: Int16(12_000), count: 8_000))  // 0.5 s
+
+    let clip = try store.save(
+        wavData: wav, targetKey: "bot-alpha", timestamp: isoDate("2026-04-01T10:00:00Z"))
+
+    // The audio file and index live in the configured directory, not next to
+    // the state file.
+    #expect(clip.audioURL.deletingLastPathComponent().path == custom.path)
+    #expect(FileManager.default.fileExists(atPath: custom.appendingPathComponent("index.json").path))
+    #expect(!FileManager.default.fileExists(
+        atPath: stateDir.appendingPathComponent("voice-clips", isDirectory: true)
+            .appendingPathComponent("index.json").path))
+
+    // A fresh store on the same configured directory reloads the clip.
+    let reloaded = VoiceClipStore(clipsDirectory: resolved).clips(forKey: "bot-alpha")
+    #expect(reloaded.map(\.id) == [clip.id])
+    #expect(abs(reloaded[0].duration - 0.5) < 0.001)
+}
+
+@Test func storePrunesPastTheConfiguredMaxCount() throws {
+    let custom = makeTempDir()
+    let store = VoiceClipStore(clipsDirectory: custom, maxClips: 1)
+    let wav = makeWavData(samples: Array(repeating: Int16(12_000), count: 4_000))
+
+    let older = try store.save(
+        wavData: wav, targetKey: "bot-alpha", timestamp: isoDate("2026-04-01T11:00:00Z"))
+    let newer = try store.save(
+        wavData: wav, targetKey: "bot-alpha", timestamp: isoDate("2026-04-01T11:01:00Z"))
+
+    #expect(!FileManager.default.fileExists(atPath: older.audioURL.path))
+    #expect(FileManager.default.fileExists(atPath: newer.audioURL.path))
+    #expect(VoiceClipStore(clipsDirectory: custom).clips(forKey: "bot-alpha").map(\.id) == [newer.id])
+}
+
+@Test @MainActor func fleetViewModelUsesConfiguredClipsDirectoryAndCap() throws {
+    let stateDir = makeTempDir()
+    let custom = makeTempDir("pf-customclips")
+    let stateStore = StateStore(url: stateDir.appendingPathComponent("state.json"))
+    try stateStore.save(AppState(voiceClipsDirectory: custom.path, voiceClipsMaxCount: 7))
+
+    let fleetFile = writeFleetJSON(
+        stateDir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+        """#)
+    let vm = FleetViewModel(
+        store: stateStore,
+        rosterService: RosterService(fleetFile: fleetFile, lister: ClipConfigLister()),
+        attacher: UnreachableAttacher()
+    )
+    #expect(vm.voiceClipStore.clipsDirectory.path == custom.path)
+    #expect(vm.voiceClipStore.maxClips == 7)
+}
+
+@Test @MainActor func fleetViewModelDefaultsToTheStateDirectoryAndStandardCap() throws {
+    let stateDir = makeTempDir()
+    let fleetFile = writeFleetJSON(
+        stateDir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+        """#)
+    let vm = FleetViewModel(
+        store: StateStore(url: stateDir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: ClipConfigLister()),
+        attacher: UnreachableAttacher()
+    )
+    #expect(
+        vm.voiceClipStore.clipsDirectory.path
+            == stateDir.appendingPathComponent("voice-clips", isDirectory: true).path)
+    #expect(vm.voiceClipStore.maxClips == VoiceClipStore.defaultMaxClips)
+
+    // An explicitly injected store still wins over the state settings.
+    let injected = VoiceClipStore(baseDirectory: stateDir, maxClips: 3)
+    let overridden = FleetViewModel(
+        store: StateStore(url: stateDir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: ClipConfigLister()),
+        attacher: UnreachableAttacher(),
+        voiceClipStore: injected
+    )
+    #expect(overridden.voiceClipStore.clipsDirectory == injected.clipsDirectory)
+    #expect(overridden.voiceClipStore.maxClips == injected.maxClips)
 }

@@ -173,7 +173,14 @@ public enum VoiceClipDurationFormat {
 /// purpose: every call reads or writes `voice-clips/index.json` outright,
 /// so the store has no shared mutable state and is trivially `Sendable`.
 public struct VoiceClipStore: Sendable {
-    public let baseDirectory: URL
+    /// The directory holding `state.json` (issue #127), when the store was
+    /// built from a base directory; `nil` for a store handed the clips
+    /// directory outright (issue #169).
+    public let baseDirectory: URL?
+    /// The directory holding the `.wav` files and `index.json`: either the
+    /// base directory's `voice-clips` subdirectory (issue #127) or a
+    /// directory given outright (issue #169).
+    public let clipsDirectory: URL
     /// The pruning cap: the `maxClips` most recent clips are retained
     /// (across all rows), the rest are evicted with their `.wav` files.
     public let maxClips: Int
@@ -187,7 +194,21 @@ public struct VoiceClipStore: Sendable {
         baseDirectory: URL? = nil,
         maxClips: Int = VoiceClipStore.defaultMaxClips
     ) {
-        self.baseDirectory = baseDirectory ?? VoiceClipStore.defaultBaseDirectory()
+        let base = baseDirectory ?? VoiceClipStore.defaultBaseDirectory()
+        self.baseDirectory = base
+        self.clipsDirectory = base.appendingPathComponent("voice-clips", isDirectory: true)
+        self.maxClips = max(1, maxClips)
+    }
+
+    /// Builds the store around an explicit clips directory (issue #169),
+    /// e.g. one resolved from `state.voiceClipsDirectory` via
+    /// `resolveClipsDirectory(configuredPath:fallbackBaseDirectory:)`.
+    public init(
+        clipsDirectory: URL,
+        maxClips: Int = VoiceClipStore.defaultMaxClips
+    ) {
+        self.baseDirectory = nil
+        self.clipsDirectory = clipsDirectory
         self.maxClips = max(1, maxClips)
     }
 
@@ -199,10 +220,26 @@ public struct VoiceClipStore: Sendable {
         StateStore.defaultURL().deletingLastPathComponent()
     }
 
-    /// `<baseDirectory>/voice-clips/`, holding the `.wav` files and
-    /// `index.json`.
-    public var clipsDirectory: URL {
-        baseDirectory.appendingPathComponent("voice-clips", isDirectory: true)
+    /// Resolves the configured clips directory (issue #169): a missing,
+    /// empty or whitespace-only path falls back to
+    /// `<fallbackBaseDirectory>/voice-clips` (issue #127's default); a path
+    /// with a leading `~` or `~/` expands against the current user's home
+    /// directory; any other path is used as given.
+    public static func resolveClipsDirectory(
+        configuredPath: String?,
+        fallbackBaseDirectory: URL
+    ) -> URL {
+        let trimmed = (configuredPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return fallbackBaseDirectory.appendingPathComponent("voice-clips", isDirectory: true)
+        }
+        if trimmed.hasPrefix("~") {
+            return URL(
+                fileURLWithPath: (trimmed as NSString).expandingTildeInPath,
+                isDirectory: true
+            )
+        }
+        return URL(fileURLWithPath: trimmed, isDirectory: true)
     }
 
     private var indexURL: URL {

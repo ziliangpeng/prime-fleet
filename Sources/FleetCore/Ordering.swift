@@ -192,6 +192,14 @@ public struct AppState: Equatable, Sendable {
     public var archivedSessionKeys: [String]
     /// Voice input settings (issue #115); nil disables the mic button.
     public var voiceInput: VoiceInputConfig?
+    /// Path to the folder storing voice clips (issue #169): `index.json`
+    /// and `<uuid>.wav`. `nil` (or an empty string) means the default
+    /// `<state-dir>/voice-clips` directory. A leading `~/` expands against
+    /// the current user's home directory.
+    public var voiceClipsDirectory: String?
+    /// Optional voice clip retention cap (issue #169), `>= 1`. `nil` means
+    /// `VoiceClipStore.defaultMaxClips` (200).
+    public var voiceClipsMaxCount: Int?
 
     public init(
         version: Int = currentVersion,
@@ -205,7 +213,9 @@ public struct AppState: Equatable, Sendable {
         subagentPanelOpenedAt: [String: Date] = [:],
         subagentPanelWidth: Double? = nil,
         archivedSessionKeys: [String] = [],
-        voiceInput: VoiceInputConfig? = nil
+        voiceInput: VoiceInputConfig? = nil,
+        voiceClipsDirectory: String? = nil,
+        voiceClipsMaxCount: Int? = nil
     ) {
         self.version = version
         self.pinned = pinned
@@ -219,6 +229,8 @@ public struct AppState: Equatable, Sendable {
         self.subagentPanelWidth = subagentPanelWidth
         self.archivedSessionKeys = archivedSessionKeys
         self.voiceInput = voiceInput
+        self.voiceClipsDirectory = voiceClipsDirectory
+        self.voiceClipsMaxCount = voiceClipsMaxCount
     }
 }
 
@@ -235,6 +247,8 @@ extension AppState: Codable {
         case subagentPanelWidth
         case archivedSessionKeys
         case voiceInput
+        case voiceClipsDirectory
+        case voiceClipsMaxCount
     }
 
     /// Tolerates missing keys (the file is user-editable) but stays strict
@@ -271,6 +285,11 @@ extension AppState: Codable {
         // Issue #115: tolerant like the rest — a missing or wrongly typed
         // key degrades to "voice input off" instead of failing the state.
         voiceInput = (try? c.decodeIfPresent(VoiceInputConfig.self, forKey: .voiceInput)) ?? nil
+        // Issue #169: tolerant like the rest — a missing or wrongly typed
+        // key degrades to the default (no custom directory, standard cap)
+        // instead of failing the whole state.
+        voiceClipsDirectory = (try? c.decodeIfPresent(String.self, forKey: .voiceClipsDirectory)) ?? nil
+        voiceClipsMaxCount = (try? c.decodeIfPresent(Int.self, forKey: .voiceClipsMaxCount)) ?? nil
     }
 
     /// Writes only the unified form (issue #11): both lists as objects, the
@@ -291,6 +310,8 @@ extension AppState: Codable {
             try c.encode(archivedSessionKeys, forKey: .archivedSessionKeys)
         }
         try c.encodeIfPresent(voiceInput, forKey: .voiceInput)
+        try c.encodeIfPresent(voiceClipsDirectory, forKey: .voiceClipsDirectory)
+        try c.encodeIfPresent(voiceClipsMaxCount, forKey: .voiceClipsMaxCount)
     }
 }
 
