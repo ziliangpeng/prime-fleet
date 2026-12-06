@@ -74,12 +74,16 @@ final class FocusCycleKeyMonitor {
             current = focusState.appFocus
         }
 
-        // Tab (48) / backtab (25): plain Tab or Shift+Tab only. Anything
-        // else keeps its existing behavior.
-        if keyCode == 48 || keyCode == 25 {
-            let isPlainTab = keyCode == 48 && flags.isEmpty
-            let isShiftTab = flags == .shift
-            guard isPlainTab || isShiftTab else { return false }
+        // Plain Tab or Shift+Tab only: both always arrive as virtual
+        // keyCode 48 (`kVK_Tab`), so that is the only keyCode intercepted —
+        // never 25, which is `kVK_ANSI_9` (the "9"/"(" key), not the
+        // `NSBackTabCharacter` value 0x19 (issue #165). Anything else keeps
+        // its existing behavior.
+        if let tab = FocusCycleTab.kind(
+            keyCode: keyCode,
+            shift: flags.contains(.shift),
+            hasOtherModifiers: !flags.intersection([.control, .option, .command]).isEmpty
+        ) {
             // While the composer holds focus, its open popover or an active
             // input-method session owns the Tab (issues #94, #107).
             if current == .composer || composerTextView != nil {
@@ -87,7 +91,7 @@ final class FocusCycleKeyMonitor {
                     return false
                 }
             }
-            let target = isPlainTab
+            let target = tab == .plain
                 ? AppFocusCycle.next(from: current, hasComposer: hasComposer())
                 : AppFocusCycle.previous(from: current, hasComposer: hasComposer())
             moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
