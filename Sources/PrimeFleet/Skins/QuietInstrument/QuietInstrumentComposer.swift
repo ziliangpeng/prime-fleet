@@ -124,7 +124,7 @@ struct QuietInstrumentComposerView: View {
         // The live wave follows the recording (issue #115's timer, restyled):
         // bars accumulate while the recording runs, then the strip resets.
         .task(id: recordingStartedAt) {
-            guard let startedAt = recordingStartedAt else {
+            guard recordingStartedAt != nil else {
                 liveWave = []
                 return
             }
@@ -192,9 +192,14 @@ struct QuietInstrumentComposerView: View {
                             + "Option+Return sends as follow-up (queued behind it). "
                             + "Shift+Return inserts a newline."
                     )
+            }
 
-                micButton
+            // The mic / stop button keeps this trailing slot in both states
+            // (issue #155): while a recording runs it stays visible as the
+            // red stop-and-send control right next to the recording row.
+            micButton
 
+            if !isRecording {
                 sendButton
             }
         }

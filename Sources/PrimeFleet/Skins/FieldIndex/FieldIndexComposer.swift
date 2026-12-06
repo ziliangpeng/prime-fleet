@@ -260,9 +260,9 @@ struct FieldIndexComposerDock: View {
     }
 
     /// The mic / stop controls (issues #115, #127): the stroke mic at rest;
-    /// while a recording runs, the red stop chip, the mono timer and the
-    /// discard action. The button owns the Tab-cycle's voice stop with the
-    /// accent focus ring (issues #119, #123).
+    /// while a recording runs, the filled red stop chip, the mono timer and
+    /// the discard action. The button owns the Tab-cycle's voice stop with
+    /// the accent focus ring (issues #119, #123).
     @ViewBuilder
     private var voiceControls: some View {
         switch viewModel.voiceInputState {
@@ -301,8 +301,12 @@ struct FieldIndexComposerDock: View {
                     } label: {
                         Image(systemName: "stop.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(skin.statusError)
+                            .foregroundStyle(.white)
                             .frame(width: 28, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(skin.statusError)
+                            )
                     }
                     .buttonStyle(.plain)
                     .help("Stop recording, keep the clip, and send its transcript")
