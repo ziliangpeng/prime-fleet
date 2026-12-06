@@ -468,16 +468,40 @@ public final class FleetViewModel {
     /// #127): the conversation model's own projection with the row's clips
     /// interleaved chronologically. Reads both observable sources, so clip
     /// and transcript changes both re-render the transcript view.
+    ///
+    /// The clips are held back while the selected row's initial transcript
+    /// load is still in flight (issue #157): between the selection change
+    /// and the attach snapshot arriving, `conversation.items` is temporarily
+    /// empty, and merging the synchronously disk-loaded clips would flash
+    /// bare clip bubbles before the text transcript pops in. Every other
+    /// state is settled — an attached (even genuinely empty) transcript, an
+    /// offline row, a failed attach, or a reconnect that kept the loaded
+    /// items — and clips merge chronologically in all of them.
     public var conversationItems: [ConversationItem] {
         let base = conversation.items
         guard let key = selectedKey else { return base }
         guard let clips = voiceClipsByKey[key], !clips.isEmpty else { return base }
+        guard !isAwaitingInitialTranscriptLoad else { return base }
         return VoiceClipMerge.items(clips: clips, into: base)
+    }
+
+    /// True while the selected row's first transcript load has not resolved
+    /// (issue #157): an initial attach is running against a conversation
+    /// that was reset for the newly selected row, so `conversation.items`
+    /// is empty only because the snapshot has not arrived yet. A
+    /// `.reconnecting` attach and a forced re-attach of the same session
+    /// keep the already loaded items, so they never count as awaiting.
+    private var isAwaitingInitialTranscriptLoad: Bool {
+        connectionState == .attaching && conversation.items.isEmpty
     }
 
     /// Revision of `conversationItems` (issue #127): the conversation
     /// model's revision plus the voice clip revision, so a view observing
-    /// one integer sees both transcript and clip changes.
+    /// one integer sees both transcript and clip changes. When the initial
+    /// transcript lands (issue #157) the load re-projects the model in the
+    /// same main-actor turn that ends the attach, so the revision bumps
+    /// exactly when the voice-clip gate opens — the merged transcript and
+    /// clips appear together in one frame.
     public var conversationItemsRevision: UInt64 {
         conversation.itemsRevision + voiceClipsRevision
     }

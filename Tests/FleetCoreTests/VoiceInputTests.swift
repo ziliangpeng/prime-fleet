@@ -123,7 +123,8 @@ private final class FakeVoiceLister: SessionLister, @unchecked Sendable {
     }
 }
 
-/// The voice tests never attach; any attach attempt is a bug in the flow.
+/// The voice tests that do not assert clip visibility never attach; any
+/// attach attempt there is a bug in the flow.
 private final class UnusedAttacher: SessionAttacher, @unchecked Sendable {
     func attach(
         activeSessionId: String,
@@ -133,6 +134,53 @@ private final class UnusedAttacher: SessionAttacher, @unchecked Sendable {
     ) async throws -> AttachResult {
         throw DaemonClient.ClientError.daemonRefusal("attach", "unexpected in voice tests")
     }
+}
+
+/// Attacher for the voice tests that assert clip visibility (issues #127,
+/// #157): every attach succeeds at once with a genuinely empty transcript,
+/// so the selected row settles into `.attached` and the merged projection is
+/// observable without racing the initial-load gate.
+private final class EmptyTranscriptAttacher: SessionAttacher, @unchecked Sendable {
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        AttachResult(
+            snapshot: DaemonSnapshot(
+                activeSessionId: activeSessionId,
+                sessionFile: "/tmp/\(activeSessionId).jsonl",
+                snapshot: .object([:]),
+                messages: [],
+                lastEventSequence: 1,
+                lastEventGeneration: "g1",
+                chunkCount: 0
+            ),
+            handle: NoopVoiceHandle()
+        )
+    }
+}
+
+private struct NoopVoiceHandle: AttachedSessionHandle {
+    func startDeliveringEvents() {}
+    func detach() async {}
+}
+
+/// Polls a main-actor condition until it holds or the timeout passes; used
+/// to wait for the selected row's attach to settle (issue #157).
+private func waitUntil(
+    timeout: TimeInterval = 5,
+    _ condition: @MainActor () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if await condition() {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return await condition()
 }
 
 private final class FakeVoiceSender: SessionSender, @unchecked Sendable {
@@ -171,7 +219,8 @@ private func makeVoiceViewModel(
     sender: FakeVoiceSender,
     withVoiceInput: Bool,
     voiceClipStore: VoiceClipStore? = nil,
-    now: (@Sendable () -> Date)? = nil
+    now: (@Sendable () -> Date)? = nil,
+    attacher: (any SessionAttacher)? = nil
 ) async -> FleetViewModel {
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
@@ -209,7 +258,7 @@ private func makeVoiceViewModel(
     let vm = FleetViewModel(
         store: StateStore(url: storeURL),
         rosterService: RosterService(fleetFile: fleetFile, lister: lister),
-        attacher: UnusedAttacher(),
+        attacher: attacher ?? UnusedAttacher(),
         sender: sender,
         voiceRecorder: recorder,
         voiceTranscriber: transcriber,
@@ -404,8 +453,14 @@ private func makeVoiceViewModel(
         recorder: recorder,
         transcriber: transcriber,
         sender: sender,
-        withVoiceInput: true
+        withVoiceInput: true,
+        attacher: EmptyTranscriptAttacher()
     )
+    // The row must be attached (its empty transcript loaded) before the
+    // clip-visibility assertions: while the initial load is still in flight
+    // the clips are held back (issue #157).
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
     let alpha = vm.visibleEntries.first { $0.key == "bot-alpha" }!
 
     // An unsent draft exists before the recording; it must survive the
@@ -643,8 +698,13 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
         transcriber: transcriber,
         sender: sender,
         withVoiceInput: true,
-        now: { clock.now() }
+        now: { clock.now() },
+        attacher: EmptyTranscriptAttacher()
     )
+    // The row's (empty) transcript must be loaded first: clips are held
+    // back while the initial load is in flight (issue #157).
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
     let alpha = vm.visibleEntries.first { $0.key == "bot-alpha" }!
     vm.startVoiceRecording(for: alpha)
 
@@ -692,8 +752,11 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
         transcriber: transcriber,
         sender: sender,
         withVoiceInput: true,
-        now: { clock.now() }
+        now: { clock.now() },
+        attacher: EmptyTranscriptAttacher()
     )
+    let firstAttached = await waitUntil { first.connectionState == .attached }
+    #expect(firstAttached)
     let alpha = first.visibleEntries.first { $0.key == "bot-alpha" }!
     first.startVoiceRecording(for: alpha)
     await first.stopAndSendVoiceRecording()
@@ -701,23 +764,37 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(voiceClips(in: first.conversationItems).count == 1)
 
     // A second view model over the same state directory (an app restart)
-    // reloads the selected row's clips from the store (issue #127).
+    // reloads the selected row's clips from the store (issue #127) — once
+    // its initial transcript load settles; until then the clips are held
+    // back so they never flash ahead of the transcript (issue #157).
     let second = await makeVoiceViewModel(
         dir: dir,
         recorder: recorder,
         transcriber: transcriber,
         sender: sender,
-        withVoiceInput: true
+        withVoiceInput: true,
+        attacher: EmptyTranscriptAttacher()
     )
+    let secondAttached = await waitUntil { second.connectionState == .attached }
+    #expect(secondAttached)
     let reloaded = voiceClips(in: second.conversationItems)
     #expect(reloaded.count == 1)
     #expect(abs((reloaded[0].transcriptionDuration ?? -1) - 0.8) < 0.001)
     #expect(FileManager.default.fileExists(atPath: reloaded[0].audioURL.path))
 
-    // Switching rows hides the clip; switching back shows it again.
+    // Switching rows hides the clip; switching back shows it again once the
+    // row's transcript has loaded again.
     second.select("bot-beta")
+    #expect(second.connectionState == .attaching)
+    #expect(voiceClips(in: second.conversationItems).isEmpty)
+    let betaAttached = await waitUntil { second.connectionState == .attached }
+    #expect(betaAttached)
     #expect(voiceClips(in: second.conversationItems).isEmpty)
     second.select("bot-alpha")
+    #expect(second.connectionState == .attaching)
+    #expect(voiceClips(in: second.conversationItems).isEmpty)
+    let alphaAttached = await waitUntil { second.connectionState == .attached }
+    #expect(alphaAttached)
     #expect(voiceClips(in: second.conversationItems).count == 1)
 }
 
@@ -732,8 +809,11 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
         recorder: recorder,
         transcriber: transcriber,
         sender: sender,
-        withVoiceInput: true
+        withVoiceInput: true,
+        attacher: EmptyTranscriptAttacher()
     )
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
     let alpha = vm.visibleEntries.first { $0.key == "bot-alpha" }!
     let beta = vm.visibleEntries.first { $0.key == "bot-beta" }!
 
@@ -744,9 +824,17 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     await vm.awaitPendingVoiceTranscriptions()
 
     // The clip (and the transcript) belong to alpha, not to the viewed row.
+    let betaAttached = await waitUntil { vm.connectionState == .attached }
+    #expect(betaAttached)
     #expect(voiceClips(in: vm.conversationItems).isEmpty)
     #expect(sender.recordedSends().map(\.message) == ["Sent to the recorded row"])
     #expect(sender.recordedSends().first?.activeSessionId == "live-alpha")
     vm.select(alpha.key)
+    // Held back while alpha's transcript reloads (issue #157)…
+    #expect(vm.connectionState == .attaching)
+    #expect(voiceClips(in: vm.conversationItems).isEmpty)
+    let alphaAttached = await waitUntil { vm.connectionState == .attached }
+    #expect(alphaAttached)
+    // …then visible again on the row it was recorded for.
     #expect(voiceClips(in: vm.conversationItems).count == 1)
 }
