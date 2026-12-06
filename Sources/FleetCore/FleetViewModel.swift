@@ -129,8 +129,9 @@ public final class FleetViewModel {
     /// a fake.
     public let voiceTranscriber: any VoiceTranscribing
     /// Voice clip persistence (issue #127); defaults to the directory
-    /// holding `state.json` so clips live next to the app state. Injected
-    /// so tests use a temp directory.
+    /// holding `state.json` so clips live next to the app state, or the
+    /// state's configured `voiceClipsDirectory`/`voiceClipsMaxCount`
+    /// (issue #169). Injected so tests use a temp directory.
     public let voiceClipStore: VoiceClipStore
     /// Voice clips recorded for each sidebar row key (issue #127): merged
     /// chronologically into `conversationItems` for the selected row and
@@ -352,11 +353,19 @@ public final class FleetViewModel {
         self.sender = sender
         self.voiceRecorder = voiceRecorder
         self.voiceTranscriber = voiceTranscriber
-        // The clip store defaults to the directory holding `state.json`
-        // (issue #127), so it follows the same state-file location the
-        // caller picked without a second parameter to keep in sync.
+        // The clip store follows the loaded state's voice clip settings
+        // (issue #169) unless the caller injected one: the configured
+        // directory (tilde-expanded, defaulting to the directory holding
+        // `state.json`, issue #127) and the configured retention cap.
+        let loaded = store.load()
         self.voiceClipStore = voiceClipStore
-            ?? VoiceClipStore(baseDirectory: store.url.deletingLastPathComponent())
+            ?? VoiceClipStore(
+                clipsDirectory: VoiceClipStore.resolveClipsDirectory(
+                    configuredPath: loaded.voiceClipsDirectory,
+                    fallbackBaseDirectory: store.url.deletingLastPathComponent()
+                ),
+                maxClips: loaded.voiceClipsMaxCount ?? VoiceClipStore.defaultMaxClips
+            )
         self.creator = creator
         self.statusController = statusController
         self.fleetStore = fleetStore
@@ -373,7 +382,6 @@ public final class FleetViewModel {
         self.backgroundInterval = backgroundInterval
         self.reconnectDelay = reconnectDelay
         self.now = now
-        let loaded = store.load()
         self.state = loaded
         self.visibleList = loaded.sidebarList
         self.subagentPanelWidth = SubagentPanelWidth.effective(loaded.subagentPanelWidth)
