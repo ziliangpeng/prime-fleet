@@ -934,7 +934,7 @@ private struct QuietVoiceClipBubble: View {
                         .foregroundStyle(.white)
                         .lineLimit(1)
                     if let transcription = clip.transcriptionDuration {
-                        Text("transcribed \(Self.formatSeconds(transcription))")
+                        Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
                             .font(.system(size: 10))
                             .opacity(0.7)
                             .foregroundStyle(.white)
@@ -990,24 +990,10 @@ private struct QuietVoiceClipBubble: View {
 
     private var durationLabel: String {
         if isClipLoaded {
-            return "\(Self.clock(player.currentTime)) / \(Self.clock(clip.duration))"
+            return "\(VoiceClipDurationFormat.format(player.currentTime))"
+                + " / \(VoiceClipDurationFormat.format(clip.duration))"
         }
-        return Self.clock(clip.duration)
-    }
-
-    /// `0:07`-style clock label for the bubble (the design's tabular `m:ss`).
-    private static func clock(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded()))
-        return "\(total / 60):\(String(format: "%02d", total % 60))"
-    }
-
-    /// One decimal under ten seconds (`1.3s`), whole above (`12s`).
-    private static func formatSeconds(_ seconds: TimeInterval) -> String {
-        let clamped = max(0, seconds)
-        if clamped < 10 {
-            return String(format: "%.1fs", clamped)
-        }
-        return "\(Int(clamped.rounded()))s"
+        return VoiceClipDurationFormat.format(clip.duration)
     }
 }
 

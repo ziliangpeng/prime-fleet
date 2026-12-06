@@ -107,12 +107,6 @@ enum EmberGraphitePalette {
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
     }
-
-    /// `m:ss` (voice clip durations and recording timers).
-    static func clockMinutesSeconds(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds.rounded()))
-        return "\(total / 60):\(String(format: "%02d", total % 60))"
-    }
 }
 
 /// A hairline rule in the skin's own chrome: a plain 1 pt rectangle, since

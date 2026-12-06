@@ -972,9 +972,9 @@ private struct EmberGraphiteVoiceClipBubble: View {
     }
 
     private var metaLine: String {
-        var parts = ["voice clip · \(EmberGraphitePalette.clockMinutesSeconds(clip.duration))"]
+        var parts = ["voice clip · \(VoiceClipDurationFormat.format(clip.duration))"]
         if let transcription = clip.transcriptionDuration {
-            parts.append("transcribed \(String(format: "%.1fs", transcription))")
+            parts.append("transcribed \(VoiceClipDurationFormat.format(transcription))")
         }
         return parts.joined(separator: " · ")
     }
@@ -1011,9 +1011,9 @@ private struct EmberGraphiteVoiceClipBubble: View {
 
     private var durationLabel: String {
         if isClipLoaded {
-            return "\(EmberGraphitePalette.clockMinutesSeconds(player.currentTime)) / "
-                + EmberGraphitePalette.clockMinutesSeconds(clip.duration)
+            return "\(VoiceClipDurationFormat.format(player.currentTime))"
+                + " / \(VoiceClipDurationFormat.format(clip.duration))"
         }
-        return EmberGraphitePalette.clockMinutesSeconds(clip.duration)
+        return VoiceClipDurationFormat.format(clip.duration)
     }
 }

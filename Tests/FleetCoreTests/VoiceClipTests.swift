@@ -241,3 +241,30 @@ private func clipItem(
     ]
     #expect(VoiceClipMerge.items(clips: [], into: base) == base)
 }
+
+
+// MARK: - VoiceClipDurationFormat (issue #160)
+
+/// The shared compact duration format (issue #160): one decimal under a
+/// minute, whole minutes and seconds at or above, and the same form for
+/// clip length, playback position, and transcription duration.
+@Test func durationFormatUnderAMinuteUsesOneDecimal() {
+    #expect(VoiceClipDurationFormat.format(0) == "0.0s")
+    #expect(VoiceClipDurationFormat.format(4.14) == "4.1s")
+    #expect(VoiceClipDurationFormat.format(59.9) == "59.9s")
+}
+
+@Test func durationFormatAtOrAboveAMinuteUsesMinutesAndSeconds() {
+    #expect(VoiceClipDurationFormat.format(60) == "1m 0s")
+    #expect(VoiceClipDurationFormat.format(72.4) == "1m 12s")
+    #expect(VoiceClipDurationFormat.format(125) == "2m 5s")
+}
+
+@Test func durationFormatNearTheMinuteBoundaryNeverReads60PointZero() {
+    #expect(VoiceClipDurationFormat.format(59.95) == "1m 0s")
+    #expect(VoiceClipDurationFormat.format(59.99) == "1m 0s")
+}
+
+@Test func durationFormatClampsNegativeDurationsToZero() {
+    #expect(VoiceClipDurationFormat.format(-3.2) == "0.0s")
+}

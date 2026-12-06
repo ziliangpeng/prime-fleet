@@ -919,7 +919,7 @@ private struct VoiceClipBubbleView: View {
                 )
 
                 if let transcription = clip.transcriptionDuration {
-                    Text("transcribed \(Self.formatDuration(transcription))")
+                    Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -959,22 +959,12 @@ private struct VoiceClipBubbleView: View {
 
     private var durationLabel: String {
         if isClipLoaded {
-            return "\(Self.formatDuration(player.currentTime)) / \(Self.formatDuration(clip.duration))"
+            return "\(VoiceClipDurationFormat.format(player.currentTime))"
+                + " / \(VoiceClipDurationFormat.format(clip.duration))"
         }
-        return Self.formatDuration(clip.duration)
+        return VoiceClipDurationFormat.format(clip.duration)
     }
 
-    /// Compact duration label shared by the clip bubble and its
-    /// transcription caption (issue #129): one decimal under a minute
-    /// (`8.4s`), whole minutes and seconds above (`1m 12s`).
-    static func formatDuration(_ seconds: TimeInterval) -> String {
-        let clamped = max(0, seconds)
-        if clamped < 60 {
-            return String(format: "%.1fs", clamped)
-        }
-        let total = Int(clamped.rounded())
-        return "\(total / 60)m \(total % 60)s"
-    }
 }
 
 private struct AssistantMessageView: View {
