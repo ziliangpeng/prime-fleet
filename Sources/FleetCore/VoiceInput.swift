@@ -83,25 +83,29 @@ public enum VoiceInputError: LocalizedError, Equatable {
     }
 }
 
-/// `AVAudioRecorder`-backed recorder (issue #115): 16 kHz mono 16-bit
-/// linear-PCM WAV into the system temporary directory. Main-actor isolated
-/// because `AVAudioRecorder` is neither thread-safe nor Sendable.
+/// `AVAudioRecorder`-backed recorder (issues #115, #163): captures 16 kHz
+/// mono 32-bit float PCM into a temporary file (full dynamic range even at
+/// very low microphone levels), and on stop converts it through
+/// `VoiceAudioNormalizer` into a normalized 16 kHz / 16-bit mono linear-PCM
+/// WAV — the format players and transcription endpoints expect. Main-actor
+/// isolated because `AVAudioRecorder` and `AVAudioFile` are neither
+/// thread-safe nor Sendable.
 @MainActor
 public final class AVFoundationVoiceRecorder: VoiceRecording {
     private var recorder: AVAudioRecorder?
-    private var fileURL: URL?
+    private var floatURL: URL?
 
     public init() {}
 
     public func startRecording() throws -> URL {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("primefleet-voice-\(UUID().uuidString).wav")
+            .appendingPathComponent("primefleet-voice-float-\(UUID().uuidString).wav")
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: 16_000.0,
             AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsBigEndianKey: false,
         ]
         let recorder = try AVAudioRecorder(url: url, settings: settings)
@@ -109,30 +113,92 @@ public final class AVFoundationVoiceRecorder: VoiceRecording {
             throw VoiceInputError.recordingFailed("AVAudioRecorder refused to start")
         }
         self.recorder = recorder
-        fileURL = url
+        floatURL = url
         return url
     }
 
     public func stopRecording() throws -> URL {
-        guard let active = recorder, let url = fileURL else {
+        guard let active = recorder, let captured = floatURL else {
             throw VoiceInputError.recordingFailed("no recording in progress")
         }
         active.stop()
         recorder = nil
-        fileURL = nil
+        floatURL = nil
+        // The raw float capture is temporary by definition: it is removed on
+        // every path out of this method, success or failure.
+        defer { try? FileManager.default.removeItem(at: captured) }
+        let wav: Data
+        do {
+            let (samples, sampleRate) = try Self.readFloatSamples(from: captured)
+            wav = VoiceAudioNormalizer.normalizeToPCM16WAV(samples: samples, sampleRate: sampleRate)
+        } catch {
+            throw VoiceInputError.recordingFailed(
+                "could not convert the recording: \(error.localizedDescription)"
+            )
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("primefleet-voice-\(UUID().uuidString).wav")
+        do {
+            try wav.write(to: url, options: .atomic)
+        } catch {
+            throw VoiceInputError.recordingFailed(
+                "could not write the normalized WAV: \(error.localizedDescription)"
+            )
+        }
         return url
     }
 
     public func cancelRecording() {
         recorder?.stop()
         recorder?.deleteRecording()
-        if let url = fileURL {
+        if let url = floatURL {
             // Belt and braces: deleteRecording() should already have removed
             // the partial file, but the recorder may have closed it first.
             try? FileManager.default.removeItem(at: url)
         }
         recorder = nil
-        fileURL = nil
+        floatURL = nil
+    }
+
+    /// Reads a 32-bit float PCM WAV captured by `startRecording` into flat
+    /// mono samples plus its sample rate (issue #163). Static and nonisolated
+    /// so unit tests exercise the exact conversion path the recorder uses,
+    /// without a microphone.
+    nonisolated static func readFloatSamples(
+        from url: URL
+    ) throws -> (samples: [Float], sampleRate: Int) {
+        let file: AVAudioFile
+        do {
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            throw VoiceInputError.recordingFailed(
+                "could not open the captured audio: \(error.localizedDescription)"
+            )
+        }
+        let format = file.processingFormat
+        guard format.commonFormat == .pcmFormatFloat32, format.channelCount == 1 else {
+            throw VoiceInputError.recordingFailed("unexpected capture format")
+        }
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: AVAudioFrameCount(clamping: file.length)
+        ) else {
+            throw VoiceInputError.recordingFailed("could not allocate a read buffer")
+        }
+        do {
+            try file.read(into: buffer)
+        } catch {
+            throw VoiceInputError.recordingFailed(
+                "could not read the captured audio: \(error.localizedDescription)"
+            )
+        }
+        guard let channel = buffer.floatChannelData?[0] else {
+            throw VoiceInputError.recordingFailed("capture had no float channel data")
+        }
+        let samples = Array(
+            UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))
+        )
+        return (samples, Int(format.sampleRate))
     }
 }
 
