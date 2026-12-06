@@ -611,6 +611,19 @@ public final class FleetViewModel {
         teardownAttachment(resetConversation: false)
     }
 
+    /// Quit path (#170): like `stop()`, but detaches both the viewed child
+    /// and the root handle synchronously, bounded by `detachTimeout`, so the
+    /// polite `detach` frames are flushed to the daemon sockets before the
+    /// process exits. `willTerminateNotification` has no time to run a
+    /// scheduled `Task { await handle.detach() }`.
+    public func stopBlocking(detachTimeout: TimeInterval = 0.5) {
+        isStarted = false
+        refresher?.stop()
+        refresher = nil
+        teardownChildAttachment(resetConversation: false, detachTimeout: detachTimeout)
+        teardownAttachment(resetConversation: false, detachTimeout: detachTimeout)
+    }
+
     /// Trigger an immediate roster refresh outside the periodic timer.
     @discardableResult
     public func refreshNow() async -> RosterSnapshot {
@@ -2167,7 +2180,12 @@ public final class FleetViewModel {
     /// conversation, its last finalized assistant text is kept as the
     /// child's answer preview, so the summary page of a child that finished
     /// while viewed shows what it last said.
-    private func teardownChildAttachment(resetConversation: Bool = true) {
+    /// `detachTimeout` switches the handle detach from a scheduled async task
+    /// to a synchronous bounded `detachBlocking` (the app-quit path, #170).
+    private func teardownChildAttachment(
+        resetConversation: Bool = true,
+        detachTimeout: TimeInterval? = nil
+    ) {
         childAttachGeneration += 1
         childAttachTask?.cancel()
         childAttachTask = nil
@@ -2182,7 +2200,11 @@ public final class FleetViewModel {
         }
         childTarget = nil
         if let handle {
-            Task { await handle.detach() }
+            if let detachTimeout {
+                handle.detachBlocking(timeout: detachTimeout)
+            } else {
+                Task { await handle.detach() }
+            }
         }
         if resetConversation {
             childConversation = ConversationModel()
@@ -3090,7 +3112,12 @@ public final class FleetViewModel {
         }
     }
 
-    private func teardownAttachment(resetConversation: Bool) {
+    /// `detachTimeout` switches the handle detach from a scheduled async task
+    /// to a synchronous bounded `detachBlocking` (the app-quit path, #170).
+    private func teardownAttachment(
+        resetConversation: Bool,
+        detachTimeout: TimeInterval? = nil
+    ) {
         attachGeneration += 1
         attachTask?.cancel()
         attachTask = nil
@@ -3102,7 +3129,11 @@ public final class FleetViewModel {
         let handle = activeHandle
         activeHandle = nil
         if let handle {
-            Task { await handle.detach() }
+            if let detachTimeout {
+                handle.detachBlocking(timeout: detachTimeout)
+            } else {
+                Task { await handle.detach() }
+            }
         }
         if resetConversation {
             conversation = ConversationModel()

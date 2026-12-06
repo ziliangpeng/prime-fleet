@@ -82,8 +82,23 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
         lock.withLock { detached = true }
     }
 
+    /// Records the synchronous quit-path detach (#170) instead of running the
+    /// protocol's default (which would schedule the async `detach()` and wait).
+    private(set) var blockingDetachCount = 0
+
+    func detachBlocking(timeout: TimeInterval) {
+        lock.withLock {
+            detached = true
+            blockingDetachCount += 1
+        }
+    }
+
     func isDetached() -> Bool {
         lock.withLock { detached }
+    }
+
+    func blockingDetaches() -> Int {
+        lock.withLock { blockingDetachCount }
     }
 
     func push(_ frame: DaemonEventFrame) {
@@ -422,6 +437,38 @@ private func makeViewModel(
     #expect(await waitUntil { attacher.latestHandle(for: "sub-1")?.isDetached() == true })
     #expect(vm.childConnectionState == .none)
     vm.stop()
+}
+
+@Test @MainActor func stopBlockingDetachesRootAndChildHandlesSynchronously() async throws {
+    // The quit path (#170): `stopBlocking` must detach the viewed child and
+    // the root handle synchronously (bounded `detachBlocking`), not through a
+    // scheduled `Task` that never runs before the process exits.
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+
+    vm.stopBlocking(detachTimeout: 0.5)
+
+    // Synchronous by return: both handles went through the blocking detach
+    // path exactly once, and no async teardown task is left to race.
+    #expect(attacher.latestHandle(for: "sub-1")?.blockingDetaches() == 1)
+    #expect(attacher.latestHandle(for: "sub-1")?.isDetached() == true)
+    #expect(attacher.latestHandle(for: "root-1")?.blockingDetaches() == 1)
+    #expect(attacher.latestHandle(for: "root-1")?.isDetached() == true)
+    #expect(vm.childConnectionState == .none)
+
+    // A second call is a safe no-op (no double detach).
+    vm.stopBlocking(detachTimeout: 0.5)
+    #expect(attacher.latestHandle(for: "root-1")?.blockingDetaches() == 1)
 }
 
 // MARK: - Read-only guard
