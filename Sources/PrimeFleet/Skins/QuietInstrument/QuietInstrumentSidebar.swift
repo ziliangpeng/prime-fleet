@@ -34,12 +34,11 @@ struct QuietInstrumentSidebarView: View {
 
     /// The Bots count for the switcher: every active bot row, even while the
     /// Sessions list is visible.
-    private var botsCount: Int { viewModel.activeBots.count }
+    private var botsCount: Int { viewModel.entryCount(for: .bots) }
 
-    /// The Sessions count for the switcher.
-    private var sessionsCount: Int {
-        viewModel.pinnedEntries.count + viewModel.recentEntries.count
-    }
+    /// The Sessions count for the switcher: every non-archived session row,
+    /// even while the Bots list is visible.
+    private var sessionsCount: Int { viewModel.entryCount(for: .sessions) }
 
     private var hasVisibleRows: Bool {
         !viewModel.pinnedEntries.isEmpty || !viewModel.recentEntries.isEmpty
