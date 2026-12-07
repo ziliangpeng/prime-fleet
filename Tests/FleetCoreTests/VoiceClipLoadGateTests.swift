@@ -2,16 +2,18 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// Unit tests for issue #157: switching to another chat must not flash bare
-// voice-clip bubbles while the selected conversation's initial transcript is
-// still loading. Voice clips load synchronously from disk on selection, so
-// without the load gate `conversationItems` briefly contains only the clips
-// until the attach snapshot replaces the empty transcript. These tests drive
-// the attach lifecycle with a gated fake attacher so the in-flight window is
-// observed deterministically, and verify the settled states (attached with a
-// transcript, attached but genuinely empty, failed attach, offline row) where
-// clips must merge chronologically as before (issue #127). No real daemon,
-// microphone or network is ever touched.
+// Unit tests for issues #157 and #173: switching to another chat must not
+// flash bare voice-clip bubbles while the selected conversation's initial
+// transcript is still loading, and clicking an inactive bot must show the
+// offline 3-2-1 dwell-wake countdown instead of its saved bare clips. Voice
+// clips load synchronously from disk on selection, so without the load gate
+// `conversationItems` briefly contains only the clips until the attach
+// snapshot replaces the empty transcript (and, while offline, until the wake
+// attaches). These tests drive the attach lifecycle with a gated fake
+// attacher so the in-flight window is observed deterministically, and verify
+// the settled states (attached with a transcript, attached but genuinely
+// empty, failed attach) where clips must merge chronologically as before
+// (issue #127). No real daemon, microphone or network is ever touched.
 
 private func makeTempDir(_ prefix: String = "pf-clipgate") -> URL {
     let url = FileManager.default.temporaryDirectory
@@ -67,6 +69,17 @@ private final class GateSessionLister: SessionLister, @unchecked Sendable {
 private struct NoopAttachedHandle: AttachedSessionHandle {
     func startDeliveringEvents() {}
     func detach() async {}
+}
+
+/// Sender whose wake path opens any saved session into a fixed live id, so
+/// the offline test can drive a dwell wake through the view model's public
+/// `wake` without touching a real daemon.
+private final class FixedWakeSender: SessionSender, @unchecked Sendable {
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {}
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        "woken-alpha-1"
+    }
 }
 
 /// Attacher that parks every attach until the test resolves it, so the view
@@ -149,7 +162,8 @@ private func transcriptMessages() -> [JSONValue] {
 private func makeClipGateViewModel(
     dir: URL,
     lister: GateSessionLister,
-    attacher: GatedAttacher
+    attacher: GatedAttacher,
+    sender: any SessionSender = FixedWakeSender()
 ) throws -> (vm: FleetViewModel, clip: VoiceClipItem) {
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
@@ -165,6 +179,7 @@ private func makeClipGateViewModel(
         store: StateStore(url: dir.appendingPathComponent("state.json")),
         rosterService: RosterService(fleetFile: fleetFile, lister: lister),
         attacher: attacher,
+        sender: sender,
         voiceClipStore: clipStore
     )
     return (vm, clip)
@@ -273,19 +288,46 @@ private func kindTags(_ items: [ConversationItem]) -> [String] {
     #expect(vm.conversationItems.map(\.id) == [clip.id])
 }
 
-@Test @MainActor func offlineRowsShowTheirClipsWithoutAnAttach() async throws {
+@Test @MainActor func anOfflineRowHoldsClipsBackForTheWakeCountdownThenShowsThemOnAttach() async throws {
     let dir = makeTempDir("pf-clipgate-offline")
-    // No live daemon sessions: both rows are offline, so selection never
-    // starts an attach and the clips merge at once.
+    // No live daemon sessions: both rows are offline, so selecting one
+    // never starts an attach — the row dwells on its 3-2-1 wake countdown.
     let lister = GateSessionLister(sessions: [])
     let attacher = GatedAttacher()
     let (vm, clip) = try makeClipGateViewModel(dir: dir, lister: lister, attacher: attacher)
     await vm.refreshNow()
 
+    // Clicking the inactive bot (away and back, so the selection is a real
+    // user stay): the saved clip is loaded for the row, but the projection
+    // stays empty while the row is offline and dwelling, so the countdown
+    // screen renders instead of bare clip bubbles (issue #173).
+    vm.select("bot-beta")
+    vm.select("bot-alpha")
     #expect(vm.selectedKey == "bot-alpha")
     #expect(vm.connectionState == .offline)
+    #expect(vm.isDwellingWake("bot-alpha"))
     #expect(attacher.pendingCount == 0)
-    #expect(vm.conversationItems.map(\.id) == [clip.id])
+    #expect(vm.voiceClipsByKey["bot-alpha"]?.map(\.id) == [clip.id])
+    #expect(vm.conversationItems.isEmpty)
+
+    // The dwell's wake path attaches; the gated attacher parks the attach
+    // in flight (the wake itself awaits it, so it runs in its own task),
+    // and the gate stays closed through the `.attaching` window (issue
+    // #157).
+    let wakeTask = Task { await vm.wake("bot-alpha") }
+    let parked = await waitUntil { attacher.pendingCount == 1 }
+    #expect(parked)
+    #expect(!vm.isDwellingWake("bot-alpha"))
+    #expect(vm.connectionState == .attaching)
+    #expect(vm.conversationItems.isEmpty)
+
+    // The snapshot arrives: the woken transcript and the clip appear
+    // together, interleaved chronologically (issues #127, #157).
+    attacher.resolve(with: gatedSnapshot(sessionId: "woken-alpha-1", messages: transcriptMessages()))
+    let attached = await waitUntil { vm.connectionState == .attached }
+    #expect(attached)
+    await wakeTask.value
+    #expect(kindTags(vm.conversationItems) == ["start", "clip", "assistant"])
 }
 
 @Test @MainActor func switchingBackAndForthKeepsTheGatePerRowLoad() async throws {

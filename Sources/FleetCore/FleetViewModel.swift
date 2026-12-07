@@ -478,13 +478,16 @@ public final class FleetViewModel {
     /// and transcript changes both re-render the transcript view.
     ///
     /// The clips are held back while the selected row's initial transcript
-    /// load is still in flight (issue #157): between the selection change
-    /// and the attach snapshot arriving, `conversation.items` is temporarily
-    /// empty, and merging the synchronously disk-loaded clips would flash
-    /// bare clip bubbles before the text transcript pops in. Every other
-    /// state is settled — an attached (even genuinely empty) transcript, an
-    /// offline row, a failed attach, or a reconnect that kept the loaded
-    /// items — and clips merge chronologically in all of them.
+    /// load has not resolved (issues #157, #173): between the selection
+    /// change and the attach snapshot arriving, `conversation.items` is
+    /// temporarily empty, and merging the synchronously disk-loaded clips
+    /// would flash bare clip bubbles before the text transcript pops in.
+    /// A selected offline row counts as unresolved too: it shows the 3-2-1
+    /// dwell-wake countdown on an empty transcript until the wake attaches,
+    /// and its saved clips must not pre-empt that screen with bare audio
+    /// bubbles. Every other state is settled — an attached (even genuinely
+    /// empty) transcript, a failed attach, or a reconnect that kept the
+    /// loaded items — and clips merge chronologically in all of them.
     public var conversationItems: [ConversationItem] {
         let base = conversation.items
         guard let key = selectedKey else { return base }
@@ -494,13 +497,17 @@ public final class FleetViewModel {
     }
 
     /// True while the selected row's first transcript load has not resolved
-    /// (issue #157): an initial attach is running against a conversation
-    /// that was reset for the newly selected row, so `conversation.items`
-    /// is empty only because the snapshot has not arrived yet. A
-    /// `.reconnecting` attach and a forced re-attach of the same session
-    /// keep the already loaded items, so they never count as awaiting.
+    /// (issues #157, #173): an initial attach is running against a
+    /// conversation that was reset for the newly selected row, so
+    /// `conversation.items` is empty only because the snapshot has not
+    /// arrived yet. A selected offline row is awaiting as well: it dwells
+    /// on the 3-2-1 wake countdown until the wake attaches, and its saved
+    /// clips stay behind the gate until then. A `.reconnecting` attach and
+    /// a forced re-attach of the same session keep the already loaded
+    /// items, so they never count as awaiting.
     private var isAwaitingInitialTranscriptLoad: Bool {
-        connectionState == .attaching && conversation.items.isEmpty
+        (connectionState == .attaching || connectionState == .offline)
+            && conversation.items.isEmpty
     }
 
     /// Revision of `conversationItems` (issue #127): the conversation
