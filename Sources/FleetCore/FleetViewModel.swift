@@ -461,6 +461,12 @@ public final class FleetViewModel {
         (sectionsByList[.bots]?.pinned ?? []) + (sectionsByList[.bots]?.recent ?? [])
     }
 
+    /// Number of visible (non-retired / non-archived) rows in `list`,
+    /// independent of which list is currently selected.
+    public func entryCount(for list: SidebarListKind) -> Int {
+        (sectionsByList[list]?.pinned.count ?? 0) + (sectionsByList[list]?.recent.count ?? 0)
+    }
+
     /// The visible list's selected row key (P3, P4).
     public var selectedKey: String? {
         selectedKeys[visibleList]

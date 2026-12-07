@@ -1039,3 +1039,70 @@ private struct NoopSessionSender: SessionSender {
     // A non-positive base means no delay (tests use 0).
     #expect(ReconnectBackoff.delay(base: 0, attempt: 5) == 0)
 }
+
+// MARK: - Per-list entry counts (issue #177)
+
+@Test @MainActor func entryCountReturnsOwnListCountRegardlessOfVisibleList() async throws {
+    let dir = makeTempDir("pf-entry-count")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"},
+        {"name": "bot-retired", "sessionId": "fake-session-retired", "status": "retired"}
+    """#)
+
+    // The daemon lists the bot sessions plus non-bot root sessions;
+    // fake-session-archived is user-archived in state (issue #99), so it
+    // must stay out of the Sessions count.
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", lastActivityAt: isoDate("2026-01-01T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", lastActivityAt: isoDate("2026-01-02T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "fake-session-gamma", sessionId: "fake-session-gamma", lastActivityAt: isoDate("2026-01-03T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "fake-session-delta", sessionId: "fake-session-delta", lastActivityAt: isoDate("2026-01-04T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "fake-session-archived", sessionId: "fake-session-archived", lastActivityAt: isoDate("2026-01-05T00:00:00Z")),
+    ])
+
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(
+        pinned: ["bot-alpha"],
+        selected: "bot-alpha",
+        sessionsList: SidebarListState(pinned: ["fake-session-gamma"]),
+        sidebarList: .bots,
+        archivedSessionKeys: ["fake-session-archived"]
+    ))
+
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeSessionAttacher()
+    )
+    await vm.refreshNow()
+
+    // Retired bots and archived sessions never count: 2 active bots,
+    // 2 non-archived sessions.
+    func expectCounts() {
+        #expect(vm.entryCount(for: .bots) == 2)
+        #expect(vm.entryCount(for: .sessions) == 2)
+    }
+
+    // While the Bots list is visible, the Sessions count is the Sessions
+    // count, not the visible (Bots) rows the old computed property read.
+    #expect(vm.visibleList == .bots)
+    expectCounts()
+
+    vm.setVisibleList(.sessions)
+    #expect(vm.visibleList == .sessions)
+    expectCounts()
+
+    // Pinned + Recent split per list, still independent of visibleList.
+    #expect(vm.pinnedEntries.map(\.key) == ["fake-session-gamma"])
+    #expect(vm.recentEntries.map(\.key) == ["fake-session-delta"])
+    expectCounts()
+
+    vm.setVisibleList(.bots)
+    #expect(vm.visibleList == .bots)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta"])
+    expectCounts()
+
+    vm.stop()
+}
