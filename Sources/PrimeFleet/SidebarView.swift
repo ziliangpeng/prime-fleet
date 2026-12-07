@@ -509,6 +509,7 @@ private struct FieldIndexSidebarRowBackground: View {
 
 private struct SidebarRowView: View {
     @Environment(\.fleetSkin) private var skin
+    @Environment(\.appearsActive) private var appearsActive
     let entry: SidebarEntry
     /// The list's selected row keeps its archive action visible (issue #99).
     let isSelected: Bool
@@ -533,6 +534,11 @@ private struct SidebarRowView: View {
                 .truncationMode(.tail)
                 .italic(entry.isDisplayNameDerived)
                 .fontWeight(isUnread ? .semibold : .regular)
+                .sidebarBotLabels(
+                    for: entry,
+                    cornerRadius: 4,
+                    selectionStyle: isSelected && appearsActive ? .monochrome : .normal
+                )
 
             Spacer(minLength: 4)
 
@@ -544,11 +550,15 @@ private struct SidebarRowView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                .fixedSize()
+                .layoutPriority(3)
             } else if let lastActivity = entry.lastActivityAt {
                 Text(RelativeTime.format(lastActivity, relativeTo: now))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
+                    .fixedSize()
+                    .layoutPriority(3)
             }
 
             // The red subagent-failure dot (issue #50): cleared when the
@@ -579,6 +589,8 @@ private struct SidebarRowView: View {
                         Capsule().fill(Color.secondary.opacity(0.18))
                     )
                     .accessibilityLabel("Shortcut Command \(shortcutNumber)")
+                    .fixedSize()
+                    .layoutPriority(3)
             }
 
             // Issue #99: the trailing archivebox action, hidden at rest and

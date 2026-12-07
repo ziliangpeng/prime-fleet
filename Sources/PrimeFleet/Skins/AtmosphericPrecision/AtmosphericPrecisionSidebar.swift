@@ -502,6 +502,7 @@ private struct AtmosphericPrecisionSidebarRow: View {
                         .foregroundStyle(AtmosphericPrecisionPalette.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .sidebarBotLabels(for: entry, cornerRadius: 7, selectionStyle: isSelected ? .wash : .normal)
                     if isUnread {
                         Circle()
                             .fill(skin.accent)
@@ -521,6 +522,8 @@ private struct AtmosphericPrecisionSidebarRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Spacer(minLength: 4)
                 trailing
+                    .fixedSize()
+                    .layoutPriority(3)
             }
             .padding(.horizontal, 8)
             .frame(minHeight: 34)

@@ -68,6 +68,7 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
     /// activity detail, subagents, cron, queued messages, usage), shown in
     /// the status line under the input bar (#32); nil when unknown.
     public let status: SessionStatus?
+    public let labels: [BotLabel]
 
     public init(
         kind: SidebarListKind,
@@ -80,7 +81,8 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
         isWorking: Bool = false,
         lastActivityAt: Date? = nil,
         savedSessionPath: String? = nil,
-        status: SessionStatus? = nil
+        status: SessionStatus? = nil,
+        labels: [BotLabel] = []
     ) {
         self.kind = kind
         self.key = key
@@ -93,6 +95,7 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
         self.lastActivityAt = lastActivityAt
         self.savedSessionPath = savedSessionPath
         self.status = status
+        self.labels = labels
     }
 
     public var id: String { key }
@@ -118,7 +121,8 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
             isWorking: isWorking,
             lastActivityAt: lastActivityAt,
             savedSessionPath: savedSessionPath,
-            status: status
+            status: status,
+            labels: labels
         )
     }
 }
