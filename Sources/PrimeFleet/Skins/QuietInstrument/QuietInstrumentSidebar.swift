@@ -631,6 +631,7 @@ struct QuietSidebarRow: View {
                 )
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .sidebarBotLabels(for: entry, cornerRadius: 5, selectionStyle: isSelectedRow ? .monochrome : .normal)
 
             Spacer(minLength: 0)
 
@@ -651,11 +652,14 @@ struct QuietSidebarRow: View {
             if isWorking {
                 QuietSpinner()
                     .help("working")
+                    .layoutPriority(3)
             } else if !isHovered && !isSelectedRow, let lastActivityText {
                 Text(lastActivityText)
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .foregroundStyle(QuietInstrumentPalette.ink3)
+                    .fixedSize()
+                    .layoutPriority(3)
             }
 
             if isHovered || isSelectedRow {
@@ -680,6 +684,8 @@ struct QuietSidebarRow: View {
                     )
                     .foregroundStyle(QuietInstrumentPalette.window)
                     .help("Jump to this row with ⌘\(shortcutNumber)")
+                    .fixedSize()
+                    .layoutPriority(3)
             }
         }
         .padding(.horizontal, 8)

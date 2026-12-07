@@ -1,8 +1,30 @@
 /// The FleetOS roster file `<agent dir>/fleet/fleet.json` (architecture.md A2, A4).
 import Foundation
 
-/// One `bots` entry of `fleet.json`. Fields beyond identity and status are
-/// ignored; the file is owned by the fleet layer, not by Prime Fleet.
+public enum BotLabelColor: String, Equatable, Hashable, Sendable, CaseIterable {
+    case blue, amber, green, purple, gray, red
+
+    public init(parsing raw: String?) {
+        self = raw.flatMap { Self(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+            ?? .gray
+    }
+}
+
+public struct BotLabel: Equatable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let displayName: String
+    public let color: BotLabelColor
+    public let description: String?
+
+    public init(id: String, displayName: String, color: BotLabelColor, description: String? = nil) {
+        self.id = id
+        self.displayName = displayName
+        self.color = color
+        self.description = description
+    }
+}
+
+/// One `bots` entry of `fleet.json`, which is owned by the fleet layer.
 public struct FleetEntry: Equatable, Sendable {
     public let name: String
     public let sessionId: String
@@ -12,6 +34,7 @@ public struct FleetEntry: Equatable, Sendable {
     /// The `retired` timestamp the fleet layer writes when a bot is retired;
     /// `nil` while the bot is active (issue #99).
     public let retiredAt: Date?
+    public let labels: [BotLabel]
 
     public init(
         name: String,
@@ -19,7 +42,8 @@ public struct FleetEntry: Equatable, Sendable {
         status: String,
         previousNames: [String] = [],
         previousSessionIds: [String] = [],
-        retiredAt: Date? = nil
+        retiredAt: Date? = nil,
+        labels: [BotLabel] = []
     ) {
         self.name = name
         self.sessionId = sessionId
@@ -27,6 +51,7 @@ public struct FleetEntry: Equatable, Sendable {
         self.previousNames = previousNames
         self.previousSessionIds = previousSessionIds
         self.retiredAt = retiredAt
+        self.labels = labels
     }
 
     /// P2: only `active` entries are shown.
@@ -84,17 +109,34 @@ public struct FleetFile: Sendable {
         guard let bots = value["bots"]?.arrayValue else {
             throw FleetFileError.unreadable("no \"bots\" array")
         }
+        let labelDefinitions = value["labels"]?.objectValue ?? [:]
         return bots.compactMap { bot in
             guard let name = bot["name"]?.stringValue, !name.isEmpty,
                 let sessionId = bot["sessionId"]?.stringValue, !sessionId.isEmpty
             else { return nil }
+            var seenLabels: Set<String> = []
+            let labels: [BotLabel] = (bot["labels"]?.arrayValue ?? []).compactMap { value in
+                guard let id = value.stringValue,
+                    !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    seenLabels.insert(id).inserted
+                else { return nil }
+                let definition = labelDefinitions[id]
+                let displayName = definition?["displayName"]?.stringValue
+                return BotLabel(
+                    id: id,
+                    displayName: displayName.flatMap { $0.isEmpty ? nil : $0 } ?? id,
+                    color: BotLabelColor(parsing: definition?["color"]?.stringValue),
+                    description: definition?["description"]?.stringValue
+                )
+            }
             return FleetEntry(
                 name: name,
                 sessionId: sessionId,
                 status: bot["status"]?.stringValue ?? "",
                 previousNames: bot["previousNames"]?.arrayValue?.compactMap { $0.stringValue } ?? [],
                 previousSessionIds: bot["previousSessionIds"]?.arrayValue?.compactMap { $0.stringValue } ?? [],
-                retiredAt: bot["retired"]?.stringValue.flatMap(RosterDates.parse)
+                retiredAt: bot["retired"]?.stringValue.flatMap(RosterDates.parse),
+                labels: labels
             )
         }
     }

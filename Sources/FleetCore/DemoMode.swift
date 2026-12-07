@@ -1578,17 +1578,23 @@ public enum DemoFixtures {
     public static let defaultFleetJSON = #"""
     {
       "version": 1,
+      "labels": {
+        "long-running": {"displayName": "Long-running", "color": "blue", "description": "A fake bot with an ongoing task"},
+        "ops": {"displayName": "Ops", "color": "amber", "description": "Example operations label"}
+      },
       "bots": [
         {
           "name": "bot-alpha",
           "sessionId": "fake-session-alpha",
           "status": "active",
+          "labels": ["long-running", "ops"],
           "previousSessionIds": ["fake-session-alpha-old"]
         },
         {
           "name": "bot-beta",
           "sessionId": "fake-session-beta",
           "status": "active",
+          "labels": ["ops"],
           "previousSessionIds": []
         },
         {

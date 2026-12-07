@@ -272,7 +272,8 @@ public func mergeRoster(
             lastActivityAt: online
                 ? session?.lastActivityAt
                 : (session?.lastActivityAt ?? offlineLastActivity(entry.sessionId)),
-            status: session?.status
+            status: session?.status,
+            labels: entry.labels
         )
     }
     let renames = entries.flatMap { entry in

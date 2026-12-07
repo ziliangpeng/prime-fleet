@@ -551,6 +551,12 @@ private struct EmberGraphiteSidebarRow: View {
                 .italic(entry.isDisplayNameDerived)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .sidebarBotLabels(
+                    for: entry,
+                    cornerRadius: 2,
+                    borderless: true,
+                    selectionStyle: isSelected ? .wash : .normal
+                )
 
             Spacer(minLength: 4)
 
@@ -568,13 +574,18 @@ private struct EmberGraphiteSidebarRow: View {
                         RoundedRectangle(cornerRadius: 5)
                             .strokeBorder(EmberGraphitePalette.hairlineStrong, lineWidth: 1)
                     )
+                    .fixedSize()
+                    .layoutPriority(3)
             } else {
                 if isWorking {
                     EmberGraphiteSpinner()
+                        .layoutPriority(3)
                 } else if let lastActivity = entry.lastActivityAt {
                     Text(RelativeTime.format(lastActivity, relativeTo: now))
                         .font(EmberGraphitePalette.mono(10.5))
                         .foregroundStyle(EmberGraphitePalette.faint)
+                        .fixedSize()
+                        .layoutPriority(3)
                 }
                 if hasSubagentFailure {
                     Circle()
@@ -630,6 +641,6 @@ private struct EmberGraphiteSidebarRow: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .help(entry.kind == .bots ? "FleetOS bot · \(entry.displayName)" : entry.displayName)
+        .help(entry.kind == .bots ? "FleetOS bot · \(sidebarBotLabelHelp(for: entry))" : entry.displayName)
     }
 }

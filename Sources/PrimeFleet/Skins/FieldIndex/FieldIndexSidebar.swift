@@ -564,6 +564,7 @@ struct FieldIndexSidebarRow: View {
                 .fontWeight(isUnread ? .semibold : .regular)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .sidebarBotLabels(for: entry, cornerRadius: 4, selectionStyle: isSelected ? .wash : .normal)
             if isUnread {
                 Circle()
                     .fill(skin.accent)
@@ -579,6 +580,8 @@ struct FieldIndexSidebarRow: View {
             }
             Spacer(minLength: 0)
             trailingSlot
+                .fixedSize()
+                .layoutPriority(3)
             if isHovered || isSelected {
                 archiveButton
             } else {
@@ -611,7 +614,7 @@ struct FieldIndexSidebarRow: View {
                 }
             }
         }
-        .help(entry.displayName)
+        .help(sidebarBotLabelHelp(for: entry))
     }
 
     /// The row's trailing slot: the ⌘N badge while Command is held, the
