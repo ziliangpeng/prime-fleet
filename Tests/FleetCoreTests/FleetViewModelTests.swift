@@ -178,6 +178,160 @@ private func fakeSnapshot(
     )
 }
 
+// MARK: - Quick replies
+
+private actor QuickReplySender: SessionSender {
+    struct Send: Equatable, Sendable {
+        let activeSessionId: String
+        let message: String
+        let mode: SendMode
+    }
+
+    private(set) var sends: [Send] = []
+    private(set) var openedPaths: [String] = []
+    private let beforeSendReturns: @Sendable () async throws -> Void
+    private let beforeOpenReturns: @Sendable () async -> Void
+
+    init(
+        beforeSendReturns: @escaping @Sendable () async throws -> Void = {},
+        beforeOpenReturns: @escaping @Sendable () async -> Void = {}
+    ) {
+        self.beforeSendReturns = beforeSendReturns
+        self.beforeOpenReturns = beforeOpenReturns
+    }
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        sends.append(Send(activeSessionId: activeSessionId, message: message, mode: mode))
+        if sends.count == 1 { try await beforeSendReturns() }
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        openedPaths.append(sessionPath)
+        if openedPaths.count == 1 { await beforeOpenReturns() }
+        return "woken-beta"
+    }
+}
+
+@MainActor
+private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async throws -> FleetViewModel {
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-beta", "status": "active"}
+    """#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-alpha", activity: "idle", hasLiveWorker: true),
+    ])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(selected: "bot-alpha"))
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeSessionAttacher(snapshots: ["live-alpha": fakeSnapshot(sessionId: "live-alpha")]),
+        sender: sender,
+        sessionPath: { dir.appendingPathComponent("\($0).jsonl").path }
+    )
+    await vm.refreshNow()
+    return vm
+}
+
+@Test @MainActor func quickReplySendsToSelectedOnlineRowAndPreservesDraft() async throws {
+    let sender = QuickReplySender()
+    let vm = try await makeQuickReplyViewModel(sender: sender, dir: makeTempDir())
+    defer { vm.stop() }
+    let draft = "  An unfinished draft\n"
+    vm.setDraft(draft, for: "bot-alpha")
+
+    #expect(vm.selectedKey == "bot-alpha")
+    #expect(vm.canSendQuickReply(for: "bot-alpha"))
+    await vm.sendQuickReply("  OK\n")
+
+    #expect(await sender.sends == [.init(activeSessionId: "live-alpha", message: "OK", mode: .steer)])
+    #expect(await sender.openedPaths.isEmpty)
+    #expect(vm.draft(for: "bot-alpha") == draft)
+    #expect(vm.pendingMessages(for: "bot-alpha").map(\.text) == ["OK"])
+    #expect(vm.sendError(for: "bot-alpha") == nil)
+}
+
+@Test @MainActor func quickReplyFailureShowsErrorWithoutTouchingDraft() async throws {
+    let sender = QuickReplySender(beforeSendReturns: {
+        throw DaemonClient.ClientError.daemonRefusal("prompt", "Fake send failure")
+    })
+    let vm = try await makeQuickReplyViewModel(sender: sender, dir: makeTempDir())
+    defer { vm.stop() }
+    let draft = "  Leave this draft alone\n"
+    vm.setDraft(draft, for: "bot-alpha")
+
+    await vm.sendQuickReply("OK", for: "bot-alpha")
+
+    #expect(vm.draft(for: "bot-alpha") == draft)
+    #expect(vm.sendError(for: "bot-alpha")?.contains("Fake send failure") == true)
+    #expect(vm.pendingMessages(for: "bot-alpha").isEmpty)
+    #expect(vm.canSendQuickReply(for: "bot-alpha"))
+}
+
+@Test @MainActor func quickReplyWakesOfflineTargetBeforeDelivery() async throws {
+    let dir = makeTempDir()
+    let openGate = AsyncStream<Void>.makeStream()
+    let sender = QuickReplySender(beforeOpenReturns: {
+        for await _ in openGate.stream { }
+    })
+    let vm = try await makeQuickReplyViewModel(sender: sender, dir: dir)
+    defer { vm.stop() }
+    vm.setDraft("Draft for another row", for: "bot-beta")
+
+    #expect(vm.selectedKey == "bot-alpha")
+    #expect(vm.canSendQuickReply(for: "bot-beta"))
+    let reply = Task { await vm.sendQuickReply("OK", for: "bot-beta", mode: .followUp) }
+    #expect(await waitUntil { vm.isWaking("bot-beta") })
+    #expect(await sender.sends.isEmpty)
+    #expect(!vm.canSendQuickReply(for: "bot-beta"))
+    await vm.sendQuickReply("OK", for: "bot-beta")
+    openGate.continuation.finish()
+    await reply.value
+
+    #expect(await sender.openedPaths == [dir.appendingPathComponent("fake-beta.jsonl").path])
+    #expect(await sender.sends == [.init(activeSessionId: "woken-beta", message: "OK", mode: .followUp)])
+    #expect(!vm.isWaking("bot-beta"))
+    #expect(vm.draft(for: "bot-beta") == "Draft for another row")
+}
+
+@Test @MainActor func quickReplyIgnoresBlankTextAndMissingTarget() async throws {
+    let sender = QuickReplySender()
+    let vm = try await makeQuickReplyViewModel(sender: sender, dir: makeTempDir())
+    defer { vm.stop() }
+
+    #expect(!vm.canSendQuickReply(for: "bot-missing"))
+    await vm.sendQuickReply("OK", for: "bot-missing")
+    await vm.sendQuickReply("", for: "bot-alpha")
+    await vm.sendQuickReply(" \t\n", for: "bot-beta")
+
+    #expect(await sender.sends.isEmpty)
+    #expect(await sender.openedPaths.isEmpty)
+    #expect(vm.pendingMessages(for: "bot-alpha").isEmpty)
+    #expect(vm.pendingMessages(for: "bot-beta").isEmpty)
+}
+
+@Test @MainActor func quickReplyRejectsDuplicateWhileSendIsInFlight() async throws {
+    let sendGate = AsyncStream<Void>.makeStream()
+    let sender = QuickReplySender(beforeSendReturns: {
+        for await _ in sendGate.stream { }
+    })
+    let vm = try await makeQuickReplyViewModel(sender: sender, dir: makeTempDir())
+    defer { vm.stop() }
+
+    let first = Task { await vm.sendQuickReply("OK", for: "bot-alpha") }
+    #expect(await waitUntil { vm.isSending("bot-alpha") })
+    #expect(!vm.canSendQuickReply(for: "bot-alpha"))
+
+    await vm.sendQuickReply("OK", for: "bot-alpha")
+    sendGate.continuation.finish()
+    await first.value
+
+    #expect(await sender.sends == [.init(activeSessionId: "live-alpha", message: "OK", mode: .steer)])
+    #expect(vm.pendingMessages(for: "bot-alpha").count == 1)
+    #expect(vm.canSendQuickReply(for: "bot-alpha"))
+}
+
 // MARK: - Sidebar ordering, pinning, drag reorder, and restart persistence
 
 @Test @MainActor func sidebarOrderMatchesStateAndPinsSurviveRestart() async throws {

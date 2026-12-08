@@ -956,6 +956,28 @@ public final class FleetViewModel {
         )
     }
 
+    public func canSendQuickReply(for key: String) -> Bool {
+        entriesByList[visibleList]?[key] != nil && !isSending(key) && !isWaking(key)
+    }
+
+    /// Send a short reply without consuming or replacing the composer's draft.
+    public func sendQuickReply(
+        _ text: String,
+        for targetKey: String? = nil,
+        mode: SendMode = .steer
+    ) async {
+        guard !isViewingSubagentChild else { return }
+        let messageText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !messageText.isEmpty, let key = targetKey ?? selectedKey else { return }
+        _ = await deliverMessage(
+            messageText,
+            mode: mode,
+            list: visibleList,
+            key: key,
+            draftToRestoreOnFailure: nil
+        )
+    }
+
     private enum DeliveryOutcome {
         case sent
         case busy
@@ -963,14 +985,10 @@ public final class FleetViewModel {
         case failed(String)
     }
 
-    /// The one send pipeline shared by the composer (#43) and the voice
-    /// input's auto-send (issue #115): delivers `messageText` to the
-    /// `list`/`key` row exactly like a typed draft — waking offline rows,
-    /// attaching, recording `lastSentAt`, updating Recent order — without
-    /// reading or touching the draft itself. The voice path sends its
-    /// transcript while the user's half-written draft stays in the box;
-    /// `draftToRestoreOnFailure` is the composer path's consumed draft,
-    /// restored when its send fails.
+    /// Shared send pipeline for typed drafts, voice transcripts and quick replies:
+    /// wakes offline rows, attaches, records `lastSentAt` and updates Recent order.
+    /// Only a typed send supplies `draftToRestoreOnFailure`; it consumes the
+    /// draft and restores it on failure if the user hasn't entered a new one.
     private func deliverMessage(
         _ messageText: String,
         mode: SendMode,

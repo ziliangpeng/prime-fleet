@@ -249,6 +249,10 @@ struct InputBarView: View {
 
                 voiceControls
 
+                if case .idle = viewModel.voiceInputState {
+                    quickReplyButton
+                }
+
                 Button {
                     submit(.steer)
                 } label: {
@@ -315,6 +319,18 @@ struct InputBarView: View {
                 Task { await viewModel.loadSkillCommands() }
             }
         }
+    }
+
+    private var quickReplyButton: some View {
+        Button("OK") {
+            Task { await viewModel.sendQuickReply("OK", for: entry.key) }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize()
+        .disabled(!viewModel.canSendQuickReply(for: entry.key))
+        .help("Send \"OK\"")
+        .accessibilityLabel("Send OK")
     }
 
     /// The mic / stop controls of voice input (issues #115, #127). A
