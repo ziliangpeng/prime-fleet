@@ -25,12 +25,26 @@ public struct AvailableModel: Equatable, Sendable {
     /// daemon reports it (issue #89): switching to a model whose window is
     /// smaller than the session's current context asks for confirmation.
     public let contextWindow: Int?
+    public let reasoning: Bool?
+    public let availableThinkingLevels: [String]?
+    public let thinkingLevelMap: [String: String?]?
 
-    public init(provider: String, id: String, name: String? = nil, contextWindow: Int? = nil) {
+    public init(
+        provider: String,
+        id: String,
+        name: String? = nil,
+        contextWindow: Int? = nil,
+        reasoning: Bool? = nil,
+        availableThinkingLevels: [String]? = nil,
+        thinkingLevelMap: [String: String?]? = nil
+    ) {
         self.provider = provider
         self.id = id
         self.name = name
         self.contextWindow = contextWindow
+        self.reasoning = reasoning
+        self.availableThinkingLevels = availableThinkingLevels
+        self.thinkingLevelMap = thinkingLevelMap
     }
 
     /// Stable identity: the provider/id pair the daemon uses in `set_model`.
@@ -44,13 +58,26 @@ public struct AvailableModel: Equatable, Sendable {
             let id = value["id"]?.stringValue,
             !provider.isEmpty, !id.isEmpty
         else { return nil }
+        self.init(value: value, provider: provider, id: id)
+    }
+
+    fileprivate init(value: JSONValue, provider: String, id: String) {
         // A non-positive window is bogus data, treated as unknown.
         let window = value["contextWindow"]?.intValue.map(Int.init)
+        let levelMap = value["thinkingLevelMap"]?.objectValue?.reduce(into: [String: String?]()) { map, field in
+            if field.value.isNull || field.value.stringValue != nil {
+                // Unlike subscript assignment, updateValue preserves an explicit null.
+                map.updateValue(field.value.stringValue, forKey: field.key)
+            }
+        }
         self.init(
             provider: provider,
             id: id,
             name: value["name"]?.stringValue,
-            contextWindow: (window ?? 0) > 0 ? window : nil
+            contextWindow: (window ?? 0) > 0 ? window : nil,
+            reasoning: value["reasoning"]?.boolValue,
+            availableThinkingLevels: value["availableThinkingLevels"]?.arrayValue?.compactMap(\.stringValue),
+            thinkingLevelMap: levelMap
         )
     }
 
@@ -76,23 +103,94 @@ public enum ThinkingLevel: String, CaseIterable, Equatable, Sendable {
     public var label: String { rawValue }
 }
 
-/// Which thinking levels the model menu may offer (issue #38): the attach
-/// snapshot's `state.availableThinkingLevels` when the daemon reported it,
-/// else only `off` for `reasoning: false` models, else every level.
+/// Derive the selected model's supported thinking levels from daemon metadata.
 public enum ThinkingLevelMenu {
+    /// Derive the levels from a model response, or return nil if it had no level metadata.
+    public static func levels(for model: AvailableModel) -> [String]? {
+        if let levels = model.availableThinkingLevels, !levels.isEmpty {
+            return levels
+        }
+        if model.reasoning == false {
+            return [ThinkingLevel.off.rawValue]
+        }
+        guard let map = model.thinkingLevelMap else { return nil }
+        var enabled: Set<ThinkingLevel> = [.off, .minimal, .low, .medium, .high]
+        for (key, value) in map {
+            guard let level = ThinkingLevel(rawValue: key) else { continue }
+            if value == nil {
+                enabled.remove(level)
+            } else {
+                enabled.insert(level)
+            }
+        }
+        return ThinkingLevel.allCases.filter { enabled.contains($0) }.map(\.rawValue)
+    }
+
     public static func supportedLevels(
         availableThinkingLevels: [String]?,
         modelReasoning: Bool?
     ) -> [ThinkingLevel] {
-        if let snapshot = availableThinkingLevels, !snapshot.isEmpty {
-            let known = Set(ThinkingLevel.allCases.map(\.rawValue))
-            // Canonical order, filtered to what the daemon reported.
-            return ThinkingLevel.allCases.filter { known.contains($0.rawValue) && snapshot.contains($0.rawValue) }
+        if let levels = availableThinkingLevels {
+            return ThinkingLevel.allCases.filter { levels.contains($0.rawValue) }
         }
         if modelReasoning == false {
             return [.off]
         }
         return ThinkingLevel.allCases
+    }
+}
+
+/// The selected model's thinking readout and any choices the user can set.
+public struct ThinkingLevelDisplay: Equatable, Sendable {
+    public let valueText: String
+    public let tooltip: String?
+    public let selectableLevels: [ThinkingLevel]
+    public var isInteractive: Bool { !selectableLevels.isEmpty }
+
+    public static func resolve(
+        supportedLevels: [ThinkingLevel], currentLevel: String?, modelId: String?
+    ) -> ThinkingLevelDisplay {
+        if supportedLevels.isEmpty {
+            return Self(valueText: "unknown", tooltip: "The supported thinking levels are unknown", selectableLevels: [])
+        }
+        if supportedLevels == [.off] {
+            if isRoutingAlias(modelId: modelId) {
+                return Self(
+                    valueText: "backend decides",
+                    tooltip: "Effective thinking depends on the routed backend model",
+                    selectableLevels: []
+                )
+            }
+            return Self(valueText: "none", tooltip: "This model does not support thinking", selectableLevels: [])
+        }
+        if !supportedLevels.contains(.off) {
+            if supportedLevels.count == 1 {
+                return Self(
+                    valueText: "always on",
+                    tooltip: "Thinking is always enabled at a fixed level on this model",
+                    selectableLevels: []
+                )
+            }
+            let valueText = currentLevel.flatMap(ThinkingLevel.init(rawValue:)).map { level in
+                supportedLevels.contains(level) ? "\(level.rawValue) (always on)" : "always on"
+            } ?? "always on"
+            return Self(valueText: valueText, tooltip: nil, selectableLevels: supportedLevels)
+        }
+        return Self(
+            valueText: currentLevel.flatMap { $0.isEmpty ? nil : $0 } ?? "unknown",
+            tooltip: nil,
+            selectableLevels: supportedLevels
+        )
+    }
+
+    public static func isRoutingAlias(modelId: String?) -> Bool {
+        guard let id = modelId?.lowercased() else { return false }
+        let pathTail = id.split(separator: "/").last ?? Substring(id)
+        let dotTail = pathTail.split(separator: ".").last ?? pathTail
+        return [Substring(id), pathTail, dotTail].contains { candidate in
+            candidate == "auto" || candidate.hasSuffix("-auto") || candidate.hasPrefix("tier-")
+                || candidate.contains("-tier-") || candidate.contains("-auto-")
+        }
     }
 }
 
@@ -275,12 +373,10 @@ public struct DaemonStatusController: SessionStatusController {
                 timeout: self.requestTimeout
             )
         }
-        let window = data["contextWindow"]?.intValue.map(Int.init)
         return AvailableModel(
+            value: data,
             provider: data["provider"]?.stringValue ?? provider,
-            id: data["id"]?.stringValue ?? modelId,
-            name: data["name"]?.stringValue,
-            contextWindow: (window ?? 0) > 0 ? window : nil
+            id: data["id"]?.stringValue ?? modelId
         )
     }
 

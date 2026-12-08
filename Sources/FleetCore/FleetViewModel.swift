@@ -161,9 +161,9 @@ public final class FleetViewModel {
     public private(set) var pendingModelSwitch: PendingModelSwitch?
     /// Error of the last `set_model` / `set_thinking_level`; shown inline.
     public private(set) var statusActionError: String?
-    /// Thinking levels the selected session's snapshot reported
-    /// (`state.availableThinkingLevels`); empty when the daemon sent none.
-    public private(set) var availableThinkingLevels: [String] = []
+    /// Thinking levels reported for the selected model; empty when unknown.
+    public var availableThinkingLevels: [String] { reportedThinkingLevels ?? [] }
+    private var reportedThinkingLevels: [String]?
     /// Heartbeat jobs of the selected entry (`cron_list`, active only): the
     /// ⏱ popover's list and, since issue #111, the status bar's ⏱ item.
     /// Fetched proactively on select/attach and on every
@@ -1541,12 +1541,20 @@ public final class FleetViewModel {
     }
 
     /// The thinking levels the model menu may offer for the selected entry:
-    /// the session snapshot's levels when the daemon reported them, else only
-    /// `off` for `reasoning: false` models, else every level (issue #38).
+    /// use the switch response or attach snapshot when available, then fall
+    /// back to `off` for `reasoning: false` models or every level.
     public var supportedThinkingLevels: [ThinkingLevel] {
         ThinkingLevelMenu.supportedLevels(
-            availableThinkingLevels: availableThinkingLevels.isEmpty ? nil : availableThinkingLevels,
+            availableThinkingLevels: reportedThinkingLevels,
             modelReasoning: selectedEntry?.status?.modelReasoning
+        )
+    }
+
+    public var thinkingDisplay: ThinkingLevelDisplay {
+        ThinkingLevelDisplay.resolve(
+            supportedLevels: supportedThinkingLevels,
+            currentLevel: selectedEntry?.status?.thinkingLevel,
+            modelId: selectedEntry?.status?.modelId
         )
     }
 
@@ -1636,11 +1644,19 @@ public final class FleetViewModel {
         else { return }
         statusActionError = nil
         do {
-            _ = try await statusController.setModel(
+            let switched = try await statusController.setModel(
                 activeSessionId: activeId,
                 provider: model.provider,
                 modelId: model.id
             )
+            if selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId {
+                if let levels = ThinkingLevelMenu.levels(for: switched) ?? ThinkingLevelMenu.levels(for: model) {
+                    reportedThinkingLevels = levels
+                } else {
+                    reportedThinkingLevels = []
+                    syncAttachmentForSelection(forceReconnect: true, refreshContextOnAttach: false)
+                }
+            }
             await refreshNow()
             await loadContextStats()
         } catch {
@@ -2021,7 +2037,7 @@ public final class FleetViewModel {
         modelsError = nil
         statusActionError = nil
         pendingModelSwitch = nil
-        availableThinkingLevels = []
+        reportedThinkingLevels = nil
         heartbeatJobs = []
         heartbeatError = nil
         skillCommands = []
@@ -2888,7 +2904,7 @@ public final class FleetViewModel {
 
     // MARK: - Attachment & streaming
 
-    private func syncAttachmentForSelection(forceReconnect: Bool) {
+    private func syncAttachmentForSelection(forceReconnect: Bool, refreshContextOnAttach: Bool = true) {
         guard let entry = selectedEntry else {
             teardownAttachment(resetConversation: true)
             loadedTarget = nil
@@ -2933,10 +2949,10 @@ public final class FleetViewModel {
         loadedSessionId = entry.sessionId
         currentTarget = target
 
-        beginAttach(target: target, isReconnect: false)
+        beginAttach(target: target, isReconnect: false, refreshContextOnAttach: refreshContextOnAttach)
     }
 
-    private func beginAttach(target: AttachTarget, isReconnect: Bool) {
+    private func beginAttach(target: AttachTarget, isReconnect: Bool, refreshContextOnAttach: Bool = true) {
         attachGeneration += 1
         let generation = attachGeneration
         attachTask?.cancel()
@@ -2995,7 +3011,7 @@ public final class FleetViewModel {
                 }
                 // The thinking-level menu needs the session's supported levels
                 // (issue #38); absent in older snapshots.
-                self.availableThinkingLevels = Self.thinkingLevels(from: result.snapshot)
+                self.reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
                 self.connectionState = .attached
                 self.reconnectAttempts = 0
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
@@ -3005,10 +3021,12 @@ public final class FleetViewModel {
                 // session (issue #42), including rebirths and reconnects;
                 // the ⏱ item's heartbeats follow the same refresh (issue
                 // #111).
-                await self.loadContextStats(
-                    for: SidebarEntryID(target.list, target.key),
-                    activeSessionId: target.activeSessionId
-                )
+                if refreshContextOnAttach {
+                    await self.loadContextStats(
+                        for: SidebarEntryID(target.list, target.key),
+                        activeSessionId: target.activeSessionId
+                    )
+                }
                 await self.loadHeartbeats()
             } catch {
                 guard let self, self.attachGeneration == generation, !Task.isCancelled else {
@@ -3210,7 +3228,7 @@ public final class FleetViewModel {
         }
         if resetConversation {
             conversation = ConversationModel()
-            availableThinkingLevels = []
+            reportedThinkingLevels = nil
         }
     }
 
@@ -3268,7 +3286,7 @@ public final class FleetViewModel {
             for message in result.snapshot.messages {
                 captureChildTerminalNotice(message: message)
             }
-            availableThinkingLevels = Self.thinkingLevels(from: result.snapshot)
+            reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
             connectionState = .attached
             reconcilePendingMessages(for: id)
             markEntrySeen(id)
@@ -3389,9 +3407,8 @@ public final class FleetViewModel {
     // MARK: - Helpers
 
     /// `state.availableThinkingLevels` of an attach snapshot, when present.
-    private static func thinkingLevels(from snapshot: DaemonSnapshot) -> [String] {
-        (snapshot.snapshot["state"]?["availableThinkingLevels"]?.arrayValue ?? [])
-            .compactMap(\.stringValue)
+    private static func thinkingLevels(from snapshot: DaemonSnapshot) -> [String]? {
+        snapshot.snapshot["state"]?["availableThinkingLevels"]?.arrayValue?.compactMap(\.stringValue)
     }
 
     private func recomputeSections(_ list: SidebarListKind) {

@@ -220,11 +220,26 @@ public enum StatusLineFormat {
         context: ContextStats? = nil,
         subagents: SubagentLineInfo? = nil,
         heartbeats: [HeartbeatJob] = [],
+        thinkingDisplay: ThinkingLevelDisplay? = nil,
         isOnline: Bool
     ) -> [StatusLineItem] {
         var items: [StatusLineItem] = []
         if let modelName = status.modelName, !modelName.isEmpty {
             items.append(.model(modelName))
+        }
+        let display = thinkingDisplay ?? ThinkingLevelDisplay.resolve(
+            supportedLevels: ThinkingLevelMenu.supportedLevels(
+                availableThinkingLevels: nil, modelReasoning: status.modelReasoning
+            ),
+            currentLevel: status.thinkingLevel,
+            modelId: status.modelId
+        )
+        let hasThinkingLevel = status.thinkingLevel?.isEmpty == false
+        let hasModel = status.modelId != nil || status.modelName != nil
+        if (isOnline || thinkingDisplay != nil),
+            hasThinkingLevel || !display.isInteractive || (thinkingDisplay != nil && hasModel)
+        {
+            items.append(.thinking(display.valueText))
         }
         guard isOnline else {
             // The subagent tree is roster-driven and works while the root is
@@ -233,9 +248,6 @@ public enum StatusLineFormat {
                 items.append(.subagents(subagents))
             }
             return items
-        }
-        if let thinking = status.thinkingLevel, !thinking.isEmpty {
-            items.append(.thinking(thinking))
         }
         if let activity = activityDetail(status) {
             items.append(.activity(activity))

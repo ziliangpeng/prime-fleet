@@ -89,7 +89,7 @@ struct EmberGraphiteComposer: View {
         .onChange(of: slashSession.isOpen) { _, _ in syncPopoverOpenFlag() }
         .onChange(of: mentionSession.isOpen) { _, _ in syncPopoverOpenFlag() }
         .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
-        .onChange(of: viewModel.availableThinkingLevels) { _, _ in refreshSlashSession() }
+        .onChange(of: viewModel.supportedThinkingLevels) { _, _ in refreshSlashSession() }
         .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
         .onChange(of: cursorUTF16) { _, _ in refreshMentionSession() }
         .onChange(of: viewModel.activeBots) { _, _ in refreshMentionSession() }
@@ -410,7 +410,7 @@ struct EmberGraphiteComposer: View {
             text: viewModel.draft(for: entry.key),
             catalog: SlashCommandCatalog(skills: viewModel.skillCommands),
             models: viewModel.availableModels,
-            thinkingLevels: viewModel.supportedThinkingLevels,
+            thinkingLevels: viewModel.thinkingDisplay.selectableLevels,
             isOnline: entry.isOnline
         )
     }

@@ -963,20 +963,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
                     "command": .string(type),
                     "success": .bool(true),
                     "data": .object([
-                        "models": .array(Self.fakeAvailableModels.map { model in
-                            var fields: [String: JSONValue] = [
-                                "provider": .string(model.provider),
-                                "id": .string(model.id),
-                                "name": .string(model.name ?? model.id),
-                            ]
-                            if let reasoning = model.reasoning {
-                                fields["reasoning"] = .bool(reasoning)
-                            }
-                            if let contextWindow = model.contextWindow {
-                                fields["contextWindow"] = .int(Int64(contextWindow))
-                            }
-                            return .object(fields)
-                        })
+                        "models": .array(Self.fakeAvailableModels.map(Self.encodeModel)),
                     ]),
                 ])
             }
@@ -989,32 +976,24 @@ public final class DemoDaemonServer: @unchecked Sendable {
             let activeId = cmd["activeSessionId"]?.stringValue ?? ""
             let provider = cmd["provider"]?.stringValue ?? ""
             let modelId = cmd["modelId"]?.stringValue ?? ""
-            let outcome: (err: String?, name: String?) = lock.withLock {
-                if let err = setModelFailureMessage { return (err, nil) }
+            let response: JSONValue = lock.withLock {
+                if let err = setModelFailureMessage { return refusal(id, type, err) }
                 guard var session = sessions[activeId] else {
-                    return ("no such session: \(activeId)", nil)
+                    return refusal(id, type, "no such session: \(activeId)")
                 }
-                let displayName = Self.fakeAvailableModels.first {
+                let model = Self.fakeAvailableModels.first {
                     $0.provider == provider && $0.id == modelId
-                }?.name ?? modelId
-                session.status = Self.status(session.status, modelProvider: provider, modelId: modelId, modelName: displayName)
+                } ?? AvailableModel(provider: provider, id: modelId)
+                let levels = ThinkingLevelMenu.levels(for: model) ?? ["off", "low", "high"]
+                session.availableThinkingLevels = levels
+                session.status = Self.status(session.status, model: model, levels: levels)
                 sessions[activeId] = session
-                return (nil, displayName)
-            }
-            let response: JSONValue
-            if let err = outcome.err {
-                response = refusal(id, type, err)
-            } else {
-                response = .object([
+                return .object([
                     "type": .string("response"),
                     "id": .string(id),
                     "command": .string(type),
                     "success": .bool(true),
-                    "data": .object([
-                        "provider": .string(provider),
-                        "id": .string(modelId),
-                        "name": .string(outcome.name ?? modelId),
-                    ]),
+                    "data": Self.encodeModel(model),
                 ])
             }
             if let encoded = encodeLine(response) {
@@ -1280,7 +1259,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
     /// `contextWindow` is optional on the wire: most entries omit it (the
     /// older-daemon shape), `demo-flash-2` reports a small window so the
     /// context-exceeds-window warning can be exercised in demo mode (#89).
-    private static let fakeAvailableModels: [
+    private static let baseFakeModels: [
         (provider: String, id: String, name: String?, reasoning: Bool?, contextWindow: Int?)
     ] = [
         ("demo-provider", "demo-opus-5", "demo-opus-5.5", true, nil),
@@ -1293,19 +1272,51 @@ public final class DemoDaemonServer: @unchecked Sendable {
         ("demo-alt", "demo-echo-1", "demo-alt-echo-one", nil, nil),
     ]
 
+    private static let fakeAvailableModels = baseFakeModels.map { model in
+        AvailableModel(
+            provider: model.provider, id: model.id, name: model.name,
+            contextWindow: model.contextWindow, reasoning: model.reasoning
+        )
+    } + [
+        AvailableModel(provider: "demo-provider", id: "demo-auto", reasoning: false),
+        AvailableModel(provider: "demo-provider", id: "demo-plain", reasoning: false),
+        AvailableModel(provider: "demo-provider", id: "demo-fixed-think", availableThinkingLevels: ["high"]),
+        AvailableModel(
+            provider: "demo-provider", id: "demo-reasoner", reasoning: true,
+            thinkingLevelMap: ["off": nil, "minimal": nil, "low": nil, "max": "max"]
+        ),
+    ]
+
+    private static func encodeModel(_ model: AvailableModel) -> JSONValue {
+        var fields: [String: JSONValue] = [
+            "provider": .string(model.provider),
+            "id": .string(model.id),
+            "name": .string(model.displayName),
+        ]
+        if let reasoning = model.reasoning { fields["reasoning"] = .bool(reasoning) }
+        if let window = model.contextWindow { fields["contextWindow"] = .int(Int64(window)) }
+        if let levels = model.availableThinkingLevels {
+            fields["availableThinkingLevels"] = .array(levels.map { .string($0) })
+        }
+        if let map = model.thinkingLevelMap {
+            fields["thinkingLevelMap"] = .object(map.mapValues { JSONValue.string($0) })
+        }
+        return .object(fields)
+    }
+
     /// A copy of `status` with the model replaced (the fake `set_model`).
     private static func status(
         _ status: SessionStatus?,
-        modelProvider: String,
-        modelId: String,
-        modelName: String
+        model: AvailableModel,
+        levels: [String]
     ) -> SessionStatus {
-        SessionStatus(
-            modelName: modelName,
-            modelId: modelId,
-            modelProvider: modelProvider,
-            modelReasoning: status?.modelReasoning,
-            thinkingLevel: status?.thinkingLevel,
+        let level = status?.thinkingLevel.flatMap { levels.contains($0) ? $0 : nil } ?? levels.first
+        return SessionStatus(
+            modelName: model.displayName,
+            modelId: model.id,
+            modelProvider: model.provider,
+            modelReasoning: model.reasoning,
+            thinkingLevel: level,
             isStreaming: status?.isStreaming ?? false,
             isRunningTools: status?.isRunningTools ?? false,
             isBashRunning: status?.isBashRunning ?? false,
@@ -1327,6 +1338,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
         SessionStatus(
             modelName: status?.modelName,
             modelId: status?.modelId,
+            modelProvider: status?.modelProvider,
             modelReasoning: status?.modelReasoning,
             thinkingLevel: thinkingLevel,
             isStreaming: status?.isStreaming ?? false,
