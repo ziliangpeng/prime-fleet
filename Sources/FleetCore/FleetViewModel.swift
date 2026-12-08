@@ -837,6 +837,18 @@ public final class FleetViewModel {
         }
     }
 
+    /// Appends a transcript quote to the visible list's target draft and
+    /// focuses the composer so the user can immediately type a reply.
+    @discardableResult
+    public func quoteSelection(_ rawText: String, for targetKey: String? = nil) -> Bool {
+        guard let key = targetKey ?? selectedKey,
+            let updated = QuoteFormatter.appendingQuote(rawText, to: draft(for: key))
+        else { return false }
+        setDraft(updated, for: key)
+        requestInputFocus()
+        return true
+    }
+
     public func pendingMessages(for key: String) -> [PendingMessage] {
         pendingMessagesByEntry[SidebarEntryID(visibleList, key)] ?? []
     }
