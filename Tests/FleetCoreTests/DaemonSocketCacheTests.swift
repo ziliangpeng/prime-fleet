@@ -1,0 +1,310 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+// The discovered-socket-path cache (issue #183): discovery runs
+// `prime-agent status --json`, a full subprocess round-trip that every
+// roster poll and every attach/send/create/status action used to pay. The
+// cache must key per resolved CLI (parallel fake CLIs never collide), reuse
+// a path only while the socket file still exists, invalidate on demand, and
+// recover with one re-discovery + retry when a connect fails against a
+// stale path. Serialized because the cache is process-wide: a parallel
+// `clearSocketPathCache` from one test would drop another test's entry.
+// All CLIs here are fake bash scripts in temp directories; no real CLI or
+// daemon is ever contacted.
+
+@Suite(.serialized)
+struct DaemonSocketCacheTests {
+    /// A temp home like `DaemonDiscoveryTests`'s, with its own fake CLI.
+    private func makeTempHome() -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pf-sockcache-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    /// A fake `prime-agent` in `<home>/.local/bin` that counts its
+    /// invocations in `countFile` and reports whatever socket path is
+    /// currently written in `socketFile`, so a test can move the daemon to a
+    /// new path without rewriting the script.
+    private func makeCountingCLI(home: URL, countFile: URL, socketFile: URL) throws -> URL {
+        let bin = home.appendingPathComponent(".local/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let cli = bin.appendingPathComponent("prime-agent")
+        let script = """
+        #!/bin/bash
+        count=$(cat "\(countFile.path)" 2>/dev/null || echo 0)
+        echo $((count + 1)) > "\(countFile.path)"
+        echo '[{"isDefault": true, "socketPath": "'$(cat "\(socketFile.path)")'"}]'
+        """
+        try Data(script.utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        return cli
+    }
+
+    /// The environment a Finder/Dock launch inherits (minimal GUI PATH).
+    private func guiEnvironment(home: URL) -> [String: String] {
+        ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home.path]
+    }
+
+    private func cliInvocationCount(_ file: URL) -> Int {
+        let text = try? String(contentsOf: file, encoding: .utf8)
+        return text.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+    }
+
+    /// A short unique socket path (well under the sockaddr_un limit) with a
+    /// plain file created at it, so the cache's file-exists check passes
+    /// while nothing is actually listening there.
+    private func makeStaleSocketFile() throws -> String {
+        let path = "/tmp/pf-sockcache-\(UUID().uuidString.prefix(8)).sock"
+        try Data().write(to: URL(fileURLWithPath: path))
+        return path
+    }
+
+    private func removeFile(atPath path: String) {
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    /// Point the fake CLI's reported socket path at `path`.
+    private func reportSocketPath(_ path: String, to file: URL) throws {
+        try path.write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    /// One fake CLI home: the CLI, its invocation counter, and the file the
+    /// CLI reads its reported socket path from.
+    private struct Fixture {
+        let cli: URL
+        let countFile: URL
+        let socketFile: URL
+    }
+
+    private func makeFixture() throws -> Fixture {
+        let home = makeTempHome()
+        let countFile = home.appendingPathComponent("calls.txt")
+        let socketFile = home.appendingPathComponent("socket.txt")
+        let cli = try makeCountingCLI(home: home, countFile: countFile, socketFile: socketFile)
+        return Fixture(cli: cli, countFile: countFile, socketFile: socketFile)
+    }
+
+    @Test func cachedSocketPathInvokesCLIOnceWhileSocketFileExists() throws {
+        DaemonDiscovery.clearSocketPathCache()
+        let fixture = try makeFixture()
+        let stale = try makeStaleSocketFile()
+        try reportSocketPath(stale, to: fixture.socketFile)
+
+        let environment = guiEnvironment(home: fixture.cli.deletingLastPathComponent())
+        let first = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path,
+            homeDirectory: fixture.cli.deletingLastPathComponent(),
+            environment: environment
+        )
+        let second = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path,
+            homeDirectory: fixture.cli.deletingLastPathComponent(),
+            environment: environment
+        )
+        #expect(first == stale)
+        #expect(second == stale)
+        #expect(cliInvocationCount(fixture.countFile) == 1)
+        removeFile(atPath: stale)
+    }
+
+    @Test func removedSocketFileForcesFreshDiscovery() throws {
+        DaemonDiscovery.clearSocketPathCache()
+        let fixture = try makeFixture()
+        let home = fixture.cli.deletingLastPathComponent()
+        let environment = guiEnvironment(home: home)
+
+        let old = try makeStaleSocketFile()
+        try reportSocketPath(old, to: fixture.socketFile)
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path, homeDirectory: home, environment: environment)
+        #expect(cliInvocationCount(fixture.countFile) == 1)
+
+        // The daemon moved and its old socket file is gone: the cached entry
+        // is no longer usable, so the next call re-runs discovery.
+        let fresh = try makeStaleSocketFile()
+        try reportSocketPath(fresh, to: fixture.socketFile)
+        removeFile(atPath: old)
+        let discovered = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path, homeDirectory: home, environment: environment)
+        #expect(discovered == fresh)
+        #expect(cliInvocationCount(fixture.countFile) == 2)
+        removeFile(atPath: fresh)
+    }
+
+    @Test func invalidateCachedSocketPathForcesFreshDiscovery() throws {
+        DaemonDiscovery.clearSocketPathCache()
+        let fixture = try makeFixture()
+        let home = fixture.cli.deletingLastPathComponent()
+        let environment = guiEnvironment(home: home)
+
+        let old = try makeStaleSocketFile()
+        try reportSocketPath(old, to: fixture.socketFile)
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path, homeDirectory: home, environment: environment)
+
+        // Invalidation drops the entry even though the old socket file still
+        // exists (a daemon restart leaving a stale file behind).
+        let fresh = try makeStaleSocketFile()
+        try reportSocketPath(fresh, to: fixture.socketFile)
+        DaemonDiscovery.invalidateCachedSocketPath(
+            cliPath: fixture.cli.path, homeDirectory: home, environment: environment)
+        let discovered = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path, homeDirectory: home, environment: environment)
+        #expect(discovered == fresh)
+        #expect(cliInvocationCount(fixture.countFile) == 2)
+
+        // Invalidating a CLI with nothing cached is a no-op.
+        DaemonDiscovery.invalidateCachedSocketPath(
+            cliPath: fixture.cli.path, homeDirectory: home, environment: environment)
+        removeFile(atPath: old)
+        removeFile(atPath: fresh)
+    }
+
+    @Test func cacheIsKeyedPerCLIAndClearDropsAllEntries() throws {
+        DaemonDiscovery.clearSocketPathCache()
+        let first = try makeFixture()
+        let second = try makeFixture()
+        let firstHome = first.cli.deletingLastPathComponent()
+        let secondHome = second.cli.deletingLastPathComponent()
+        let firstEnvironment = guiEnvironment(home: firstHome)
+        let secondEnvironment = guiEnvironment(home: secondHome)
+
+        let firstPath = try makeStaleSocketFile()
+        let secondPath = try makeStaleSocketFile()
+        try reportSocketPath(firstPath, to: first.socketFile)
+        try reportSocketPath(secondPath, to: second.socketFile)
+
+        // Two different fake CLIs cache independently: neither sees the
+        // other's entry, so parallel tests with different fake CLIs cannot
+        // collide.
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: first.cli.path, homeDirectory: firstHome, environment: firstEnvironment)
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: second.cli.path, homeDirectory: secondHome, environment: secondEnvironment)
+        #expect(
+            try DaemonDiscovery.cachedSocketPath(
+                cliPath: first.cli.path, homeDirectory: firstHome, environment: firstEnvironment)
+                == firstPath)
+        #expect(
+            try DaemonDiscovery.cachedSocketPath(
+                cliPath: second.cli.path, homeDirectory: secondHome, environment: secondEnvironment)
+                == secondPath)
+        #expect(cliInvocationCount(first.countFile) == 1)
+        #expect(cliInvocationCount(second.countFile) == 1)
+
+        // Clearing drops both: each CLI is invoked again.
+        DaemonDiscovery.clearSocketPathCache()
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: first.cli.path, homeDirectory: firstHome, environment: firstEnvironment)
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: second.cli.path, homeDirectory: secondHome, environment: secondEnvironment)
+        #expect(cliInvocationCount(first.countFile) == 2)
+        #expect(cliInvocationCount(second.countFile) == 2)
+        removeFile(atPath: firstPath)
+        removeFile(atPath: secondPath)
+    }
+
+    @Test func connectRetriesOnceOnStaleCachedSocket() throws {
+        DaemonDiscovery.clearSocketPathCache()
+        let fixture = try makeFixture()
+        let home = fixture.cli.deletingLastPathComponent()
+        let environment = guiEnvironment(home: home)
+
+        // Seed the cache with a path whose file exists but nothing listens
+        // on (a daemon that restarted elsewhere, leaving a stale file).
+        let stale = try makeStaleSocketFile()
+        try reportSocketPath(stale, to: fixture.socketFile)
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path, homeDirectory: home, environment: environment)
+        #expect(cliInvocationCount(fixture.countFile) == 1)
+
+        // The daemon is now live at a new path, which the CLI reports.
+        let server = try FakeSocketDaemon(pathPrefix: "pf-sockcache")
+        defer { server.stop() }
+        try reportSocketPath(server.socketPath, to: fixture.socketFile)
+
+        // Connect fails against the stale path, invalidates the cache,
+        // re-discovers the new path, and succeeds on the one retry.
+        let client = try DaemonDiscovery.connect(
+            cliPath: fixture.cli.path,
+            clientId: "test-cache-retry",
+            timeout: 5,
+            homeDirectory: home,
+            environment: environment
+        )
+        defer { client.disconnect() }
+        #expect(client.socketPath == server.socketPath)
+        #expect(cliInvocationCount(fixture.countFile) == 2)
+        removeFile(atPath: stale)
+    }
+
+    @Test func connectSurfacesErrorWhenRediscoveryReportsSamePath() throws {
+        DaemonDiscovery.clearSocketPathCache()
+        let fixture = try makeFixture()
+        let home = fixture.cli.deletingLastPathComponent()
+        let environment = guiEnvironment(home: home)
+
+        // The CLI keeps reporting the same dead path: re-discovery cannot
+        // help, so the original connect error surfaces instead of a second
+        // doomed connect.
+        let stale = try makeStaleSocketFile()
+        try reportSocketPath(stale, to: fixture.socketFile)
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path, homeDirectory: home, environment: environment)
+
+        do {
+            _ = try DaemonDiscovery.connect(
+                cliPath: fixture.cli.path,
+                clientId: "test-cache-same-path",
+                timeout: 5,
+                homeDirectory: home,
+                environment: environment
+            )
+            Issue.record("expected connect to fail against the dead socket")
+        } catch let error as DaemonClient.ClientError {
+            guard case .connectFailed = error else {
+                Issue.record("unexpected error: \(error)")
+                return
+            }
+        }
+        // One discovery for the cache seed, one for the invalidation retry.
+        #expect(cliInvocationCount(fixture.countFile) == 2)
+        removeFile(atPath: stale)
+    }
+
+    @Test func explicitSocketPathBypassesCacheAndCLI() throws {
+        DaemonDiscovery.clearSocketPathCache()
+        let fixture = try makeFixture()
+        let home = fixture.cli.deletingLastPathComponent()
+        let environment = guiEnvironment(home: home)
+
+        let server = try FakeSocketDaemon(pathPrefix: "pf-sockcache")
+        defer { server.stop() }
+
+        // An explicit path connects directly: the fake CLI is never run and
+        // the cache is not seeded with anything.
+        let client = try DaemonDiscovery.connect(
+            cliPath: fixture.cli.path,
+            explicitSocketPath: server.socketPath,
+            clientId: "test-cache-explicit",
+            timeout: 5,
+            homeDirectory: home,
+            environment: environment
+        )
+        defer { client.disconnect() }
+        #expect(client.socketPath == server.socketPath)
+        #expect(cliInvocationCount(fixture.countFile) == 0)
+
+        // Proof the cache stayed empty: the first cached lookup still runs
+        // the CLI.
+        let stale = try makeStaleSocketFile()
+        try reportSocketPath(stale, to: fixture.socketFile)
+        let discovered = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path, homeDirectory: home, environment: environment)
+        #expect(discovered == stale)
+        #expect(cliInvocationCount(fixture.countFile) == 1)
+        removeFile(atPath: stale)
+    }
+}

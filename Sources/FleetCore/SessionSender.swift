@@ -202,9 +202,14 @@ public struct DaemonSessionSender: SessionSender {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let path = try explicitSocketPath ?? DaemonDiscovery.socketPath(cliPath: cliPath)
-                    let client = DaemonClient(socketPath: path, clientId: "prime-fleet-send")
-                    try client.connect(timeout: handshakeTimeout)
+                    // Cached discovery + one stale-socket retry, shared with
+                    // every other daemon caller (issue #183).
+                    let client = try DaemonDiscovery.connect(
+                        cliPath: cliPath,
+                        explicitSocketPath: explicitSocketPath,
+                        clientId: "prime-fleet-send",
+                        timeout: handshakeTimeout
+                    )
                     continuation.resume(returning: client)
                 } catch {
                     continuation.resume(throwing: error)

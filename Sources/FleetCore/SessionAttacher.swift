@@ -87,9 +87,12 @@ public struct DaemonSessionAttacher: SessionAttacher {
         let client: DaemonClient = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let path = try explicitSocketPath ?? DaemonDiscovery.socketPath(cliPath: cliPath)
-                    let client = DaemonClient(socketPath: path, clientId: "prime-fleet-view")
-                    try client.connect(
+                    // Cached discovery + one stale-socket retry, shared with
+                    // every other daemon caller (issue #183).
+                    let client = try DaemonDiscovery.connect(
+                        cliPath: cliPath,
+                        explicitSocketPath: explicitSocketPath,
+                        clientId: "prime-fleet-view",
                         timeout: handshakeTimeout,
                         onEvent: { frame in
                             guard !frame.type.hasPrefix("session_snapshot_") else { return }
