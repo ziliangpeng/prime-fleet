@@ -21,6 +21,7 @@ struct AtmosphericPrecisionComposer: View {
 
     @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
     @State private var isComposing: Bool = false
+    @State private var isQuickReplyHovered = false
     @State private var slashSession = SlashCommandSession()
     @State private var mentionSession = BotMentionSession()
     @State private var cursorUTF16: Int = 0
@@ -237,21 +238,27 @@ struct AtmosphericPrecisionComposer: View {
     /// share one 30×28 slot so the row's edge never shifts (issue #121).
     var footerControls: some View {
         HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                kbdCue("↩", "steer")
-                Text("·").foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
-                kbdCue("⌥↩", "follow-up")
-                Text("·").foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
-                kbdCue("⇧↩", "newline")
-                Text("|")
-                    .foregroundStyle(AtmosphericPrecisionPalette.textTertiary.opacity(0.7))
-                Text("Tab → Mic → Sidebar")
-                    .foregroundStyle(AtmosphericPrecisionPalette.textTertiary.opacity(0.7))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    kbdCue("↩", "steer")
+                    Text("·").foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
+                    kbdCue("⌥↩", "follow-up")
+                    Text("·").foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
+                    kbdCue("⇧↩", "newline")
+                    Text("|")
+                        .foregroundStyle(AtmosphericPrecisionPalette.textTertiary.opacity(0.7))
+                    Text("Tab → Mic → Sidebar")
+                        .foregroundStyle(AtmosphericPrecisionPalette.textTertiary.opacity(0.7))
+                }
+                Text(ComposerHint.idle)
+                    .foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
             }
             .font(.system(size: 11))
+            .lineLimit(1)
             Spacer(minLength: 8)
             switch viewModel.voiceInputState {
             case .idle:
+                quickReplyButton
                 sendButton
                 micSlot
             case .recording:
@@ -279,6 +286,28 @@ struct AtmosphericPrecisionComposer: View {
             Text(meaning)
                 .foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
         }
+    }
+
+    private var quickReplyButton: some View {
+        let canReply = viewModel.canSendQuickReply(for: entry.key)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Button {
+            Task { await viewModel.sendQuickReply("OK", for: entry.key) }
+        } label: {
+            Text("OK")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(AtmosphericPrecisionPalette.textSecondary)
+                .frame(width: 30, height: 28)
+                .background(canReply && isQuickReplyHovered ? AtmosphericPrecisionPalette.surfaceHover : AtmosphericPrecisionPalette.surfaceSubtle, in: shape)
+                .overlay(shape.strokeBorder(AtmosphericPrecisionPalette.hairlineStrong, lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canReply)
+        .opacity(canReply ? 1 : 0.45)
+        .onHover { isQuickReplyHovered = $0 }
+        .help("Send \"OK\"")
+        .accessibilityLabel("Send OK")
     }
 
     private var sendButton: some View {

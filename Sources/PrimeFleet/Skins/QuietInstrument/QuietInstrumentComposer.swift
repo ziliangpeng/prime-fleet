@@ -18,6 +18,7 @@ struct QuietInstrumentComposerView: View {
 
     @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
     @State private var isComposing: Bool = false
+    @State private var isQuickReplyHovered = false
     /// The slash-command popover's pure state machine (issue #94).
     @State private var slashSession = SlashCommandSession()
     /// The `@` bot-mention popover's pure state machine (issue #107).
@@ -177,7 +178,7 @@ struct QuietInstrumentComposerView: View {
                     .focused(context.composerFocus, equals: .composer)
                     .frame(height: editorHeight)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
             }
 
             if !isRecording {
@@ -200,6 +201,7 @@ struct QuietInstrumentComposerView: View {
             micButton
 
             if !isRecording {
+                quickReplyButton
                 sendButton
             }
         }
@@ -319,6 +321,28 @@ struct QuietInstrumentComposerView: View {
         if isRecording { return QuietInstrumentPalette.red }
         if isMicHovered { return QuietInstrumentPalette.hover }
         return .clear
+    }
+
+    private var quickReplyButton: some View {
+        let canReply = viewModel.canSendQuickReply(for: entry.key)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Button {
+            Task { await viewModel.sendQuickReply("OK", for: entry.key) }
+        } label: {
+            Text("OK")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(QuietInstrumentPalette.ink2)
+                .frame(width: 30, height: 30)
+                .background(canReply && isQuickReplyHovered ? QuietInstrumentPalette.hover : Color.clear, in: shape)
+                .overlay(shape.strokeBorder(QuietInstrumentPalette.line, lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canReply)
+        .opacity(canReply ? 1 : 0.45)
+        .onHover { isQuickReplyHovered = $0 }
+        .help("Send \"OK\"")
+        .accessibilityLabel("Send OK")
     }
 
     /// The send button: the accent square with the up arrow.

@@ -24,6 +24,7 @@ struct EmberGraphiteComposer: View {
 
     @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
     @State private var isComposing: Bool = false
+    @State private var isQuickReplyHovered = false
     /// The slash-command popover's pure state machine (issue #94).
     @State private var slashSession = SlashCommandSession()
     /// The `@` bot-mention popover's pure state machine (issue #107).
@@ -178,6 +179,7 @@ struct EmberGraphiteComposer: View {
         HStack(alignment: .bottom, spacing: 8) {
             editorBox
             micButton
+            quickReplyButton
             sendButton
         }
     }
@@ -305,6 +307,28 @@ struct EmberGraphiteComposer: View {
                 .fill(EmberGraphitePalette.micFocusGlow)
                 .opacity(isFocused ? 1 : 0)
         )
+    }
+
+    private var quickReplyButton: some View {
+        let canReply = viewModel.canSendQuickReply(for: entry.key)
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return Button {
+            Task { await viewModel.sendQuickReply("OK", for: entry.key) }
+        } label: {
+            Text("OK")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(EmberGraphitePalette.dim)
+                .frame(width: 34, height: 34)
+                .background(canReply && isQuickReplyHovered ? EmberGraphitePalette.pinnedHoverWash : Color.clear, in: shape)
+                .overlay(shape.strokeBorder(EmberGraphitePalette.hairlineStrong, lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canReply)
+        .opacity(canReply ? 1 : 0.45)
+        .onHover { isQuickReplyHovered = $0 }
+        .help("Send \"OK\"")
+        .accessibilityLabel("Send OK")
     }
 
     /// The send button: the filled ember square with the ink arrow.

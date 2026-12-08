@@ -19,6 +19,7 @@ struct FieldIndexComposerDock: View {
 
     @State private var editorHeight: CGFloat = ComposerTextEditor.minHeight
     @State private var isComposing: Bool = false
+    @State private var isQuickReplyHovered = false
     @State private var slashSession = SlashCommandSession()
     @State private var mentionSession = BotMentionSession()
     @State private var cursorUTF16: Int = 0
@@ -232,9 +233,34 @@ struct FieldIndexComposerDock: View {
                 )
             Spacer(minLength: 8)
             voiceControls
+            if case .idle = viewModel.voiceInputState {
+                quickReplyButton
+            }
             sendButton
         }
         .padding(.top, 4)
+    }
+
+    private var quickReplyButton: some View {
+        let canReply = viewModel.canSendQuickReply(for: entry.key)
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        return Button {
+            Task { await viewModel.sendQuickReply("OK", for: entry.key) }
+        } label: {
+            Text("OK")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(FieldIndexPalette.mutedSage)
+                .frame(width: 28, height: 24)
+                .background(canReply && isQuickReplyHovered ? FieldIndexPalette.sidebarSelectionWash : Color.clear, in: shape)
+                .overlay(shape.strokeBorder(skin.composerBorder, lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canReply)
+        .opacity(canReply ? 1 : 0.45)
+        .onHover { isQuickReplyHovered = $0 }
+        .help("Send \"OK\"")
+        .accessibilityLabel("Send OK")
     }
 
     /// The moss `Send ↑` chip (`.send`): acid ground, paper text, 600
