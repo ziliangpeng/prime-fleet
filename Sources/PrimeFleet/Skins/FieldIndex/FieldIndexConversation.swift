@@ -373,6 +373,7 @@ struct FieldIndexConversationPane: View {
                 isWorking: viewModel.isSelectedEntryWorking,
                 isWaking: isWaking,
                 voiceClipPlayer: context.voiceClipPlayer,
+                onRetryVoiceClip: { viewModel.retryVoiceClip($0.id) },
                 spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
                 onOpenSpawnLine: viewModel.openSpawnLine
             )

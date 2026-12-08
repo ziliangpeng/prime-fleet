@@ -10,6 +10,7 @@ struct ConversationView: View {
     /// transcript and the subagent child view so playback survives view-tree
     /// refreshes.
     let voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void = { _ in }
     /// The window's shared keyboard-focus binding (issue #94), forwarded to
     /// the input bar so `Esc` can hand focus back to the sidebar.
     var composerFocus: FocusState<AppFocusTarget?>.Binding
@@ -161,6 +162,7 @@ struct ConversationView: View {
                     isWorking: viewModel.isSelectedEntryWorking,
                     isWaking: isWaking,
                     voiceClipPlayer: voiceClipPlayer,
+                    onRetryVoiceClip: onRetryVoiceClip,
                     spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
                     onOpenSpawnLine: viewModel.openSpawnLine
                 )
@@ -236,6 +238,7 @@ struct ConversationTranscriptList: View {
     /// bubbles (issue #127), owned at app level since issue #131 so
     /// playback survives view-tree refreshes and future skin switches.
     var voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void = { _ in }
     /// Issue #52: a spawn line's status from the tree model (one source) and
     /// its Open action. Defaults render the line without status and without
     /// a working Open (kept for any call site that has no tree at hand).
@@ -325,6 +328,7 @@ struct ConversationTranscriptList: View {
                             entryDimmed: timestampLayout.entryDimmed[index],
                             spawnLineOutcome: spawnLineOutcome,
                             voiceClipPlayer: voiceClipPlayer,
+                            onRetryVoiceClip: onRetryVoiceClip,
                             onOpenSpawnLine: onOpenSpawnLine
                         )
                         .equatable()
@@ -602,6 +606,7 @@ private struct ConversationItemRow: View, Equatable {
     /// bubble observes it directly, so a playback tick re-renders only the
     /// playing bubble, never the whole window.
     let voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void
     /// Not compared in `==`: an action closure changes nothing the row
     /// renders.
     let onOpenSpawnLine: (SpawnLineItem) -> Void
@@ -660,7 +665,11 @@ private struct ConversationItemRow: View, Equatable {
                 timeTooltip: spawnLine.timestamp.map(TimestampText.tooltip)
             )
         case let .voiceClip(clip):
-            VoiceClipBubbleView(clip: clip, player: voiceClipPlayer)
+            VoiceClipBubbleView(
+                clip: clip,
+                player: voiceClipPlayer,
+                onRetryVoiceClip: onRetryVoiceClip
+            )
         }
     }
 }
@@ -865,13 +874,12 @@ private struct UserMessageBubble: View {
 /// One playable voice clip bubble (issue #127): right-aligned like a user
 /// message, with a Play/Pause button, an interactive waveform (clicking a
 /// position seeks there), the clip duration (`0:03 / 0:08` while a position
-/// is loaded), and — once transcription finished — a compact muted
-/// `transcribed 1.4s` caption. Transcription itself is silent background
-/// work: the bubble never shows any "Transcribing…" text.
+/// is loaded), and a compact transcription status with retry on failure.
 private struct VoiceClipBubbleView: View {
     @Environment(\.fleetSkin) private var skin
     let clip: VoiceClipItem
     let player: VoiceClipPlayer
+    let onRetryVoiceClip: (VoiceClipItem) -> Void
 
     private static let barWidth: CGFloat = 3
     private static let barSpacing: CGFloat = 2
@@ -918,7 +926,11 @@ private struct VoiceClipBubbleView: View {
                     in: RoundedRectangle(cornerRadius: skin.voiceClipCornerRadius)
                 )
 
-                if let transcription = clip.transcriptionDuration {
+                if clip.isTranscribing || clip.canRetryTranscription {
+                    VoiceClipTranscriptionStatus(clip: clip, retryColor: skin.accent, onRetry: onRetryVoiceClip)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if let transcription = clip.transcriptionDuration {
                     Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)

@@ -70,6 +70,7 @@ struct ClassicRootView: View {
                     ConversationView(
                         viewModel: viewModel,
                         voiceClipPlayer: context.voiceClipPlayer,
+                        onRetryVoiceClip: { viewModel.retryVoiceClip($0.id) },
                         composerFocus: context.composerFocus,
                         composerPopoverOpen: $focusState.isComposerPopoverOpen,
                         isVoiceButtonFocused: focusState.isVoiceButtonFocused

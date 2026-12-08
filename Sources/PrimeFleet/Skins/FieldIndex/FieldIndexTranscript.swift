@@ -18,6 +18,7 @@ struct FieldIndexTranscript: View {
     let isWorking: Bool
     let isWaking: Bool
     var voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void = { _ in }
     var spawnLineStatus: (SpawnLineItem) -> SubagentOutcome? = { _ in nil }
     var onOpenSpawnLine: (SpawnLineItem) -> Void = { _ in }
 
@@ -123,6 +124,7 @@ struct FieldIndexTranscript: View {
                 entryDimmed: timestampLayout.entryDimmed[index],
                 spawnLineOutcome: spawnOutcome(for: item),
                 voiceClipPlayer: voiceClipPlayer,
+                onRetryVoiceClip: onRetryVoiceClip,
                 onOpenSpawnLine: onOpenSpawnLine
             )
         }
@@ -240,6 +242,7 @@ struct FieldIndexEventRow: View {
     let entryDimmed: [Bool]
     let spawnLineOutcome: SubagentOutcome?
     var voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void
     var onOpenSpawnLine: (SpawnLineItem) -> Void
 
     var body: some View {
@@ -272,7 +275,11 @@ struct FieldIndexEventRow: View {
                 onOpen: onOpenSpawnLine
             )
         case let .voiceClip(clip):
-            FieldIndexVoiceClipBubble(clip: clip, player: voiceClipPlayer)
+            FieldIndexVoiceClipBubble(
+                clip: clip,
+                player: voiceClipPlayer,
+                onRetryVoiceClip: onRetryVoiceClip
+            )
         }
     }
 }
@@ -483,6 +490,7 @@ private struct FieldIndexVoiceClipBubble: View {
     @Environment(\.fleetSkin) private var skin
     let clip: VoiceClipItem
     let player: VoiceClipPlayer
+    let onRetryVoiceClip: (VoiceClipItem) -> Void
 
     private static let barWidth: CGFloat = 3
     private static let barSpacing: CGFloat = 2
@@ -527,7 +535,11 @@ private struct FieldIndexVoiceClipBubble: View {
                         .lineLimit(1)
                         .frame(minWidth: 60, alignment: .trailing)
                 }
-                if let transcription = clip.transcriptionDuration {
+                if clip.isTranscribing || clip.canRetryTranscription {
+                    VoiceClipTranscriptionStatus(clip: clip, retryColor: skin.accent, onRetry: onRetryVoiceClip)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(FieldIndexPalette.mutedSage)
+                } else if let transcription = clip.transcriptionDuration {
                     Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(FieldIndexPalette.mutedSage)

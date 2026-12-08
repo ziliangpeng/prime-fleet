@@ -52,6 +52,13 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
     public let timestamp: Date
     /// Elapsed transcription wall time, `nil` until transcription succeeds.
     public var transcriptionDuration: TimeInterval?
+    public var transcriptionError: String?
+    /// In-memory state only; an interrupted clip can be retried after a restart.
+    public var isTranscribing: Bool
+
+    public var canRetryTranscription: Bool {
+        !isTranscribing && (transcriptionError != nil || transcriptionDuration == nil)
+    }
 
     public init(
         id: String,
@@ -59,7 +66,9 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
         duration: TimeInterval,
         waveform: [Float],
         timestamp: Date,
-        transcriptionDuration: TimeInterval? = nil
+        transcriptionDuration: TimeInterval? = nil,
+        transcriptionError: String? = nil,
+        isTranscribing: Bool = false
     ) {
         self.id = id
         self.audioURL = audioURL
@@ -67,6 +76,8 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
         self.waveform = waveform
         self.timestamp = timestamp
         self.transcriptionDuration = transcriptionDuration
+        self.transcriptionError = transcriptionError
+        self.isTranscribing = isTranscribing
     }
 }
 

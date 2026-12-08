@@ -257,6 +257,7 @@ public struct VoiceClipStore: Sendable {
         let duration: TimeInterval
         let waveform: [Float]
         var transcriptionDuration: TimeInterval?
+        var transcriptionError: String? = nil
     }
 
     private struct IndexFile: Codable, Sendable {
@@ -286,7 +287,8 @@ public struct VoiceClipStore: Sendable {
             duration: stored.duration,
             waveform: stored.waveform,
             timestamp: stored.timestamp,
-            transcriptionDuration: stored.transcriptionDuration
+            transcriptionDuration: stored.transcriptionDuration,
+            transcriptionError: stored.transcriptionError
         )
     }
 
@@ -336,11 +338,31 @@ public struct VoiceClipStore: Sendable {
     /// is no longer indexed (evicted in the meantime).
     @discardableResult
     public func updateTranscriptionDuration(clipID: String, duration: TimeInterval) -> Bool {
+        updateClip(clipID: clipID) {
+            $0.transcriptionDuration = duration
+            $0.transcriptionError = nil
+        }
+    }
+
+    /// Stores a failed attempt, including the elapsed transcription time
+    /// when only delivery failed. A failure before delivery preserves any
+    /// duration from an earlier attempt.
+    @discardableResult
+    public func updateTranscriptionError(
+        clipID: String, error: String, duration: TimeInterval? = nil
+    ) -> Bool {
+        updateClip(clipID: clipID) {
+            $0.transcriptionError = error
+            if let duration { $0.transcriptionDuration = duration }
+        }
+    }
+
+    private func updateClip(clipID: String, mutate: (inout StoredClip) -> Void) -> Bool {
         var index = loadIndex()
         guard let position = index.clips.firstIndex(where: { $0.id == clipID }) else {
             return false
         }
-        index.clips[position].transcriptionDuration = duration
+        mutate(&index.clips[position])
         do {
             try saveIndex(index)
             return true

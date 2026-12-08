@@ -215,6 +215,7 @@ struct EmberGraphiteRootView: View {
                     isDwelling: isDwelling,
                     dwellRemaining: viewModel.dwellRemainingSeconds(for: entry.key),
                     voiceClipPlayer: context.voiceClipPlayer,
+                    onRetryVoiceClip: { viewModel.retryVoiceClip($0.id) },
                     spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
                     onOpenSpawnLine: viewModel.openSpawnLine
                 )
