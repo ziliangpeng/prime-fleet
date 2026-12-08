@@ -144,6 +144,7 @@ struct TranscriptScrollObserver: NSViewRepresentable {
             guard self.scrollView !== scrollView else { return }
             detach()
             self.scrollView = scrollView
+            scrollView.identifier = TranscriptSelectionQuoter.scrollIdentifier
             lastKnownOriginY = scrollView.contentView.bounds.origin.y
             bottomScroller.attach(scrollView)
 
@@ -206,6 +207,7 @@ struct TranscriptScrollObserver: NSViewRepresentable {
                 NSEvent.removeMonitor(keyMonitor)
                 tokens.keyMonitor = nil
             }
+            scrollView?.identifier = nil
             scrollView = nil
             bottomScroller.detach()
             resetLiveScrollTracking()

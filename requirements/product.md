@@ -129,6 +129,11 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Messages must arrive at the bot as a genuine **user** message (not an agent-to-agent message).
 - Sending to an offline bot wakes it automatically and shows `waking…` meanwhile.
 - Per-bot drafts are kept while the app runs.
+- Quote Selection (issue #185): select transcript text, then use Edit › Quote Selection
+  (`Cmd+'`) or click the floating Quote button when shown. The selection is appended as
+  a Markdown blockquote and focus moves to the end of the draft. Repeat to answer multiple
+  quotes in one message. The command does not quote editable fields or leave changed
+  clipboard contents.
 - Slash commands (issue #94): typing `/` as the **first character** of the composer opens an
   inline popover directly above the input box (a `/` mid-sentence or on a later line never
   does). It lists `/model`, `/thinking` and the session's skills (daemon `get_commands`,

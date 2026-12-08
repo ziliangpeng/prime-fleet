@@ -67,6 +67,8 @@ carries a small `steer`/`follow-up` tag until the daemon delivers it.
   pane: a live read-only conversation while its worker is loaded, a summary page (task, status,
   model, duration, final answer preview) otherwise — no waking, no loading, and nothing is ever
   sent to a subagent.
+- `Cmd+'` — quote selected transcript text in the composer (also **Edit › Quote Selection**, or
+  the floating **Quote** button). Repeat to reply to multiple quotes in one draft.
 - Hold `Cmd` — the first 9 visible rows show their `Cmd+N` shortcut number.
 
 Offline rows (both lists) wake themselves: stay on a selected offline row for 3 seconds and the app

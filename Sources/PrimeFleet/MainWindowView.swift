@@ -91,6 +91,7 @@ struct MainWindowView: View {
     var body: some View {
         skinRoot
             .frame(minWidth: 740, minHeight: 480)
+            .overlay { TranscriptQuoteOverlay(viewModel: viewModel) }
         // Issue #136: the skin is injected once at the window's root, so
         // every pane below reads `@Environment(\.fleetSkin)`. Switching
         // skins swaps the routed root view (issue #144); the shell —

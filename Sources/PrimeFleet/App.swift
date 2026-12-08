@@ -119,6 +119,14 @@ final class AppRuntime {
         )
     }
 
+    func quoteSelectedTranscriptText() {
+        guard let viewModel, viewModel.selectedEntry != nil, !viewModel.isViewingSubagentChild,
+            let window = NSApp.keyWindow,
+            let text = TranscriptSelectionQuoter.explicitSelection(in: window)
+        else { return }
+        viewModel.quoteSelection(text)
+    }
+
     func start() {
         guard let viewModel else { return }
         viewModel.setAppActive(NSApp?.isActive ?? true)
@@ -167,6 +175,9 @@ struct PrimeFleetApp: App {
             // so the item is removed and Cmd+N stays with Sidebar > New
             // Session.
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .pasteboard) {
+                QuoteSelectionMenuItem(runtime: runtime)
+            }
             SidebarCommands(runtime: runtime)
             ViewCommands(viewModel: runtime.viewModel)
         }
@@ -236,6 +247,16 @@ private struct ViewCommands: Commands {
             }
             .keyboardShortcut("u", modifiers: [.command, .option, .shift])
         }
+    }
+}
+
+private struct QuoteSelectionMenuItem: View {
+    let runtime: AppRuntime
+
+    var body: some View {
+        Button("Quote Selection", action: runtime.quoteSelectedTranscriptText)
+            .keyboardShortcut(TranscriptSelectionQuoter.shortcut, modifiers: .command)
+            .disabled(runtime.viewModel?.selectedEntry == nil || runtime.viewModel?.isViewingSubagentChild == true)
     }
 }
 
