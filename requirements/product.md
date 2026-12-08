@@ -157,13 +157,14 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   row; Stop (or Space/Return on the focused mic button) immediately shows the recording as a
   right-aligned **voice clip bubble** in the chat — a Play/Pause button, a clickable 24-bar waveform
   (click a position to seek and play), and the clip duration (`0:08`, or `0:03 / 0:08` while playing) —
-  and the input bar returns to the idle mic button at once. Transcription runs silently in the
-  background: no "Transcribing…" state is ever shown. When it finishes, the transcript is sent as a
-  normal user message to the row the mic was pressed on (waking it if offline, never touching the
-  unsent draft), and the clip shows a compact `transcribed 1.4s` caption. A failed or empty
-  transcription shows the inline voice error and keeps the playable clip. Clips persist across
-  restarts (bounded to the 200 most recent) and stay playable after switching rows; Esc while
-  recording discards it without transcribing.
+  and the input bar returns to the idle mic button at once. The clip shows `Transcribing…` while
+  transcription and delivery run in the background. The transcript is sent as a normal user
+  message to the recorded row (waking it if offline, never touching the unsent draft). After
+  delivery the clip shows a compact `transcribed 1.4s` caption. An empty transcript or a failure
+  in either step shows the inline voice error and leaves a `Retry` action on the playable clip
+  in every skin (issue #179), without requiring a new recording. Clips and their failure details
+  persist across restarts (bounded to the 200 most recent) and stay playable after switching rows;
+  Esc while recording discards it without transcribing.
 - `Cmd+K` focuses the composer; with an empty draft it inserts `/` so the slash popover
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
   (keeping the text); with the popover closed it unfocuses the composer and returns focus

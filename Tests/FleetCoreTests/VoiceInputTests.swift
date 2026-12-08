@@ -81,11 +81,11 @@ private final class FakeVoiceTranscriber: VoiceTranscribing {
     /// Invoked inside each `transcribe` call (issue #127): lets a test move
     /// an injected clock forward while the "request" is in flight, so the
     /// measured transcription duration is exact.
-    var onCall: (() -> Void)?
+    var onCall: (() async -> Void)?
 
     func transcribe(audioURL: URL, config: VoiceInputConfig) async throws -> String {
         calls.append(Call(audioPath: audioURL.path, model: config.model, prompt: config.prompt))
-        onCall?()
+        await onCall?()
         return try result.get()
     }
 }
@@ -120,6 +120,10 @@ private final class FakeVoiceLister: SessionLister, @unchecked Sendable {
 
     func listSessions() async throws -> [DaemonSessionInfo] {
         lock.withLock { sessions }
+    }
+
+    func removeSession(activeSessionId: String) {
+        lock.withLock { sessions.removeAll { $0.activeSessionId == activeSessionId } }
     }
 }
 
@@ -192,19 +196,39 @@ private final class FakeVoiceSender: SessionSender, @unchecked Sendable {
 
     private let lock = NSLock()
     private var sendCalls: [SendCall] = []
+    private var openedPaths: [String] = []
+    private var sendError: VoiceInputError?
+    private let wokenSessionID: String?
+
+    init(wokenSessionID: String? = nil) {
+        self.wokenSessionID = wokenSessionID
+    }
+
+    func failSends(with error: VoiceInputError?) {
+        lock.withLock { sendError = error }
+    }
+
+    func recordedOpens() -> [String] {
+        lock.withLock { openedPaths }
+    }
 
     func recordedSends() -> [SendCall] {
         lock.withLock { sendCalls }
     }
 
     func send(activeSessionId: String, message: String, mode: SendMode) async throws {
-        lock.withLock {
+        try lock.withLock {
+            if let sendError { throw sendError }
             sendCalls.append(SendCall(activeSessionId: activeSessionId, message: message, mode: mode))
         }
     }
 
     func openSavedSession(sessionPath: String) async throws -> String {
-        throw DaemonClient.ClientError.daemonRefusal("open", "unexpected in voice tests")
+        guard let wokenSessionID else {
+            throw DaemonClient.ClientError.daemonRefusal("open", "unexpected in voice tests")
+        }
+        lock.withLock { openedPaths.append(sessionPath) }
+        return wokenSessionID
     }
 }
 
@@ -220,7 +244,8 @@ private func makeVoiceViewModel(
     withVoiceInput: Bool,
     voiceClipStore: VoiceClipStore? = nil,
     now: (@Sendable () -> Date)? = nil,
-    attacher: (any SessionAttacher)? = nil
+    attacher: (any SessionAttacher)? = nil,
+    lister: FakeVoiceLister? = nil
 ) async -> FleetViewModel {
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
@@ -239,7 +264,7 @@ private func makeVoiceViewModel(
         """#
         try! Data(stateJSON.utf8).write(to: storeURL)
     }
-    let lister = FakeVoiceLister(sessions: [
+    let lister = lister ?? FakeVoiceLister(sessions: [
         DaemonSessionInfo(
             activeSessionId: "live-alpha",
             sessionId: "fake-session-alpha",
@@ -577,15 +602,16 @@ private func makeVoiceViewModel(
     #expect(transcriber.calls.count == 1)
     #expect(sender.recordedSends().isEmpty)
     #expect(vm.voiceInputError != nil)
-    // The playable clip stays (issue #127) — with its transcription
-    // duration, since the transcription itself succeeded, just emptily.
+    // Empty text is not a successful transcription: the clip stays retryable.
     let clips = vm.conversationItems.filter {
         if case .voiceClip = $0 { return true }
         return false
     }
     #expect(clips.count == 1)
     if case let .voiceClip(clip) = clips.first {
-        #expect(clip.transcriptionDuration != nil)
+        #expect(clip.transcriptionDuration == nil)
+        #expect(clip.transcriptionError == VoiceInputError.emptyTranscription.errorDescription)
+        #expect(clip.canRetryTranscription)
         #expect(FileManager.default.fileExists(atPath: clip.audioURL.path))
     }
     #expect(recorder.recordedFiles.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
@@ -728,12 +754,16 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     let immediate = voiceClips(in: vm.conversationItems)
     #expect(immediate.count == 1)
     #expect(immediate[0].transcriptionDuration == nil)
+    #expect(immediate[0].isTranscribing)
+    #expect(!immediate[0].canRetryTranscription)
 
     await vm.awaitPendingVoiceTranscriptions()
     // Post-transcription state: the clip carries the exact elapsed duration
     // and the transcript was delivered as a user message.
     let finished = voiceClips(in: vm.conversationItems)
     #expect(finished.count == 1)
+    #expect(!finished[0].isTranscribing)
+    #expect(!finished[0].canRetryTranscription)
     // `Date` arithmetic at epoch magnitude rounds to ~1e-7, so the exact
     // 1.4 s the fake clock advanced is compared with a tight tolerance.
     #expect(abs((finished[0].transcriptionDuration ?? -1) - 1.4) < 0.001)
@@ -847,4 +877,148 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(alphaAttached)
     // …then visible again on the row it was recorded for.
     #expect(voiceClips(in: vm.conversationItems).count == 1)
+}
+
+
+// MARK: - Voice clip retry (issue #179)
+
+@Test @MainActor func failedClipCanBeRetriedAfterRestartAndIgnoresClicksInFlight() async throws {
+    let dir = makeTempDir("pf-voice-retry")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let recorder = FakeVoiceRecorder()
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .failure(VoiceInputError.transcriptionFailed("HTTP 503"))
+    let sender = FakeVoiceSender()
+    let first = await makeVoiceViewModel(
+        dir: dir, recorder: recorder, transcriber: transcriber, sender: sender,
+        withVoiceInput: true, attacher: EmptyTranscriptAttacher()
+    )
+    let key = "bot-alpha"
+    let target = try #require(first.selectedEntry)
+    #expect(target.key == key)
+    first.startVoiceRecording(for: target)
+    await first.stopAndSendVoiceRecording()
+    await first.awaitPendingVoiceTranscriptions()
+
+    let failed = try #require(first.voiceClipsByKey[key]?.first)
+    #expect(failed.transcriptionError == VoiceInputError.transcriptionFailed("HTTP 503").errorDescription)
+    #expect(failed.canRetryTranscription)
+    #expect(failed.transcriptionDuration == nil)
+    #expect(first.voiceInputError == failed.transcriptionError)
+    #expect(sender.recordedSends().isEmpty)
+    #expect(FileManager.default.fileExists(atPath: failed.audioURL.path))
+    #expect(first.voiceClipStore.clips(forKey: key).first?.transcriptionError == failed.transcriptionError)
+
+    let restarted = await makeVoiceViewModel(
+        dir: dir, recorder: recorder, transcriber: transcriber, sender: sender,
+        withVoiceInput: true, attacher: EmptyTranscriptAttacher()
+    )
+    #expect(restarted.voiceClipsByKey[key]?.first?.transcriptionError == failed.transcriptionError)
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    transcriber.onCall = { for await _ in gate.stream {} }
+    transcriber.result = .success("  Recovered transcript. ")
+
+    restarted.retryVoiceClip(failed.id)
+    let running = try #require(restarted.voiceClipsByKey[key]?.first)
+    #expect(running.isTranscribing)
+    #expect(!running.canRetryTranscription)
+    #expect(running.transcriptionError == nil)
+    let started = await waitUntil { transcriber.calls.count == 2 }
+    #expect(started)
+
+    // Reloading the row from disk while the request is suspended must not
+    // reset the in-flight flag or permit a second delivery of this clip.
+    restarted.select("bot-beta")
+    restarted.select(key)
+    #expect(restarted.voiceClipsByKey[key]?.first?.isTranscribing == true)
+    restarted.retryVoiceClip(failed.id)
+    #expect(restarted.voiceTranscriptionTasks.count == 1)
+    gate.continuation.finish()
+    await restarted.awaitPendingVoiceTranscriptions()
+
+    let done = try #require(restarted.voiceClipsByKey[key]?.first)
+    #expect(!done.isTranscribing)
+    #expect(!done.canRetryTranscription)
+    #expect(done.transcriptionError == nil)
+    #expect(done.transcriptionDuration != nil)
+    #expect(restarted.voiceInputError == nil)
+    #expect(restarted.voiceClipStore.clips(forKey: key).first?.transcriptionError == nil)
+    #expect(transcriber.calls.map(\.audioPath) == [failed.audioURL.path, failed.audioURL.path])
+    #expect(sender.recordedSends() == [.init(activeSessionId: "live-alpha", message: "Recovered transcript.", mode: .steer)])
+    #expect(recorder.startCount == 1)
+}
+
+@Test @MainActor func missingVoiceClipAudioRecordsErrorWithoutLaunchingRetry() async throws {
+    let dir = makeTempDir("pf-voice-missing")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(baseDirectory: dir)
+    let key = "bot-alpha"
+    let clip = try store.save(wavData: makeWavData(samples: [12_000]), targetKey: key, timestamp: Date())
+    let transcriber = FakeVoiceTranscriber()
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: FakeVoiceRecorder(), transcriber: transcriber, sender: FakeVoiceSender(),
+        withVoiceInput: true, voiceClipStore: store, attacher: EmptyTranscriptAttacher()
+    )
+    try FileManager.default.removeItem(at: clip.audioURL)
+    vm.retryVoiceClip(clip.id)
+
+    let missing = try #require(vm.voiceClipsByKey[key]?.first)
+    #expect(missing.transcriptionError == "Audio file is no longer available")
+    #expect(!missing.isTranscribing)
+    #expect(vm.voiceInputError == missing.transcriptionError)
+    #expect(store.clips(forKey: key).first?.transcriptionError == missing.transcriptionError)
+    #expect(vm.voiceTranscriptionTasks.isEmpty)
+    #expect(transcriber.calls.isEmpty)
+}
+
+@Test @MainActor func failedVoiceDeliveryStaysRetryableAndRetryWakesTheNowOfflineRow() async throws {
+    let dir = makeTempDir("pf-voice-delivery")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let key = "bot-alpha"
+    let lister = FakeVoiceLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "live-beta", sessionId: "fake-session-beta", activity: "idle", hasLiveWorker: true
+        ),
+    ])
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .success("Send this transcript.")
+    let sender = FakeVoiceSender(wokenSessionID: "woken-alpha")
+    sender.failSends(with: .sendBusy)
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: FakeVoiceRecorder(), transcriber: transcriber, sender: sender,
+        withVoiceInput: true, attacher: EmptyTranscriptAttacher(), lister: lister
+    )
+    let alpha = try #require(vm.visibleEntries.first { $0.key == key })
+    #expect(alpha.isOnline)
+    vm.startVoiceRecording(for: alpha)
+    await vm.stopAndSendVoiceRecording()
+    await vm.awaitPendingVoiceTranscriptions()
+
+    let failed = try #require(vm.voiceClipsByKey[key]?.first)
+    #expect(failed.canRetryTranscription)
+    #expect(failed.transcriptionError?.hasPrefix("Could not deliver transcript:") == true)
+    #expect(vm.voiceInputError == failed.transcriptionError)
+    #expect(failed.transcriptionDuration != nil)
+    #expect(vm.voiceClipStore.clips(forKey: key).first?.transcriptionError == failed.transcriptionError)
+    #expect(vm.voiceClipStore.clips(forKey: key).first?.transcriptionDuration == failed.transcriptionDuration)
+    #expect(sender.recordedSends().isEmpty)
+
+    // Retry must use the current row, not the live ID captured at record time.
+    vm.select("bot-beta")
+    lister.removeSession(activeSessionId: "live-alpha")
+    await vm.refreshNow()
+    #expect(vm.visibleEntries.first { $0.key == key }?.isOnline == false)
+    sender.failSends(with: nil)
+    vm.retryVoiceClip(failed.id, for: key)
+    await vm.awaitPendingVoiceTranscriptions()
+
+    #expect(sender.recordedOpens().count == 1)
+    #expect(sender.recordedSends() == [.init(activeSessionId: "woken-alpha", message: "Send this transcript.", mode: .steer)])
+    #expect(vm.voiceClipsByKey[key]?.first?.canRetryTranscription == false)
+    #expect(vm.voiceClipStore.clips(forKey: key).first?.transcriptionError == nil)
+    #expect(vm.voiceInputError == nil)
 }

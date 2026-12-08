@@ -944,6 +944,13 @@ public final class FleetViewModel {
         )
     }
 
+    private enum DeliveryOutcome {
+        case sent
+        case busy
+        case targetMissing
+        case failed(String)
+    }
+
     /// The one send pipeline shared by the composer (#43) and the voice
     /// input's auto-send (issue #115): delivers `messageText` to the
     /// `list`/`key` row exactly like a typed draft — waking offline rows,
@@ -951,18 +958,17 @@ public final class FleetViewModel {
     /// reading or touching the draft itself. The voice path sends its
     /// transcript while the user's half-written draft stays in the box;
     /// `draftToRestoreOnFailure` is the composer path's consumed draft,
-    /// restored when its send fails. Returns false when no send was even
-    /// attempted (row missing, or a send/wake already in flight for it).
+    /// restored when its send fails.
     private func deliverMessage(
         _ messageText: String,
         mode: SendMode,
         list: SidebarListKind,
         key: String,
         draftToRestoreOnFailure: String?
-    ) async -> Bool {
+    ) async -> DeliveryOutcome {
         let id = SidebarEntryID(list, key)
-        guard let entry = entriesByList[list]?[key] else { return false }
-        guard !sendingEntries.contains(id), !wakeCoordinator.isWaking(id) else { return false }
+        guard let entry = entriesByList[list]?[key] else { return .targetMissing }
+        guard !sendingEntries.contains(id), !wakeCoordinator.isWaking(id) else { return .busy }
 
         sendErrorByEntry.removeValue(forKey: id)
         if draftToRestoreOnFailure != nil {
@@ -1035,9 +1041,11 @@ public final class FleetViewModel {
             if let originalDraft = draftToRestoreOnFailure, draftsByEntry[id]?.isEmpty ?? true {
                 draftsByEntry[id] = originalDraft
             }
-            sendErrorByEntry[id] = String(describing: error)
+            let message = String(describing: error)
+            sendErrorByEntry[id] = message
+            return .failed(message)
         }
-        return true
+        return .sent
     }
 
     // MARK: - Voice input actions (issue #115)
@@ -1082,14 +1090,9 @@ public final class FleetViewModel {
     /// Stops the current recording and shows it as a playable voice clip
     /// (issues #115, #127): the WAV is saved into the voice clip store, the
     /// clip appears in the chat right away, and the input bar returns to
-    /// idle immediately — transcription runs as a background task with no
-    /// visible "Transcribing…" state. When the transcription finishes, the
-    /// clip gains its `transcribed Ns` duration and the trimmed transcript
-    /// is auto-sent to the row the mic was pressed on through the regular
-    /// send pipeline (`deliverMessage`), which wakes offline rows and never
-    /// touches the user's unsent draft. A failure or empty transcript
-    /// surfaces `voiceInputError` and sends nothing, but the playable clip
-    /// stays.
+    /// idle immediately. The clip shows progress while the transcript is
+    /// generated and delivered to the recorded row. If either step fails,
+    /// the playable clip stays available for retry.
     public func stopAndSendVoiceRecording() async {
         guard case .recording = voiceInputState, let target = voiceTarget else {
             return
@@ -1110,7 +1113,7 @@ public final class FleetViewModel {
         // location into the store, where it survives restarts and eviction
         // only at the store's own cap. The temporary file is deleted on
         // every path past the recorder stop.
-        let clip: VoiceClipItem
+        var clip: VoiceClipItem
         do {
             clip = try voiceClipStore.save(
                 wavData: try Data(contentsOf: audioURL),
@@ -1133,16 +1136,10 @@ public final class FleetViewModel {
         voiceTarget = nil
         voiceAudioURL = nil
         voiceInputState = .idle
+        clip.isTranscribing = true
         voiceClipsByKey[target.key, default: []].append(clip)
         voiceClipsRevision &+= 1
-
-        // Transcription is silent background work (issue #127): a task per
-        // clip, tracked so tests can await it deterministically.
-        voiceTranscriptionTasks.append(
-            Task { [weak self] in
-                await self?.transcribeAndDeliver(clip: clip, target: target)
-            }
-        )
+        launchVoiceTranscription(clip: clip, target: target)
     }
 
     /// Awaits every pending voice transcription task (issue #127), oldest
@@ -1158,48 +1155,96 @@ public final class FleetViewModel {
         }
     }
 
-    /// The background half of the voice stop flow (issue #127): transcribe
-    /// the saved clip, record the elapsed wall time on it (in memory and in
-    /// the store, so the caption survives restarts), and deliver the
-    /// trimmed transcript as a genuine user message to the recorded row.
-    /// The playable clip is never removed — a failure only surfaces
-    /// `voiceInputError`.
+    /// Retries a clip from the selected row or an explicitly supplied row.
+    public func retryVoiceClip(_ clipID: String, for targetKey: String? = nil) {
+        guard !isViewingSubagentChild,
+            let key = targetKey ?? selectedKey,
+            let clip = voiceClipsByKey[key]?.first(where: { $0.id == clipID }),
+            clip.canRetryTranscription
+        else { return }
+
+        guard FileManager.default.fileExists(atPath: clip.audioURL.path) else {
+            recordVoiceClipFailure("Audio file is no longer available", clipID: clipID, targetKey: key)
+            return
+        }
+        let target = entriesByList[visibleList]?[key]
+            ?? SidebarListKind.allCases.lazy.compactMap { self.entriesByList[$0]?[key] }.first
+        guard let target else {
+            recordVoiceClipFailure(voiceInputErrorMessage(VoiceInputError.targetMissing), clipID: clipID, targetKey: key)
+            return
+        }
+
+        voiceInputError = nil
+        updateVoiceClip(clipID: clipID, targetKey: key) {
+            $0.isTranscribing = true
+            $0.transcriptionError = nil
+        }
+        launchVoiceTranscription(clip: clip, target: target)
+    }
+
+    private func launchVoiceTranscription(clip: VoiceClipItem, target: SidebarEntry) {
+        voiceTranscriptionTasks.append(
+            Task { [weak self] in
+                await self?.transcribeAndDeliver(clip: clip, target: target)
+            }
+        )
+    }
+
     private func transcribeAndDeliver(clip: VoiceClipItem, target: SidebarEntry) async {
+        defer {
+            updateVoiceClip(clipID: clip.id, targetKey: target.key) { $0.isTranscribing = false }
+        }
         let startedAt = now()
+        var elapsed: TimeInterval?
         do {
             guard let config = state.voiceInput else {
                 throw VoiceInputError.notConfigured
             }
             let transcript = try await voiceTranscriber.transcribe(audioURL: clip.audioURL, config: config)
-            let elapsed = now().timeIntervalSince(startedAt)
-            // The transcription itself succeeded, so its duration is shown
-            // even when the transcript turns out empty.
-            updateVoiceClip(clipID: clip.id, targetKey: target.key) {
-                $0.transcriptionDuration = elapsed
-            }
-            voiceClipStore.updateTranscriptionDuration(clipID: clip.id, duration: elapsed)
-
             let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else {
                 throw VoiceInputError.emptyTranscription
             }
-            guard entriesByList[target.kind]?[target.key] != nil else {
-                throw VoiceInputError.targetMissing
-            }
-            // The auto-send keeps any unsent draft in the box: the
-            // transcript goes out as its own message (issue #115).
-            guard await deliverMessage(
+            let duration = now().timeIntervalSince(startedAt)
+            elapsed = duration
+            // Use the typed send pipeline without touching the unsent draft.
+            switch await deliverMessage(
                 text,
                 mode: .steer,
                 list: target.kind,
                 key: target.key,
                 draftToRestoreOnFailure: nil
-            ) else {
+            ) {
+            case .sent:
+                updateVoiceClip(clipID: clip.id, targetKey: target.key) {
+                    $0.transcriptionDuration = duration
+                    $0.transcriptionError = nil
+                }
+                voiceClipStore.updateTranscriptionDuration(clipID: clip.id, duration: duration)
+            case .busy:
                 throw VoiceInputError.sendBusy
+            case .targetMissing:
+                throw VoiceInputError.targetMissing
+            case .failed(let error):
+                recordVoiceClipFailure(
+                    "Could not deliver transcript: \(error)",
+                    clipID: clip.id, targetKey: target.key, duration: elapsed
+                )
             }
         } catch {
-            setVoiceInputError(error)
+            recordVoiceClipFailure(voiceInputErrorMessage(error), clipID: clip.id, targetKey: target.key, duration: elapsed)
         }
+    }
+
+    private func recordVoiceClipFailure(
+        _ error: String, clipID: String, targetKey: String, duration: TimeInterval? = nil
+    ) {
+        voiceInputError = error
+        updateVoiceClip(clipID: clipID, targetKey: targetKey) {
+            $0.transcriptionError = error
+            if let duration { $0.transcriptionDuration = duration }
+        }
+        voiceClipStore.updateTranscriptionError(clipID: clipID, error: error, duration: duration)
     }
 
     /// Updates one in-memory clip (issue #127) and bumps the revision so
@@ -1222,7 +1267,11 @@ public final class FleetViewModel {
         guard key != loadedVoiceClipsKey else { return }
         loadedVoiceClipsKey = key
         guard let key else { return }
-        voiceClipsByKey[key] = voiceClipStore.clips(forKey: key)
+        // The store has no in-flight state. Keep active attempts when the
+        // user switches away and back while a task is suspended.
+        let active = Dictionary(uniqueKeysWithValues: (voiceClipsByKey[key] ?? [])
+            .filter(\.isTranscribing).map { ($0.id, $0) })
+        voiceClipsByKey[key] = voiceClipStore.clips(forKey: key).map { active[$0.id] ?? $0 }
     }
 
     /// Clears the inline voice input error (issue #115).
@@ -1234,8 +1283,11 @@ public final class FleetViewModel {
     /// `VoiceInputError` renders its `errorDescription`, anything else its
     /// plain description.
     private func setVoiceInputError(_ error: Error) {
-        voiceInputError = (error as? VoiceInputError)?.errorDescription
-            ?? String(describing: error)
+        voiceInputError = voiceInputErrorMessage(error)
+    }
+
+    private func voiceInputErrorMessage(_ error: Error) -> String {
+        (error as? VoiceInputError)?.errorDescription ?? String(describing: error)
     }
 
     /// The one wake implementation, shared by send-on-offline (P6), the

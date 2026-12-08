@@ -167,6 +167,47 @@ private func clipItem(
     #expect(reloaded[0].transcriptionDuration == 1.4)
 }
 
+@Test func storeRoundTripsVoiceClipFailureThenClearsItOnSuccess() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(baseDirectory: dir)
+    let key = "bot-alpha"
+    let clip = try store.save(wavData: makeWavData(samples: [9_000]), targetKey: key, timestamp: Date())
+    #expect(store.updateTranscriptionError(clipID: clip.id, error: "Delivery failed", duration: 1.4))
+    #expect(store.updateTranscriptionError(clipID: clip.id, error: "Transcription failed"))
+    #expect(!store.updateTranscriptionError(clipID: "missing", error: "Transcription failed"))
+
+    let reloaded = VoiceClipStore(baseDirectory: dir)
+    let failed = try #require(reloaded.clips(forKey: key).first)
+    #expect(failed.transcriptionError == "Transcription failed")
+    #expect(failed.transcriptionDuration == 1.4)
+    #expect(failed.canRetryTranscription)
+    #expect(!failed.isTranscribing)
+
+    #expect(store.updateTranscriptionDuration(clipID: clip.id, duration: 2.0))
+    let recovered = try #require(reloaded.clips(forKey: key).first)
+    #expect(recovered.transcriptionError == nil)
+    #expect(recovered.transcriptionDuration == 2.0)
+    #expect(!recovered.canRetryTranscription)
+}
+
+@Test func storeLoadsLegacyVoiceClipIndexWithoutTranscriptionError() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(clipsDirectory: dir)
+    let legacy = #"""
+    {"version":1,"clips":[{"id":"fake-clip","targetKey":"bot-alpha",
+    "timestamp":"2026-02-01T11:00:00Z","duration":1,"waveform":[0.5]}]}
+    """#
+    try Data(legacy.utf8).write(to: dir.appendingPathComponent("index.json"))
+
+    let clip = try #require(store.clips(forKey: "bot-alpha").first)
+    #expect(clip.id == "fake-clip")
+    #expect(clip.transcriptionError == nil)
+    #expect(!clip.isTranscribing)
+    #expect(clip.canRetryTranscription)
+}
+
 @Test func storeEvictsOldestClipsPastTheCapAndDeletesTheirFiles() throws {
     let dir = makeTempDir()
     let store = VoiceClipStore(baseDirectory: dir, maxClips: 2)

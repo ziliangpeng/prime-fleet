@@ -28,6 +28,7 @@ struct EmberGraphiteTranscriptList: View {
     var dwellRemaining: Int? = nil
     /// The app-level shared single-clip voice player.
     var voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void = { _ in }
     var spawnLineStatus: (SpawnLineItem) -> SubagentOutcome? = { _ in nil }
     var onOpenSpawnLine: (SpawnLineItem) -> Void = { _ in }
 
@@ -260,6 +261,7 @@ struct EmberGraphiteTranscriptList: View {
                 entryDimmed: entryDimmed,
                 spawnLineOutcome: spawnOutcome,
                 voiceClipPlayer: voiceClipPlayer,
+                onRetryVoiceClip: onRetryVoiceClip,
                 onOpenSpawnLine: onOpenSpawnLine,
                 maxBubbleWidth: maxBubbleWidth
             )
@@ -393,6 +395,7 @@ private struct EmberGraphiteTimelineItemRow: View, Equatable {
     let entryDimmed: [Bool]
     let spawnLineOutcome: SubagentOutcome?
     let voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void
     let onOpenSpawnLine: (SpawnLineItem) -> Void
     let maxBubbleWidth: CGFloat
 
@@ -428,7 +431,11 @@ private struct EmberGraphiteTimelineItemRow: View, Equatable {
                 onOpen: onOpenSpawnLine
             )
         case let .voiceClip(clip):
-            EmberGraphiteVoiceClipBubble(clip: clip, player: voiceClipPlayer)
+            EmberGraphiteVoiceClipBubble(
+                clip: clip,
+                player: voiceClipPlayer,
+                onRetryVoiceClip: onRetryVoiceClip
+            )
         }
     }
 }
@@ -914,6 +921,7 @@ private struct EmberGraphiteSpawnLine: View {
 private struct EmberGraphiteVoiceClipBubble: View {
     let clip: VoiceClipItem
     let player: VoiceClipPlayer
+    let onRetryVoiceClip: (VoiceClipItem) -> Void
 
     private static let barWidth: CGFloat = 3
     private static let barSpacing: CGFloat = 2
@@ -963,9 +971,16 @@ private struct EmberGraphiteVoiceClipBubble: View {
                         .strokeBorder(EmberGraphitePalette.userBubbleBorder, lineWidth: 1)
                 )
 
-                Text(metaLine)
-                    .font(EmberGraphitePalette.mono(10))
-                    .foregroundStyle(EmberGraphitePalette.faint)
+                HStack(spacing: 6) {
+                    Text(metaLine)
+                    if clip.isTranscribing || clip.canRetryTranscription {
+                        VoiceClipTranscriptionStatus(
+                            clip: clip, retryColor: EmberGraphitePalette.accent, onRetry: onRetryVoiceClip
+                        )
+                    }
+                }
+                .font(EmberGraphitePalette.mono(10))
+                .foregroundStyle(EmberGraphitePalette.faint)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -973,7 +988,7 @@ private struct EmberGraphiteVoiceClipBubble: View {
 
     private var metaLine: String {
         var parts = ["voice clip · \(VoiceClipDurationFormat.format(clip.duration))"]
-        if let transcription = clip.transcriptionDuration {
+        if !clip.isTranscribing, !clip.canRetryTranscription, let transcription = clip.transcriptionDuration {
             parts.append("transcribed \(VoiceClipDurationFormat.format(transcription))")
         }
         return parts.joined(separator: " · ")

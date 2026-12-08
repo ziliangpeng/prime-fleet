@@ -22,6 +22,7 @@ struct AtmosphericPrecisionTranscript: View {
     let isWorking: Bool
     let isWaking: Bool
     var voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void = { _ in }
     var spawnLineStatus: (SpawnLineItem) -> SubagentOutcome?
     var onOpenSpawnLine: (SpawnLineItem) -> Void
 
@@ -75,6 +76,7 @@ struct AtmosphericPrecisionTranscript: View {
                             entryDimmed: timestampLayout.entryDimmed[index],
                             spawnLineOutcome: spawnLineOutcome,
                             voiceClipPlayer: voiceClipPlayer,
+                            onRetryVoiceClip: onRetryVoiceClip,
                             onOpenSpawnLine: onOpenSpawnLine
                         )
                         .equatable()
@@ -236,6 +238,7 @@ struct AtmosphericPrecisionFeedRow: View, Equatable {
     let entryDimmed: [Bool]
     let spawnLineOutcome: SubagentOutcome?
     let voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void
     let onOpenSpawnLine: (SpawnLineItem) -> Void
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -275,7 +278,11 @@ struct AtmosphericPrecisionFeedRow: View, Equatable {
                 onOpen: onOpenSpawnLine
             )
         case let .voiceClip(clip):
-            AtmosphericPrecisionVoiceBubble(clip: clip, player: voiceClipPlayer)
+            AtmosphericPrecisionVoiceBubble(
+                clip: clip,
+                player: voiceClipPlayer,
+                onRetryVoiceClip: onRetryVoiceClip
+            )
         }
     }
 }
@@ -468,6 +475,7 @@ private struct AtmosphericPrecisionPendingBubble: View {
 struct AtmosphericPrecisionVoiceBubble: View {
     let clip: VoiceClipItem
     let player: VoiceClipPlayer
+    let onRetryVoiceClip: (VoiceClipItem) -> Void
 
     private static let barWidth: CGFloat = 4
     private static let barSpacing: CGFloat = 2.5
@@ -519,7 +527,13 @@ struct AtmosphericPrecisionVoiceBubble: View {
                             .foregroundStyle(AtmosphericPrecisionPalette.voiceMetaText)
                             .lineLimit(1)
                     }
-                    if let transcription = clip.transcriptionDuration {
+                    if clip.isTranscribing || clip.canRetryTranscription {
+                        VoiceClipTranscriptionStatus(clip: clip, retryColor: Color.white, onRetry: onRetryVoiceClip)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(AtmosphericPrecisionPalette.voiceMetaText)
+                            .padding(.leading, 40)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if let transcription = clip.transcriptionDuration {
                         Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
                             .font(.system(size: 10.5, design: .monospaced))
                             .monospacedDigit()

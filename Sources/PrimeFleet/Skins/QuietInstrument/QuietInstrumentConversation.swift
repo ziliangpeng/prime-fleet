@@ -104,6 +104,7 @@ struct QuietInstrumentMainPaneView: View {
             isWorking: viewModel.isSelectedEntryWorking,
             isWaking: viewModel.isWaking(entry.key),
             voiceClipPlayer: context.voiceClipPlayer,
+            onRetryVoiceClip: { viewModel.retryVoiceClip($0.id) },
             spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
             onOpenSpawnLine: viewModel.openSpawnLine
         )
@@ -333,6 +334,7 @@ struct QuietInstrumentTranscriptView: View {
     let isWorking: Bool
     let isWaking: Bool
     var voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void = { _ in }
     var spawnLineStatus: (SpawnLineItem) -> SubagentOutcome? = { _ in nil }
     var onOpenSpawnLine: (SpawnLineItem) -> Void = { _ in }
     /// The child pane's task prompt card (issue #149), rendered above the
@@ -408,6 +410,7 @@ struct QuietInstrumentTranscriptView: View {
                                 entryDimmed: timestampLayout.entryDimmed[index],
                                 spawnLineOutcome: spawnLineOutcome,
                                 voiceClipPlayer: voiceClipPlayer,
+                                onRetryVoiceClip: onRetryVoiceClip,
                                 onOpenSpawnLine: onOpenSpawnLine,
                                 bubbleMaxWidth: bubbleMaxWidth
                             )
@@ -574,6 +577,7 @@ private struct QuietTranscriptRow: View {
     let entryDimmed: [Bool]
     let spawnLineOutcome: SubagentOutcome?
     let voiceClipPlayer: VoiceClipPlayer
+    var onRetryVoiceClip: (VoiceClipItem) -> Void
     let onOpenSpawnLine: (SpawnLineItem) -> Void
     let bubbleMaxWidth: CGFloat
 
@@ -610,7 +614,12 @@ private struct QuietTranscriptRow: View {
                 onOpen: { onOpenSpawnLine(spawnLine) }
             )
         case let .voiceClip(clip):
-            QuietVoiceClipBubble(clip: clip, player: voiceClipPlayer, bubbleMaxWidth: bubbleMaxWidth)
+            QuietVoiceClipBubble(
+                clip: clip,
+                player: voiceClipPlayer,
+                onRetryVoiceClip: onRetryVoiceClip,
+                bubbleMaxWidth: bubbleMaxWidth
+            )
         }
     }
 }
@@ -892,6 +901,7 @@ private struct QuietSpawnLineRow: View {
 private struct QuietVoiceClipBubble: View {
     let clip: VoiceClipItem
     let player: VoiceClipPlayer
+    let onRetryVoiceClip: (VoiceClipItem) -> Void
     let bubbleMaxWidth: CGFloat
 
     private static let barWidth: CGFloat = 3
@@ -933,7 +943,11 @@ private struct QuietVoiceClipBubble: View {
                         .monospacedDigit()
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if let transcription = clip.transcriptionDuration {
+                    if clip.isTranscribing || clip.canRetryTranscription {
+                        VoiceClipTranscriptionStatus(clip: clip, retryColor: Color.white, onRetry: onRetryVoiceClip)
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.white.opacity(0.7))
+                    } else if let transcription = clip.transcriptionDuration {
                         Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
                             .font(.system(size: 10))
                             .opacity(0.7)
