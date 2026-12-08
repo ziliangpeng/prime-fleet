@@ -69,7 +69,7 @@ struct FieldIndexComposerDock: View {
         .onChange(of: slashSession.isOpen) { _, _ in syncPopoverOpenFlag() }
         .onChange(of: mentionSession.isOpen) { _, _ in syncPopoverOpenFlag() }
         .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
-        .onChange(of: viewModel.availableThinkingLevels) { _, _ in refreshSlashSession() }
+        .onChange(of: viewModel.supportedThinkingLevels) { _, _ in refreshSlashSession() }
         .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
         .onChange(of: cursorUTF16) { _, _ in refreshMentionSession() }
         .onChange(of: viewModel.activeBots) { _, _ in refreshMentionSession() }
@@ -345,7 +345,7 @@ struct FieldIndexComposerDock: View {
             text: viewModel.draft(for: entry.key),
             catalog: SlashCommandCatalog(skills: viewModel.skillCommands),
             models: viewModel.availableModels,
-            thinkingLevels: viewModel.supportedThinkingLevels,
+            thinkingLevels: viewModel.thinkingDisplay.selectableLevels,
             isOnline: entry.isOnline
         )
     }
@@ -421,6 +421,7 @@ struct FieldIndexStatsLine: View {
                 context: viewModel.contextStats,
                 subagents: viewModel.selectedSubagentLineInfo,
                 heartbeats: viewModel.heartbeatJobs,
+                thinkingDisplay: viewModel.thinkingDisplay,
                 isOnline: entry.isOnline
             )
         }
@@ -493,11 +494,13 @@ struct FieldIndexStatsLine: View {
                 Text(name)
             }
 
-        case let .thinking(level):
-            if entry.isOnline {
-                thinkingMenu(currentLevel: level)
+        case .thinking:
+            let display = viewModel.thinkingDisplay
+            if display.isInteractive && entry.isOnline {
+                thinkingMenu(display)
             } else {
-                Text(item.text)
+                thinkingLabel(display.valueText)
+                    .help(display.tooltip ?? "")
             }
 
         case .subagents(let info):
@@ -599,28 +602,31 @@ struct FieldIndexStatsLine: View {
         .help("Switch model")
     }
 
-    private func thinkingMenu(currentLevel: String) -> some View {
+    private func thinkingMenu(_ display: ThinkingLevelDisplay) -> some View {
         Menu {
-            ForEach(viewModel.supportedThinkingLevels, id: \.rawValue) { level in
+            ForEach(display.selectableLevels, id: \.rawValue) { level in
                 Button {
                     Task { await viewModel.setThinkingLevel(to: level) }
                 } label: {
                     HStack {
                         Text(level.label)
-                        if level.rawValue == currentLevel {
+                        if level.rawValue == entry.status?.thinkingLevel {
                             Image(systemName: "checkmark")
                         }
                     }
                 }
             }
         } label: {
-            Text("thinking \(currentLevel)")
+            thinkingLabel(display.valueText)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.visible)
         .fixedSize()
-        .disabled(!entry.isOnline)
         .help("Switch thinking level")
+    }
+
+    private func thinkingLabel(_ valueText: String) -> some View {
+        Text("thinking \(valueText)")
     }
 
     // MARK: - Tooltips & titles

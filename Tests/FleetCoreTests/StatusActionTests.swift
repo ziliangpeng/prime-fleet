@@ -479,7 +479,7 @@ private func makeStatusViewModel(
             modelReasoning: true
         ) == [.off]
     )
-    // Without a snapshot, reasoning:false models offer only off.
+    // Without a snapshot, reasoning:false models have no adjustable thinking.
     #expect(
         ThinkingLevelMenu.supportedLevels(availableThinkingLevels: nil, modelReasoning: false) == [.off]
     )
@@ -489,13 +489,100 @@ private func makeStatusViewModel(
             == ThinkingLevel.allCases
     )
     #expect(
-        ThinkingLevelMenu.supportedLevels(availableThinkingLevels: [], modelReasoning: nil)
-            == ThinkingLevel.allCases
+        ThinkingLevelMenu.supportedLevels(availableThinkingLevels: [], modelReasoning: nil).isEmpty
     )
     // The canonical set matches the protocol's level names.
     #expect(
         ThinkingLevel.allCases.map(\.rawValue) == ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
     )
+}
+
+@Test func thinkingMenuDerivesLevelsFromModelMetadata() throws {
+    let model = try #require(AvailableModel(value: jsonValue(#"""
+        {
+          "provider": "demo-provider", "id": "demo-reasoner", "reasoning": true,
+          "availableThinkingLevels": [],
+          "thinkingLevelMap": {"off": null, "low": null, "max": "max", "xhigh": "extra", "other": "ignored"}
+        }
+        """#)))
+    let map = try #require(model.thinkingLevelMap)
+    #expect(map.keys.contains("off"))
+    #expect(map["off"] == .some(nil))
+    #expect(map["max"] == .some("max"))
+    #expect(model.reasoning == true)
+    #expect(model.availableThinkingLevels == [])
+    #expect(ThinkingLevelMenu.levels(for: model) == ["minimal", "medium", "high", "xhigh", "max"])
+    #expect(ThinkingLevelMenu.levels(for: AvailableModel(
+        provider: "demo-provider", id: "demo-fixed-think", reasoning: false,
+        availableThinkingLevels: ["high"], thinkingLevelMap: ["high": nil]
+    )) == ["high"])
+    #expect(ThinkingLevelMenu.levels(for: AvailableModel(
+        provider: "demo-provider", id: "demo-plain", reasoning: false, thinkingLevelMap: ["max": "max"]
+    )) == ["off"])
+    #expect(ThinkingLevelMenu.levels(for: AvailableModel(
+        provider: "demo-provider", id: "demo-reasoner", thinkingLevelMap: [:]
+    )) == ["off", "minimal", "low", "medium", "high"])
+    #expect(ThinkingLevelMenu.levels(for: AvailableModel(
+        provider: "demo-provider", id: "demo-reasoner", reasoning: true
+    )) == nil)
+}
+
+@Test func thinkingDisplayDistinguishesControllableAndAlwaysOnModels() {
+    let controllable = ThinkingLevelDisplay.resolve(
+        supportedLevels: [.off, .low, .high], currentLevel: "off", modelId: "demo-reasoner"
+    )
+    #expect(controllable.isInteractive)
+    #expect(controllable.selectableLevels == [.off, .low, .high])
+    #expect(controllable.valueText == "off")
+
+    let adjustable = ThinkingLevelDisplay.resolve(
+        supportedLevels: [.medium, .high], currentLevel: "high", modelId: "demo-reasoner"
+    )
+    #expect(adjustable.isInteractive)
+    #expect(adjustable.selectableLevels == [.medium, .high])
+    #expect(adjustable.valueText == "high (always on)")
+    for staleLevel in ["off", "low", nil] {
+        let display = ThinkingLevelDisplay.resolve(
+            supportedLevels: [.medium, .high], currentLevel: staleLevel, modelId: "demo-reasoner"
+        )
+        #expect(display.valueText == "always on")
+        #expect(display.isInteractive)
+    }
+
+    let fixed = ThinkingLevelDisplay.resolve(
+        supportedLevels: [.high], currentLevel: "off", modelId: "demo-fixed-think"
+    )
+    #expect(!fixed.isInteractive)
+    #expect(fixed.selectableLevels.isEmpty)
+    #expect(fixed.valueText == "always on")
+    #expect(fixed.tooltip != nil)
+}
+
+@Test(arguments: ["auto", "demo-provider/AUTO", "demo.auto", "demo-auto", "demo-provider/tier-fast", "demo-tier-fast", "demo-auto-fast"])
+func routingAliasesReportThatTheBackendDecides(modelId: String) {
+    let display = ThinkingLevelDisplay.resolve(supportedLevels: [.off], currentLevel: "off", modelId: modelId)
+    #expect(display.valueText == "backend decides")
+    #expect(display.tooltip == "Effective thinking depends on the routed backend model")
+    #expect(!display.isInteractive)
+    #expect(display.selectableLevels.isEmpty)
+}
+
+@Test func nonReasoningModelShowsNoneAndOffersNoThinkingCompletions() {
+    let modelId = "demo-plain"
+    #expect(!ThinkingLevelDisplay.isRoutingAlias(modelId: modelId))
+    #expect(!ThinkingLevelDisplay.isRoutingAlias(modelId: "demo-automatic"))
+    #expect(!ThinkingLevelDisplay.isRoutingAlias(modelId: nil))
+    let display = ThinkingLevelDisplay.resolve(supportedLevels: [.off], currentLevel: "off", modelId: modelId)
+    #expect(display.valueText == "none")
+    #expect(display.tooltip == "This model does not support thinking")
+    #expect(!display.isInteractive)
+
+    var slash = SlashCommandSession()
+    slash.update(text: "/thinking ", catalog: .empty, models: [], thinkingLevels: display.selectableLevels, isOnline: true)
+    #expect(slash.items.isEmpty)
+    let status = SessionStatus(modelId: modelId, modelReasoning: false, thinkingLevel: "off")
+    #expect(StatusLineFormat.line(status, isOnline: true) == "thinking none")
+    #expect(StatusLineFormat.items(status, thinkingDisplay: display, isOnline: false) == [.thinking("none")])
 }
 
 @Test func statusLineItemsMarkTheInteractiveCases() {
@@ -742,9 +829,67 @@ private func makeStatusViewModel(
     await vm.refreshNow()
     vm.select("bot-alpha")
     _ = await waitUntil { vm.connectionState == .attached }
-    // No snapshot levels and reasoning:false: only off is offered.
+    // No snapshot levels and reasoning:false: the readout is not interactive.
     #expect(vm.supportedThinkingLevels == [.off])
     vm.stop()
+}
+
+@Test @MainActor func modelSwitchUsesCatalogueLevelsWhenResponseOmitsMetadata() async throws {
+    let dir = makeTempDir("pf-vm-thinking-catalogue")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true,
+            status: SessionStatus(modelId: "demo-reasoner", thinkingLevel: "off")
+        ),
+    ])
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: ["off", "low"]),
+    ])
+    let vm = makeStatusViewModel(lister: lister, attacher: attacher, statusController: FakeStatusController(), storeDir: dir)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    let originalHandle = try #require(attacher.handle())
+    #expect(vm.supportedThinkingLevels == [.off, .low])
+
+    await vm.switchModel(to: AvailableModel(
+        provider: "demo-provider", id: "demo-fixed-think", availableThinkingLevels: ["high"]
+    ))
+    #expect(vm.availableThinkingLevels == ["high"])
+    #expect(vm.supportedThinkingLevels == [.high])
+    #expect(vm.thinkingDisplay.valueText == "always on")
+    #expect(attacher.handle() === originalHandle)
+}
+
+@Test @MainActor func legacyModelSwitchReattachesToRefreshThinkingLevels() async throws {
+    let dir = makeTempDir("pf-vm-thinking-legacy")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true,
+            status: SessionStatus(modelId: "demo-reasoner", thinkingLevel: "off")
+        ),
+    ])
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: ["off", "low"]),
+    ])
+    let vm = makeStatusViewModel(lister: lister, attacher: attacher, statusController: FakeStatusController(), storeDir: dir)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    let originalHandle = try #require(attacher.handle())
+    #expect(vm.availableThinkingLevels == ["off", "low"])
+
+    attacher.setSnapshot(
+        snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: ["medium", "high"]), for: "live-alpha-1"
+    )
+    await vm.switchModel(to: AvailableModel(provider: "demo-provider", id: "demo-legacy"))
+    #expect(await waitUntil { vm.availableThinkingLevels == ["medium", "high"] })
+    #expect(vm.supportedThinkingLevels == [.medium, .high])
+    #expect(vm.thinkingDisplay.valueText == "always on")
+    #expect(attacher.handle() !== originalHandle)
+    #expect(vm.selectedEntry?.activeSessionId == "live-alpha-1")
 }
 
 @Test @MainActor func daemonRefusalShowsInlineErrorAndKeepsRoster() async throws {
@@ -1218,7 +1363,10 @@ private func makeStatusViewModel(
 
     // get_available_models: the fake catalogue decodes, window included.
     let models = try await controller.availableModels(activeSessionId: "fake-session-alpha")
-    #expect(models.count == 6)
+    let reasoner = try #require(models.first { $0.id == "demo-reasoner" })
+    #expect(ThinkingLevelMenu.levels(for: reasoner) == ["medium", "high", "max"])
+    let fixed = try #require(models.first { $0.id == "demo-fixed-think" })
+    #expect(fixed.availableThinkingLevels == ["high"])
     #expect(models.contains { $0.provider == "demo-provider" && $0.id == "demo-opus-5" })
     // The small-window model carries its contextWindow (the #89 warning path).
     #expect(
@@ -1322,6 +1470,25 @@ private func makeStatusViewModel(
     // The refreshed roster row carries the provider/id pair, so the menu's
     // checkmark follows the switch.
     #expect(vm.isCurrentModel(neon))
+
+    // The set_model response carries a level map. Pass an older catalogue row
+    // with conflicting levels to verify the response takes precedence.
+    let reasoner = try #require(vm.availableModels.first { $0.id == "demo-reasoner" })
+    await vm.switchModel(to: AvailableModel(
+        provider: reasoner.provider, id: reasoner.id, availableThinkingLevels: ["off", "low"]
+    ))
+    #expect(vm.connectionState == .attached)
+    #expect(vm.isCurrentModel(reasoner))
+    #expect(vm.availableThinkingLevels == ["medium", "high", "max"])
+    #expect(vm.supportedThinkingLevels == [.medium, .high, .max])
+    #expect(vm.selectedEntry?.status?.thinkingLevel == "medium")
+    #expect(vm.thinkingDisplay.valueText == "medium (always on)")
+
+    let routingAlias = try #require(vm.availableModels.first { $0.id == "demo-auto" })
+    await vm.switchModel(to: routingAlias)
+    #expect(vm.availableThinkingLevels == ["off"])
+    #expect(vm.thinkingDisplay.valueText == "backend decides")
+    #expect(!vm.thinkingDisplay.isInteractive)
 
     // The small-window model (32k) against bot-alpha's context (90k): the
     // warning is staged with both sizes and nothing is sent until confirmed.

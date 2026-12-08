@@ -28,6 +28,7 @@ struct AtmosphericPrecisionStatusLine: View {
                 context: viewModel.contextStats,
                 subagents: viewModel.selectedSubagentLineInfo,
                 heartbeats: viewModel.heartbeatJobs,
+                thinkingDisplay: viewModel.thinkingDisplay,
                 isOnline: entry.isOnline
             )
         }
@@ -113,11 +114,13 @@ struct AtmosphericPrecisionStatusLine: View {
                 Text(name)
             }
 
-        case let .thinking(level):
-            if entry.isOnline {
-                thinkingMenu(currentLevel: level)
+        case .thinking:
+            let display = viewModel.thinkingDisplay
+            if display.isInteractive && entry.isOnline {
+                thinkingMenu(display)
             } else {
-                Text(item.text)
+                thinkingLabel(display.valueText)
+                    .help(display.tooltip ?? "")
             }
 
         case let .activity(detail):
@@ -282,33 +285,36 @@ struct AtmosphericPrecisionStatusLine: View {
         .help("Switch model")
     }
 
-    private func thinkingMenu(currentLevel: String) -> some View {
+    private func thinkingMenu(_ display: ThinkingLevelDisplay) -> some View {
         Menu {
-            ForEach(viewModel.supportedThinkingLevels, id: \.rawValue) { level in
+            ForEach(display.selectableLevels, id: \.rawValue) { level in
                 Button {
                     Task { await viewModel.setThinkingLevel(to: level) }
                 } label: {
                     HStack {
                         Text(level.label)
-                        if level.rawValue == currentLevel {
+                        if level.rawValue == entry.status?.thinkingLevel {
                             Image(systemName: "checkmark")
                         }
                     }
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Text("thinking:")
-                Text(currentLevel)
-            }
-            .foregroundStyle(AtmosphericPrecisionPalette.textSecondary)
-            .contentShape(Rectangle())
+            thinkingLabel(display.valueText)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.visible)
         .fixedSize()
-        .disabled(!entry.isOnline)
         .help("Switch thinking level")
+    }
+
+    private func thinkingLabel(_ valueText: String) -> some View {
+        HStack(spacing: 4) {
+            Text("thinking:")
+            Text(valueText)
+        }
+        .foregroundStyle(AtmosphericPrecisionPalette.textSecondary)
+        .contentShape(Rectangle())
     }
 
     private func subagentsTooltip(_ info: SubagentLineInfo?) -> String {
