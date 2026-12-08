@@ -205,13 +205,18 @@ public struct DaemonSessionLister: SessionLister {
         let client: DaemonClient = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let path = try explicitSocketPath ?? DaemonDiscovery.socketPath(cliPath: cliPath)
-                    let client = DaemonClient(socketPath: path, clientId: "prime-fleet-roster")
-                    // The handshake gets the same budget as the list command:
-                    // this is a one-shot connection per refresh, so a daemon
-                    // that never greets must fail within the refresh's own
-                    // timeout, not the 15 s UI handshake.
-                    try client.connect(timeout: listTimeout)
+                    // Cached discovery + one stale-socket retry, shared with
+                    // every other daemon caller (issue #183). The handshake
+                    // gets the same budget as the list command: this is a
+                    // one-shot connection per refresh, so a daemon that never
+                    // greets must fail within the refresh's own timeout, not
+                    // the 15 s UI handshake.
+                    let client = try DaemonDiscovery.connect(
+                        cliPath: cliPath,
+                        explicitSocketPath: explicitSocketPath,
+                        clientId: "prime-fleet-roster",
+                        timeout: listTimeout
+                    )
                     continuation.resume(returning: client)
                 } catch {
                     continuation.resume(throwing: error)

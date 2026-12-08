@@ -101,6 +101,10 @@ public enum DaemonDiscovery {
 
     /// Run `prime-agent status --json` and return the default daemon's socket
     /// path (the entry with `isDefault`, else the first entry).
+    ///
+    /// Uncached: every call spawns the CLI subprocess. Callers that connect
+    /// repeatedly should go through `cachedSocketPath` or `connect` instead
+    /// (issue #183).
     public static func socketPath(
         cliPath: String = DaemonDiscovery.cliPath,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -121,6 +125,150 @@ public enum DaemonDiscovery {
             throw DiscoveryError.badReport("entry without socketPath")
         }
         return path
+    }
+
+    // MARK: - Socket path cache (issue #183)
+
+    /// The process-wide cache of discovered socket paths, keyed by the
+    /// resolved CLI executable path. Held in a lock-guarded object because
+    /// `DaemonDiscovery` is a namespace enum and the dictionary is mutated
+    /// from any queue.
+    private static let socketPathCache = SocketPathCacheHolder()
+
+    /// The daemon's socket path behind `cliPath`, discovered once and reused
+    /// while the socket file still exists (issue #183). Discovery is a full
+    /// `status --json` subprocess round-trip (~1.5 s with hundreds of
+    /// sessions), which every roster poll and every attach/send/create/
+    /// status action used to pay on each call.
+    ///
+    /// An entry is keyed by the resolved CLI executable path, so parallel
+    /// callers with different CLIs (tests with different fake CLIs) never
+    /// share an entry, and it is served only while `FileManager` still sees
+    /// the socket file — a daemon that died and cleaned up its socket forces
+    /// a fresh discovery. A daemon that died *leaving* a stale socket file is
+    /// handled by `connect`, which invalidates and re-discovers when an
+    /// actual connection fails.
+    public static func cachedSocketPath(
+        cliPath: String = DaemonDiscovery.cliPath,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> String {
+        let key = try cacheKey(
+            cliPath: cliPath,
+            homeDirectory: homeDirectory,
+            environment: environment
+        )
+        if let cached = socketPathCache.path(forKey: key),
+            FileManager.default.fileExists(atPath: cached)
+        {
+            return cached
+        }
+        let fresh = try socketPath(
+            cliPath: cliPath,
+            homeDirectory: homeDirectory,
+            environment: environment
+        )
+        socketPathCache.setPath(fresh, forKey: key)
+        return fresh
+    }
+
+    /// Drop the cached socket path for `cliPath`: the next
+    /// `cachedSocketPath` runs a fresh `status --json` discovery. Called by
+    /// `connect` after a failed connection (the daemon restarted and moved
+    /// its socket); safe to call when nothing is cached.
+    public static func invalidateCachedSocketPath(
+        cliPath: String = DaemonDiscovery.cliPath,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        guard let key = try? cacheKey(
+            cliPath: cliPath,
+            homeDirectory: homeDirectory,
+            environment: environment
+        ) else { return }
+        socketPathCache.removeValue(forKey: key)
+    }
+
+    /// Drop every cached socket path. Tests call this to isolate themselves
+    /// from other tests' fake CLIs.
+    public static func clearSocketPathCache() {
+        socketPathCache.removeAll()
+    }
+
+    /// The resolved CLI executable path that keys the cache. Throws the same
+    /// `cliNotFound` discovery would, before any subprocess is spawned.
+    private static func cacheKey(
+        cliPath: String,
+        homeDirectory: URL,
+        environment: [String: String]
+    ) throws -> String {
+        guard let resolved = resolveCLI(
+            cliPath: cliPath,
+            homeDirectory: homeDirectory,
+            environment: environment
+        ) else {
+            throw DiscoveryError.cliNotFound(cliPath)
+        }
+        return resolved
+    }
+
+    /// Connect a `DaemonClient` to the daemon behind `cliPath`, sharing one
+    /// discovery cache and one stale-socket recovery policy across every
+    /// production caller (attacher, roster lister, sender, creator, status
+    /// controller, killer — issue #183).
+    ///
+    /// - An `explicitSocketPath` (tests) is used verbatim; the cache is
+    ///   neither consulted nor seeded, preserving test isolation.
+    /// - Otherwise the path comes from `cachedSocketPath`. If the connection
+    ///   fails — typically a daemon restart that moved its socket — the cache
+    ///   is invalidated, a fresh discovery runs, and the connect is retried
+    ///   once. The retry is attempted only when the fresh discovery reports a
+    ///   different path: retrying the identical path would repeat the same
+    ///   failure, and for a handshake timeout it would block for the full
+    ///   timeout a second time.
+    ///
+    /// Blocking (subprocess discovery + socket handshake): call it from a
+    /// background queue, never the main actor.
+    public static func connect(
+        cliPath: String = DaemonDiscovery.cliPath,
+        explicitSocketPath: String? = nil,
+        clientId: String = "prime-fleet",
+        timeout: TimeInterval = DaemonClient.handshakeTimeout,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        onEvent: ((DaemonEventFrame) -> Void)? = nil,
+        onDisconnect: (() -> Void)? = nil
+    ) throws -> DaemonClient {
+        if let explicitSocketPath {
+            let client = DaemonClient(socketPath: explicitSocketPath, clientId: clientId)
+            try client.connect(timeout: timeout, onEvent: onEvent, onDisconnect: onDisconnect)
+            return client
+        }
+        let stalePath = try cachedSocketPath(
+            cliPath: cliPath,
+            homeDirectory: homeDirectory,
+            environment: environment
+        )
+        do {
+            let client = DaemonClient(socketPath: stalePath, clientId: clientId)
+            try client.connect(timeout: timeout, onEvent: onEvent, onDisconnect: onDisconnect)
+            return client
+        } catch {
+            invalidateCachedSocketPath(
+                cliPath: cliPath,
+                homeDirectory: homeDirectory,
+                environment: environment
+            )
+            let freshPath = try cachedSocketPath(
+                cliPath: cliPath,
+                homeDirectory: homeDirectory,
+                environment: environment
+            )
+            guard freshPath != stalePath else { throw error }
+            let client = DaemonClient(socketPath: freshPath, clientId: clientId)
+            try client.connect(timeout: timeout, onEvent: onEvent, onDisconnect: onDisconnect)
+            return client
+        }
     }
 
     /// The parsed `status --json` report. Accepts either a JSON array (real CLI)
@@ -192,6 +340,30 @@ public enum DaemonDiscovery {
         } catch {
             throw DiscoveryError.badReport("not valid JSON")
         }
+    }
+}
+
+/// The discovered-socket-path cache behind `DaemonDiscovery` (issue #183):
+/// a dictionary keyed by resolved CLI executable path, every access behind
+/// one lock because callers reach it from any dispatch queue.
+private final class SocketPathCacheHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: [String: String] = [:]
+
+    func path(forKey key: String) -> String? {
+        lock.withLock { paths[key] }
+    }
+
+    func setPath(_ path: String, forKey key: String) {
+        lock.withLock { paths[key] = path }
+    }
+
+    func removeValue(forKey key: String) {
+        lock.withLock { _ = paths.removeValue(forKey: key) }
+    }
+
+    func removeAll() {
+        lock.withLock { paths.removeAll() }
     }
 }
 
