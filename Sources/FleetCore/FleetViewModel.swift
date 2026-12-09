@@ -264,6 +264,7 @@ public final class FleetViewModel {
     /// (issues #82, #83): waking rows, wake errors, the selection dwell and
     /// the post-wake overlay.
     private let wakeCoordinator: WakeCoordinator
+    @ObservationIgnored private var activeWakeTasks: [SidebarEntryID: (token: UUID, task: Task<Void, Never>)] = [:]
     private let now: @Sendable () -> Date
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
@@ -389,7 +390,7 @@ public final class FleetViewModel {
         // row is woken at once through the same single wake path a send-wake
         // and Retry use.
         wakeCoordinator.onDwellElapsed = { [weak self] entry in
-            await self?.wake(entry.key)
+            await self?.wake(list: entry.kind, key: entry.key)
         }
     }
 
@@ -1102,6 +1103,9 @@ public final class FleetViewModel {
         voiceTarget = entry
         voiceInputError = nil
         voiceInputState = .recording(targetKey: entry.key, startedAt: now())
+        if !(entriesByList[entry.kind]?[entry.key] ?? entry).isOnline {
+            startWake(list: entry.kind, key: entry.key)
+        }
     }
 
     /// Discards the current recording (issue #115): stops the mic, deletes
@@ -1237,6 +1241,9 @@ public final class FleetViewModel {
             }
             let duration = now().timeIntervalSince(startedAt)
             elapsed = duration
+            if let wake = activeWakeTasks[target.listID] {
+                await wake.task.value
+            }
             // Use the typed send pipeline without touching the unsent draft.
             switch await deliverMessage(
                 text,
@@ -1367,20 +1374,42 @@ public final class FleetViewModel {
     /// a send-wake. A failure shows its error in the conversation area until
     /// the user retries or reselects the row.
     public func wake(_ key: String) async {
-        let list = visibleList
+        await wake(list: visibleList, key: key)
+    }
+
+    private func wake(list: SidebarListKind, key: String) async {
+        await startWake(list: list, key: key)?.value
+    }
+
+    /// Register the wake before returning to the mic action so even an
+    /// immediate stop can find it, and cancel the selection dwell now.
+    @discardableResult
+    private func startWake(list: SidebarListKind, key: String) -> Task<Void, Never>? {
         let id = SidebarEntryID(list, key)
-        guard let entry = entriesByList[list]?[key], !entry.isOnline else { return }
-        guard !sendingEntries.contains(id), wakeCoordinator.beginWake(id) else { return }
-        do {
-            _ = try await wake(entry: entry)
-            wakeCoordinator.endWake(id)
-            Task { [weak self] in
-                await self?.refreshNow()
+        guard let entry = entriesByList[list]?[key], !entry.isOnline,
+            !sendingEntries.contains(id), wakeCoordinator.beginWake(id)
+        else { return nil }
+
+        let token = UUID()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeWakeTasks[id]?.token == token {
+                    self.activeWakeTasks.removeValue(forKey: id)
+                    self.wakeCoordinator.endWake(id)
+                }
             }
-        } catch {
-            wakeCoordinator.endWake(id)
-            wakeCoordinator.recordFailure(id, message: String(describing: error))
+            do {
+                _ = try await self.wake(entry: entry)
+                Task { [weak self] in
+                    await self?.refreshNow()
+                }
+            } catch {
+                self.wakeCoordinator.recordFailure(id, message: String(describing: error))
+            }
         }
+        activeWakeTasks[id] = (token, task)
+        return task
     }
 
 
