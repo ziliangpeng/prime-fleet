@@ -175,6 +175,9 @@ struct PrimeFleetApp: App {
             // so the item is removed and Cmd+N stays with Sidebar > New
             // Session.
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .saveItem) {
+                VoiceToggleMenuItem(viewModel: runtime.viewModel)
+            }
             CommandGroup(after: .pasteboard) {
                 QuoteSelectionMenuItem(runtime: runtime)
             }
@@ -261,6 +264,25 @@ private struct SidebarVisibilityMenuItem: View {
         }
         .keyboardShortcut("d", modifiers: .command)
         .disabled(viewModel == nil)
+    }
+}
+
+private struct VoiceToggleMenuItem: View {
+    let viewModel: FleetViewModel?
+
+    private var title: String {
+        if case .recording? = viewModel?.voiceInputState {
+            return "Stop & Send Voice Recording"
+        }
+        return "Start Voice Recording"
+    }
+
+    var body: some View {
+        Button(title) {
+            Task { await viewModel?.toggleVoiceRecording() }
+        }
+        .keyboardShortcut("s", modifiers: .command)
+        .disabled(!(viewModel?.canToggleVoiceRecording ?? false))
     }
 }
 
