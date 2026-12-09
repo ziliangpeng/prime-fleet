@@ -2,6 +2,23 @@ import Foundation
 import Testing
 @testable import FleetCore
 
+@Test(arguments: [true, false]) func sidebarVisibilityRoundTrips(visible: Bool) throws {
+    var state = AppState()
+    state.sidebarVisible = visible
+    let data = try JSONEncoder().encode(state)
+    #expect(try JSONDecoder().decode(AppState.self, from: data) == state)
+}
+
+@Test func sidebarVisibilityIsOptionalInOlderState() throws {
+    let data = Data(#"{"version":2,"bots":{"pinned":["bot-alpha"]}}"#.utf8)
+    let state = try JSONDecoder().decode(AppState.self, from: data)
+    #expect(state.sidebarVisible == nil)
+    #expect(state.pinned == ["bot-alpha"])
+    let encoded = try JSONEncoder().encode(state)
+    let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    #expect(object["sidebarVisible"] == nil)
+}
+
 // Ordering rules from requirements/product.md P3.
 
 private func date(_ s: String) -> Date {

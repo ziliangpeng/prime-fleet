@@ -39,6 +39,9 @@ struct AtmosphericPrecisionChildView: View {
     private func headerStrip(node: SubagentNode, path: [SubagentNode]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
+                if !viewModel.isSidebarVisible {
+                    SidebarVisibilityButton(viewModel: viewModel)
+                }
                 breadcrumb(path: path)
                 Spacer(minLength: 10)
                 Button {

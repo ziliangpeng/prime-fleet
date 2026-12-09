@@ -37,28 +37,27 @@ struct EmberGraphiteRootView: View {
             let panelFits = geo.size.width >= Self.subagentPanelMinWindowWidth
             let panelWanted = viewModel.isSubagentPanelVisible
             let panelShown = panelFits && panelWanted
+            let sidebarVisible = viewModel.isSidebarVisible
+            let sidebarWidth = Self.sidebarWidth
+            let reservedLeadingWidth = skin.reservedLeadingWidth - (sidebarVisible ? 0 : Double(sidebarWidth))
             let panelMaxWidth = SubagentPanelWidth.maxWidth(
                 windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
+                reservedLeadingWidth: reservedLeadingWidth
             )
-            let panelWidth = dragWidth ?? SubagentPanelWidth.effective(
-                viewModel.subagentPanelWidth,
-                windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
-            )
-            // The conversation pane's live width (the user bubble's 70% cap
-            // is relative to it): the window minus the sidebar and, when
-            // shown, the resize handle's strip and the panel.
-            let centerWidth = geo.size.width - Self.sidebarWidth
+            let panelWidth = min(dragWidth ?? SubagentPanelWidth.effective(viewModel.subagentPanelWidth), panelMaxWidth)
+            // The transcript's bubble width is relative to the conversation pane.
+            let centerWidth = geo.size.width - (sidebarVisible ? sidebarWidth : 0)
                 - (panelShown ? panelWidth + Self.resizeHandleWidth : 0)
             HStack(spacing: 0) {
-                EmberGraphiteSidebar(
-                    viewModel: viewModel,
-                    newSessionFlow: context.newSessionFlow,
-                    commandKeyMonitor: context.commandKeyMonitor,
-                    sidebarFocus: context.sidebarFocus
-                )
-                .frame(width: Self.sidebarWidth)
+                if sidebarVisible {
+                    EmberGraphiteSidebar(
+                        viewModel: viewModel,
+                        newSessionFlow: context.newSessionFlow,
+                        commandKeyMonitor: context.commandKeyMonitor,
+                        sidebarFocus: context.sidebarFocus
+                    )
+                    .frame(width: sidebarWidth)
+                }
 
                 if viewModel.isViewingSubagentChild {
                     // The child view owns the whole pane: its breadcrumb strip
@@ -69,8 +68,11 @@ struct EmberGraphiteRootView: View {
                     centerPane(for: entry, paneWidth: centerWidth)
                         .frame(maxWidth: .infinity)
                 } else {
-                    nothingSelectedPane
-                        .frame(maxWidth: .infinity)
+                    VStack(spacing: 0) {
+                        EmptyConversationSidebarHeader(viewModel: viewModel)
+                        nothingSelectedPane
+                    }
+                    .frame(maxWidth: .infinity)
                 }
 
                 if panelShown {
@@ -109,6 +111,7 @@ struct EmberGraphiteRootView: View {
     private func centerPane(for entry: SidebarEntry, paneWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
             ConversationHeaderSlot(
+                viewModel: viewModel,
                 entry: entry,
                 isWorking: viewModel.isSelectedEntryWorking,
                 isWaking: viewModel.isWaking(entry.key),
@@ -313,7 +316,7 @@ struct EmberGraphiteRootView: View {
             Text("Nothing selected")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(EmberGraphitePalette.dim)
-            Text("Pick a bot or session on the left.")
+            Text(viewModel.isSidebarVisible ? "Pick a bot or session on the left." : "Show the sidebar to pick a bot or session.")
                 .font(.system(size: 11.5))
                 .foregroundStyle(EmberGraphitePalette.faint)
         }

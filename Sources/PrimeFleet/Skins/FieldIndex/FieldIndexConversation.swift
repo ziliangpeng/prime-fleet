@@ -71,6 +71,9 @@ struct FieldIndexConversationPane: View {
     /// (⌘⌥I) icon actions at right.
     private var topline: some View {
         HStack(spacing: 8) {
+            if !viewModel.isSidebarVisible {
+                SidebarVisibilityButton(viewModel: viewModel)
+            }
             HStack(spacing: 7) {
                 FieldIndexIconView(icon: .shape, size: 16, color: FieldIndexPalette.mutedSage)
                 Text(viewModel.visibleList.title)

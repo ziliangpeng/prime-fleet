@@ -41,21 +41,20 @@ struct QuietInstrumentRootView: View {
             // columns claim the skin's reserved leading width (the sidebar
             // plus the conversation pane's own minimum), so a wider panel
             // would overflow the HStack (PR #68 review's rule, kept).
+            let sidebarVisible = viewModel.isSidebarVisible
+            let reservedLeadingWidth = skin.reservedLeadingWidth - (sidebarVisible ? 0 : Double(Self.sidebarWidth + 1))
             let inspectorMaxWidth = SubagentPanelWidth.maxWidth(
                 windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
+                reservedLeadingWidth: reservedLeadingWidth
             )
-            let inspectorWidth = dragWidth ?? SubagentPanelWidth.effective(
-                viewModel.subagentPanelWidth,
-                windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
-            )
-
+            let inspectorWidth = min(dragWidth ?? SubagentPanelWidth.effective(viewModel.subagentPanelWidth), inspectorMaxWidth)
             HStack(spacing: 0) {
-                QuietInstrumentSidebarView(context: context)
-                    .frame(width: Self.sidebarWidth)
+                if sidebarVisible {
+                    QuietInstrumentSidebarView(context: context)
+                        .frame(width: Self.sidebarWidth)
 
-                QuietVerticalHairline()
+                    QuietVerticalHairline()
+                }
 
                 QuietInstrumentMainPaneView(
                     context: context,

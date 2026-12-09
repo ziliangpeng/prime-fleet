@@ -98,7 +98,8 @@ struct FieldIndexSidebarColumn: View {
     /// and the bordered "+" — a plain click quick-creates, Option-click opens
     /// the New Session sheet (issue #49).
     private var sideControls: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 5) {
+            SidebarVisibilityButton(viewModel: viewModel)
             FieldIndexSegmentControl(
                 selection: Binding(
                     get: { viewModel.visibleList },
@@ -125,7 +126,7 @@ struct FieldIndexSidebarColumn: View {
             .buttonStyle(.plain)
             .help("New session (Option-click for options)")
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 8)
         .padding(.top, 16)
         .padding(.bottom, 10)
     }

@@ -20,6 +20,9 @@ struct AtmosphericPrecisionHeaderBar: View {
 
     var body: some View {
         HStack(spacing: 10) {
+            if !viewModel.isSidebarVisible {
+                SidebarVisibilityButton(viewModel: viewModel)
+            }
             AtmosphericPrecisionStatusDot(isOnline: entry.isOnline)
             Text(entry.displayName)
                 .font(.system(size: 13, weight: .semibold))

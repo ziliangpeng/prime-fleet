@@ -41,22 +41,22 @@ struct AtmosphericPrecisionRootView: View {
             // observed).
             let panelWanted = viewModel.isSubagentPanelVisible
             let panelShown = panelFits && panelWanted
+            let sidebarVisible = viewModel.isSidebarVisible
+            let reservedLeadingWidth = Self.panelReservedLeadingWidth - (sidebarVisible ? 0 : Double(Self.sidebarWidth + 1))
             let panelMaxWidth = SubagentPanelWidth.maxWidth(
                 windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: Self.panelReservedLeadingWidth
+                reservedLeadingWidth: reservedLeadingWidth
             )
-            let panelWidth = dragWidth ?? SubagentPanelWidth.effective(
-                viewModel.subagentPanelWidth,
-                windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: Self.panelReservedLeadingWidth
-            )
+            let panelWidth = min(dragWidth ?? SubagentPanelWidth.effective(viewModel.subagentPanelWidth), panelMaxWidth)
             HStack(spacing: 0) {
-                AtmosphericPrecisionSidebar(context: context)
-                    .frame(width: Self.sidebarWidth)
+                if sidebarVisible {
+                    AtmosphericPrecisionSidebar(context: context)
+                        .frame(width: Self.sidebarWidth)
 
-                Rectangle()
-                    .fill(AtmosphericPrecisionPalette.hairline)
-                    .frame(width: 1)
+                    Rectangle()
+                        .fill(AtmosphericPrecisionPalette.hairline)
+                        .frame(width: 1)
+                }
 
                 AtmosphericPrecisionCenterPane(context: context)
                     .frame(maxWidth: .infinity)
@@ -108,6 +108,7 @@ struct AtmosphericPrecisionCenterPane: View {
             } else if let entry = viewModel.selectedEntry {
                 rootConversation(entry)
             } else {
+                EmptyConversationSidebarHeader(viewModel: viewModel)
                 ContentUnavailableView("Nothing selected", systemImage: "message")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }

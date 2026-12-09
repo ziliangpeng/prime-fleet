@@ -53,6 +53,18 @@ import Testing
     #expect(AppFocusCycle.previous(from: nil, hasComposer: false) == .sidebar)
 }
 
+@Test func hiddenSidebarCyclesBetweenComposerAndVoiceButton() {
+    #expect(AppFocusCycle.next(from: .composer, hasComposer: true, hasSidebar: false) == .voiceButton)
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: true, hasSidebar: false) == .composer)
+    #expect(AppFocusCycle.previous(from: .composer, hasComposer: true, hasSidebar: false) == .voiceButton)
+    #expect(AppFocusCycle.previous(from: .voiceButton, hasComposer: true, hasSidebar: false) == .composer)
+}
+
+@Test func hiddenSidebarWithoutComposerLeavesTabToAppKit() {
+    #expect(AppFocusCycle.next(from: nil, hasComposer: false, hasSidebar: false) == nil)
+    #expect(AppFocusCycle.previous(from: .sidebar, hasComposer: false, hasSidebar: false) == nil)
+}
+
 // MARK: - Tab classification (issue #165)
 
 // Both plain Tab and Shift+Tab always arrive as virtual keyCode 48

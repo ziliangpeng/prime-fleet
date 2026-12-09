@@ -160,7 +160,9 @@ struct FieldIndexComposerDock: View {
                 onMentionAccept: acceptMention,
                 onSubmit: submit,
                 onSlashOutcome: applySlashOutcome,
-                onEscapeUnfocus: { composerFocus.wrappedValue = .sidebar }
+                onEscapeUnfocus: {
+                    composerFocus.wrappedValue = viewModel.isSidebarVisible ? .sidebar : nil
+                }
             )
             .focused(composerFocus, equals: .composer)
             .frame(height: editorHeight)

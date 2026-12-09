@@ -51,6 +51,10 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   shown does nothing. Left / Right arrow keys also show Bots / Sessions, but only while the sidebar
   list has keyboard focus; in the composer, arrows keep moving the text cursor. Up/Down in the
   sidebar keep normal row selection.
+- `Cmd+D` (View → Hide Sidebar / Show Sidebar) hides or shows the sidebar in every skin without
+  changing selection. The sidebar header and, when hidden, the leading edge of the conversation
+  header provide the same toggle, including when nothing is selected. The chat uses the freed
+  width and the app remembers the choice across restarts. Keyboard focus skips a hidden sidebar.
 - Status dot: online (green), offline (hollow grey; the whole row greyed out).
 - Bot name.
 - Right side: a spinner and `working` while the bot is running a turn; otherwise the relative time of last

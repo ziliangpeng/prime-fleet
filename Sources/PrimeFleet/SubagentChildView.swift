@@ -221,6 +221,9 @@ private struct ChildHeaderStrip: View {
     /// selects that node (issue #51).
     private var breadcrumb: some View {
         HStack(spacing: 4) {
+            if !viewModel.isSidebarVisible {
+                SidebarVisibilityButton(viewModel: viewModel)
+            }
             ForEach(Array(path.enumerated()), id: \.element.id) { index, segment in
                 if index > 0 {
                     Text("›")
