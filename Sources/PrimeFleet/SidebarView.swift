@@ -52,7 +52,8 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                SidebarVisibilityButton(viewModel: viewModel)
                 Picker("Sidebar list", selection: listBinding) {
                     Text("Bots").tag(SidebarListKind.bots)
                     Text("Sessions").tag(SidebarListKind.sessions)

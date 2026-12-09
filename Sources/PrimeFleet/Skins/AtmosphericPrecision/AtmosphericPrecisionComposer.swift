@@ -224,7 +224,9 @@ struct AtmosphericPrecisionComposer: View {
                 onMentionAccept: acceptMention,
                 onSubmit: submit,
                 onSlashOutcome: applySlashOutcome,
-                onEscapeUnfocus: { context.composerFocus.wrappedValue = .sidebar }
+                onEscapeUnfocus: {
+                    context.composerFocus.wrappedValue = viewModel.isSidebarVisible ? .sidebar : nil
+                }
             )
             .focused(context.composerFocus, equals: .composer)
             .frame(height: editorHeight)

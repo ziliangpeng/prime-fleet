@@ -666,6 +666,18 @@ public final class FleetViewModel {
 
     // MARK: - User actions: lists and selection
 
+    public var isSidebarVisible: Bool { state.sidebarVisible ?? true }
+
+    public func setSidebarVisible(_ visible: Bool) {
+        guard state.sidebarVisible != visible else { return }
+        state.sidebarVisible = visible
+        persistState()
+    }
+
+    public func toggleSidebar() {
+        setSidebarVisible(!isSidebarVisible)
+    }
+
     /// Switch the sidebar between Bots and Sessions (#24). Persists the choice,
     /// keeps each list's own selection, and re-points the conversation pane at
     /// the newly visible list's selection.

@@ -40,23 +40,24 @@ struct FieldIndexRootView: View {
             // The widest width the panel may take in this window, reserving
             // this skin's leading columns (the sidebar clamp plus the
             // conversation's usable floor).
+            let sidebarVisible = viewModel.isSidebarVisible
+            let sidebarWidth = FieldIndexMetrics.sidebarWidth(forWindowWidth: geo.size.width)
+            let reservedLeadingWidth = skin.reservedLeadingWidth - (sidebarVisible ? 0 : Double(sidebarWidth))
             let panelMaxWidth = SubagentPanelWidth.maxWidth(
                 windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
+                reservedLeadingWidth: reservedLeadingWidth
             )
-            let panelWidth = dragWidth ?? SubagentPanelWidth.effective(
-                viewModel.subagentPanelWidth,
-                windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
-            )
+            let panelWidth = min(dragWidth ?? SubagentPanelWidth.effective(viewModel.subagentPanelWidth), panelMaxWidth)
             HStack(spacing: 0) {
-                FieldIndexSidebarColumn(
-                    viewModel: viewModel,
-                    newSessionFlow: context.newSessionFlow,
-                    commandKeyMonitor: context.commandKeyMonitor,
-                    sidebarFocus: context.sidebarFocus
-                )
-                .frame(width: FieldIndexMetrics.sidebarWidth(forWindowWidth: geo.size.width))
+                if sidebarVisible {
+                    FieldIndexSidebarColumn(
+                        viewModel: viewModel,
+                        newSessionFlow: context.newSessionFlow,
+                        commandKeyMonitor: context.commandKeyMonitor,
+                        sidebarFocus: context.sidebarFocus
+                    )
+                    .frame(width: sidebarWidth)
+                }
 
                 FieldIndexConversationPane(
                     context: context,

@@ -104,6 +104,7 @@ struct EmberGraphiteSidebar: View {
     /// The segmented Bots / Sessions switcher and the "+" button.
     private var topControls: some View {
         HStack(spacing: 8) {
+            SidebarVisibilityButton(viewModel: viewModel)
             segmentedSwitcher
             plusButton
         }

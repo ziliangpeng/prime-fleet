@@ -8,30 +8,26 @@ public enum AppFocusTarget: Hashable, Sendable {
     case sidebar
 }
 
-/// Pure helpers for the Tab / Shift+Tab focus cycle (issue #119), testable
-/// without AppKit. With a composer visible the cycle has three stops
-/// (`composer` → `voiceButton` → `sidebar` → `composer`, reversed by
-/// Shift+Tab); without one (a read-only subagent child view or nothing
-/// selected) every Tab lands on the sidebar.
+/// Pure helpers for Tab / Shift+Tab (issue #119). Only visible regions
+/// participate; with neither a composer nor a sidebar, AppKit handles Tab.
 public enum AppFocusCycle {
-    /// The next Tab stop from `current`. `nil` (nothing focused) enters at
-    /// the composer when one is visible.
-    public static func next(from current: AppFocusTarget?, hasComposer: Bool) -> AppFocusTarget {
-        guard hasComposer else { return .sidebar }
+    public static func next(
+        from current: AppFocusTarget?, hasComposer: Bool, hasSidebar: Bool = true
+    ) -> AppFocusTarget? {
+        guard hasComposer else { return hasSidebar ? .sidebar : nil }
         switch current {
         case .composer: return .voiceButton
-        case .voiceButton: return .sidebar
+        case .voiceButton: return hasSidebar ? .sidebar : .composer
         case .sidebar, nil: return .composer
         }
     }
 
-    /// The previous Tab stop (Shift+Tab) from `current`. `nil` (nothing
-    /// focused) enters at the sidebar, the same place a collapsed cycle
-    /// lands.
-    public static func previous(from current: AppFocusTarget?, hasComposer: Bool) -> AppFocusTarget {
-        guard hasComposer else { return .sidebar }
+    public static func previous(
+        from current: AppFocusTarget?, hasComposer: Bool, hasSidebar: Bool = true
+    ) -> AppFocusTarget? {
+        guard hasComposer else { return hasSidebar ? .sidebar : nil }
         switch current {
-        case .composer, nil: return .sidebar
+        case .composer, nil: return hasSidebar ? .sidebar : .voiceButton
         case .voiceButton: return .composer
         case .sidebar: return .voiceButton
         }

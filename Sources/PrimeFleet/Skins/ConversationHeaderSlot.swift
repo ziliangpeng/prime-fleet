@@ -31,12 +31,13 @@ enum ConversationStatusCaption {
 /// The conversation pane's header, as a structural slot keyed by the active
 /// skin (issue #136, #139). The switch is exhaustive with no `default:` —
 /// adding a skin without deciding its header is a compile error. `.classic`
-/// keeps the existing compact header and its system divider byte-for-byte;
+/// keeps the compact native header and its system divider;
 /// `.fieldIndex` renders the archival ledger strip; the studio skins (#139)
 /// each get their own treatment. Every variant closes with the in-window
 /// `SkinPickerMenu` (issue #139) on its trailing edge.
 struct ConversationHeaderSlot: View {
     @Environment(\.fleetSkin) private var skin
+    let viewModel: FleetViewModel
     let entry: SidebarEntry
     let isWorking: Bool
     let isWaking: Bool
@@ -49,6 +50,7 @@ struct ConversationHeaderSlot: View {
         switch skin.id {
         case .classic:
             ConversationHeaderView(
+                viewModel: viewModel,
                 entry: entry,
                 isWorking: isWorking,
                 isWaking: isWaking,
@@ -85,6 +87,7 @@ struct ConversationHeaderSlot: View {
             )
         case .emberGraphite:
             EmberGraphiteHeaderView(
+                viewModel: viewModel,
                 entry: entry,
                 isWorking: isWorking,
                 isWaking: isWaking,
@@ -100,6 +103,7 @@ struct ConversationHeaderSlot: View {
 /// status dot, name, status caption, and the fixtures-demo pill.
 struct ConversationHeaderView: View {
     @Environment(\.fleetSkin) private var skin
+    let viewModel: FleetViewModel
     let entry: SidebarEntry
     let isWorking: Bool
     let isWaking: Bool
@@ -108,6 +112,9 @@ struct ConversationHeaderView: View {
 
     var body: some View {
         HStack(spacing: 10) {
+            if !viewModel.isSidebarVisible {
+                SidebarVisibilityButton(viewModel: viewModel)
+            }
             StatusDotView(isOnline: entry.isOnline)
             VStack(alignment: .leading, spacing: 1) {
                 Text(entry.displayName)
@@ -442,6 +449,7 @@ private struct QuietInstrumentHeaderView: View {
 /// uppercase metadata, closed by a hairline.
 private struct EmberGraphiteHeaderView: View {
     @Environment(\.fleetSkin) private var skin
+    let viewModel: FleetViewModel
     let entry: SidebarEntry
     let isWorking: Bool
     let isWaking: Bool
@@ -460,6 +468,9 @@ private struct EmberGraphiteHeaderView: View {
 
     var body: some View {
         HStack(spacing: 10) {
+            if !viewModel.isSidebarVisible {
+                SidebarVisibilityButton(viewModel: viewModel)
+            }
             // The warm ember accent indicator: a small vertical ember bar,
             // dimmed to graphite when offline.
             RoundedRectangle(cornerRadius: 2)

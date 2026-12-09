@@ -40,6 +40,7 @@ struct ConversationView: View {
                     SkinHairline()
                 }
                 ConversationHeaderSlot(
+                    viewModel: viewModel,
                     entry: entry,
                     isWorking: viewModel.isSelectedEntryWorking,
                     isWaking: viewModel.isWaking(entry.key),
@@ -63,7 +64,11 @@ struct ConversationView: View {
             // transcript's surface.
             .background(skin.conversationBackground)
         } else {
-            ContentUnavailableView("Nothing selected", systemImage: "message")
+            VStack(spacing: 0) {
+                EmptyConversationSidebarHeader(viewModel: viewModel)
+                ContentUnavailableView("Nothing selected", systemImage: "message")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 

@@ -37,10 +37,13 @@ struct QuietInstrumentMainPaneView: View {
             }
             .background(QuietInstrumentPalette.window)
         } else {
-            Text("Nothing selected")
-                .font(.callout)
-                .foregroundStyle(QuietInstrumentPalette.ink3)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                EmptyConversationSidebarHeader(viewModel: viewModel)
+                Text("Nothing selected")
+                    .font(.callout)
+                    .foregroundStyle(QuietInstrumentPalette.ink3)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 
@@ -238,6 +241,9 @@ struct QuietConversationHeaderView: View {
 
     var body: some View {
         HStack(spacing: 10) {
+            if !viewModel.isSidebarVisible {
+                SidebarVisibilityButton(viewModel: viewModel)
+            }
             QuietStatusDot(isOnline: entry.isOnline)
 
             Text(entry.displayName)

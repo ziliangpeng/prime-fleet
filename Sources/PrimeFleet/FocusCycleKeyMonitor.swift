@@ -41,6 +41,7 @@ final class FocusCycleKeyMonitor {
         setAppFocus: (AppFocusTarget) -> Void,
         focusState: WindowFocusState,
         hasComposer: () -> Bool,
+        hasSidebar: () -> Bool,
         activateVoiceButton: () -> Void,
         cancelVoiceRecordingIfActive: () -> Bool
     ) -> Bool {
@@ -91,9 +92,12 @@ final class FocusCycleKeyMonitor {
                     return false
                 }
             }
+            let composer = hasComposer()
+            let sidebar = hasSidebar()
             let target = tab == .plain
-                ? AppFocusCycle.next(from: current, hasComposer: hasComposer())
-                : AppFocusCycle.previous(from: current, hasComposer: hasComposer())
+                ? AppFocusCycle.next(from: current, hasComposer: composer, hasSidebar: sidebar)
+                : AppFocusCycle.previous(from: current, hasComposer: composer, hasSidebar: sidebar)
+            guard let target else { return false }
             moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
             // Swallow the event so AppKit neither inserts a tab nor runs
             // its key-view focus move.
@@ -110,14 +114,16 @@ final class FocusCycleKeyMonitor {
             activateVoiceButton()
             return true
         }
-        // Escape (53) while recording discards it; while idle it moves
-        // focus to the sidebar (issue #123).
+        // Escape (53) while recording discards it; while idle it returns
+        // focus to the sidebar, or the composer when the sidebar is hidden.
         if keyCode == 53 {
             if cancelVoiceRecordingIfActive() {
                 return true
             }
-            focusState.isVoiceButtonFocused = false
-            setAppFocus(.sidebar)
+            moveFocus(
+                to: hasSidebar() ? .sidebar : .composer,
+                in: window, focusState: focusState, setAppFocus: setAppFocus
+            )
             return true
         }
         return false
@@ -149,6 +155,7 @@ final class FocusCycleKeyMonitor {
         setAppFocus: @escaping (AppFocusTarget) -> Void,
         focusState: WindowFocusState,
         hasComposer: @escaping () -> Bool,
+        hasSidebar: @escaping () -> Bool,
         activateVoiceButton: @escaping () -> Void,
         cancelVoiceRecordingIfActive: @escaping () -> Bool
     ) {
@@ -167,6 +174,7 @@ final class FocusCycleKeyMonitor {
                     setAppFocus: setAppFocus,
                     focusState: focusState,
                     hasComposer: hasComposer,
+                    hasSidebar: hasSidebar,
                     activateVoiceButton: activateVoiceButton,
                     cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive
                 )

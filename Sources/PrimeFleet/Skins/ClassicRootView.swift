@@ -40,21 +40,18 @@ struct ClassicRootView: View {
             // The widest width the panel may take in this window: the split
             // view keeps its ~587 pt minimum, so a wider panel overflows the
             // HStack and clips the sidebar and the panel (PR #68 review).
+            let sidebarVisible = viewModel.isSidebarVisible
+            let reservedLeadingWidth = skin.reservedLeadingWidth - (sidebarVisible ? 0 : Double(skin.sidebarMinWidth))
             let panelMaxWidth = SubagentPanelWidth.maxWidth(
                 windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
+                reservedLeadingWidth: reservedLeadingWidth
             )
-            // The rendered width: the stored preference capped for this
-            // window (the stored value itself stays as chosen for wider
-            // windows); a drag in progress shows its live width, capped by
-            // the same limit so the panel never overflows mid-drag.
-            let panelWidth = dragWidth ?? SubagentPanelWidth.effective(
-                viewModel.subagentPanelWidth,
-                windowWidth: Double(geo.size.width),
-                reservedLeadingWidth: skin.reservedLeadingWidth
-            )
+            let panelWidth = min(dragWidth ?? SubagentPanelWidth.effective(viewModel.subagentPanelWidth), panelMaxWidth)
             HStack(spacing: 0) {
-                NavigationSplitView {
+                NavigationSplitView(columnVisibility: Binding(
+                    get: { viewModel.isSidebarVisible ? .all : .detailOnly },
+                    set: { viewModel.setSidebarVisible($0 != .detailOnly) }
+                )) {
                     SidebarView(
                         viewModel: viewModel,
                         newSessionFlow: context.newSessionFlow,

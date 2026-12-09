@@ -334,6 +334,33 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
 
 // MARK: - Sidebar ordering, pinning, drag reorder, and restart persistence
 
+@Test @MainActor func sidebarVisibilityChangesSurviveRestart() throws {
+    let dir = makeTempDir("pf-sidebar-visibility")
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(selected: "bot-alpha"))
+    let roster = RosterService(fleetFile: writeFleetJSON(dir, botsJSON: ""), lister: FakeSessionLister())
+    func restart() -> FleetViewModel {
+        FleetViewModel(store: store, rosterService: roster, attacher: FakeSessionAttacher())
+    }
+
+    let initial = restart()
+    #expect(initial.isSidebarVisible)
+    initial.toggleSidebar()
+    #expect(!initial.isSidebarVisible)
+
+    let hidden = restart()
+    #expect(!hidden.isSidebarVisible)
+    #expect(hidden.state.selected == "bot-alpha")
+    hidden.setSidebarVisible(true)
+    #expect(hidden.isSidebarVisible)
+
+    let shown = restart()
+    #expect(shown.isSidebarVisible)
+    #expect(shown.state.sidebarVisible == true)
+    shown.setSidebarVisible(false)
+    #expect(!restart().isSidebarVisible)
+}
+
 @Test @MainActor func sidebarOrderMatchesStateAndPinsSurviveRestart() async throws {
     let dir = makeTempDir("pf-pins")
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""

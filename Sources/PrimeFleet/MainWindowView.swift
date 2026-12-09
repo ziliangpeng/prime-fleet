@@ -112,6 +112,12 @@ struct MainWindowView: View {
                 focusState.isVoiceButtonFocused = false
             }
         }
+        .onChange(of: viewModel.isSidebarVisible) { _, visible in
+            guard !visible, appFocus == .sidebar || focusState.appFocus == .sidebar else { return }
+            let target: AppFocusTarget? = hasComposer ? .composer : nil
+            appFocus = target
+            focusState.appFocus = target
+        }
         // The mic button disappears with the composer: a subagent child
         // view (issue #51) or no selection must clear its focus flag, or a
         // later Tab would treat the gone button as the cycle's current stop
@@ -140,6 +146,10 @@ struct MainWindowView: View {
         }
     }
 
+    private var hasComposer: Bool {
+        !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
+    }
+
     /// Installs the window's Tab-cycle key monitor (issue #119) once. The
     /// monitor reads the live state at event time — the `WindowFocusState`
     /// reference (focus, popover flag), the composer's presence, and the
@@ -158,12 +168,8 @@ struct MainWindowView: View {
         focusCycleMonitor = FocusCycleKeyMonitor(
             setAppFocus: { focus.wrappedValue = $0 },
             focusState: focusState,
-            hasComposer: {
-                // The composer is hidden while a subagent child is viewed
-                // (read-only, issue #51) and when nothing is selected; the
-                // cycle then collapses onto the sidebar (issue #119).
-                !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
-            },
+            hasComposer: { hasComposer },
+            hasSidebar: { viewModel.isSidebarVisible },
             activateVoiceButton: {
                 // Space/Return on the mic button (issue #119): start a
                 // recording, or stop the running one — the clip shows at

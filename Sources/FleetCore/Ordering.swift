@@ -177,6 +177,8 @@ public struct AppState: Equatable, Sendable {
     public var sessionsList: SidebarListState
     /// Which sidebar list is visible; persisted so the choice survives restarts (#24).
     public var sidebarList: SidebarListKind
+    /// Whether the sidebar is shown. A missing preference means visible.
+    public var sidebarVisible: Bool? = nil
     /// When the subagent tree panel was last opened per sidebar key
     /// (bot name / session id; issue #50): a failure older than this is
     /// "seen", so the row's red dot is cleared.
@@ -242,6 +244,7 @@ extension AppState: Codable {
         case botsList = "bots"
         case sessionsList = "sessions"
         case sidebarList
+        case sidebarVisible
         case subagentPanelOpenedAt
         case version
         case subagentPanelWidth
@@ -274,6 +277,7 @@ extension AppState: Codable {
         sessionsList = try c.decodeIfPresent(SidebarListState.self, forKey: .sessionsList)
             ?? SidebarListState()
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
+        sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible)
         subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
         subagentPanelWidth = try c.decodeIfPresent(Double.self, forKey: .subagentPanelWidth)
         // A legacy `"timestampMode"` key (issue #76, removed by #124) is not
@@ -304,6 +308,7 @@ extension AppState: Codable {
         )
         try c.encode(sessionsList, forKey: .sessionsList)
         try c.encode(sidebarList, forKey: .sidebarList)
+        try c.encodeIfPresent(sidebarVisible, forKey: .sidebarVisible)
         try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
         try c.encodeIfPresent(subagentPanelWidth, forKey: .subagentPanelWidth)
         if !archivedSessionKeys.isEmpty {

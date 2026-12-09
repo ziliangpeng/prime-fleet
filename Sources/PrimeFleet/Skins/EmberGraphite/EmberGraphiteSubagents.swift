@@ -467,6 +467,9 @@ struct EmberGraphiteChildView: View {
     @ViewBuilder
     private var breadcrumbStrip: some View {
         HStack(spacing: 8) {
+            if !viewModel.isSidebarVisible {
+                SidebarVisibilityButton(viewModel: viewModel)
+            }
             HStack(spacing: 4) {
                 ForEach(Array(path.enumerated()), id: \.element.id) { index, segment in
                     if index > 0 {

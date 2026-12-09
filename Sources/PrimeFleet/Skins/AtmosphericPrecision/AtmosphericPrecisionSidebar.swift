@@ -117,6 +117,7 @@ struct AtmosphericPrecisionSidebar: View {
     /// button that fills cobalt on hover.
     private var topControls: some View {
         HStack(spacing: 6) {
+            SidebarVisibilityButton(viewModel: viewModel)
             HStack(spacing: 2) {
                 segmentButton(
                     .bots,

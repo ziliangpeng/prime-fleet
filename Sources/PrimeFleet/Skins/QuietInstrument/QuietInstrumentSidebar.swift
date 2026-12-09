@@ -95,6 +95,7 @@ struct QuietInstrumentSidebarView: View {
     /// (plain click quick-creates, Option-click opens the options sheet).
     private var switcherRow: some View {
         HStack(spacing: 6) {
+            SidebarVisibilityButton(viewModel: viewModel)
             QuietSegmentedSwitcher(
                 selection: Binding(
                     get: { viewModel.visibleList },

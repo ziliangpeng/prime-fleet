@@ -134,6 +134,9 @@ private struct QuietChildHeaderStrip: View {
 
     var body: some View {
         HStack(spacing: 10) {
+            if !viewModel.isSidebarVisible {
+                SidebarVisibilityButton(viewModel: viewModel)
+            }
             HStack(spacing: 6) {
                 ForEach(Array(path.enumerated()), id: \.element.id) { index, segment in
                     if index > 0 {
