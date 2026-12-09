@@ -1093,6 +1093,20 @@ public final class FleetViewModel {
 
     // MARK: - Voice input actions (issue #115)
 
+    public var canToggleVoiceRecording: Bool {
+        if case .recording = voiceInputState { return true }
+        guard let entry = selectedEntry, !isViewingSubagentChild else { return false }
+        return !isSending(entry.key) && !isWaking(entry.key)
+    }
+
+    public func toggleVoiceRecording() async {
+        if case .recording = voiceInputState {
+            await stopAndSendVoiceRecording()
+        } else if canToggleVoiceRecording, let entry = selectedEntry {
+            startVoiceRecording(for: entry)
+        }
+    }
+
     /// Starts recording the mic for one sidebar row (issue #115). Requires
     /// `state.voiceInput`; a missing config surfaces an actionable error
     /// instead of a silent no-op, and a second start while a recording or

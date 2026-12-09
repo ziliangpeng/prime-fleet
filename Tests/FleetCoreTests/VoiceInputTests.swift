@@ -199,10 +199,16 @@ private final class FakeVoiceSender: SessionSender, @unchecked Sendable {
     private var openedPaths: [String] = []
     private var sendError: VoiceInputError?
     private let wokenSessionID: String?
+    private let beforeSendReturns: (@Sendable () async -> Void)?
     private let onOpen: (@Sendable () async -> Void)?
 
-    init(wokenSessionID: String? = nil, onOpen: (@Sendable () async -> Void)? = nil) {
+    init(
+        wokenSessionID: String? = nil,
+        onOpen: (@Sendable () async -> Void)? = nil,
+        beforeSendReturns: (@Sendable () async -> Void)? = nil
+    ) {
         self.wokenSessionID = wokenSessionID
+        self.beforeSendReturns = beforeSendReturns
         self.onOpen = onOpen
     }
 
@@ -223,6 +229,7 @@ private final class FakeVoiceSender: SessionSender, @unchecked Sendable {
             if let sendError { throw sendError }
             sendCalls.append(SendCall(activeSessionId: activeSessionId, message: message, mode: mode))
         }
+        await beforeSendReturns?()
     }
 
     func openSavedSession(sessionPath: String) async throws -> String {
@@ -716,6 +723,105 @@ private func makeVoiceViewModel(
     #expect(sender.recordedSends().isEmpty)
 }
 
+// MARK: - Voice recording toggle (issue #192)
+
+@Test @MainActor func voiceToggleStartsAndSendsToTheOriginalSelection() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let recorder = FakeVoiceRecorder()
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .success("Hello from voice.")
+    let sender = FakeVoiceSender()
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: recorder, transcriber: transcriber, sender: sender,
+        withVoiceInput: true
+    )
+    defer { vm.stop() }
+    vm.select("bot-beta")
+
+    #expect(vm.canToggleVoiceRecording)
+    await vm.toggleVoiceRecording()
+    #expect(vm.voiceInputState.targetKey == "bot-beta")
+    #expect(recorder.startCount == 1)
+
+    vm.select(nil)
+    #expect(vm.selectedEntry == nil)
+    #expect(vm.canToggleVoiceRecording)
+    await vm.toggleVoiceRecording()
+    await vm.awaitPendingVoiceTranscriptions()
+    #expect(vm.voiceInputState == .idle)
+    #expect(!vm.canToggleVoiceRecording)
+    #expect(recorder.stopCount == 1)
+    #expect(transcriber.calls.count == 1)
+    #expect(sender.recordedSends() == [
+        .init(activeSessionId: "live-beta", message: "Hello from voice.", mode: .steer)
+    ])
+
+    await vm.toggleVoiceRecording()
+    #expect(vm.voiceInputState == .idle)
+    #expect(recorder.startCount == 1)
+}
+
+@Test @MainActor func voiceToggleDoesNotStartInSubagentChildView() async {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let recorder = FakeVoiceRecorder()
+    let rootPath = dir.appendingPathComponent("fake-session-alpha.jsonl").path
+    let lister = FakeVoiceLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha", sessionId: "fake-session-alpha",
+            hasLiveWorker: true, rlmDepth: 0, sessionFile: rootPath
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "fake-child", rlmDepth: 1,
+            sessionFile: dir.appendingPathComponent("fake-child.jsonl").path,
+            parentSessionPath: rootPath, rlmChildId: "fake-child"
+        ),
+    ])
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: recorder, transcriber: FakeVoiceTranscriber(), sender: FakeVoiceSender(),
+        withVoiceInput: true, lister: lister
+    )
+    defer { vm.stop() }
+    vm.select("bot-alpha")
+    #expect(vm.canToggleVoiceRecording)
+
+    vm.selectSubagentNode("fake-child")
+    #expect(vm.isViewingSubagentChild)
+    #expect(!vm.canToggleVoiceRecording)
+    await vm.toggleVoiceRecording()
+    #expect(vm.voiceInputState == .idle)
+    #expect(recorder.startCount == 0)
+}
+
+@Test @MainActor func voiceToggleDoesNotStartWhileSending() async {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sendGate = AsyncStream<Void>.makeStream()
+    defer { sendGate.continuation.finish() }
+    let sender = FakeVoiceSender(beforeSendReturns: {
+        for await _ in sendGate.stream {}
+    })
+    let recorder = FakeVoiceRecorder()
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: recorder, transcriber: FakeVoiceTranscriber(), sender: sender,
+        withVoiceInput: true
+    )
+    defer { vm.stop() }
+    vm.select("bot-alpha")
+    #expect(vm.canToggleVoiceRecording)
+
+    let send = Task { await vm.sendQuickReply("Hello from a fake bot.") }
+    #expect(await waitUntil { vm.isSending("bot-alpha") })
+    #expect(!vm.canToggleVoiceRecording)
+    await vm.toggleVoiceRecording()
+    #expect(vm.voiceInputState == .idle)
+    #expect(recorder.startCount == 0)
+    sendGate.continuation.finish()
+    await send.value
+    #expect(vm.canToggleVoiceRecording)
+}
+
 // MARK: - Wake on recording (issue #189)
 
 @Test(arguments: SidebarListKind.allCases)
@@ -762,20 +868,32 @@ private func makeVoiceViewModel(
     defer { try? FileManager.default.removeItem(at: dir) }
     let openGate = AsyncStream<Void>.makeStream()
     defer { openGate.continuation.finish() }
-    let sender = FakeVoiceSender(wokenSessionID: "woken-alpha") {
+    let sender = FakeVoiceSender(wokenSessionID: "woken-alpha", onOpen: {
         for await _ in openGate.stream {}
-    }
+    })
     let transcriber = FakeVoiceTranscriber()
     transcriber.result = .success("Send after wake.")
+    let recorder = FakeVoiceRecorder()
     let vm = await makeVoiceViewModel(
-        dir: dir, recorder: FakeVoiceRecorder(), transcriber: transcriber, sender: sender,
+        dir: dir, recorder: recorder, transcriber: transcriber, sender: sender,
         withVoiceInput: true, attacher: EmptyTranscriptAttacher(), lister: FakeVoiceLister()
     )
-    let alpha = try #require(vm.visibleEntries.first { $0.key == "bot-alpha" })
+    defer { vm.stop() }
+    vm.select("bot-alpha")
+    let alpha = try #require(vm.selectedEntry)
     #expect(!alpha.isOnline)
 
-    vm.startVoiceRecording(for: alpha)
-    await vm.stopAndSendVoiceRecording()
+    #expect(vm.canToggleVoiceRecording)
+    await vm.toggleVoiceRecording()
+    #expect(vm.voiceInputState.targetKey == alpha.key)
+    #expect(vm.isWaking(alpha.key))
+    #expect(vm.canToggleVoiceRecording)
+    await vm.toggleVoiceRecording()
+    #expect(recorder.stopCount == 1)
+    #expect(vm.voiceInputState == .idle)
+    #expect(!vm.canToggleVoiceRecording)
+    await vm.toggleVoiceRecording()
+    #expect(recorder.startCount == 1)
     let transcribedDuringWake = await waitUntil {
         sender.recordedOpens().count == 1 && transcriber.calls.count == 1
     }
