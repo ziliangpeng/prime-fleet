@@ -100,6 +100,17 @@ struct QuietInstrumentComposerView: View {
         .onDisappear {
             composerPopoverOpen.wrappedValue = false
         }
+        .onChange(of: isRecording) { _, recording in
+            if recording {
+                // The editor is replaced by the recording view.
+                _ = slashSession.escape()
+                _ = mentionSession.escape()
+            } else {
+                refreshSlashSession()
+                refreshMentionSession()
+            }
+            syncPopoverOpenFlag()
+        }
         .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
             refreshSlashSession()
             refreshMentionSession()
@@ -160,7 +171,8 @@ struct QuietInstrumentComposerView: View {
                         dynamicHeight: $editorHeight,
                         isComposing: $isComposing,
                         isDisabled: isWaking || isSending,
-                        focusToken: viewModel.inputFocusRequestID,
+                        focusToken: viewModel.pendingInputFocusRequestID,
+                        consumeFocusToken: viewModel.consumeInputFocusRequest,
                         fontSize: 13.5,
                         fontWeight: .regular,
                         textColor: QuietInstrumentPalette.ink,
@@ -470,6 +482,7 @@ struct QuietInstrumentComposerView: View {
     }
 
     private func refreshSlashSession() {
+        guard !isRecording else { return }
         slashSession.update(
             text: viewModel.draft(for: entry.key),
             catalog: SlashCommandCatalog(skills: viewModel.skillCommands),
@@ -480,6 +493,7 @@ struct QuietInstrumentComposerView: View {
     }
 
     private func refreshMentionSession() {
+        guard !isRecording else { return }
         let bots = viewModel.activeBots
             .filter { entry.kind != .bots || $0.key != entry.key }
             .map { BotMentionCandidate(name: $0.key, isOnline: $0.isOnline) }

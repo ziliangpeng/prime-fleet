@@ -442,3 +442,33 @@ private func makeSlashViewModel(
     vm.requestInputFocus()
     #expect(vm.inputFocusRequestID == before + 1)
 }
+
+@Test @MainActor func composerRemountDoesNotReplayAConsumedFocusRequest() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("pf-slash-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let vm = makeSlashViewModel(
+        lister: StaticLister(sessions: []),
+        statusController: FakeSlashStatusController(skills: []),
+        dir: dir
+    )
+    #expect(vm.pendingInputFocusRequestID == nil)
+    #expect(!vm.consumeInputFocusRequest(0))
+
+    // A fresh request still focuses the first mounted editor.
+    vm.requestInputFocus()
+    let first = try #require(vm.pendingInputFocusRequestID)
+    #expect(vm.consumeInputFocusRequest(first))
+
+    // A replacement editor sees no pending request, and an already-queued
+    // attempt cannot replay the previously consumed token either.
+    #expect(vm.pendingInputFocusRequestID == nil)
+    #expect(!vm.consumeInputFocusRequest(first))
+
+    vm.requestInputFocus()
+    let second = try #require(vm.pendingInputFocusRequestID)
+    #expect(second != first)
+    #expect(!vm.consumeInputFocusRequest(first))
+    #expect(vm.consumeInputFocusRequest(second))
+}

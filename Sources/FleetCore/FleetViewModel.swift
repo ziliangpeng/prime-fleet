@@ -230,6 +230,14 @@ public final class FleetViewModel {
     /// Incremented after a successful create so the input bar focuses itself
     /// for the new session's first message (P9).
     public private(set) var inputFocusRequestID: UInt64 = 0
+    // The composer editor can be removed and recreated during voice recording.
+    @ObservationIgnored private var lastConsumedInputFocusRequestID: UInt64 = 0
+
+    public var pendingInputFocusRequestID: UInt64? {
+        let id = inputFocusRequestID
+        guard id > 0, id != lastConsumedInputFocusRequestID else { return nil }
+        return id
+    }
 
     // MARK: - Retire / Archive state (issue #99)
 
@@ -1816,6 +1824,13 @@ public final class FleetViewModel {
     /// composer's editor follows.
     public func requestInputFocus() {
         inputFocusRequestID &+= 1
+    }
+
+    /// Claim the current request once, even across composer editor remounts.
+    public func consumeInputFocusRequest(_ id: UInt64) -> Bool {
+        guard id == pendingInputFocusRequestID else { return false }
+        lastConsumedInputFocusRequestID = id
+        return true
     }
 
     /// The ⏱ popover opened/closed. Opening fetches the session's heartbeats
