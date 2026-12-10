@@ -158,7 +158,8 @@ struct InputBarView: View {
                     dynamicHeight: $editorHeight,
                     isComposing: $isComposing,
                     isDisabled: isWaking || isSending,
-                    focusToken: viewModel.inputFocusRequestID,
+                    focusToken: viewModel.pendingInputFocusRequestID,
+                    consumeFocusToken: viewModel.consumeInputFocusRequest,
                     fontSize: skin.composerFontSize,
                     fontWeight: skin.composerFontWeight,
                     textColor: skin.composerTextColor,
@@ -908,7 +909,8 @@ struct ComposerTextEditor: NSViewRepresentable {
     @Binding var dynamicHeight: CGFloat
     @Binding var isComposing: Bool
     var isDisabled: Bool
-    var focusToken: UInt64
+    var focusToken: UInt64?
+    var consumeFocusToken: (UInt64) -> Bool
     /// The composer's skin style (issue #133): font size and weight, text
     /// color and text-container inset, from `FleetSkin`. Applied in
     /// `makeNSView` and again in `updateNSView` — but only when a value
@@ -1029,14 +1031,12 @@ struct ComposerTextEditor: NSViewRepresentable {
             }
         }
 
-        if context.coordinator.lastFocusToken != focusToken {
-            let token = focusToken
-            DispatchQueue.main.async {
-                guard context.coordinator.lastFocusToken != token else { return }
-                context.coordinator.lastFocusToken = token
-                if let window = textView.window {
-                    window.makeFirstResponder(textView)
-                }
+        if let focusToken {
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView, let window = textView.window,
+                    consumeFocusToken(focusToken)
+                else { return }
+                window.makeFirstResponder(textView)
             }
         }
 
@@ -1069,7 +1069,6 @@ struct ComposerTextEditor: NSViewRepresentable {
         var parent: ComposerTextEditor
         weak var textView: ComposerTextView?
         var isProgrammaticUpdate = false
-        var lastFocusToken: UInt64 = 0
         /// The style last applied to the text view (issue #133); `nil` until
         /// `makeNSView` records its initial application.
         var appliedStyle: AppliedStyle?
