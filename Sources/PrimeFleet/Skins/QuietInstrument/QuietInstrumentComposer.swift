@@ -4,9 +4,8 @@ import SwiftUI
 
 /// The Quiet Instrument composer (issue #149): the 12 pt corner-radius card
 /// with the hairline border and the accent focus halo, the AppKit-backed
-/// `ComposerTextEditor` (Return sends as steer, Option+Return as follow-up,
-/// Shift+Return a newline, IME-safe), the key cue, the mic and send buttons,
-/// the recording state with its live wave, and the quiet status line of
+/// `ComposerTextEditor`, the mic and send buttons, the recording state
+/// with its live wave, and the quiet status line of
 /// clickable segments underneath — model menu, thinking menu, activity, the
 /// cumulative token counts, `ctx`, and the subagent toggle.
 struct QuietInstrumentComposerView: View {
@@ -183,20 +182,6 @@ struct QuietInstrumentComposerView: View {
                 .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
             }
 
-            if !isRecording {
-                Text(ComposerHint.hint(isBusy: viewModel.isSelectedEntryWorking))
-                    .font(.system(size: 11))
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
-                    .lineLimit(1)
-                    .padding(.horizontal, 4)
-                    .padding(.bottom, 9)
-                    .help(
-                        "Return sends as steer (delivered into the running turn); "
-                            + "Option+Return sends as follow-up (queued behind it). "
-                            + "Shift+Return inserts a newline."
-                    )
-            }
-
             // The mic / stop button keeps this trailing slot in both states
             // (issue #155): while a recording runs it stays visible as the
             // red stop-and-send control right next to the recording row.
@@ -365,14 +350,14 @@ struct QuietInstrumentComposerView: View {
         )
         .opacity(canSend ? 1 : 0.4)
         .disabled(!canSend)
-        .help("Send as steer (↩) · Option+Return sends as follow-up")
+        .help(isWaking ? "Waking…" : "Send (↩)")
     }
 
     // MARK: - Recording row
 
     /// The recording state (issue #115, restyled): the cancel chip, the red
     /// elapsed clock with its pulsing dot, and the scrolling live wave —
-    /// the editor and the cue hide while it runs.
+    /// the editor and its send controls hide while it runs.
     private var recordingRow: some View {
         HStack(spacing: 8) {
             Button {

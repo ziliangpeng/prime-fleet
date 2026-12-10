@@ -939,16 +939,14 @@ public final class FleetViewModel {
         return canSendDraft(for: key)
     }
 
-    /// Submit the selected row's current draft through the daemon (#43: the
-    /// Send button behaves like Return and sends as steer).
+    /// Submit the selected row's current draft through the daemon.
     public func sendMessage(mode: SendMode = .steer) async {
         guard let key = selectedKey else { return }
         await sendMessage(for: key, mode: mode)
     }
 
-    /// Submit the visible-list row `key`'s draft as a genuine user message (P6, A3,
-    /// #43: the caller picks the mode per send — Return sends steer, Option+Return
-    /// follow-up). Wakes an offline row automatically (`openSavedSession` — the
+    /// Submit a row's draft as a genuine user message (P6, A3).
+    /// Wakes an offline row automatically (`openSavedSession` — the
     /// daemon list row's `sessionFile` for sessions, the transcript path for
     /// bots), attaches so live events arrive immediately, records `lastSentAt`,
     /// and updates Recent ordering. On failure, keeps the text in the draft and

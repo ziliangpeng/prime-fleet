@@ -3,9 +3,9 @@ import FleetCore
 import SwiftUI
 
 /// The Ember & Graphite composer (issue #150): the design's input well —
-/// the key cue row, the panel-surface editor with its ember focus ring, the
-/// square mic and send buttons, and the red recording bar that replaces the
-/// editor while a voice clip is captured. The editor itself is the shared
+/// the panel-surface editor with its ember focus ring, the square mic and
+/// send buttons, and the red recording bar that replaces the editor while
+/// a voice clip is captured. The editor itself is the shared
 /// IME-safe `ComposerTextEditor`, and the slash / mention popovers are the
 /// shared pure state machines rendered in the design's popover chrome, so
 /// every keyboard behaviour matches the Classic composer.
@@ -52,7 +52,6 @@ struct EmberGraphiteComposer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             errorLines
-            cueRow
 
             switch viewModel.voiceInputState {
             case .recording:
@@ -103,7 +102,7 @@ struct EmberGraphiteComposer: View {
 
     // MARK: - Error / wake lines
 
-    /// The inline send / voice error lines above the cue row.
+    /// The inline send / voice error lines above the input row.
     @ViewBuilder
     private var errorLines: some View {
         if let error = viewModel.sendError(for: entry.key) {
@@ -143,34 +142,6 @@ struct EmberGraphiteComposer: View {
             .help("Dismiss error")
         }
         .foregroundStyle(EmberGraphitePalette.red)
-    }
-
-    // MARK: - Cue row
-
-    /// The key cue line above the input: which Return does what on the left,
-    /// the Tab cycle on the right.
-    private var cueRow: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(cueText)
-                .font(EmberGraphitePalette.mono(10.5))
-                .foregroundStyle(EmberGraphitePalette.faint)
-            Spacer(minLength: 8)
-            Text("Tab cycles composer → mic → sidebar")
-                .font(EmberGraphitePalette.mono(10.5))
-                .foregroundStyle(EmberGraphitePalette.faint)
-        }
-        .padding(.bottom, 1)
-        .help(
-            "Return sends as steer (delivered into the running turn); "
-                + "Option+Return sends as follow-up (queued behind it). "
-                + "Shift+Return inserts a newline."
-        )
-    }
-
-    private var cueText: String {
-        viewModel.isSelectedEntryWorking
-            ? "busy — ↩ steer (next step) · ⌥↩ follow-up (after it finishes)"
-            : "↩ steer · ⌥↩ follow-up · ⇧↩ newline"
     }
 
     // MARK: - Input row
@@ -349,7 +320,7 @@ struct EmberGraphiteComposer: View {
         }
         .buttonStyle(.plain)
         .disabled(!canSend)
-        .help(isWaking ? "Waking…" : "Send as steer (Option+Return sends as follow-up)")
+        .help(isWaking ? "Waking…" : "Send (↩)")
     }
 
     /// The mic/stop button's keyboard-focus treatment (issues #119, #123):
@@ -483,8 +454,6 @@ struct EmberGraphiteComposer: View {
         }
     }
 
-    /// Submit with the mode the key press picked: Return → steer,
-    /// Option+Return → follow-up.
     private func submit(_ mode: SendMode) {
         guard canSend else { return }
         let targetKey = entry.key

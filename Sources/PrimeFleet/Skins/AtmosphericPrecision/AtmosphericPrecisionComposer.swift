@@ -4,9 +4,8 @@ import SwiftUI
 
 /// The Atmospheric Precision composer dock (issue #148): the bespoke
 /// bottom bar — a floating composer card (white, hairline-bordered, cobalt
-/// focus ring) holding the shared `ComposerTextEditor`, the key-cue line
-/// with kbd chips, the Send button and the mic slot whose Stop state keeps
-/// the exact same frame, the inline slash / mention popovers above the
+/// focus ring) holding the shared `ComposerTextEditor`, the Send button,
+/// and the fixed-size mic/Stop slot, the slash / mention popovers above the
 /// card, and the read-only status line (model & thinking menus, live
 /// activity, ctx pill, subagent toggle) below it. All key handling, voice
 /// input and popover state machines are the shared ones, so every live
@@ -128,7 +127,7 @@ struct AtmosphericPrecisionComposer: View {
     // MARK: - Composer card
 
     /// The floating composer card (issue #148): the editor area and the
-    /// key-cue / action footer inside one card chrome — white surface,
+    /// action footer inside one card chrome — white surface,
     /// hairline border, soft shadow, and the cobalt focus ring while the
     /// composer is focused.
     private var composerCard: some View {
@@ -235,28 +234,10 @@ struct AtmosphericPrecisionComposer: View {
 
     // MARK: - Footer controls
 
-    /// The card's footer: the key-cue line on the left; Send, the recording
-    /// controls and the mic slot on the right. The mic and its Stop state
-    /// share one 30×28 slot so the row's edge never shifts (issue #121).
+    /// The mic and its Stop state share one 30×28 slot so the footer
+    /// row's edge never shifts (issue #121).
     var footerControls: some View {
         HStack(spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    kbdCue("↩", "steer")
-                    Text("·").foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
-                    kbdCue("⌥↩", "follow-up")
-                    Text("·").foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
-                    kbdCue("⇧↩", "newline")
-                    Text("|")
-                        .foregroundStyle(AtmosphericPrecisionPalette.textTertiary.opacity(0.7))
-                    Text("Tab → Mic → Sidebar")
-                        .foregroundStyle(AtmosphericPrecisionPalette.textTertiary.opacity(0.7))
-                }
-                Text(ComposerHint.idle)
-                    .foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
-            }
-            .font(.system(size: 11))
-            .lineLimit(1)
             Spacer(minLength: 8)
             switch viewModel.voiceInputState {
             case .idle:
@@ -267,26 +248,6 @@ struct AtmosphericPrecisionComposer: View {
                 recordingControls
                 stopSlot
             }
-        }
-    }
-
-    private func kbdCue(_ key: String, _ meaning: String) -> some View {
-        HStack(spacing: 4) {
-            Text(key)
-                .font(.system(size: 10.5))
-                .padding(.horizontal, 4)
-                .padding(.vertical, 0.5)
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.primary.opacity(0.07))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.13), lineWidth: 1)
-                )
-                .foregroundStyle(AtmosphericPrecisionPalette.textSecondary)
-            Text(meaning)
-                .foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
         }
     }
 
@@ -331,7 +292,7 @@ struct AtmosphericPrecisionComposer: View {
         .buttonStyle(.plain)
         .disabled(!canSend)
         .opacity(canSend ? 1 : 0.45)
-        .help("Send as steer (Option+Return sends as follow-up)")
+        .help(isWaking ? "Waking…" : "Send (↩)")
     }
 
     /// The mic slot (issues #115, #119): the record button at rest, with

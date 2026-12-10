@@ -3,9 +3,9 @@ import FleetCore
 import SwiftUI
 
 /// The Field Index composer dock (issue #147): the study's `.shellBottom` —
-/// the bordered compose card (moss focus ring), the toolsbar with the key
-/// cue, the mic and the acid `Send ↑` chip, and the mono stats line with
-/// the model / thinking switchers, the live activity, the token and context
+/// the bordered compose card (moss focus ring), the toolsbar with the mic
+/// and `Send ↑` chip, and the mono stats line with model / thinking
+/// switchers, live activity, token and context
 /// readouts, and the ⑂ tree switch. The editor itself is the shared
 /// `ComposerTextEditor` (IME-safe Return keys, slash and mention popovers,
 /// issue #94/#107 wiring), so every live behavior matches Classic.
@@ -220,19 +220,9 @@ struct FieldIndexComposerDock: View {
 
     // MARK: - Toolsbar
 
-    /// The study's `.toolsbar`: the key cue at left; the recording controls,
-    /// the mic and the acid `Send ↑` chip at right.
+    /// The recording controls, the mic and the `Send ↑` chip.
     private var toolsbar: some View {
         HStack(spacing: 8) {
-            Text(ComposerHint.hint(isBusy: viewModel.isSelectedEntryWorking))
-                .font(.system(size: 10))
-                .foregroundStyle(FieldIndexPalette.mutedSage)
-                .lineLimit(1)
-                .help(
-                    "Return sends as steer (delivered into the running turn); "
-                        + "Option+Return sends as follow-up (queued behind it). "
-                        + "Shift+Return inserts a newline."
-                )
             Spacer(minLength: 8)
             voiceControls
             if case .idle = viewModel.voiceInputState {
@@ -284,7 +274,7 @@ struct FieldIndexComposerDock: View {
         .buttonStyle(.plain)
         .disabled(!canSend)
         .opacity(canSend || isWaking ? 1 : 0.55)
-        .help("Send as steer (Option+Return sends as follow-up)")
+        .help(isWaking ? "Waking…" : "Send (↩)")
     }
 
     /// The mic / stop controls (issues #115, #127): the stroke mic at rest;

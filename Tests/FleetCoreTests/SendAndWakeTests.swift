@@ -3,10 +3,9 @@ import Testing
 @testable import FleetCore
 
 // Unit tests and fake-Unix-socket integration tests for issues #7 and #43:
-// input IME/Return/Option-Return key logic (Enter = steer, Option+Enter =
-// follow-up), composer key cues, pending message mode tags, send (idle /
-// busy follow-up / busy steer), pending bubble reconciliation, failure
-// handling, offline wake, and per-bot drafts.
+// IME-safe composer key handling, pending mode tags, sends (idle, busy steer
+// and busy follow-up), pending bubble reconciliation, failure handling,
+// offline wake, and per-bot drafts.
 // All daemon interactions go through fakes; no real daemon is ever contacted.
 
 private func makeTempDir(_ prefix: String = "pf-send") -> URL {
@@ -249,8 +248,8 @@ private func userMessageEventFrame(
 /// `ComposerKeyLogic.actionForReturnSelector` maps the real `doCommandBy:`
 /// selector names (macOS StandardKeyBinding.dict) plus the modifier state
 /// captured at `keyDown` to the composer action (#43).
-@Test func composerReturnSelectorsMapKeysToModesNewlinesAndIMESafety() {
-    // Return ("\r" → insertNewline:) sends as steer (#43).
+@Test func composerReturnSelectorsMapKeysToSteerNewlinesAndIMESafety() {
+    // Return ("\r" → insertNewline:) sends as steer.
     #expect(
         ComposerKeyLogic.actionForReturnSelector(
             selectorName: "insertNewline:",
@@ -273,9 +272,7 @@ private func userMessageEventFrame(
     )
 
     // Option+Return ("~\r") resolves to insertNewlineIgnoringFieldEditor:
-    // and sends as follow-up (#43) — the bug fixed after review: the old
-    // coordinator only handled insertNewline:, so Option+Return let AppKit
-    // insert a newline instead of sending.
+    // and also sends as steer.
     #expect(
         ComposerKeyLogic.actionForReturnSelector(
             selectorName: "insertNewlineIgnoringFieldEditor:",
@@ -283,7 +280,7 @@ private func userMessageEventFrame(
             hadMarkedTextOnKeyDown: false,
             shiftPressed: false,
             optionPressed: true
-        ) == .send(.followUp)
+        ) == .send(.steer)
     )
 
     // Shift+Option+Return also resolves to insertNewlineIgnoringFieldEditor:
@@ -311,8 +308,7 @@ private func userMessageEventFrame(
         ) == .insertNewline
     )
 
-    // A custom binding that maps Option+Return to insertNewline: still sends
-    // as follow-up.
+    // A custom binding that maps Option+Return to insertNewline: also sends as steer.
     #expect(
         ComposerKeyLogic.actionForReturnSelector(
             selectorName: "insertNewline:",
@@ -320,7 +316,7 @@ private func userMessageEventFrame(
             hadMarkedTextOnKeyDown: false,
             shiftPressed: false,
             optionPressed: true
-        ) == .send(.followUp)
+        ) == .send(.steer)
     )
 
     // Control+Return ("^\r") resolves to insertLineBreak:: AppKit inserts a
@@ -406,14 +402,6 @@ private func userMessageEventFrame(
             shiftPressed: false,
             optionPressed: true
         ) == .ignoreForIME
-    )
-}
-
-@Test func composerHintNamesBothModesAndExplainsThemWhileBusy() {
-    #expect(ComposerHint.hint(isBusy: false) == "↩ steer · ⌥↩ follow-up")
-    #expect(
-        ComposerHint.hint(isBusy: true)
-            == "Busy — ↩ steer (next step) · ⌥↩ follow-up (after it finishes)"
     )
 }
 
