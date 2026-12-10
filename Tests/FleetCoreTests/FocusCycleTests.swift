@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import FleetCore
 
@@ -106,4 +107,47 @@ import Testing
             ) == stop
         )
     }
+}
+
+// MARK: - Escape (issue #197)
+
+@Test(arguments: [AppFocusTarget.composer, .sidebar, .voiceButton, nil] as [AppFocusTarget?])
+func escapeCancelsRecordingRegardlessOfFocus(current: AppFocusTarget?) {
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, isComposerPopoverOpen: false,
+        voiceInputState: .recording(targetKey: "bot-alpha", startedAt: Date()), current: current
+    ) == .cancelRecording)
+}
+
+@Test func otherKeysAndModifiedEscapeDoNotCancelRecording() {
+    let recording = VoiceInputState.recording(targetKey: "bot-alpha", startedAt: Date())
+    #expect(FocusCycleEscape.action(
+        keyCode: 49, hasModifiers: false, hasMarkedText: false, isComposerPopoverOpen: false,
+        voiceInputState: recording, current: .voiceButton
+    ) == nil)
+    // The app layer collapses modifiers such as Command and Option to this flag.
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: true, hasMarkedText: false, isComposerPopoverOpen: false,
+        voiceInputState: recording, current: .voiceButton
+    ) == nil)
+}
+
+@Test func escapeLetsInputMethodOrPopoverHandleItBeforeRecording() {
+    let recording = VoiceInputState.recording(targetKey: "bot-alpha", startedAt: Date())
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: true, isComposerPopoverOpen: false,
+        voiceInputState: recording, current: .composer
+    ) == nil)
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, isComposerPopoverOpen: true,
+        voiceInputState: recording, current: .voiceButton
+    ) == nil)
+}
+
+@Test(arguments: [AppFocusTarget.composer, .sidebar, .voiceButton, nil] as [AppFocusTarget?])
+func escapeWhileIdleOnlyHandlesLeavingTheVoiceButton(current: AppFocusTarget?) {
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, isComposerPopoverOpen: false,
+        voiceInputState: .idle, current: current
+    ) == (current == .voiceButton ? .leaveVoiceButton : nil))
 }

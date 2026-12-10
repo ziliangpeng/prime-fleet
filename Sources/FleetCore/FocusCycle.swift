@@ -54,3 +54,22 @@ public enum FocusCycleTab: Equatable, Sendable {
         return shift ? .shift : .plain
     }
 }
+
+/// Escape either cancels a recording anywhere in the window or leaves an idle mic button.
+public enum FocusCycleEscape: Equatable, Sendable {
+    case cancelRecording
+    case leaveVoiceButton
+
+    public static func action(
+        keyCode: Int,
+        hasModifiers: Bool,
+        hasMarkedText: Bool,
+        isComposerPopoverOpen: Bool,
+        voiceInputState: VoiceInputState,
+        current: AppFocusTarget?
+    ) -> FocusCycleEscape? {
+        guard keyCode == 53, !hasModifiers, !hasMarkedText, !isComposerPopoverOpen else { return nil }
+        if case .recording = voiceInputState { return .cancelRecording }
+        return current == .voiceButton ? .leaveVoiceButton : nil
+    }
+}

@@ -2,8 +2,8 @@ import AppKit
 import FleetCore
 
 /// Intercepts plain Tab / Shift+Tab for the window's focus cycle
-/// (composer → mic → sidebar, issue #119), plus Space / Return and Escape
-/// on the mic button.
+/// (composer → mic → sidebar, issue #119), Space / Return and idle Escape
+/// on the mic button, and Escape anywhere while recording.
 ///
 /// A local `NSEvent` monitor for `.keyDown` sees each key event before
 /// `sendEvent` dispatches it, so the cycle works even while the composer
@@ -43,6 +43,7 @@ final class FocusCycleKeyMonitor {
         hasComposer: () -> Bool,
         hasSidebar: () -> Bool,
         activateVoiceButton: () -> Void,
+        voiceInputState: () -> VoiceInputState,
         cancelVoiceRecordingIfActive: () -> Bool
     ) -> Bool {
         // Only while the app's main window itself is key and free of any
@@ -104,6 +105,30 @@ final class FocusCycleKeyMonitor {
             return true
         }
 
+        // Escape cancels a recording without moving focus. While idle, only
+        // the mic button needs its own focus handling; AppKit gets the rest.
+        if keyCode == 53 {
+            switch FocusCycleEscape.action(
+                keyCode: keyCode,
+                hasModifiers: !flags.isEmpty,
+                hasMarkedText: composerTextView?.hasMarkedText() ?? false,
+                isComposerPopoverOpen: focusState.isComposerPopoverOpen,
+                voiceInputState: voiceInputState(),
+                current: current
+            ) {
+            case .cancelRecording:
+                return cancelVoiceRecordingIfActive()
+            case .leaveVoiceButton:
+                moveFocus(
+                    to: hasSidebar() ? .sidebar : .composer,
+                    in: window, focusState: focusState, setAppFocus: setAppFocus
+                )
+                return true
+            case nil:
+                return false
+            }
+        }
+
         guard current == .voiceButton, flags.isEmpty else { return false }
         // Space (49) or Return (36): start a recording, or stop the running
         // one, transcribe, and auto-send. Swallowed so AppKit never scrolls
@@ -112,18 +137,6 @@ final class FocusCycleKeyMonitor {
         // sends (issue #123).
         if keyCode == 49 || keyCode == 36 {
             activateVoiceButton()
-            return true
-        }
-        // Escape (53) while recording discards it; while idle it returns
-        // focus to the sidebar, or the composer when the sidebar is hidden.
-        if keyCode == 53 {
-            if cancelVoiceRecordingIfActive() {
-                return true
-            }
-            moveFocus(
-                to: hasSidebar() ? .sidebar : .composer,
-                in: window, focusState: focusState, setAppFocus: setAppFocus
-            )
             return true
         }
         return false
@@ -157,6 +170,7 @@ final class FocusCycleKeyMonitor {
         hasComposer: @escaping () -> Bool,
         hasSidebar: @escaping () -> Bool,
         activateVoiceButton: @escaping () -> Void,
+        voiceInputState: @escaping () -> VoiceInputState,
         cancelVoiceRecordingIfActive: @escaping () -> Bool
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -176,6 +190,7 @@ final class FocusCycleKeyMonitor {
                     hasComposer: hasComposer,
                     hasSidebar: hasSidebar,
                     activateVoiceButton: activateVoiceButton,
+                    voiceInputState: voiceInputState,
                     cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive
                 )
             }

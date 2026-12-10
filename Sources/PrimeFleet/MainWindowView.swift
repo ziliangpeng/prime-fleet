@@ -187,8 +187,8 @@ struct MainWindowView: View {
                     Task { await viewModel.stopAndSendVoiceRecording() }
                 }
             },
+            voiceInputState: { viewModel.voiceInputState },
             cancelVoiceRecordingIfActive: {
-                // Escape on the mic button while recording (issue #119).
                 guard case .recording = viewModel.voiceInputState else { return false }
                 viewModel.cancelVoiceRecording()
                 return true
