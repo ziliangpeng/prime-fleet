@@ -3,11 +3,8 @@ import FleetCore
 import SwiftUI
 
 /// Bottom input bar for the conversation pane (requirements/product.md P6, #43):
-/// - Multi-line composer: Return sends as steer, Option+Return sends as
-///   follow-up, Shift+Return inserts a newline, and Return while an input
-///   method (e.g. Chinese IME) is composing never sends.
-/// - A key cue under the composer (`↩ steer · ⌥↩ follow-up`, longer while the
-///   row is busy) shows which key does what.
+/// - Multi-line composer: Return and Option+Return send as steer. Shift+Return
+///   inserts a newline. Return never sends while an input method is composing.
 /// - Shows `waking…` while waking an offline row (bot or session) and a red
 ///   error line on failure.
 struct InputBarView: View {
@@ -237,16 +234,6 @@ struct InputBarView: View {
             }
 
             HStack(spacing: 10) {
-                Text(ComposerHint.hint(isBusy: viewModel.isSelectedEntryWorking))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .help(
-                        "Return sends as steer (delivered into the running turn); "
-                            + "Option+Return sends as follow-up (queued behind it). "
-                            + "Shift+Return inserts a newline."
-                    )
-
                 Spacer(minLength: 8)
 
                 voiceControls
@@ -264,7 +251,7 @@ struct InputBarView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(!canSend)
-                .help("Send as steer (Option+Return sends as follow-up)")
+                .help(isWaking ? "Waking…" : "Send (↩)")
             }
 
             StatusLineView(viewModel: viewModel, entry: entry)
@@ -491,8 +478,6 @@ struct InputBarView: View {
         return "Message \(entry.displayName) (wakes offline \(noun))…"
     }
 
-    /// Submit with the mode the key press picked (#43): Return → steer,
-    /// Option+Return → follow-up. The Send button submits as steer.
     private func submit(_ mode: SendMode) {
         guard canSend else { return }
         let targetKey = entry.key
@@ -905,8 +890,7 @@ final class ComposerTextView: NSTextView {
 }
 
 /// AppKit-backed multi-line text input with IME-safe Return-key handling
-/// (Return = steer, Option+Return = follow-up, Shift+Return = newline) and
-/// smooth dynamic height up to ~6 lines. `focusToken` focuses the editor
+/// and smooth dynamic height up to ~6 lines. `focusToken` focuses the editor
 /// whenever it changes (the New Session flow asks for input focus, issue #27;
 /// Cmd+K does too, issue #94). While a popover is open it owns the Tab,
 /// arrow, Return and Esc keys (issues #94, #107): ↑/↓ move the popover's

@@ -120,12 +120,11 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 ## P6. Input — CONFIRMED
 
-- Multi-line input. **Return sends as steer** (delivered into the running turn); **Option+Return sends
-  as follow-up** (queued after the current turn); **Shift+Return inserts a newline**. Control+Return
-  inserts a line break and Command+Return does nothing (AppKit's own key bindings). Return while an
-  input method (e.g. Chinese IME) is composing must not send.
-- A key cue under the composer names the modes (`↩ steer · ⌥↩ follow-up`); while the entry is busy it
-  reads `Busy — ↩ steer (next step) · ⌥↩ follow-up (after it finishes)`. The Send button sends as steer.
+- Multi-line input. **Return**, **Option+Return**, and the **Send** button always send as **steer**
+  (delivered into the running turn). **Shift+Return** and **Shift+Option+Return** insert a newline.
+  Control+Return inserts a line break and Command+Return does nothing (AppKit's own key bindings).
+  Return while an input method (e.g. Chinese IME) is composing must not send.
+- The composer does not display a steer/follow-up key hint.
 - Each queued/pending user message shows a small tag `steer` or `follow-up` until the daemon delivers
   it into the transcript.
 - A sent message appears as a pending bubble until it shows up in the transcript.
