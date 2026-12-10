@@ -174,8 +174,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   persist across restarts (bounded to the 200 most recent) and stay playable after switching rows.
   While recording (issues #192, #197), `Cmd+S` stops and sends the recording from anywhere in the
   main window. Plain `Esc` cancels and discards it without transcribing, also from anywhere in the
-  main window. An active input method composition or open composer popover keeps its normal
-  `Esc` behavior.
+  main window. If the focused composer editor is handling input method composition or an open
+  popover, it keeps its normal `Esc` behavior.
 - `Cmd+K` focuses the composer; with an empty draft it inserts `/` so the slash popover
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
   (keeping the text); with the popover closed it unfocuses the composer and returns focus

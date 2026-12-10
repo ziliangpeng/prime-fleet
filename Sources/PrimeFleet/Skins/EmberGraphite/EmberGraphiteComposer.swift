@@ -38,6 +38,11 @@ struct EmberGraphiteComposer: View {
     private var isSending: Bool { viewModel.isSending(entry.key) }
     private var canSend: Bool { viewModel.canSendDraft(for: entry.key) }
 
+    private var isRecording: Bool {
+        if case .recording = viewModel.voiceInputState { return true }
+        return false
+    }
+
     private var isEditorFocused: Bool {
         composerFocus.wrappedValue == .composer
     }
@@ -53,10 +58,9 @@ struct EmberGraphiteComposer: View {
         VStack(alignment: .leading, spacing: 5) {
             errorLines
 
-            switch viewModel.voiceInputState {
-            case .recording:
+            if isRecording {
                 recordingBar
-            case .idle:
+            } else {
                 inputRow
             }
 
@@ -76,6 +80,17 @@ struct EmberGraphiteComposer: View {
         }
         .onDisappear {
             focusState.isComposerPopoverOpen = false
+        }
+        .onChange(of: isRecording) { _, recording in
+            if recording {
+                // The editor is replaced by the recording view.
+                _ = slashSession.escape()
+                _ = mentionSession.escape()
+            } else {
+                refreshSlashSession()
+                refreshMentionSession()
+            }
+            syncPopoverOpenFlag()
         }
         .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
             refreshSlashSession()
@@ -403,6 +418,7 @@ struct EmberGraphiteComposer: View {
     /// Recompute the slash popover's pure state from the current draft and
     /// sources (issue #94).
     private func refreshSlashSession() {
+        guard !isRecording else { return }
         slashSession.update(
             text: viewModel.draft(for: entry.key),
             catalog: SlashCommandCatalog(skills: viewModel.skillCommands),
@@ -415,6 +431,7 @@ struct EmberGraphiteComposer: View {
     /// Recompute the mention popover's pure state (issue #107): the roster's
     /// active bots minus the row itself when chatting with a bot.
     private func refreshMentionSession() {
+        guard !isRecording else { return }
         let bots = viewModel.activeBots
             .filter { entry.kind != .bots || $0.key != entry.key }
             .map { BotMentionCandidate(name: $0.key, isOnline: $0.isOnline) }

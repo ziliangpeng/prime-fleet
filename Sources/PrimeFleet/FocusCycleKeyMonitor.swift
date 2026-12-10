@@ -112,7 +112,12 @@ final class FocusCycleKeyMonitor {
                 keyCode: keyCode,
                 hasModifiers: !flags.isEmpty,
                 hasMarkedText: composerTextView?.hasMarkedText() ?? false,
-                isComposerPopoverOpen: focusState.isComposerPopoverOpen,
+                // Some skins replace the editor during recording. A stale
+                // popover flag must not claim Escape without that editor.
+                hasActiveComposerPopover: FocusCycleEscape.hasActiveComposerPopover(
+                    isComposerFirstResponder: composerTextView != nil,
+                    isComposerPopoverOpen: focusState.isComposerPopoverOpen
+                ),
                 voiceInputState: voiceInputState(),
                 current: current
             ) {
