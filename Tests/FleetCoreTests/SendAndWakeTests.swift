@@ -621,7 +621,8 @@ private enum SteerInterveningEvent: CaseIterable, Sendable {
     #expect(rows.first?.eventKind == .messageStart)
 }
 
-@Test @MainActor func turnLatencyRejectsUnrelatedOpeningAfterTracedTurnCompletes() async throws {
+@Test(arguments: [false, true])
+@MainActor func turnLatencyRejectsUnrelatedOpeningAfterTracedTurnCompletes(oldRunEnds: Bool) async throws {
     let dir = makeTempDir("pf-trace-after-completion")
     defer { try? FileManager.default.removeItem(at: dir) }
     let (vm, handle, tracer, log) = try await makeAttachedTracedViewModel(dir: dir, busy: false)
@@ -645,19 +646,33 @@ private enum SteerInterveningEvent: CaseIterable, Sendable {
     await vm.sendQuickReply(steer, mode: .steer)
     let steerID = try #require(vm.currentPendingMessages.first?.id)
     push("turn_start", 6)
-    push("message_start", 7, ["message": .object([
-        "role": .string("assistant"), "content": .string("Fake unrelated continuation"),
+    if oldRunEnds {
+        push("agent_end", 7)
+        let oldEndApplied = await waitUntil { vm.conversation.resumeCursor?.sequence == 7 }
+        try #require(oldEndApplied)
+        await tracer.drain()
+        #expect(try readTraceRecords(log).map(\.turnTraceId) == [firstID])
+        push("agent_start", 8)
+    } else {
+        push("message_start", 7, ["message": .object([
+            "role": .string("assistant"), "content": .string("Fake unrelated continuation"),
+        ])])
+    }
+    push("message_start", 9, user(steer))
+    push("message_end", 10, user(steer))
+    push("message_start", 11, ["message": .object([
+        "role": .string("assistant"), "content": .string("Fake reply"),
     ])])
-    push("message_start", 8, user(steer))
-    push("message_end", 9, user(steer))
-    push("agent_end", 10)
-    let applied = await waitUntil { vm.conversation.resumeCursor?.sequence == 10 }
+    push("agent_end", 12)
+    let applied = await waitUntil { vm.conversation.resumeCursor?.sequence == 12 }
     try #require(applied)
     await tracer.drain()
     let rows = try readTraceRecords(log)
     #expect(rows.map(\.turnTraceId) == [firstID, steerID])
     #expect(rows.last?.wasBusy == true)
-    #expect(rows.last?.eventKind == .messageStart)
+    #expect(rows.map(\.outcome) == [.completed, .completed])
+    #expect(rows.last?.eventKind == (oldRunEnds ? .agentStart : .messageStart))
+    #expect(rows.last?.sendToFirstTextMs != nil)
 }
 
 private actor TraceSuspendedSender: SessionSender {

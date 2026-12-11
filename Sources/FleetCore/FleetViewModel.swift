@@ -286,6 +286,7 @@ public final class FleetViewModel {
         // delivery. A steer may still join that run if we observe its opening.
         var awaitingPreviousAgentEnd: Bool
         var openedAfterTracedCompletion = false
+        var completedUnmatchedTurnAfterTracedCompletion = false
         var openingEvent: (kind: TurnLatencyTracer.EventKind, receipt: ContinuousClock.Instant, speculative: Bool)?
     }
 
@@ -3503,7 +3504,7 @@ public final class FleetViewModel {
                 || (!midRun && !waitingTurnTraces[index].awaitingPreviousAgentEnd))
                 && waitingTurnTraces[index].turn.dispatchedAt.map({ $0 <= firstReceipt }) == true {
                 if kind == .turnStart, finishedTracedTurnInAgentRun {
-                    // This can justify closing an unmatched send, not assigning a timestamp to it.
+                    // Keep lifecycle evidence separate from first-frame timing.
                     waitingTurnTraces[index].openedAfterTracedCompletion = true
                 }
                 if waitingTurnTraces[index].openingEvent == nil {
@@ -3521,15 +3522,21 @@ public final class FleetViewModel {
             if assistantOrToolMessage || toolExecution || kind == .turnEnd || kind == .agentStart {
                 clearSpeculativeTraceOpeningEvents()
             }
+            if kind == .turnEnd {
+                for index in waitingTurnTraces.indices where waitingTurnTraces[index].openedAfterTracedCompletion {
+                    waitingTurnTraces[index].completedUnmatchedTurnAfterTracedCompletion = true
+                    waitingTurnTraces[index].openedAfterTracedCompletion = false
+                }
+            }
         }
         if kind == .agentEnd {
             // Without a matching echo we cannot attribute response spans.
             // Close one eligible send, not a follow-up still queued behind
             // this run. If this run already completed a traced turn, require
-            // an opening frame from a subsequent turn before using fallback.
+            // a subsequent turn_start and turn_end before using fallback.
             if activeTurnTrace == nil,
                let index = preferredWaitingTurn(at: firstReceipt, where: {
-                   if finishedTracedTurnInAgentRun { return $0.openedAfterTracedCompletion }
+                   if finishedTracedTurnInAgentRun { return $0.completedUnmatchedTurnAfterTracedCompletion }
                    return !$0.awaitingPreviousAgentEnd || $0.openingEvent?.speculative == false
                }) {
                 waitingTurnTraces.remove(at: index).turn.finish(.unobserved)
@@ -3591,6 +3598,7 @@ public final class FleetViewModel {
         for index in waitingTurnTraces.indices {
             waitingTurnTraces[index].openingEvent = nil
             waitingTurnTraces[index].openedAfterTracedCompletion = false
+            waitingTurnTraces[index].completedUnmatchedTurnAfterTracedCompletion = false
         }
     }
 
