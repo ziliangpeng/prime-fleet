@@ -568,6 +568,7 @@ public final class DaemonClient: @unchecked Sendable {
                 failPendingOnClose()
                 return
             }
+            let receivedAt = ContinuousClock.now
             guard let decoded = DaemonLine.decode(line: line) else { continue }
             switch decoded {
             case .hello:
@@ -579,7 +580,8 @@ public final class DaemonClient: @unchecked Sendable {
                     pending.removeValue(forKey: response.id ?? "")
                 }
                 slot?.resolve(.success(response))
-            case let .event(frame):
+            case .event(var frame):
+                frame.receivedAt = receivedAt
                 let handlers: [(DaemonEventFrame) -> Void] = queue.sync {
                     if closed { return [] }
                     var list: [(DaemonEventFrame) -> Void] = Array(eventTaps.values)

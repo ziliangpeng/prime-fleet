@@ -21,20 +21,33 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
     /// the run loop turn it lands in.
     static let flushTimeBudget: TimeInterval = 0.008
 
+    private struct BufferedFrame {
+        var frame: DaemonEventFrame
+        let firstReceipt: ContinuousClock.Instant
+        var dropped = 0
+    }
+
     private let lock = NSLock()
-    private var bufferedFrames: [DaemonEventFrame] = []
+    private var bufferedFrames: [BufferedFrame] = []
     private var flushScheduled = false
     private var isFlushing = false
     private var flushCount = 0
     private var deliveredFrameCount = 0
-    private let deliver: @MainActor @Sendable (DaemonEventFrame) -> Void
+    private let deliver: @MainActor @Sendable (DaemonEventFrame, ContinuousClock.Instant, Int) -> Void
     private let collapsible: @Sendable (DaemonEventFrame, DaemonEventFrame) -> Bool
 
-    init(
+    convenience init(
         deliver: @escaping @MainActor @Sendable (DaemonEventFrame) -> Void,
         collapsible: @escaping @Sendable (DaemonEventFrame, DaemonEventFrame) -> Bool = { _, _ in false }
     ) {
-        self.deliver = deliver
+        self.init(deliverMeasured: { frame, _, _ in deliver(frame) }, collapsible: collapsible)
+    }
+
+    init(
+        deliverMeasured: @escaping @MainActor @Sendable (DaemonEventFrame, ContinuousClock.Instant, Int) -> Void,
+        collapsible: @escaping @Sendable (DaemonEventFrame, DaemonEventFrame) -> Bool
+    ) {
+        self.deliver = deliverMeasured
         self.collapsible = collapsible
     }
 
@@ -53,10 +66,11 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
     /// buffered one, it replaces it (order kept, older equivalent dropped).
     func enqueue(_ frame: DaemonEventFrame) {
         let scheduleFlush = lock.withLock {
-            if let last = bufferedFrames.last, collapsible(last, frame) {
-                bufferedFrames[bufferedFrames.count - 1] = frame
+            if let last = bufferedFrames.indices.last, collapsible(bufferedFrames[last].frame, frame) {
+                bufferedFrames[last].frame = frame
+                bufferedFrames[last].dropped += 1
             } else {
-                bufferedFrames.append(frame)
+                bufferedFrames.append(BufferedFrame(frame: frame, firstReceipt: frame.receivedAt))
             }
             if flushScheduled || isFlushing { return false }
             flushScheduled = true
@@ -98,13 +112,13 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
         let deadline = DispatchTime.now().uptimeNanoseconds
             + UInt64(Self.flushTimeBudget * 1_000_000_000)
         while true {
-            let frame: DaemonEventFrame? = lock.withLock {
+            let frame: BufferedFrame? = lock.withLock {
                 guard !bufferedFrames.isEmpty else { return nil }
                 return bufferedFrames.removeFirst()
             }
             guard let frame else { return }
             lock.withLock { deliveredFrameCount += 1 }
-            deliver(frame)
+            deliver(frame.frame, frame.firstReceipt, frame.dropped)
             if DispatchTime.now().uptimeNanoseconds >= deadline {
                 // Budget spent: reschedule instead of blocking this run loop
                 // turn any longer. The defer above schedules the next round.

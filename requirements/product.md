@@ -168,6 +168,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 ## P6. Input — CONFIRMED
 
+- Send latency is measured by a headless, content-free local diagnostic (A3); it adds no UI controls.
 - Multi-line input. **Return**, **Option+Return**, and the **Send** button always send as **steer**
   (delivered into the running turn). **Shift+Return** and **Shift+Option+Return** insert a newline.
   Control+Return inserts a line break and Command+Return does nothing (AppKit's own key bindings).

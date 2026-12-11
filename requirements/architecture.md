@@ -54,6 +54,26 @@ its own and never reads or writes session files behind the daemon's back.
 - `prime-agent send` is not used (it delivers an agent-to-agent message).
 - UI views use the shared view model. Daemon-backed `FleetCore` services use `DaemonClient`
   for wire operations.
+- The headless `FleetCore` `TurnLatencyTracer` writes one JSONL record per production send to
+  `~/Library/Logs/PrimeFleet/turn-latency.jsonl` (home resolved at runtime). Writes and rotation
+  are serialized off the main actor and best-effort. The 5 MB cap keeps two files: the active log
+  and its `.1` predecessor. Tests can inject a log URL or sink; demo mode does not log.
+- The trace uses `ContinuousClock` for send-to-pending, offline wake, acceptance, first socket
+  event, first projected non-empty reasoning and text, and completion. Live traces match the daemon's
+  user echo, including echoes filtered out of the normal transcript, against local sends. For equal
+  text, steer takes priority over follow-up, in send order within each mode. The daemon supplies no
+  client turn ID, so concurrent clients sending the same text can make this match ambiguous.
+  A busy follow-up normally waits for the previous agent run to end; a steer can enter that run.
+  A busy send is not considered delivered solely because the previous run ended. At `agent_end`,
+  an eligible send with no attributable echo is recorded as `unobserved`, without response timings.
+  After a traced turn has completed in that run, this fallback for a busy steer requires a later
+  `turn_start` followed by `turn_end`; a bare speculative `turn_start` leaves it open for the next run.
+  A send without an attachment or whose attachment is lost is also `unobserved`; missing spans are
+  omitted. Projection spans measure the model publishing to the UI, not screen paint.
+- Trace records allow only generated trace IDs, timing, fixed event/mode/outcome labels, flags,
+  and tool/coalescer counts. Never include any conversation or reasoning content, tool arguments or
+  output, session names or keys, paths, or credentials. No abort control is implemented, so the
+  optional abort-click and visual-stop fields are omitted.
 
 ## A4. Roster — CONFIRMED
 

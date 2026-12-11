@@ -274,6 +274,27 @@ public final class FleetViewModel {
     private let wakeCoordinator: WakeCoordinator
     @ObservationIgnored private var activeWakeTasks: [SidebarEntryID: (token: UUID, task: Task<Void, Never>)] = [:]
     private let now: @Sendable () -> Date
+    private let turnLatencyTracer: TurnLatencyTracer?
+    @ObservationIgnored private var waitingTurnTraces: [WaitingTurnTrace] = []
+    @ObservationIgnored private var activeTurnTrace: ActiveTurnTrace?
+    @ObservationIgnored private var finishedTracedTurnInAgentRun = false
+
+    private struct WaitingTurnTrace {
+        let turn: TurnLatencyTracer.Turn
+        let sentText: String
+        // Busy sends cannot use the previous run's end alone as evidence of
+        // delivery. A steer may still join that run if we observe its opening.
+        var awaitingPreviousAgentEnd: Bool
+        var openedAfterTracedCompletion = false
+        var completedUnmatchedTurnAfterTracedCompletion = false
+        var openingEvent: (kind: TurnLatencyTracer.EventKind, receipt: ContinuousClock.Instant, speculative: Bool)?
+    }
+
+    private struct ActiveTurnTrace {
+        let turn: TurnLatencyTracer.Turn
+        let projectionBoundary: Int
+    }
+
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
     private let reconnectDelay: TimeInterval
@@ -354,12 +375,14 @@ public final class FleetViewModel {
         now: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-        }
+        },
+        turnLatencyTracer: TurnLatencyTracer? = nil
     ) {
         self.store = store
         self.rosterService = rosterService
         self.attacher = attacher
         self.sender = sender
+        self.turnLatencyTracer = turnLatencyTracer
         self.voiceRecorder = voiceRecorder
         self.voiceTranscriber = voiceTranscriber
         // The clip store follows the loaded state's voice clip settings
@@ -441,7 +464,8 @@ public final class FleetViewModel {
             fleetStore: FleetStore(url: fleetFile.url),
             killer: killer,
             sessionPath: resolveSessionPath,
-            isDemoMode: isDemoMode
+            isDemoMode: isDemoMode,
+            turnLatencyTracer: isDemoMode ? nil : TurnLatencyTracer()
         )
     }
 
@@ -1026,6 +1050,10 @@ public final class FleetViewModel {
         guard let entry = entriesByList[list]?[key] else { return .targetMissing }
         guard !sendingEntries.contains(id), !wakeCoordinator.isWaking(id) else { return .busy }
 
+        let trace = turnLatencyTracer.map {
+            TurnLatencyTracer.Turn(tracer: $0, wasOffline: !entry.isOnline || entry.activeSessionId == nil,
+                                   wasBusy: isWorking(entry), mode: mode)
+        }
         sendErrorByEntry.removeValue(forKey: id)
         if draftToRestoreOnFailure != nil {
             draftsByEntry.removeValue(forKey: id)
@@ -1034,12 +1062,14 @@ public final class FleetViewModel {
 
         let baseline = computePendingBaseline(for: id, text: messageText)
         let pending = PendingMessage(
+            id: trace?.id ?? UUID(),
             text: messageText,
             mode: mode,
             sentAt: now(),
             baselineMatchingCount: baseline
         )
         pendingMessagesByEntry[id, default: []].append(pending)
+        trace?.pendingShown()
 
         var didWake = false
         do {
@@ -1054,7 +1084,7 @@ public final class FleetViewModel {
                 // (so history loads first, giving an exact baseline for
                 // pending-bubble reconciliation and capturing the immediate
                 // live events of the reply).
-                let wokenId = try await wake(entry: entry)
+                let wokenId = try await wake(entry: entry, onOpened: { trace?.woke() })
                 // The wake attached first and loaded the saved history, so
                 // the exact baseline (this text's matches in the transcript
                 // plus earlier pendings) can replace the pre-wake estimate —
@@ -1067,11 +1097,23 @@ public final class FleetViewModel {
                 activeSessionId = wokenId
             }
 
+            if let trace {
+                trace.dispatched()
+                if currentTarget?.activeSessionId == activeSessionId, connectionState == .attached {
+                    waitingTurnTraces.append(WaitingTurnTrace(
+                        turn: trace, sentText: messageText,
+                        awaitingPreviousAgentEnd: trace.wasBusy
+                    ))
+                } else {
+                    trace.finish(.unobserved)
+                }
+            }
             try await sender.send(
                 activeSessionId: activeSessionId,
                 message: messageText,
                 mode: mode
             )
+            trace?.accepted()
 
             wakeCoordinator.endWake(id)
             sendingEntries.remove(id)
@@ -1091,6 +1133,9 @@ public final class FleetViewModel {
                 }
             }
         } catch {
+            trace?.sendFailed()
+            waitingTurnTraces.removeAll { $0.turn.id == pending.id }
+            if activeTurnTrace?.turn.id == pending.id { activeTurnTrace = nil }
             wakeCoordinator.endWake(id)
             sendingEntries.remove(id)
             removePendingMessage(id: pending.id, for: id)
@@ -1375,13 +1420,14 @@ public final class FleetViewModel {
     /// woken session so history loads and live events arrive (a send needs the
     /// history first for exact pending-bubble reconciliation; the dwell wake
     /// attaches like a send-wake). Returns the live `activeSessionId`.
-    private func wake(entry: SidebarEntry) async throws -> String {
+    private func wake(entry: SidebarEntry, onOpened: () -> Void = {}) async throws -> String {
         let list = entry.kind
         let key = entry.key
         // The coordinator opens the saved session and records the roster
         // overlay state; the view model applies it to its fresh row and
         // attaches when the row is selected.
         let wokenId = try await wakeCoordinator.wake(entry: entry)
+        onOpened()
         // Re-read the row instead of writing the captured entry back: a
         // roster refresh may have updated it while the open was in flight,
         // and overlaying onto the fresh row keeps those fields (#62).
@@ -3072,8 +3118,9 @@ public final class FleetViewModel {
         // Issue #71: frames hop to the main actor through the coalescer, not
         // one Task per frame (streaming bursts otherwise peg the main thread).
         let eventCoalescer = DaemonFrameCoalescer(
-            deliver: { [weak self] frame in
-                self?.handleLiveEvent(frame, generation: generation, target: target)
+            deliverMeasured: { [weak self] frame, firstReceipt, drops in
+                self?.handleLiveEvent(frame, firstReceipt: firstReceipt, drops: drops,
+                                      generation: generation, target: target)
             },
             collapsible: Self.isCollapsibleStreamingUpdate
         )
@@ -3152,6 +3199,8 @@ public final class FleetViewModel {
 
     private func handleLiveEvent(
         _ frame: DaemonEventFrame,
+        firstReceipt: ContinuousClock.Instant,
+        drops: Int,
         generation: UInt64,
         target: AttachTarget
     ) {
@@ -3176,6 +3225,8 @@ public final class FleetViewModel {
 
         if frame.type == "session_closed" {
             _ = conversation.apply(frame)
+            projectTurnLatency()
+            stopTracingAttachment(activeOutcome: .aborted)
             let handle = activeHandle
             activeHandle = nil
             currentTarget = nil
@@ -3198,7 +3249,14 @@ public final class FleetViewModel {
         // root transcript as before.
         captureChildTerminalNotice(frame)
 
-        let changed = conversation.apply(frame)
+        let revision = conversation.itemsRevision
+        let userEcho = activeTurnTrace != nil || !waitingTurnTraces.isEmpty ? conversation.traceUserEcho(in: frame) : nil
+        var accepted = false
+        let changed = conversation.apply(frame, accepted: &accepted)
+        if accepted, activeTurnTrace != nil || !waitingTurnTraces.isEmpty || finishedTracedTurnInAgentRun {
+            traceLiveEvent(frame, firstReceipt: firstReceipt, drops: drops,
+                           rebuilt: revision != conversation.itemsRevision, userEcho: userEcho)
+        }
         if changed {
             let id = SidebarEntryID(target.list, target.key)
             reconcilePendingMessages(for: id)
@@ -3235,8 +3293,8 @@ public final class FleetViewModel {
             )
             guard let self else { return }
             self.streamingRenderFlushTask = nil
-            if self.conversation.isStreamingRebuildPending {
-                _ = self.conversation.flushPendingStreamingUpdate()
+            if self.conversation.flushPendingStreamingUpdate() {
+                self.projectTurnLatency()
             }
             if self.childConversation.isStreamingRebuildPending {
                 _ = self.childConversation.flushPendingStreamingUpdate()
@@ -3287,6 +3345,7 @@ public final class FleetViewModel {
     private func handleUnexpectedDisconnect(generation: UInt64, target: AttachTarget) {
         guard attachGeneration == generation, currentTarget == target else { return }
         activeHandle = nil
+        stopTracingAttachment()
         scheduleReconnect(generation: generation, target: target, reason: "Reconnecting to daemon…")
     }
 
@@ -3320,6 +3379,7 @@ public final class FleetViewModel {
         contextStatsRefreshTask?.cancel()
         streamingRenderFlushTask?.cancel()
         streamingRenderFlushTask = nil
+        stopTracingAttachment()
         currentTarget = nil
         reconnectAttempts = 0
         let handle = activeHandle
@@ -3363,8 +3423,9 @@ public final class FleetViewModel {
 
         // Issue #71: batched main-actor hops, like the root attachment.
         let eventCoalescer = DaemonFrameCoalescer(
-            deliver: { [weak self] frame in
-                self?.handleLiveEvent(frame, generation: generation, target: target)
+            deliverMeasured: { [weak self] frame, firstReceipt, drops in
+                self?.handleLiveEvent(frame, firstReceipt: firstReceipt, drops: drops,
+                                      generation: generation, target: target)
             },
             collapsible: Self.isCollapsibleStreamingUpdate
         )
@@ -3405,6 +3466,154 @@ public final class FleetViewModel {
                 connectionState = .error(String(describing: error))
             }
         }
+    }
+
+    // MARK: - Turn latency (issue #211)
+
+    private func traceLiveEvent(
+        _ frame: DaemonEventFrame, firstReceipt: ContinuousClock.Instant, drops: Int,
+        rebuilt: Bool, userEcho: (text: String, filtered: Bool)?
+    ) {
+        guard let type = frame.sessionEventType else { return }
+        let kind = TurnLatencyTracer.EventKind(rawValue: type) ?? .other
+        let event = frame.value["event"]
+        // Keep prompt comparison in the view model, not in the tracing sink.
+        let match = userEcho.flatMap { echo in
+            preferredWaitingTurn(at: firstReceipt) { $0.sentText == echo.text }
+        }
+        if let match {
+            activeTurnTrace?.turn.replacedByNextUserMessage()
+            let waiting = waitingTurnTraces.remove(at: match)
+            if let opening = waiting.openingEvent {
+                waiting.turn.received(kind: opening.kind, at: opening.receipt)
+            }
+            // An opening frame can only belong to one user send.
+            clearTraceOpeningEvents()
+            activeTurnTrace = ActiveTurnTrace(turn: waiting.turn, projectionBoundary: conversation.committedRecordCount)
+        } else if let userEcho, !userEcho.filtered {
+            activeTurnTrace?.turn.replacedByNextUserMessage()
+            activeTurnTrace = nil
+            clearTraceOpeningEvents()
+        } else if kind == .turnStart || (kind == .agentStart && activeTurnTrace == nil) {
+            let midRun = activeTurnTrace != nil
+            // A tool continuation can open either another step of the old
+            // trace or a new step steered by the waiting user. Only the
+            // matching steer echo can claim this opening frame.
+            clearSpeculativeTraceOpeningEvents()
+            for index in waitingTurnTraces.indices where (waitingTurnTraces[index].turn.mode == .steer
+                || (!midRun && !waitingTurnTraces[index].awaitingPreviousAgentEnd))
+                && waitingTurnTraces[index].turn.dispatchedAt.map({ $0 <= firstReceipt }) == true {
+                if kind == .turnStart, finishedTracedTurnInAgentRun {
+                    // Keep lifecycle evidence separate from first-frame timing.
+                    waitingTurnTraces[index].openedAfterTracedCompletion = true
+                }
+                if waitingTurnTraces[index].openingEvent == nil {
+                    let turn = waitingTurnTraces[index].turn
+                    let speculative = kind == .turnStart && turn.mode == .steer && (midRun || turn.wasBusy)
+                    waitingTurnTraces[index].openingEvent = (kind, firstReceipt, speculative)
+                }
+            }
+        } else {
+            let message = event?["message"] ?? event?["assistantMessageEvent"]?["partial"]
+            let role = message?["role"]?.stringValue
+            let assistantOrToolMessage = (kind == .messageStart || kind == .messageUpdate || kind == .messageEnd)
+                && (role == "assistant" || role == "toolResult")
+            let toolExecution = kind == .toolStart || kind == .toolUpdate || kind == .toolEnd
+            if assistantOrToolMessage || toolExecution || kind == .turnEnd || kind == .agentStart {
+                clearSpeculativeTraceOpeningEvents()
+            }
+            if kind == .turnEnd {
+                for index in waitingTurnTraces.indices where waitingTurnTraces[index].openedAfterTracedCompletion {
+                    waitingTurnTraces[index].completedUnmatchedTurnAfterTracedCompletion = true
+                    waitingTurnTraces[index].openedAfterTracedCompletion = false
+                }
+            }
+        }
+        if kind == .agentEnd {
+            // Without a matching echo we cannot attribute response spans.
+            // Close one eligible send, not a follow-up still queued behind
+            // this run. If this run already completed a traced turn, require
+            // a subsequent turn_start and turn_end before using fallback.
+            if activeTurnTrace == nil,
+               let index = preferredWaitingTurn(at: firstReceipt, where: {
+                   if finishedTracedTurnInAgentRun { return $0.completedUnmatchedTurnAfterTracedCompletion }
+                   return !$0.awaitingPreviousAgentEnd || $0.openingEvent?.speculative == false
+               }) {
+                waitingTurnTraces.remove(at: index).turn.finish(.unobserved)
+            }
+            // Busy is sampled from the projected state. Even a boundary
+            // received before dispatch can clear that state once projected;
+            // the receipt check above still prevents it from finishing the send.
+            for index in waitingTurnTraces.indices {
+                waitingTurnTraces[index].awaitingPreviousAgentEnd = false
+            }
+            clearTraceOpeningEvents()
+            finishedTracedTurnInAgentRun = false
+        }
+        guard let active = activeTurnTrace,
+              active.turn.dispatchedAt.map({ $0 <= firstReceipt }) == true else { return }
+        active.turn.received(kind: kind, at: firstReceipt, drops: drops)
+        if rebuilt { projectTurnLatency() }
+        if kind == .messageEnd || kind == .turnEnd || kind == .agentEnd {
+            let message = event?["message"] ?? event?["assistantMessage"] ?? event?["messages"]?.arrayValue?.last
+            let outcome: TurnLatencyTracer.Outcome?
+            switch message?["stopReason"]?.stringValue {
+            case "aborted": outcome = .aborted
+            case "error": outcome = .failed
+            default: outcome = event?["error"]?.stringValue?.isEmpty == false ? .failed : nil
+            }
+            let observedAt = ContinuousClock.now
+            active.turn.noteStep(outcome: outcome, endedAt: kind == .turnEnd ? observedAt : nil)
+            // A turn_end can also close an intermediate tool step; agent_end
+            // is the fallback when no terminal assistant stop reason is sent.
+            let stopReason = message?["stopReason"]?.stringValue
+            if kind == .agentEnd || (kind == .turnEnd && (stopReason == "stop" || outcome != nil)) {
+                active.turn.finished(at: observedAt)
+                activeTurnTrace = nil
+                if kind != .agentEnd { finishedTracedTurnInAgentRun = true }
+            }
+        }
+    }
+
+    private func preferredWaitingTurn(at receipt: ContinuousClock.Instant, where matches: (WaitingTurnTrace) -> Bool)
+        -> Int? {
+        var firstFollowUp: Int?
+        for (index, waiting) in waitingTurnTraces.enumerated()
+            where waiting.turn.dispatchedAt.map({ $0 <= receipt }) == true && matches(waiting) {
+            // The daemon inserts steering ahead of queued follow-ups. FIFO
+            // still applies within each mode.
+            if waiting.turn.mode == .steer { return index }
+            if firstFollowUp == nil { firstFollowUp = index }
+        }
+        return firstFollowUp
+    }
+
+    private func clearSpeculativeTraceOpeningEvents() {
+        for index in waitingTurnTraces.indices where waitingTurnTraces[index].openingEvent?.speculative == true {
+            waitingTurnTraces[index].openingEvent = nil
+        }
+    }
+
+    private func clearTraceOpeningEvents() {
+        for index in waitingTurnTraces.indices {
+            waitingTurnTraces[index].openingEvent = nil
+            waitingTurnTraces[index].openedAfterTracedCompletion = false
+            waitingTurnTraces[index].completedUnmatchedTurnAfterTracedCompletion = false
+        }
+    }
+
+    private func projectTurnLatency() {
+        guard let active = activeTurnTrace, active.turn.needsProjection else { return }
+        let content = conversation.projectedAssistantContent(since: active.projectionBoundary)
+        active.turn.projected(reasoning: content.reasoning, text: content.text)
+    }
+
+    private func stopTracingAttachment(activeOutcome: TurnLatencyTracer.Outcome = .unobserved) {
+        activeTurnTrace?.turn.finish(activeOutcome)
+        activeTurnTrace = nil
+        for waiting in waitingTurnTraces { waiting.turn.finish(.unobserved) }
+        waitingTurnTraces.removeAll()
+        finishedTracedTurnInAgentRun = false
     }
 
     // MARK: - Pending message reconciliation
