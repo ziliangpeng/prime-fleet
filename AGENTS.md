@@ -44,12 +44,17 @@ Never commit with a work or company email address. Check with `git log --format=
    Scope, Non-goals, Dependencies (`Blocked by: #N` / `None`), Acceptance criteria, Tests.
 3. One Issue = one PR, on branch `issue-<N>-<short-scope>`, PR body contains exactly one `Refs #N`.
    No direct pushes to `main` (except the initial bootstrap commit).
-4. Each PR gets one independent, fresh-context reviewer. Only demonstrated problems block a merge
-   (unmet acceptance criterion, bug with a reproducible path, missing tests, hygiene leak). Style
-   preferences are non-blocking; record follow-ups as new Issues.
-5. Every PR must have green CI (`.github/workflows/ci.yml`: hygiene, commit identity, macOS build + tests).
+4. **Golden requirements gate (HARD).** Every PR that adds a feature or changes user-visible
+   behavior MUST update `requirements/product.md` in the same PR. Every PR that changes the
+   architecture or protocol MUST update `requirements/architecture.md` in the same PR.
+5. Each PR gets one independent, fresh-context reviewer. The reviewer MUST verify against
+   `requirements/` that the PR accurately updates every affected golden requirement and does not
+   regress any existing golden requirement. If either check fails, **BLOCK**. Other demonstrated
+   problems also block a merge (unmet acceptance criterion, reproducible bug, missing tests,
+   hygiene leak). Style preferences are non-blocking; record follow-ups as new Issues.
+6. Every PR must have green CI (`.github/workflows/ci.yml`: hygiene, commit identity, macOS build + tests).
    The orchestrator merges only after review passes and CI is green, then closes the Issue.
-6. No drive-by changes outside the Issue scope.
+7. No drive-by changes outside the Issue scope.
 
 This is a prototype: favour simple, working code over completeness. It is expected to be rewritten.
 
