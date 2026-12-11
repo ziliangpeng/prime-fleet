@@ -3492,11 +3492,24 @@ public final class FleetViewModel {
             activeTurnTrace?.turn.replacedByNextUserMessage()
             activeTurnTrace = nil
             clearTraceOpeningEvents()
-        } else if (kind == .agentStart || kind == .turnStart), activeTurnTrace == nil {
+        } else if kind == .turnStart || (kind == .agentStart && activeTurnTrace == nil) {
+            let midRun = activeTurnTrace != nil
+            // A tool continuation can open either another step of the old
+            // trace or a new step steered by the waiting user. Only the
+            // matching steer echo can claim this opening frame.
+            if midRun { clearTraceOpeningEvents() }
             for index in waitingTurnTraces.indices where !waitingTurnTraces[index].awaitingPreviousAgentEnd
+                && (!midRun || waitingTurnTraces[index].turn.mode == .steer)
                 && waitingTurnTraces[index].openingEvent == nil
                 && waitingTurnTraces[index].turn.dispatchedAt.map({ $0 <= firstReceipt }) == true {
                 waitingTurnTraces[index].openingEvent = (kind, firstReceipt)
+            }
+        } else if activeTurnTrace != nil {
+            let message = event?["message"] ?? event?["assistantMessageEvent"]?["partial"]
+            let assistantOutput = (kind == .messageStart || kind == .messageUpdate || kind == .messageEnd)
+                && message?["role"]?.stringValue == "assistant"
+            if assistantOutput || kind == .toolStart || kind == .turnEnd || kind == .agentStart {
+                clearTraceOpeningEvents()
             }
         }
         if kind == .agentEnd {
