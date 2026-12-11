@@ -270,7 +270,7 @@ struct AtmosphericPrecisionSidebar: View {
     /// rows reorderable by drag.
     private func pinnedCard(now: Date) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            sectionLabel(title: "Pinned", tint: skin.accent, trailing: "drag")
+            sectionLabel(title: "Pinned", tint: skin.accent, trailing: "drag", isPinned: true)
             ForEach(viewModel.pinnedEntries, id: \.key) { entry in
                 row(entry, isPinned: true, now: now)
             }
@@ -301,12 +301,17 @@ struct AtmosphericPrecisionSidebar: View {
         }
     }
 
-    private func sectionLabel(title: String, tint: Color, trailing: String?) -> some View {
+    private func sectionLabel(title: String, tint: Color, trailing: String?, isPinned: Bool = false) -> some View {
         HStack {
-            Text(title.uppercased())
-                .font(.system(size: 10.5, weight: .semibold))
-                .tracking(0.6)
-                .foregroundStyle(tint)
+            HStack(spacing: 4) {
+                Text(title.uppercased())
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(0.6)
+                    .foregroundStyle(tint)
+                if isPinned, viewModel.pinnedEntries.count >= 2 {
+                    PinnedSortButton(ink: tint, action: viewModel.sortPinnedByLastActivity)
+                }
+            }
             Spacer(minLength: 4)
             if let trailing {
                 Text(trailing)

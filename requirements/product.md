@@ -24,6 +24,10 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Two sections: **Pinned** (top) and **Recent** (below).
 - The user pins and unpins a row from its context menu. A newly pinned row goes to the end of Pinned.
 - In all five skins, drag a pinned row to reorder it within Pinned. Dragging does not pin or unpin a row.
+- With at least two visible pinned rows, each skin shows a tiny `arrow.clockwise` button next to
+  the Pinned header label. It sorts Pinned once by the same activity and tie-break rules as Recent,
+  moving unmatched pinned keys to the end without changing their relative order. The result is the
+  new manual order: later activity does not reorder it, and drag and drop still works.
 - Recent sorts all unpinned rows by `lastActivityAt`, newest first, matching the relative time
   displayed on each row. Rows without activity timestamps sort last; ties sort by row key in
   ascending order.

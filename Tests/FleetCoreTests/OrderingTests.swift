@@ -74,6 +74,22 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
     #expect(sections.recent.isEmpty)
 }
 
+@Test func pinnedKeysSortByActivityPreservingUnmatchedKeys() {
+    let timestamp = date("2026-01-02T00:00:00Z")
+    let bots = [
+        bot("bot-alpha", nil),
+        bot("bot-bravo", nil),
+        bot("bot-charlie", timestamp),
+        bot("bot-delta", timestamp),
+        bot("bot-echo", date("2026-01-03T00:00:00Z")),
+        bot("bot-unpinned", date("2026-01-04T00:00:00Z")),
+    ]
+    let keys = ["bot-bravo", "bot-unmatched-z", "bot-delta", "bot-echo", "bot-unmatched-a", "bot-alpha", "bot-charlie"]
+    #expect(pinnedKeysByLastActivity(keys, in: bots) == [
+        "bot-echo", "bot-charlie", "bot-delta", "bot-alpha", "bot-bravo", "bot-unmatched-z", "bot-unmatched-a",
+    ])
+}
+
 @Test func recentSortsByLastActivityAtRegardlessOfLastSentAt() {
     let bots = [
         bot("bot-alpha", date("2026-01-01T00:00:00Z")),

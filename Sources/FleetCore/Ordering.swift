@@ -406,23 +406,37 @@ public extension AppState {
     }
 }
 
+/// One-time rewrite of the pinned keys. Keys with no matching visible row
+/// follow the sorted rows in their original order.
+func pinnedKeysByLastActivity(_ keys: [String], in entries: [SidebarEntry]) -> [String] {
+    let byKey = sidebarEntriesByKey(entries)
+    let visible = keys.compactMap { byKey[$0] }
+    guard visible.count >= 2 else { return keys }
+    return visible.sorted(by: hasNewerActivity).map(\.key) + keys.filter { byKey[$0] == nil }
+}
+
 /// Pure ordering function (P3), shared by both lists (#24): Pinned in user
 /// order, then Recent by the last activity shown on each row.
 public func orderSidebar(_ entries: [SidebarEntry], state: SidebarListState) -> SidebarSections {
-    // First-wins on duplicate keys (a roster glitch): trapping here would
-    // take the whole sidebar down.
-    let byKey = Dictionary(entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+    let byKey = sidebarEntriesByKey(entries)
     let pinned = state.pinned.compactMap { byKey[$0] }
     let pinnedKeys = Set(state.pinned)
     let recent = entries
         .filter { !pinnedKeys.contains($0.key) }
-        .sorted { a, b in
-            switch (a.lastActivityAt, b.lastActivityAt) {
-            case let (aDate?, bDate?) where aDate != bDate: return aDate > bDate
-            case (nil, _?): return false
-            case (_?, nil): return true
-            default: return a.key < b.key
-            }
-        }
+        .sorted(by: hasNewerActivity)
     return SidebarSections(pinned: pinned, recent: recent)
+}
+
+private func sidebarEntriesByKey(_ entries: [SidebarEntry]) -> [String: SidebarEntry] {
+    // First-wins on duplicate keys (a roster glitch).
+    Dictionary(entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+}
+
+private func hasNewerActivity(_ a: SidebarEntry, _ b: SidebarEntry) -> Bool {
+    switch (a.lastActivityAt, b.lastActivityAt) {
+    case let (aDate?, bDate?) where aDate != bDate: return aDate > bDate
+    case (nil, _?): return false
+    case (_?, nil): return true
+    default: return a.key < b.key
+    }
 }

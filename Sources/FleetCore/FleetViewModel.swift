@@ -816,6 +816,13 @@ public final class FleetViewModel {
         recomputeSections(list)
     }
 
+    /// Replaces the visible list's manual pinned order with a snapshot of
+    /// its current activity order (P3). Later activity leaves the order alone.
+    public func sortPinnedByLastActivity() {
+        let entries = pinnedEntries
+        mutateVisibleListState { $0.pinned = pinnedKeysByLastActivity($0.pinned, in: entries) }
+    }
+
     private func mutateVisibleListState(_ mutate: (inout SidebarListState) -> Void) {
         let list = visibleList
         var listState = state.listState(list)

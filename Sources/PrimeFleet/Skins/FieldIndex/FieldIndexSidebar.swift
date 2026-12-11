@@ -252,10 +252,15 @@ struct FieldIndexSidebarColumn: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                FieldIndexEyebrow(
-                    text: title,
-                    color: isPinned ? skin.accent : nil
-                )
+                HStack(spacing: 4) {
+                    FieldIndexEyebrow(
+                        text: title,
+                        color: isPinned ? skin.accent : nil
+                    )
+                    if isPinned, count >= 2 {
+                        PinnedSortButton(ink: skin.accent, action: viewModel.sortPinnedByLastActivity)
+                    }
+                }
                 Spacer(minLength: 4)
                 Text(String(format: "%02d", count))
                     .font(.system(size: 10, design: .monospaced))
