@@ -3530,7 +3530,7 @@ public final class FleetViewModel {
             if activeTurnTrace == nil,
                let index = preferredWaitingTurn(at: firstReceipt, where: {
                    if finishedTracedTurnInAgentRun { return $0.openedAfterTracedCompletion }
-                   return !$0.awaitingPreviousAgentEnd || $0.openingEvent != nil
+                   return !$0.awaitingPreviousAgentEnd || $0.openingEvent?.speculative == false
                }) {
                 waitingTurnTraces.remove(at: index).turn.finish(.unobserved)
             }

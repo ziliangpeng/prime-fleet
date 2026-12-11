@@ -685,8 +685,8 @@ private actor TraceSuspendedSender: SessionSender {
     }
 }
 
-@Test(arguments: [SendMode.steer, .followUp])
-@MainActor func turnLatencyDoesNotFinishBusySendAtOldRunEnd(mode: SendMode) async throws {
+@Test(arguments: [SendMode.steer, .followUp], [false, true])
+@MainActor func turnLatencyDoesNotFinishBusySendAtOldRunEnd(mode: SendMode, oldRunContinues: Bool) async throws {
     let dir = makeTempDir("pf-trace-old-run")
     defer { try? FileManager.default.removeItem(at: dir) }
     let sender = TraceSuspendedSender()
@@ -695,8 +695,11 @@ private actor TraceSuspendedSender: SessionSender {
     let send = Task { await vm.sendQuickReply(prompt, mode: mode) }
     await sender.waitUntilDispatched()
     let pendingID = vm.currentPendingMessages.first?.id
-    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 2))
-    let oldEndApplied = await waitUntil { vm.conversation.resumeCursor?.sequence == 2 }
+    if oldRunContinues {
+        handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 2))
+    }
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 3))
+    let oldEndApplied = await waitUntil { vm.conversation.resumeCursor?.sequence == 3 }
     await sender.resumeSend()
     await send.value
     try #require(oldEndApplied)
@@ -705,13 +708,13 @@ private actor TraceSuspendedSender: SessionSender {
 
     let user: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string(prompt)])]
     let assistant: [String: JSONValue] = ["message": .object(["role": .string("assistant"), "content": .string("Fake reply")])]
-    handle.push(traceFrame("agent_start", liveId: "live-alpha", sequence: 3))
-    handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 4))
-    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 5, fields: user))
-    handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 6, fields: user))
-    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 7, fields: assistant))
-    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 8))
-    let newEndApplied = await waitUntil { vm.conversation.resumeCursor?.sequence == 8 }
+    handle.push(traceFrame("agent_start", liveId: "live-alpha", sequence: 4))
+    handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 5))
+    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 6, fields: user))
+    handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 7, fields: user))
+    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 8, fields: assistant))
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 9))
+    let newEndApplied = await waitUntil { vm.conversation.resumeCursor?.sequence == 9 }
     try #require(newEndApplied)
     await tracer.drain()
     let rows = try readTraceRecords(log)
