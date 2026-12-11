@@ -67,12 +67,15 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   archived rows and independent of which list is selected.
 - The trailing activity indicator can show a spinner while the row is working or its last
   activity as a relative time (`2m`, `1h`, `3d`) when idle and known. Classic adds a `working` label;
-  Field Index uses the spinner alone. Quiet Instrument and Atmospheric Precision hide the
-  relative time while the row is hovered or selected.
+  Field Index uses the spinner alone. On hover or selection, Atmospheric Precision replaces
+  either the spinner or the time with the archive action. Quiet Instrument hides only the
+  idle relative time; the working spinner stays visible.
 - Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
 - Each skin distinguishes Pinned from Recent in its own style. Field Index puts a moss wash
-  behind the Pinned section; Classic tints individual pinned rows with a rounded background
-  and uses the native selection highlight instead of that tint when selected.
+  behind the Pinned section, Atmospheric Precision uses a shared indigo card, and Quiet
+  Instrument uses a shared subtle wash. Ember & Graphite uses a per-row ember wash with a
+  hover variant and a separate selection highlight. Classic uses a rounded tint for each
+  pinned row, replaced by the native selection highlight when selected.
 - Context menu: Pin / Unpin.
 - Shortcut: `Cmd+Shift+X` (and Sidebar → Pin / Unpin) toggles pin/unpin of the selected row.
 - Shortcuts: `Cmd+1`…`Cmd+9` (and Sidebar → Go to Bot/Session 1…9) select the N-th visible row in
@@ -118,9 +121,10 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   the context item whenever at least one side is non-zero) and the context size against the
   model's context window (`ctx 103k / 300k (34%)`). At >= 80% of the window the context item uses
   a warning color. The cumulative cost (`$0.29`, two decimals) is not a line item; it shows in the
-  context and token items' tooltips. Items that are false or empty are left out; an offline entry shows only
-  what is known (the model) or nothing. Most items come from the daemon `list` row the roster
-  refresh already fetched and update with the refresh cadence (P2); the context item comes from a
+  context and token items' tooltips. Items that are false or empty are left out. An offline row
+  can still show its known model and read-only thinking readout when supplied, plus the
+  roster-driven `⑂` toggle if the root has children (P10). Most items come from the daemon
+  `list` row already fetched during roster refresh (P2); the context item comes from a
   read-only session-scoped `get_session_stats` request, fetched when an entry is selected/attached
   and after each `turn_end` / `agent_end` / compaction event of the attached session — no polling
   beyond that. The fields are optional, so older daemons keep working (a missing context field
