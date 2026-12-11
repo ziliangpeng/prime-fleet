@@ -72,7 +72,7 @@ public struct SidebarListState: Equatable, Sendable {
         pinned.insert(key, at: min(max(index, 0), pinned.count))
     }
 
-    /// Records a successful send; this is the only thing that changes Recent order (P3).
+    /// Records a successful send for Recent ordering (P3).
     public mutating func recordSent(_ key: String, at date: Date) {
         lastSentAt[key] = date
     }
@@ -369,7 +369,7 @@ public extension AppState {
         updateList(.bots, with: list)
     }
 
-    /// Records a successful send; this is the only thing that changes Recent order (P3).
+    /// Records a successful send for Recent ordering (P3).
     mutating func recordSent(_ name: String, at date: Date) {
         var list = listState(.bots)
         list.recordSent(name, at: date)
@@ -407,29 +407,24 @@ public extension AppState {
 }
 
 /// Pure ordering function (P3), shared by both lists (#24): Pinned in user
-/// order, then Recent by last send, then by last activity.
+/// order, then Recent by last send, falling back to last activity.
 public func orderSidebar(_ entries: [SidebarEntry], state: SidebarListState) -> SidebarSections {
     // First-wins on duplicate keys (a roster glitch): trapping here would
     // take the whole sidebar down.
     let byKey = Dictionary(entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
     let pinned = state.pinned.compactMap { byKey[$0] }
     let pinnedKeys = Set(state.pinned)
-    let rest = entries.filter { !pinnedKeys.contains($0.key) }
-    let messaged = rest
-        .filter { state.lastSentAt[$0.key] != nil }
-        .sorted {
-            let a = state.lastSentAt[$0.key]!, b = state.lastSentAt[$1.key]!
-            return a != b ? a > b : $0.key < $1.key
-        }
-    let neverMessaged = rest
-        .filter { state.lastSentAt[$0.key] == nil }
-        .sorted {
-            switch ($0.lastActivityAt, $1.lastActivityAt) {
-            case let (a?, b?): return a != b ? a > b : $0.key < $1.key
+    let recent = entries
+        .filter { !pinnedKeys.contains($0.key) }
+        .sorted { a, b in
+            let aDate = state.lastSentAt[a.key] ?? a.lastActivityAt
+            let bDate = state.lastSentAt[b.key] ?? b.lastActivityAt
+            switch (aDate, bDate) {
+            case let (aDate?, bDate?) where aDate != bDate: return aDate > bDate
             case (nil, _?): return false
             case (_?, nil): return true
-            default: return $0.key < $1.key
+            default: return a.key < b.key
             }
         }
-    return SidebarSections(pinned: pinned, recent: messaged + neverMessaged)
+    return SidebarSections(pinned: pinned, recent: recent)
 }
