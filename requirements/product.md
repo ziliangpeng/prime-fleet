@@ -68,14 +68,19 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - The trailing activity indicator can show a spinner while the row is working or its last
   activity as a relative time (`2m`, `1h`, `3d`) when idle and known. Classic adds a `working` label;
   Field Index uses the spinner alone. On hover or selection, Atmospheric Precision replaces
-  either the spinner or the time with the archive action. Quiet Instrument hides only the
-  idle relative time; the working spinner stays visible.
+  either the spinner or the time with the archive action. If the row has a shortcut badge,
+  holding Command shows it instead of the activity indicator or the archive action. Quiet
+  Instrument hides only the idle relative time on hover or selection; the spinner stays visible.
 - Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
-- Each skin distinguishes Pinned from Recent in its own style. Field Index puts a moss wash
-  behind the Pinned section, Atmospheric Precision uses a shared indigo card, and Quiet
-  Instrument uses a shared subtle wash. Ember & Graphite uses a per-row ember wash with a
-  hover variant and a separate selection highlight. Classic uses a rounded tint for each
-  pinned row, replaced by the native selection highlight when selected.
+- Sidebar selection takes precedence over a row's hover styling. Pinned and hover styling
+  differ by skin:
+  - **Field Index:** moss wash behind the Pinned section and a moss wash on hovered rows.
+  - **Atmospheric Precision:** shared indigo card behind Pinned and a `rowHover` wash on hovered rows.
+  - **Quiet Instrument:** shared subtle wash behind Pinned and a neutral wash on hovered rows.
+  - **Ember & Graphite:** per-row ember wash for Pinned with a stronger hover wash; idle Recent
+    rows have no tint and get a neutral wash on hover.
+  - **Classic:** native list with rounded tint on pinned rows and no custom hover tint. The
+    native selection highlight replaces the pinned tint; hover still reveals the P12 row action.
 - Context menu: Pin / Unpin.
 - Shortcut: `Cmd+Shift+X` (and Sidebar → Pin / Unpin) toggles pin/unpin of the selected row.
 - Shortcuts: `Cmd+1`…`Cmd+9` (and Sidebar → Go to Bot/Session 1…9) select the N-th visible row in
@@ -122,8 +127,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   model's context window (`ctx 103k / 300k (34%)`). At >= 80% of the window the context item uses
   a warning color. The cumulative cost (`$0.29`, two decimals) is not a line item; it shows in the
   context and token items' tooltips. Items that are false or empty are left out. An offline row
-  can still show its known model and read-only thinking readout when supplied, plus the
-  roster-driven `⑂` toggle if the root has children (P10). Most items come from the daemon
+  can still show its known model and a read-only thinking readout. Even without `thinkingLevel`,
+  known model metadata can yield a derived label or `unknown`. A root with children retains its
+  roster-driven `⑂` toggle (P10). Most items come from the daemon
   `list` row already fetched during roster refresh (P2); the context item comes from a
   read-only session-scoped `get_session_stats` request, fetched when an entry is selected/attached
   and after each `turn_end` / `agent_end` / compaction event of the attached session — no polling

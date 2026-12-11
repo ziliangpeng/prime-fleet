@@ -60,7 +60,9 @@ its own and never reads or writes session files behind the daemon's back.
 - Bots = active entries of `fleet.json` (FleetOS layer; the daemon does not know about bots).
 - Online / working / last activity come from the daemon's session list (same data as
   `prime-agent list --all --json`, so saved and draft sessions are included); a row is online
-  when the daemon reports a live worker for it (`workerState` present).
+  when the daemon reports a live worker for it (`workerState` present). If an offline bot has
+  no daemon `lastActivityAt`, the app may use the session file's modification time (`mtime`)
+  as the fallback. It queries filesystem metadata only; it never reads session-file contents.
 - The Sessions sidebar list (P4) = root sessions (`rlmDepth` 0) from that same list, excluding
   active `fleet.json` entries and archived sessions; drafts and live/saved sessions are shown,
   subagents are never shown.
