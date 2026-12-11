@@ -68,9 +68,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - The trailing activity indicator can show a spinner while the row is working or its last
   activity as a relative time (`2m`, `1h`, `3d`) when idle and known. Classic adds a `working` label;
   Field Index uses the spinner alone. On hover or selection, Atmospheric Precision replaces
-  either the spinner or the time with the archive action. If the row has a shortcut badge,
-  holding Command shows it instead of the activity indicator or the archive action. Quiet
-  Instrument hides only the idle relative time on hover or selection; the spinner stays visible.
+  either the spinner or the time with the archive action. Quiet Instrument hides only the idle
+  relative time on hover or selection; the spinner stays visible.
 - Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
 - Sidebar selection takes precedence over a row's hover styling. Pinned and hover styling
   differ by skin:
@@ -86,7 +85,11 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Shortcuts: `Cmd+1`…`Cmd+9` (and Sidebar → Go to Bot/Session 1…9) select the N-th visible row in
   the sidebar (Pinned first, then Recent); numbers beyond the list length do nothing.
 - While the Command key is held, each of the first 9 visible rows shows its shortcut number
-  (a small trailing number capsule); releasing Command or the app losing focus hides them.
+  (a small trailing badge); releasing Command or the app losing focus hides the badge.
+  In **Atmospheric Precision**, it replaces both the activity indicator and the row action.
+  In **Field Index** and **Ember & Graphite**, it replaces the activity indicator but does not
+  hide the row action. In **Classic** and **Quiet Instrument**, it appears alongside whatever
+  activity indicator and row action are already visible.
 
 ## P5. Conversation pane — CONFIRMED
 
@@ -121,7 +124,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - The status line under the input bar shows what the selected bot or session is running:
   model (`model.name`, falling back to `model.id`), thinking level, current activity detail
   (compacting, quota parked, running bash, running tools, streaming — the most specific one),
-  running subagents, registered cron, queued messages (plus steering / follow-up counts), the
+  live subagents (P10), registered cron, queued messages (plus steering / follow-up counts), the
   cumulative input/output token counts (`257k in / 2.4k out`, token counts in k/M, shown next to
   the context item whenever at least one side is non-zero) and the context size against the
   model's context window (`ctx 103k / 300k (34%)`). At >= 80% of the window the context item uses
@@ -358,7 +361,8 @@ session data is ever deleted.
 
 - **Row action button**: a compact trailing icon button (SF Symbol
   `archivebox`), hidden at rest and shown while the row is hovered or
-  selected, on every row of both lists. Tooltip `Retire bot` in Bots,
+  selected, on every row of both lists. In Atmospheric Precision, a visible Command shortcut
+  badge replaces the row action (P4). Tooltip `Retire bot` in Bots,
   `Archive session` in Sessions. Each list's context menu carries the
   matching item (`Retire Bot…` / `Archive Session`).
 - **Retire Bot** (Bots list): opens a confirmation dialog (`Retire <name>?` —
