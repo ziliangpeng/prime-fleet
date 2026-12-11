@@ -598,14 +598,19 @@ public struct ConversationModel: Equatable, Sendable {
         }
     }
 
-    func traceUserEcho(in frame: DaemonEventFrame) -> String? {
+    /// Also returns filtered user text so a locally sent message can match
+    /// its echo even when it is intentionally absent from the transcript.
+    func traceUserEcho(in frame: DaemonEventFrame) -> (text: String, filtered: Bool)? {
         guard frame.sessionEventType == "message_start" || frame.sessionEventType == "message_end",
               let message = frame.value["event"]?["message"], message["role"]?.stringValue == "user"
         else { return nil }
+        if frame.sessionEventType == "message_end", pendingNonAssistantEnds["user", default: 0] > 0 {
+            return nil  // The matching message_start already supplied this echo.
+        }
         guard let text = extractUserDisplayText(message)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty, !text.hasPrefix("[harness-digest]"), classifyBracketedUserActivity(text) == nil
-        else { return nil }
-        return text
+              !text.isEmpty else { return nil }
+        let filtered = text.hasPrefix("[harness-digest]") || classifyBracketedUserActivity(text) != nil
+        return (text, filtered)
     }
 
     /// Whether a streaming delta was accepted but not yet re-projected

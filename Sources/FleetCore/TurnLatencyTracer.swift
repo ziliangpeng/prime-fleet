@@ -119,6 +119,7 @@ public final class TurnLatencyTracer: Sendable {
 
         var id: UUID { record.turnTraceId }
         var wasBusy: Bool { record.wasBusy }
+        var mode: SendMode { record.sendMode }
         var needsProjection: Bool { record.sendToFirstReasoningMs == nil || record.sendToFirstTextMs == nil }
 
         init(tracer: TurnLatencyTracer, wasOffline: Bool, wasBusy: Bool, mode: SendMode) {

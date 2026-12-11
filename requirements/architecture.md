@@ -59,10 +59,15 @@ its own and never reads or writes session files behind the daemon's back.
   are serialized off the main actor and best-effort. The 5 MB cap keeps two files: the active log
   and its `.1` predecessor. Tests can inject a log URL or sink; demo mode does not log.
 - The trace uses `ContinuousClock` for send-to-pending, offline wake, acceptance, first socket
-  event, first projected non-empty reasoning and text, and completion. Live traces use the daemon's
-  user echo to distinguish queued sends from already-running work; projection spans measure the
-  model publishing to the UI, not screen paint. If the session is not attached or its stream is
-  lost before completion, the record is marked `unobserved` and missing spans are omitted.
+  event, first projected non-empty reasoning and text, and completion. Live traces match the daemon's
+  user echo, including echoes filtered out of the normal transcript, against local sends. For equal
+  text, steer takes priority over follow-up, in send order within each mode. The daemon supplies no
+  client turn ID, so concurrent clients sending the same text can make this match ambiguous.
+  A busy follow-up normally waits for the previous agent run to end; the next opening event is
+  retained if it has a matching echo. At `agent_end`, an eligible send with no attributable echo
+  is recorded as `unobserved`, without response timings. A send without an attachment or whose
+  attachment is lost is also `unobserved`; missing spans are omitted. Projection spans measure
+  the model publishing to the UI, not screen paint.
 - Trace records allow only generated trace IDs, timing, fixed event/mode/outcome labels, flags,
   and tool/coalescer counts. Never include any conversation or reasoning content, tool arguments or
   output, session names or keys, paths, or credentials. No abort control is implemented, so the

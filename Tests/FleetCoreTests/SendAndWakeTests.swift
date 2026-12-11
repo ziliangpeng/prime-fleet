@@ -388,6 +388,97 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     #expect(!json.keys.contains("abort_clicked") && !json.keys.contains("abort_visual_stopped_ms"))
 }
 
+@MainActor private func makeAttachedTracedViewModel(dir: URL, busy: Bool) async throws
+    -> (FleetViewModel, FakeHandle, TurnLatencyTracer, URL) {
+    let log = dir.appendingPathComponent("turn-latency.jsonl")
+    let tracer = TurnLatencyTracer(logURL: log)
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name":"bot-alpha","sessionId":"fake-session-alpha","status":"active"}"#)
+    let lister = FakeLister(sessions: [DaemonSessionInfo(
+        activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: busy ? "working" : "idle", hasLiveWorker: true
+    )])
+    let attacher = FakeAttacher(snapshots: ["live-alpha": fakeSnapshot(sessionId: "live-alpha", working: busy)])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister), attacher: attacher,
+        sender: FakeSender(), turnLatencyTracer: tracer
+    )
+    await vm.refreshNow()
+    let attached = await waitUntil { vm.connectionState == .attached }
+    try #require(attached)
+    return (vm, try #require(attacher.latestHandle(for: "live-alpha")), tracer, log)
+}
+
+@Test @MainActor func turnLatencyPrefersSteerOverQueuedIdenticalFollowUp() async throws {
+    let dir = makeTempDir("pf-trace-queue")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (vm, handle, tracer, log) = try await makeAttachedTracedViewModel(dir: dir, busy: true)
+    let prompt = "Identical fake prompt"
+    await vm.sendQuickReply(prompt, mode: .followUp)
+    await vm.sendQuickReply(prompt, mode: .steer)
+    try #require(vm.currentPendingMessages.count == 2)
+    let followUpID = vm.currentPendingMessages[0].id
+    let steerID = vm.currentPendingMessages[1].id
+    let fields: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string(prompt)])]
+    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 2, fields: fields))
+    handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 3, fields: fields))
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 4))
+    let idle = await waitUntil { !vm.isSelectedEntryWorking }
+    try #require(idle)
+    await tracer.drain()
+    let first = try readTraceRecords(log)
+    #expect(first.map(\.turnTraceId) == [steerID])
+    #expect(first.map(\.sendMode) == [.steer])
+
+    handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 5))
+    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 6, fields: fields))
+    handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 7, fields: fields))
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 8))
+    let applied = await waitUntil { vm.conversation.resumeCursor?.sequence == 8 }
+    try #require(applied)
+    await tracer.drain()
+    let records = try readTraceRecords(log)
+    #expect(records.map(\.turnTraceId) == [steerID, followUpID])
+    #expect(records.map(\.sendMode) == [.steer, .followUp])
+    #expect(records.map(\.eventKind) == [.messageStart, .turnStart])
+    #expect(records.map(\.outcome) == [.completed, .completed])
+    #expect(records.allSatisfy { $0.wasBusy && $0.sendToFirstEventMs != nil })
+}
+
+@Test(arguments: [true, false])
+@MainActor func turnLatencyClosesFilteredOrMissingEchoAtAgentEnd(includeEcho: Bool) async throws {
+    let dir = makeTempDir("pf-trace-echo")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (vm, handle, tracer, log) = try await makeAttachedTracedViewModel(dir: dir, busy: false)
+    let prompt = "[fleet] from: bot-fake Only a test"
+    await vm.sendQuickReply(prompt)
+    let id = try #require(vm.currentPendingMessages.first?.id)
+    handle.push(traceFrame("agent_start", liveId: "live-alpha", sequence: 2))
+    if includeEcho {
+        let fields: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string(prompt)])]
+        handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 3, fields: fields))
+        handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 4, fields: fields))
+    }
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 5))
+    let applied = await waitUntil { vm.conversation.resumeCursor?.sequence == 5 }
+    try #require(applied)
+    await tracer.drain()
+    let records = try readTraceRecords(log)
+    #expect(vm.connectionState == .attached)
+    #expect(records.map(\.turnTraceId) == [id])
+    #expect(records.map(\.outcome) == [includeEcho ? .completed : .unobserved])
+    #expect(records.first?.sendToAcceptedMs != nil)
+    #expect(records.first?.eventKind == (includeEcho ? .agentStart : nil))
+    #expect(!(try String(contentsOf: log, encoding: .utf8)).contains(prompt))
+}
+
+private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    return try Data(contentsOf: log).split(separator: 0x0A).map {
+        try decoder.decode(TurnLatencyTracer.Record.self, from: Data($0))
+    }
+}
+
 // MARK: - Composer IME / Return key logic
 
 /// `ComposerKeyLogic.actionForReturnSelector` maps the real `doCommandBy:`
