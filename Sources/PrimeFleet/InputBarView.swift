@@ -556,20 +556,6 @@ struct StatusLineView: View {
         return ""
     }
 
-    /// The ⑂ item's tooltip (issue #50): the running names, plus how to open
-    /// the panel.
-    private func subagentsTooltip(_ info: SubagentLineInfo?) -> String {
-        var lines: [String] = []
-        if let info, !info.runningNames.isEmpty {
-            lines.append("Running: " + info.runningNames.joined(separator: ", "))
-        }
-        if info?.hasUnopenedFailure == true {
-            lines.append("A subagent failed")
-        }
-        lines.append("Show the subagent tree (Cmd+Option+I)")
-        return lines.joined(separator: "\n")
-    }
-
     /// The context-window warning (issue #89): only this case still confirms
     /// a model switch — every other pick sends `set_model` immediately.
     private var modelConfirmationTitle: String {
@@ -672,21 +658,21 @@ struct StatusLineView: View {
 
         case let .subagents(info):
             // Issue #50: the ⑂ item toggles the subagent tree panel
-            // (replacing the issue #38 popover). Highlighted with running
-            // descendants, dim without, red while a failed descendant is
-            // unopened.
+            // (replacing the issue #38 popover).
             Button {
                 viewModel.toggleSubagentPanel()
             } label: {
                 Text(item.text)
             }
             .buttonStyle(.plain)
-            .foregroundStyle(
-                info?.hasUnopenedFailure == true
-                    ? skin.statusError
-                    : (info?.runningCount ?? 0) > 0 ? skin.accent : Color.secondary
-            )
-            .help(subagentsTooltip(info))
+            .foregroundStyle(SubagentLinePresentation.tint(
+                info,
+                failure: skin.statusError,
+                running: skin.accent,
+                idle: .primary,
+                empty: .secondary
+            ))
+            .help(SubagentLinePresentation.tooltip(info))
 
         case .cron(_):
             // Issue #111: active heartbeats (fetched proactively) render in

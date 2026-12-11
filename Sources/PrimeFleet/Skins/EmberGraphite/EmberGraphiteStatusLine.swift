@@ -59,19 +59,6 @@ struct EmberGraphiteStatusLine: View {
         return "Cumulative input/output tokens"
     }
 
-    /// The ⑂ item's tooltip: the running names plus how to open the panel.
-    private func subagentsTooltip(_ info: SubagentLineInfo?) -> String {
-        var lines: [String] = []
-        if let info, !info.runningNames.isEmpty {
-            lines.append("Running: " + info.runningNames.joined(separator: ", "))
-        }
-        if info?.hasUnopenedFailure == true {
-            lines.append("A subagent failed")
-        }
-        lines.append("Show the subagent tree (Cmd+Option+I)")
-        return lines.joined(separator: "\n")
-    }
-
     /// The context-window warning (issue #89): only this case still confirms
     /// a model switch.
     private var modelConfirmationTitle: String {
@@ -250,15 +237,14 @@ struct EmberGraphiteStatusLine: View {
         }
     }
 
-    /// The ⑂ tree toggle: the bordered pill, ember while the panel is open,
-    /// red while a failed descendant is unopened.
+    /// The ⑂ tree toggle: a bordered pill with a wash while the panel is open.
     private func treeToggle(info: SubagentLineInfo?) -> some View {
         let isOn = viewModel.isSubagentPanelVisible
         let isFailed = info?.hasUnopenedFailure == true
         return Button {
             viewModel.toggleSubagentPanel()
         } label: {
-            Text(treeLabel(info: info))
+            Text(StatusLineItem.subagents(info).text)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 1)
                 .background(
@@ -280,20 +266,15 @@ struct EmberGraphiteStatusLine: View {
                 )
         }
         .buttonStyle(.plain)
-        .foregroundStyle(
-            isFailed
-                ? EmberGraphitePalette.red
-                : isOn ? EmberGraphitePalette.accent : EmberGraphitePalette.dim
-        )
+        .foregroundStyle(SubagentLinePresentation.tint(
+            info,
+            failure: EmberGraphitePalette.red,
+            running: EmberGraphitePalette.accent,
+            idle: EmberGraphitePalette.text,
+            empty: EmberGraphitePalette.dim
+        ))
         .font(.system(size: 11, weight: isOn ? .semibold : .regular))
-        .help(subagentsTooltip(info))
-    }
-
-    private func treeLabel(info: SubagentLineInfo?) -> String {
-        if let info {
-            return "⑂ \(info.runningCount)"
-        }
-        return "⑂ subagents"
+        .help(SubagentLinePresentation.tooltip(info))
     }
 
     // MARK: - Menus

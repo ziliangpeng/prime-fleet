@@ -15,7 +15,7 @@ import Foundation
 /// The outcome axis of one tree node (issue #50). The worker axis is
 /// `SubagentNode.workerLoaded`.
 public enum SubagentOutcome: Equatable, Sendable {
-    /// A live worker is running a turn (`activity` "working").
+    /// A live worker is running a turn or a shell command.
     case running
     /// A live worker is parked between turns.
     case idle
@@ -128,8 +128,12 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
         childNodes.flatMap { [$0] + $0.descendants }
     }
 
-    /// The running descendants of this node (running subtree readout of the
-    /// status line's `⑂ N`, issue #50), excluding the node itself.
+    /// The live descendants of this node, excluding the node itself.
+    public var liveDescendants: [SubagentNode] {
+        descendants.filter { $0.outcome == .running || $0.outcome == .idle }
+    }
+
+    /// The actively running descendants, excluding the node itself.
     public var runningDescendants: [SubagentNode] {
         descendants.filter { $0.outcome == .running }
     }
@@ -301,6 +305,7 @@ public struct SubagentForest: Sendable {
             let busy = row.activity == "working"
                 || (row.status?.isRunningTools ?? false)
                 || (row.status?.isStreaming ?? false)
+                || (row.status?.isBashRunning ?? false)
             return busy ? .running : .idle
         }
         return .done
@@ -426,28 +431,34 @@ public enum SubagentAttention {
     }
 }
 
-/// What the status line's ⑂ item shows (issue #50): the running-descendant
-/// count with names for the tooltip, and the unopened-failure tint.
+/// The status line's ⑂ count, tooltip names, and unopened-failure tint.
 public struct SubagentLineInfo: Equatable, Sendable {
-    /// Running descendants of the selected root; the `N` in `⑂ N`.
+    /// Descendants that are actively running, for the accent tint.
     public let runningCount: Int
-    /// The running descendants' names, for the item's tooltip.
     public let runningNames: [String]
+    /// Live descendants between turns, for the tooltip.
+    public let idleNames: [String]
     /// A failed descendant the user has not seen yet (red tint).
     public let hasUnopenedFailure: Bool
 
-    public init(runningCount: Int, runningNames: [String], hasUnopenedFailure: Bool) {
+    public var liveCount: Int { runningCount + idleNames.count }
+    public var displayCount: Int { liveCount }
+
+    public init(runningCount: Int, runningNames: [String], idleNames: [String], hasUnopenedFailure: Bool) {
         self.runningCount = runningCount
         self.runningNames = runningNames
+        self.idleNames = idleNames
         self.hasUnopenedFailure = hasUnopenedFailure
     }
 
     /// The readout of one root's tree (issue #50).
     public init(tree: SubagentNode, panelOpenedAt: Date?) {
-        let running = tree.runningDescendants
+        let live = tree.liveDescendants
+        let running = live.filter { $0.outcome == .running }
         self.init(
             runningCount: running.count,
             runningNames: running.map(\.name),
+            idleNames: live.filter { $0.outcome == .idle }.map(\.name),
             hasUnopenedFailure: SubagentAttention.needsAttention(tree: tree, panelOpenedAt: panelOpenedAt)
         )
     }

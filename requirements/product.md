@@ -239,7 +239,8 @@ Developer ID signing.
   are read. Rows whose parent path matches nothing are orphans and stay out of the tree.
 - A node's status has two axes: outcome (running, idle, done, cancelled, error — from the row's
   liveness and activity, `taskState`/`statusLabel` when the daemon reports them) and worker
-  (loaded = filled dot, unloaded = hollow dot).
+  (loaded = filled dot, unloaded = hollow dot). A live worker with `isBashRunning` is running
+  even when the row's activity is idle.
 - The panel shows the tree only: root, children indented, grandchildren further, in stable spawn
   order (`created`). Running and idle nodes come first; error nodes always stay visible (red);
   done/cancelled nodes fold into one `+ N finished` row (newest first once expanded, with a filter
@@ -259,9 +260,10 @@ Developer ID signing.
   only: full task plus a final answer preview (from the parent's child-terminal notice data or the
   roster row); no wake, no load button. A deleted viewed child falls back to its parent with a
   notice; new children never move the selection. Opening a failed child clears the red dot.
-- The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = running
-  descendants (highlighted when N > 0, dim otherwise), its tooltip lists the running names, and a
-  red tint marks a failed descendant the user has not yet seen.
+- The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = live
+  descendants (running + idle). The count uses the accent color while any descendant is running,
+  normal text color when all live descendants are idle, and dim text when none are live. An unseen
+  failure takes precedence and tints it red. The tooltip lists running and live-idle names separately.
 - The parent's conversation shows one clickable spawn line where a subagent was spawned:
   `⑂ name · status · Open ›` (issue #52). Live `rlm_child_update` session events add the line at
   the end of the conversation (the event never appears in the attach snapshot); for finished
