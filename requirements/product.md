@@ -313,8 +313,11 @@ Developer ID signing.
   select the root row in the tree panel to return directly to the root. Atmospheric Precision,
   Field Index, and Ember & Graphite also provide a return-to-root button in the child view.
   `Cmd+[` (Go to Parent Subagent) moves up one level per press. The child view has a tinted
-  header strip with a clickable breadcrumb (root › child › grandchild), status, model, duration, ctx and a
-  collapsible task prompt. A child whose worker is loaded shows its live transcript
+  header strip with a clickable breadcrumb (root › child › grandchild), status, model, duration,
+  and ctx. Classic and Atmospheric Precision put the collapsible task prompt in the child header;
+  Quiet Instrument and Ember & Graphite put a task card in the child body, above the live
+  transcript when shown. Field Index shows the task disclosure only in the unloaded or finished
+  child's summary. A child whose worker is loaded shows its live transcript
   read-only — attached only while it is viewed, detached on leaving; the input box is replaced by
   "Read-only — talk to the parent". Classic, Atmospheric Precision, and Quiet Instrument keep the
   counted `⑂` button in the read-only child footer; Quiet Instrument also has a `sidebar.right`
@@ -322,9 +325,12 @@ Developer ID signing.
   bar; Ember & Graphite uses the shared menu / `Cmd+Option+I` shortcut
   (no footer `⑂` button in the child view). Nothing is ever sent to a child. An unloaded or
   finished child shows a summary page only: full task plus a final answer preview (from the
-  parent's child-terminal notice data or the roster row); no wake, no load button. A deleted
-  viewed child falls back to its parent with a notice; new children never move the selection.
-  Opening a failed child clears the red dot.
+  parent's child-terminal notice data or the roster row); no wake, no load button. When a viewed
+  descendant disappears, the view model falls back to its parent if still listed, otherwise to
+  the root, and records a notice if the previous path identifies the missing child. Classic,
+  Field Index, and Quiet Instrument show the notice in the root view, not when the fallback is
+  another child view. Atmospheric Precision and Ember & Graphite show it in the child view.
+  New children never move the selection. Opening a failed child clears the red dot.
 - The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = live
   descendants (running + idle). The count uses the accent color while any descendant is running,
   normal text color when all live descendants are idle, and dim text when none are live. An unseen
