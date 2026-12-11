@@ -74,45 +74,18 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
     #expect(sections.recent.isEmpty)
 }
 
-@Test func recentSortsMessagedBotsByLastSentAtNewestFirst() {
+@Test func recentSortsByLastActivityAtRegardlessOfLastSentAt() {
     let bots = [
         bot("bot-alpha", date("2026-01-01T00:00:00Z")),
-        bot("bot-beta", date("2026-01-02T00:00:00Z")),
-        bot("bot-gamma", date("2026-01-03T00:00:00Z")),
-    ]
-    var state = AppState()
-    state.lastSentAt = [
-        "bot-alpha": date("2026-02-03T00:00:00Z"),
-        "bot-beta": date("2026-02-01T00:00:00Z"),
-        "bot-gamma": date("2026-02-02T00:00:00Z"),
-    ]
-    let sections = orderSidebar(bots, state: state.listState(.bots))
-    #expect(names(sections.recent) == ["bot-alpha", "bot-gamma", "bot-beta"])
-}
-
-@Test func neverMessagedBotsSortByActivityAlongsideMessagedBots() {
-    let bots = [
-        bot("bot-alpha", date("2026-01-05T00:00:00Z")),
-        bot("bot-beta", date("2026-01-07T00:00:00Z")),
-        bot("bot-gamma", date("2026-01-04T00:00:00Z")),
-    ]
-    let state = SidebarListState(lastSentAt: ["bot-gamma": date("2026-01-06T00:00:00Z")])
-    let sections = orderSidebar(bots, state: state)
-    #expect(names(sections.recent) == ["bot-beta", "bot-gamma", "bot-alpha"])
-}
-
-@Test func newlyCreatedBotRanksAboveOlderSendsAndBackgroundActivityDoesNotOverrideSend() {
-    let bots = [
-        bot("bot-alpha", date("2026-01-04T00:00:00Z")), // Older send, latest background activity.
-        bot("bot-beta", date("2026-01-02T00:00:00Z")),
-        bot("bot-new", date("2026-01-03T00:00:00Z")),
+        bot("bot-beta", date("2026-01-03T00:00:00Z")),
+        bot("bot-gamma", date("2026-01-02T00:00:00Z")),
     ]
     let state = SidebarListState(lastSentAt: [
-        "bot-alpha": date("2026-01-01T00:00:00Z"),
-        "bot-beta": date("2026-01-02T00:00:00Z"),
+        "bot-alpha": date("2026-02-03T00:00:00Z"),
+        "bot-beta": date("2026-02-01T00:00:00Z"),
     ])
     let sections = orderSidebar(bots, state: state)
-    #expect(names(sections.recent) == ["bot-new", "bot-beta", "bot-alpha"])
+    #expect(names(sections.recent) == ["bot-beta", "bot-gamma", "bot-alpha"])
 }
 
 @Test func recentSortsNilDatesLastAndBreaksTiesByKey() {
@@ -121,32 +94,12 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
         bot("bot-beta", nil),
         bot("bot-delta", timestamp),
         bot("bot-alpha", nil),
-        bot("bot-charlie", nil),
+        bot("bot-charlie", timestamp),
     ]
-    let state = SidebarListState(lastSentAt: ["bot-charlie": timestamp])
+    let state = SidebarListState(lastSentAt: ["bot-beta": timestamp, "bot-delta": timestamp])
     let expected = ["bot-charlie", "bot-delta", "bot-alpha", "bot-beta"]
     #expect(names(orderSidebar(bots, state: state).recent) == expected)
     #expect(names(orderSidebar(bots.reversed(), state: state).recent) == expected)
-}
-
-@Test func sendingChangesOrderSelectingOrSeenDoesNot() {
-    let bots = [
-        bot("bot-alpha", date("2026-01-05T00:00:00Z")),
-        bot("bot-beta", date("2026-01-04T00:00:00Z")),
-    ]
-    var before = AppState()
-    before.lastSentAt = ["bot-alpha": date("2026-02-01T00:00:00Z")]
-    let baseline = orderSidebar(bots, state: before.listState(.bots))
-
-    var after = before
-    after.recordSeen("bot-beta", at: date("2026-03-01T00:00:00Z"))
-    after.selected = "bot-beta"
-    let untouched = orderSidebar(bots.reversed(), state: after.listState(.bots))
-    #expect(untouched == baseline)
-
-    after.recordSent("bot-beta", at: date("2026-03-02T00:00:00Z"))
-    let moved = orderSidebar(bots, state: after.listState(.bots))
-    #expect(names(moved.recent) == ["bot-beta", "bot-alpha"])
 }
 
 @Test func pinGoesToEndOfPinnedAndDoesNotDuplicate() {
@@ -170,7 +123,7 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
     state.unpin("bot-alpha")
     let sections = orderSidebar(bots, state: state.listState(.bots))
     #expect(sections.pinned.isEmpty)
-    #expect(names(sections.recent) == ["bot-beta", "bot-alpha"])
+    #expect(names(sections.recent) == ["bot-alpha", "bot-beta"])
 }
 
 @Test func moveReordersWithinPinnedAndClamps() {

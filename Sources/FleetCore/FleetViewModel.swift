@@ -1005,7 +1005,7 @@ public final class FleetViewModel {
     }
 
     /// Shared send pipeline for typed drafts, voice transcripts and quick replies:
-    /// wakes offline rows, attaches, records `lastSentAt` and updates Recent order.
+    /// wakes offline rows, attaches, and records `lastSentAt`.
     /// Only a typed send supplies `draftToRestoreOnFailure`; it consumes the
     /// draft and restores it on failure if the user hasn't entered a new one.
     private func deliverMessage(
