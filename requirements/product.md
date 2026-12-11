@@ -309,10 +309,11 @@ Developer ID signing.
 - Selection: the sidebar selection picks the root; the tree selection (a node in that root's tree,
   the root by default) lives in the panel. Switching the sidebar row resets the tree selection to
   the root. Arrows move the tree selection; Return selects. The main pane follows the tree
-  selection: a selected child replaces the root conversation until the user returns to the root
-  (breadcrumb click, `Cmd+[`, or selecting the root in the panel). The child view has a tinted
-  header strip with a clickable breadcrumb (root › child › grandchild), status, model, duration,
-  ctx and a collapsible task prompt. A child whose worker is loaded shows its live transcript
+  selection: a selected child replaces the root conversation. Click the root breadcrumb or
+  select the root row in the sidebar or tree panel to return directly to the root. `Cmd+[` (Go to
+  Parent Subagent) moves up one level per press. The child view has a tinted header strip with
+  a clickable breadcrumb (root › child › grandchild), status, model, duration, ctx and a
+  collapsible task prompt. A child whose worker is loaded shows its live transcript
   read-only — attached only while it is viewed, detached on leaving; the input box is replaced by
   "Read-only — talk to the parent". Classic, Atmospheric Precision, and Quiet Instrument keep the
   counted `⑂` button in the read-only child footer; Field Index keeps its separate tree-panel
