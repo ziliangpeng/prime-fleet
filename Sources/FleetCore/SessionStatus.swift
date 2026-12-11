@@ -153,7 +153,7 @@ public enum StatusLineItem: Equatable, Sendable {
     case activity(String)
     /// Running subagents (issue #38); issue #50 turns it into the subagent
     /// tree panel's entry point: with a tree readout it shows `⑂ N` (N =
-    /// running descendants) and toggles the panel, without one it keeps the
+    /// live descendants) and toggles the panel, without one it keeps the
     /// legacy `⑂ subagents` label from `hasRunningSubagents`.
     case subagents(SubagentLineInfo?)
     /// Heartbeats / registered cron; opens the heartbeats popover (issue
@@ -179,7 +179,7 @@ public enum StatusLineItem: Equatable, Sendable {
         case let .activity(detail): return detail
         case let .subagents(info):
             if let info {
-                return "⑂ \(info.runningCount)"
+                return "⑂ \(info.displayCount)"
             }
             return "⑂ subagents"
         case let .cron(label): return "⏱ \(label)"

@@ -210,7 +210,7 @@ struct AtmosphericPrecisionStatusLine: View {
                 HStack(spacing: 5) {
                     Text("⑂")
                         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    Text("\(info.runningCount)")
+                    Text("\(info.displayCount)")
                         .monospacedDigit()
                 }
                 .padding(.horizontal, 8)
@@ -235,17 +235,17 @@ struct AtmosphericPrecisionStatusLine: View {
                             lineWidth: 1
                         )
                 )
-                .foregroundStyle(
-                    info.hasUnopenedFailure
-                        ? skin.statusError
-                        : (viewModel.isSubagentPanelVisible || info.runningCount > 0
-                            ? skin.accent
-                            : AtmosphericPrecisionPalette.textSecondary)
-                )
+                .foregroundStyle(SubagentLinePresentation.tint(
+                    info,
+                    failure: skin.statusError,
+                    running: skin.accent,
+                    idle: AtmosphericPrecisionPalette.textSecondary,
+                    empty: AtmosphericPrecisionPalette.textTertiary
+                ))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(subagentsTooltip(info))
+            .help(SubagentLinePresentation.tooltip(info))
         }
     }
 
@@ -315,18 +315,6 @@ struct AtmosphericPrecisionStatusLine: View {
         }
         .foregroundStyle(AtmosphericPrecisionPalette.textSecondary)
         .contentShape(Rectangle())
-    }
-
-    private func subagentsTooltip(_ info: SubagentLineInfo?) -> String {
-        var lines: [String] = []
-        if let info, !info.runningNames.isEmpty {
-            lines.append("Running: " + info.runningNames.joined(separator: ", "))
-        }
-        if info?.hasUnopenedFailure == true {
-            lines.append("A subagent failed")
-        }
-        lines.append("Show the subagent tree (Cmd+Option+I)")
-        return lines.joined(separator: "\n")
     }
 
     private func contextTooltip() -> String {

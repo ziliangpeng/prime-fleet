@@ -847,18 +847,6 @@ struct QuietInstrumentStatusLine: View {
         return "Cumulative input/output tokens"
     }
 
-    private func subagentsTooltip(_ info: SubagentLineInfo?) -> String {
-        var lines: [String] = []
-        if let info, !info.runningNames.isEmpty {
-            lines.append("Running: " + info.runningNames.joined(separator: ", "))
-        }
-        if info?.hasUnopenedFailure == true {
-            lines.append("A subagent failed")
-        }
-        lines.append("Show the subagent tree (⌘⌥I)")
-        return lines.joined(separator: "\n")
-    }
-
     @ViewBuilder
     private func itemView(for item: StatusLineItem) -> some View {
         switch item {
@@ -888,13 +876,13 @@ struct QuietInstrumentStatusLine: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(
-                info?.hasUnopenedFailure == true
-                    ? QuietInstrumentPalette.red
-                    : (info?.runningCount ?? 0) > 0
-                        ? QuietInstrumentPalette.accent
-                        : QuietInstrumentPalette.ink3
-            )
+            .foregroundStyle(SubagentLinePresentation.tint(
+                info,
+                failure: QuietInstrumentPalette.red,
+                running: QuietInstrumentPalette.accent,
+                idle: QuietInstrumentPalette.ink2,
+                empty: QuietInstrumentPalette.ink3
+            ))
             .background(
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(
@@ -905,7 +893,7 @@ struct QuietInstrumentStatusLine: View {
                                 : Color.clear
                     )
             )
-            .help(subagentsTooltip(info))
+            .help(SubagentLinePresentation.tooltip(info, shortcut: "⌘⌥I"))
 
         case .cron:
             Button {

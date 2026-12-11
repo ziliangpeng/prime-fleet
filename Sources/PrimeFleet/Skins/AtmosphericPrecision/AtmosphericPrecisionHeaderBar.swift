@@ -109,21 +109,26 @@ struct AtmosphericPrecisionHeaderBar: View {
         .help("Pin / Unpin (Cmd+Shift+X)")
     }
 
-    /// The subagent-panel toggle: the design's ⑂ readout with the running
-    /// descendant count, highlighted while any run, red while a failure is
-    /// unopened (Cmd+Option+I).
+    /// The subagent-panel toggle with the live descendant count (Cmd+Option+I).
     private var subagentToggle: some View {
         let info = viewModel.selectedSubagentLineInfo
         let hasFailure = info?.hasUnopenedFailure == true
         let running = info?.runningCount ?? 0
         let isActive = viewModel.isSubagentPanelVisible
+        let tint = SubagentLinePresentation.tint(
+            info,
+            failure: skin.statusError,
+            running: skin.accent,
+            idle: AtmosphericPrecisionPalette.textSecondary,
+            empty: AtmosphericPrecisionPalette.textTertiary
+        )
         return Button {
             viewModel.toggleSubagentPanel()
         } label: {
             HStack(spacing: 5) {
                 Text("⑂")
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
-                Text("\(running)")
+                Text("\(info?.displayCount ?? 0)")
                     .font(.system(size: 12, weight: .medium))
                     .monospacedDigit()
             }
@@ -153,29 +158,13 @@ struct AtmosphericPrecisionHeaderBar: View {
             .contentShape(Rectangle())
             .modifier(AtmosphericPrecisionHoverFill(
                 fill: AtmosphericPrecisionPalette.rowHover,
-                resting: hasFailure
-                    ? skin.statusError
-                    : isActive || running > 0
-                        ? skin.accent
-                        : AtmosphericPrecisionPalette.textSecondary,
-                hovered: AtmosphericPrecisionPalette.textPrimary,
+                resting: tint,
+                hovered: tint,
                 cornerRadius: 6
             ))
         }
         .buttonStyle(.plain)
-        .help(subagentsTooltip(info))
-    }
-
-    private func subagentsTooltip(_ info: SubagentLineInfo?) -> String {
-        var lines: [String] = []
-        if let info, !info.runningNames.isEmpty {
-            lines.append("Running: " + info.runningNames.joined(separator: ", "))
-        }
-        if info?.hasUnopenedFailure == true {
-            lines.append("A subagent failed")
-        }
-        lines.append("Show the subagent tree (Cmd+Option+I)")
-        return lines.joined(separator: "\n")
+        .help(SubagentLinePresentation.tooltip(info))
     }
 }
 

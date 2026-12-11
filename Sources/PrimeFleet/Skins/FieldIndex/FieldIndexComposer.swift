@@ -559,29 +559,23 @@ struct FieldIndexStatsLine: View {
     }
 
     /// The study's tree switch (`.treeSwitch`): the ⑂ count in the 650
-    /// weight — moss while subagents run, red on an unopened failure, weak
-    /// at rest — toggling the subagent panel.
+    /// weight, toggling the subagent panel.
     private func treeSwitch(info: SubagentLineInfo?) -> some View {
         Button {
             viewModel.toggleSubagentPanel()
         } label: {
-            Text(itemText(info))
+            Text(StatusLineItem.subagents(info).text)
         }
         .buttonStyle(.plain)
         .font(.system(size: 9, weight: .semibold, design: .monospaced))
-        .foregroundStyle(
-            info?.hasUnopenedFailure == true
-                ? skin.statusError
-                : (info?.runningCount ?? 0) > 0
-                    ? skin.accent
-                    : FieldIndexPalette.mutedSage
-        )
-        .help(subagentsTooltip(info))
-    }
-
-    private func itemText(_ info: SubagentLineInfo?) -> String {
-        if let info { return "⑂ \(info.runningCount)" }
-        return "⑂ subagents"
+        .foregroundStyle(SubagentLinePresentation.tint(
+            info,
+            failure: skin.statusError,
+            running: skin.accent,
+            idle: .primary,
+            empty: FieldIndexPalette.mutedSage
+        ))
+        .help(SubagentLinePresentation.tooltip(info))
     }
 
     // MARK: - Menus
@@ -682,18 +676,6 @@ struct FieldIndexStatsLine: View {
             return "Cumulative usage: \(usage)"
         }
         return ""
-    }
-
-    private func subagentsTooltip(_ info: SubagentLineInfo?) -> String {
-        var lines: [String] = []
-        if let info, !info.runningNames.isEmpty {
-            lines.append("Running: " + info.runningNames.joined(separator: ", "))
-        }
-        if info?.hasUnopenedFailure == true {
-            lines.append("A subagent failed")
-        }
-        lines.append("Show the subagent tree (Cmd+Option+I)")
-        return lines.joined(separator: "\n")
     }
 }
 

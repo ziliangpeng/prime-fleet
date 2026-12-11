@@ -281,7 +281,38 @@ private func childRow(
     #expect(tree?.childNodes.first?.name == "Summarize the fake quarterly metrics report.")
 }
 
+@Test func bashRunningClassifiesALiveChildAsRunning() throws {
+    let value: JSONValue = .object([
+        "activeSessionId": .string("sub-1"),
+        "rlmDepth": .int(1),
+        "workerState": .string("ready"),
+        "activity": .string("idle"),
+        "isBashRunning": .bool(true),
+    ])
+    let child = try #require(DaemonSessionInfo(value: value))
+    #expect(child.status?.isBashRunning == true)
+    #expect(child.status?.isRunningTools == false)
+    #expect(child.status?.isStreaming == false)
+    #expect(SubagentForest.outcome(of: child) == .running)
+}
+
 // MARK: - Counts and the status-line readout
+
+@Test func lineCountsIdleWorkersEvenWhenNoneAreRunning() throws {
+    let parentFile = "/tmp/pf-tree/root-1.jsonl"
+    let rows = [
+        rootRow(id: "root-1", working: true),
+        childRow(id: "sub-alpha", name: "worker-alpha", parentFile: parentFile, depth: 1),
+        childRow(id: "sub-beta", name: "worker-beta", parentFile: parentFile, depth: 1),
+    ]
+    let tree = try #require(SubagentForest.build(rows: rows).trees["root-1"])
+    let info = SubagentLineInfo(tree: tree, panelOpenedAt: nil)
+    #expect(info.liveCount == 2)
+    #expect(info.runningCount == 0)
+    #expect(info.runningNames.isEmpty)
+    #expect(info.idleNames == ["worker-alpha", "worker-beta"])
+    #expect(StatusLineItem.subagents(info).text == "⑂ 2")
+}
 
 @Test func countsReadTheWholeSubtree() {
     let rows = [
@@ -298,6 +329,7 @@ private func childRow(
     let running = tree.runningDescendants
     #expect(running.map { $0.id } == ["sub-run", "sub-nested"])
     #expect(running.map { $0.name } == ["run-worker", "nested-worker"])
+    #expect(tree.liveDescendants.map(\.id) == ["sub-run", "sub-idle", "sub-nested"])
     #expect(tree.finishedDescendants.count == 2)
     #expect(tree.errorDescendants.count == 1)
     #expect(tree.latestFailureAt == date(160))
@@ -305,8 +337,11 @@ private func childRow(
 
     // The status line readout (issue #50): counts, names, red tint.
     let unseen = SubagentLineInfo(tree: tree, panelOpenedAt: nil)
+    #expect(unseen.liveCount == 3)
+    #expect(unseen.displayCount == 3)
     #expect(unseen.runningCount == 2)
     #expect(unseen.runningNames == ["run-worker", "nested-worker"])
+    #expect(unseen.idleNames == ["sub-idle"])
     #expect(unseen.hasUnopenedFailure == true)
     // Opening after the failure clears the tint; opening before keeps it.
     let seen = SubagentLineInfo(tree: tree, panelOpenedAt: date(200))
@@ -579,7 +614,9 @@ private func info(_ session: DemoSession) -> DaemonSessionInfo {
 @Test func statusLineSubagentsItemFollowsTheTreeReadout() {
     let status = SessionStatus(modelName: "opus-5.5", thinkingLevel: "off", hasRunningSubagents: true)
     // With a tree readout: `⑂ N` (issue #50), even while offline.
-    let info = SubagentLineInfo(runningCount: 2, runningNames: ["run-worker", "nested-worker"], hasUnopenedFailure: false)
+    let info = SubagentLineInfo(
+        runningCount: 1, runningNames: ["run-worker"], idleNames: ["notes-worker"], hasUnopenedFailure: false
+    )
     #expect(
         StatusLineFormat.line(status, subagents: info, isOnline: true)
             == "opus-5.5 · thinking off · ⑂ 2"
@@ -588,10 +625,10 @@ private func info(_ session: DemoSession) -> DaemonSessionInfo {
         StatusLineFormat.line(status, subagents: info, isOnline: false)
             == "opus-5.5 · ⑂ 2"
     )
-    // Zero running: the item stays, dim, when the root ever had children.
-    let idle = SubagentLineInfo(runningCount: 0, runningNames: [], hasUnopenedFailure: false)
+    // Zero live: the item stays, dim, when the root ever had children.
+    let empty = SubagentLineInfo(runningCount: 0, runningNames: [], idleNames: [], hasUnopenedFailure: false)
     #expect(
-        StatusLineFormat.line(status, subagents: idle, isOnline: true)
+        StatusLineFormat.line(status, subagents: empty, isOnline: true)
             == "opus-5.5 · thinking off · ⑂ 0"
     )
     // Without a readout the legacy label remains (rows without a tree).

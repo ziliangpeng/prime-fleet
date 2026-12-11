@@ -283,20 +283,20 @@ private struct QuietChildFooterBar: View {
                     Button {
                         viewModel.toggleSubagentPanel()
                     } label: {
-                        Text("⑂ \(info.runningCount)")
+                        Text("⑂ \(info.displayCount)")
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(
-                        info.hasUnopenedFailure
-                            ? QuietInstrumentPalette.red
-                            : info.runningCount > 0
-                                ? QuietInstrumentPalette.accent
-                                : QuietInstrumentPalette.ink3
-                    )
-                    .help("Show the subagent tree (⌘⌥I)")
+                    .foregroundStyle(SubagentLinePresentation.tint(
+                        info,
+                        failure: QuietInstrumentPalette.red,
+                        running: QuietInstrumentPalette.accent,
+                        idle: QuietInstrumentPalette.ink2,
+                        empty: QuietInstrumentPalette.ink3
+                    ))
+                    .help(SubagentLinePresentation.tooltip(info, shortcut: "⌘⌥I"))
                 }
                 Spacer(minLength: 0)
             }

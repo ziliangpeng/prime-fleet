@@ -337,15 +337,17 @@ private struct ChildFooterBar: View {
                     Button {
                         viewModel.toggleSubagentPanel()
                     } label: {
-                        Text("⑂ \(info.runningCount)")
+                        Text("⑂ \(info.displayCount)")
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(
-                        info.hasUnopenedFailure
-                            ? skin.statusError
-                            : info.runningCount > 0 ? skin.accent : Color.secondary
-                    )
-                    .help(subagentsTooltip(info))
+                    .foregroundStyle(SubagentLinePresentation.tint(
+                        info,
+                        failure: skin.statusError,
+                        running: skin.accent,
+                        idle: .primary,
+                        empty: .secondary
+                    ))
+                    .help(SubagentLinePresentation.tooltip(info))
                 }
                 Spacer(minLength: 0)
             }
@@ -355,18 +357,6 @@ private struct ChildFooterBar: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(.bar)
-    }
-
-    private func subagentsTooltip(_ info: SubagentLineInfo) -> String {
-        var lines: [String] = []
-        if !info.runningNames.isEmpty {
-            lines.append("Running: " + info.runningNames.joined(separator: ", "))
-        }
-        if info.hasUnopenedFailure {
-            lines.append("A subagent failed")
-        }
-        lines.append("Show the subagent tree (Cmd+Option+I)")
-        return lines.joined(separator: "\n")
     }
 }
 

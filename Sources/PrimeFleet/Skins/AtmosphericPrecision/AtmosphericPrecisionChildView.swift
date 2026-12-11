@@ -409,17 +409,17 @@ struct AtmosphericPrecisionChildView: View {
                     Button {
                         viewModel.toggleSubagentPanel()
                     } label: {
-                        Text("⑂ \(info.runningCount)")
+                        Text("⑂ \(info.displayCount)")
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(
-                        info.hasUnopenedFailure
-                            ? skin.statusError
-                            : info.runningCount > 0
-                                ? skin.accent
-                                : AtmosphericPrecisionPalette.textTertiary
-                    )
-                    .help("Show the subagent tree (Cmd+Option+I)")
+                    .foregroundStyle(SubagentLinePresentation.tint(
+                        info,
+                        failure: skin.statusError,
+                        running: skin.accent,
+                        idle: AtmosphericPrecisionPalette.textSecondary,
+                        empty: AtmosphericPrecisionPalette.textTertiary
+                    ))
+                    .help(SubagentLinePresentation.tooltip(info))
                 }
                 Spacer(minLength: 0)
             }
