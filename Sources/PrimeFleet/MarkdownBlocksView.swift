@@ -6,11 +6,13 @@ import SwiftUI
 struct MarkdownBlocksView: View {
     @Environment(\.fleetSkin) private var skin
     let blocks: [MarkdownBlock]
+    var proseMaxWidth: CGFloat? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 blockView(block)
+                    .frame(maxWidth: maxWidth(for: block), alignment: .leading)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -106,6 +108,11 @@ struct MarkdownBlocksView: View {
         }
     }
 
+    private func maxWidth(for block: MarkdownBlock) -> CGFloat? {
+        if case .table = block { return .infinity }
+        return proseMaxWidth
+    }
+
     private func headingFont(for level: Int) -> Font {
         switch level {
         case 1: return .title2
@@ -121,41 +128,30 @@ private struct MarkdownTableView: View {
     let table: MarkdownTable
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
-                GridRow {
-                    ForEach(Array(table.headers.enumerated()), id: \.offset) { col, header in
-                        Text(MarkdownParser.inlineAttributedString(header))
-                            .fontWeight(.semibold)
-                            .gridColumnAlignment(columnAlignment(col))
-                    }
+        ResponsiveMarkdownTable(columnCount: table.headers.count, horizontalPadding: 8, verticalSpacing: 6) {
+            GridRow(alignment: .top) {
+                ForEach(Array(table.headers.enumerated()), id: \.offset) { col, header in
+                    Text(MarkdownParser.inlineAttributedString(header))
+                        .fontWeight(.semibold)
+                        .markdownTableCell(in: table, column: col)
                 }
-                Divider()
-                    .gridCellUnsizedAxes(.horizontal)
-                ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
-                    GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
-                            Text(MarkdownParser.inlineAttributedString(cell))
-                                .gridColumnAlignment(columnAlignment(col))
-                        }
+            }
+            Divider()
+                .gridCellUnsizedAxes(.horizontal)
+            ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
+                GridRow(alignment: .top) {
+                    ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
+                        Text(MarkdownParser.inlineAttributedString(cell))
+                            .markdownTableCell(in: table, column: col)
                     }
                 }
             }
-            .padding(8)
         }
+        .padding(.vertical, 8)
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
         .overlay(
             RoundedRectangle(cornerRadius: 6)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 1)
         )
-    }
-
-    private func columnAlignment(_ index: Int) -> HorizontalAlignment {
-        guard table.alignments.indices.contains(index) else { return .leading }
-        switch table.alignments[index] {
-        case .left, .none: return .leading
-        case .center: return .center
-        case .right: return .trailing
-        }
     }
 }
