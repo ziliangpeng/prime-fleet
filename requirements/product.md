@@ -310,7 +310,7 @@ Developer ID signing.
   the root by default) lives in the panel. Switching the sidebar row resets the tree selection to
   the root. Arrows move the tree selection; Return selects. The main pane follows the tree
   selection: a selected child replaces the root conversation. Click the root breadcrumb or
-  select the root row in the sidebar or tree panel to return directly to the root. `Cmd+[` (Go to
+  select the root row in the tree panel to return directly to the root. `Cmd+[` (Go to
   Parent Subagent) moves up one level per press. The child view has a tinted header strip with
   a clickable breadcrumb (root › child › grandchild), status, model, duration, ctx and a
   collapsible task prompt. A child whose worker is loaded shows its live transcript
