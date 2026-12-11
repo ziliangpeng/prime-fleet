@@ -3501,10 +3501,13 @@ public final class FleetViewModel {
         }
         if kind == .agentEnd {
             // Without a matching echo we cannot attribute response spans.
-            // Close one eligible send now, but not a follow-up still queued
-            // behind the run that was active at dispatch.
-            if activeTurnTrace == nil, !finishedTracedTurnInAgentRun,
-               let index = preferredWaitingTurn(at: firstReceipt, where: { !$0.awaitingPreviousAgentEnd }) {
+            // Close one eligible send, not a follow-up still queued behind
+            // this run. If this run already completed a traced turn, require
+            // an opening frame from a subsequent turn before using fallback.
+            if activeTurnTrace == nil,
+               let index = preferredWaitingTurn(at: firstReceipt, where: {
+                   !$0.awaitingPreviousAgentEnd && (!finishedTracedTurnInAgentRun || $0.openingEvent != nil)
+               }) {
                 waitingTurnTraces.remove(at: index).turn.finish(.unobserved)
             }
             // Busy is sampled from the projected state. Even a boundary

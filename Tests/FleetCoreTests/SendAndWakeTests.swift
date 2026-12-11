@@ -503,6 +503,42 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     #expect(rows.first?.wasBusy == true)
 }
 
+@Test @MainActor func turnLatencyClosesUnmatchedSteerAfterCompletedTurnInSameRun() async throws {
+    let dir = makeTempDir("pf-trace-steer-without-echo")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (vm, handle, tracer, log) = try await makeAttachedTracedViewModel(dir: dir, busy: false)
+    let prompt = "Fake first prompt"
+    await vm.sendQuickReply(prompt)
+    let firstID = try #require(vm.currentPendingMessages.first?.id)
+    let echo: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string(prompt)])]
+    handle.push(traceFrame("agent_start", liveId: "live-alpha", sequence: 2))
+    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 3, fields: echo))
+    let started = await waitUntil { vm.conversation.resumeCursor?.sequence == 3 }
+    try #require(started && vm.isSelectedEntryWorking)
+
+    await vm.sendQuickReply("Fake steer prompt", mode: .steer)
+    await vm.sendQuickReply("Fake queued prompt", mode: .followUp)
+    let steerID = try #require(vm.currentPendingMessages.first { $0.mode == .steer }?.id)
+    let followUpID = try #require(vm.currentPendingMessages.first { $0.mode == .followUp }?.id)
+    let stop: [String: JSONValue] = ["message": .object(["stopReason": .string("stop")])]
+    handle.push(traceFrame("turn_end", liveId: "live-alpha", sequence: 4, fields: stop))
+    handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 5))
+    handle.push(traceFrame("turn_end", liveId: "live-alpha", sequence: 6, fields: stop))
+    let secondEnded = await waitUntil { vm.conversation.resumeCursor?.sequence == 6 }
+    try #require(secondEnded)
+    await tracer.drain()
+    #expect(try readTraceRecords(log).map(\.turnTraceId) == [firstID])
+
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 7))
+    let applied = await waitUntil { vm.conversation.resumeCursor?.sequence == 7 }
+    try #require(applied)
+    await tracer.drain()
+    let rows = try readTraceRecords(log)
+    #expect(rows.map(\.turnTraceId) == [firstID, steerID])
+    #expect(rows.map(\.outcome) == [.completed, .unobserved])
+    #expect(!rows.contains { $0.turnTraceId == followUpID })
+}
+
 private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .iso8601
