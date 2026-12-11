@@ -495,13 +495,13 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
     #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-gamma"])
     #expect(StateStore(url: storeURL).load().pinned == ["bot-alpha"])
 
-    // Toggle on an already-pinned bot (bot-alpha, never messaged) -> moves to end of Recent after messaged bots.
+    // Toggle on an already-pinned bot (bot-alpha, never messaged) -> its newer lastActivityAt puts it first in Recent.
     vm.select("bot-alpha")
     #expect(vm.isSelectedEntryPinned)
     vm.togglePinSelected()
     #expect(!vm.isSelectedEntryPinned)
     #expect(vm.pinnedEntries.isEmpty)
-    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-gamma", "bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta", "bot-gamma"])
     #expect(StateStore(url: storeURL).load().pinned.isEmpty)
 
     // Clear selection -> toggle is a no-op and state stays persisted.
@@ -551,7 +551,7 @@ private struct NoopSessionSender: SessionSender {
     ))
 
     let lister = FakeSessionLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true, lastActivityAt: t2),
+        DaemonSessionInfo(activeSessionId: "fake-session-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true, lastActivityAt: t1),
         DaemonSessionInfo(activeSessionId: "fake-session-beta", sessionId: "fake-session-beta", activity: "idle", hasLiveWorker: true, lastActivityAt: t3),
         DaemonSessionInfo(activeSessionId: "fake-session-gamma", sessionId: "fake-session-gamma", activity: "idle", hasLiveWorker: true, lastActivityAt: t1),
         // bot-delta is offline (not in live daemon list).

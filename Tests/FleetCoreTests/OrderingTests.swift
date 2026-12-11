@@ -90,17 +90,43 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
     #expect(names(sections.recent) == ["bot-alpha", "bot-gamma", "bot-beta"])
 }
 
-@Test func neverMessagedBotsFollowMessagedOnesAndSortByLastActivity() {
+@Test func neverMessagedBotsSortByActivityAlongsideMessagedBots() {
     let bots = [
         bot("bot-alpha", date("2026-01-05T00:00:00Z")),
         bot("bot-beta", date("2026-01-07T00:00:00Z")),
-        bot("bot-gamma", date("2026-01-06T00:00:00Z")),
-        bot("bot-delta", nil),
+        bot("bot-gamma", date("2026-01-04T00:00:00Z")),
     ]
-    var state = AppState()
-    state.lastSentAt = ["bot-gamma": date("2026-02-01T00:00:00Z")]
-    let sections = orderSidebar(bots, state: state.listState(.bots))
-    #expect(names(sections.recent) == ["bot-gamma", "bot-beta", "bot-alpha", "bot-delta"])
+    let state = SidebarListState(lastSentAt: ["bot-gamma": date("2026-01-06T00:00:00Z")])
+    let sections = orderSidebar(bots, state: state)
+    #expect(names(sections.recent) == ["bot-beta", "bot-gamma", "bot-alpha"])
+}
+
+@Test func newlyCreatedBotRanksAboveOlderSendsAndBackgroundActivityDoesNotOverrideSend() {
+    let bots = [
+        bot("bot-alpha", date("2026-01-04T00:00:00Z")), // Older send, latest background activity.
+        bot("bot-beta", date("2026-01-02T00:00:00Z")),
+        bot("bot-new", date("2026-01-03T00:00:00Z")),
+    ]
+    let state = SidebarListState(lastSentAt: [
+        "bot-alpha": date("2026-01-01T00:00:00Z"),
+        "bot-beta": date("2026-01-02T00:00:00Z"),
+    ])
+    let sections = orderSidebar(bots, state: state)
+    #expect(names(sections.recent) == ["bot-new", "bot-beta", "bot-alpha"])
+}
+
+@Test func recentSortsNilDatesLastAndBreaksTiesByKey() {
+    let timestamp = date("2026-01-01T00:00:00Z")
+    let bots = [
+        bot("bot-beta", nil),
+        bot("bot-delta", timestamp),
+        bot("bot-alpha", nil),
+        bot("bot-charlie", nil),
+    ]
+    let state = SidebarListState(lastSentAt: ["bot-charlie": timestamp])
+    let expected = ["bot-charlie", "bot-delta", "bot-alpha", "bot-beta"]
+    #expect(names(orderSidebar(bots, state: state).recent) == expected)
+    #expect(names(orderSidebar(bots.reversed(), state: state).recent) == expected)
 }
 
 @Test func sendingChangesOrderSelectingOrSeenDoesNot() {
