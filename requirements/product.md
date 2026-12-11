@@ -312,7 +312,9 @@ Developer ID signing.
   selection: a selected child replaces the root conversation. Click the root breadcrumb or
   select the root row in the tree panel to return directly to the root. Atmospheric Precision,
   Field Index, and Ember & Graphite also provide a return-to-root button in the child view.
-  `Cmd+[` (Go to Parent Subagent) moves up one level per press. The child view has a tinted
+  In Atmospheric Precision, both the header's **Return to root** and the footer's **Return to
+  parent** go directly to the root. In contrast, `Cmd+[` (Go to Parent Subagent) moves up one
+  level per press. The child view has a tinted
   header strip with a clickable breadcrumb (root › child › grandchild), status, model, duration,
   and ctx. Classic and Atmospheric Precision put the collapsible task prompt in the child header;
   Quiet Instrument and Ember & Graphite put a task card in the child body, above the live
@@ -328,8 +330,9 @@ Developer ID signing.
   parent's child-terminal notice data or the roster row); no wake, no load button. When a viewed
   descendant disappears, the view model falls back to its parent if still listed, otherwise to
   the root, and records a notice if the previous path identifies the missing child. Classic,
-  Field Index, and Quiet Instrument show the notice in the root view, not when the fallback is
-  another child view. Atmospheric Precision and Ember & Graphite show it in the child view.
+  Field Index, and Quiet Instrument show the notice only when falling back to the root.
+  Atmospheric Precision and Ember & Graphite show it only when falling back to another child,
+  not when falling back to the root.
   New children never move the selection. Opening a failed child clears the red dot.
 - The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = live
   descendants (running + idle). The count uses the accent color while any descendant is running,
