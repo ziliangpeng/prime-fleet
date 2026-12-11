@@ -468,9 +468,9 @@ private func userMessageEventFrame(
     ])
 }
 
-// MARK: - Online send, pending bubble reconciliation, Recent reorder, failure rollback
+// MARK: - Online send, pending bubble reconciliation, failure rollback
 
-@Test @MainActor func onlineSendReconcilesPendingBubbleUpdatesRecentOrderAndHandlesFailure() async throws {
+@Test @MainActor func onlineSendReconcilesPendingBubbleKeepsRecentOrderAndHandlesFailure() async throws {
     let dir = makeTempDir("pf-online-send")
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
@@ -539,8 +539,8 @@ private func userMessageEventFrame(
     ])
     #expect(vm.currentDraft == "")
     #expect(vm.currentSendError == nil)
-    // bot-beta jumped to top of Recent and persisted lastSentAt.
-    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    // The persisted send time does not override the activity timestamps.
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta"])
     #expect(vm.state.lastSentAt["bot-beta"] == sendTime)
     #expect(StateStore(url: storeURL).load().lastSentAt["bot-beta"] == sendTime)
 
@@ -586,7 +586,7 @@ private func userMessageEventFrame(
     #expect(vm.currentSendError?.contains("quota exceeded") == true)
     #expect(vm.currentPendingMessages.isEmpty)
     #expect(vm.state.lastSentAt["bot-alpha"] == nil)
-    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta"])
 }
 
 @Test @MainActor func pendingBubbleOfARowYouSwitchedAwayFromClearsOnRosterFinish() async throws {
@@ -743,10 +743,10 @@ private func userMessageEventFrame(
     let sawWaking = await waitUntil(timeout: 2) { vm.isWaking("bot-gamma") }
     #expect(sawWaking)
 
-    // Update fake lister so the post-wake refresh sees bot-gamma online.
+    // The post-wake refresh sees bot-gamma online with the newer activity time.
     lister.setSessions([
-        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true),
-        DaemonSessionInfo(activeSessionId: "woken-gamma-9", sessionId: "fake-session-gamma", activity: "working", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true, lastActivityAt: isoDate("2026-01-02T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "woken-gamma-9", sessionId: "fake-session-gamma", activity: "working", hasLiveWorker: true, lastActivityAt: wakeTime),
     ])
 
     await sendTask.value
@@ -760,7 +760,7 @@ private func userMessageEventFrame(
     #expect(vm.connectionState == .attached)
     // Saved history loaded on wake.
     #expect(vm.conversation.items.count == 2)
-    // Moved to top of Recent.
+    // The new activity timestamp puts the woken row first in Recent.
     #expect(vm.recentEntries.map(\.key) == ["bot-gamma", "bot-alpha"])
     #expect(vm.state.lastSentAt["bot-gamma"] == wakeTime)
     #expect(vm.currentDraft == "")
@@ -867,7 +867,7 @@ private func userMessageEventFrame(
         queueIfBusy: true
     )))
 
-    // 3. Offline bot-gamma wakes via create(sessionPath:), attaches, receives message, moves to top of Recent.
+    // 3. Offline bot-gamma wakes via create(sessionPath:), attaches, and receives the message.
     vm.select("bot-gamma")
     #expect(vm.connectionState == .offline)
 
@@ -885,7 +885,6 @@ private func userMessageEventFrame(
     #expect(gammaArrived)
     #expect(env.server.recordedCreates().count == 1)
     #expect(env.server.recordedCreates().first?.hasSuffix("fake-session-gamma.jsonl") == true)
-    #expect(vm.recentEntries.first?.key == "bot-gamma")
 
     // 4. Daemon refusal keeps draft in input and surfaces error line.
     env.server.setSendFailure("simulated refusal")

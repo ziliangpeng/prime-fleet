@@ -446,7 +446,7 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
     let store = StateStore(url: storeURL)
     try store.save(AppState(
         pinned: ["bot-alpha"],
-        lastSentAt: ["bot-beta": t2, "bot-gamma": t1],
+        lastSentAt: ["bot-beta": t1, "bot-gamma": t2],
         selected: "bot-beta"
     ))
 
@@ -487,7 +487,7 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
     #expect(vm.recentEntries.map(\.key) == ["bot-gamma"])
     #expect(StateStore(url: storeURL).load().pinned == ["bot-alpha", "bot-beta"])
 
-    // Toggle again on pinned selected bot -> returns to Recent by automatic order (lastSentAt) and persists.
+    // Toggle again on pinned selected bot -> returns to Recent by last activity and persists.
     vm.togglePinSelected()
     #expect(!vm.isSelectedEntryPinned)
     #expect(vm.selectedKey == "bot-beta")
@@ -495,7 +495,7 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
     #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-gamma"])
     #expect(StateStore(url: storeURL).load().pinned == ["bot-alpha"])
 
-    // Toggle on an already-pinned bot (bot-alpha, never messaged) -> its newer lastActivityAt puts it first in Recent.
+    // Toggle on an already-pinned bot (bot-alpha) -> its newer lastActivityAt puts it first in Recent.
     vm.select("bot-alpha")
     #expect(vm.isSelectedEntryPinned)
     vm.togglePinSelected()
@@ -638,14 +638,15 @@ private struct NoopSessionSender: SessionSender {
     vm.select(atSidebarIndex: 3)
     #expect(vm.selectedKey == "bot-alpha")
 
-    // Send a message to bot-alpha (currently last in Recent) -> moves to top of Recent (index 2).
+    // Sending to the last row records the send time without changing the visible order.
     vm.setDraft("Hello from test", for: "bot-alpha")
     await vm.sendMessage(for: "bot-alpha")
-    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta"])
-    #expect(vm.visibleEntries.map(\.key) == ["bot-gamma", "bot-delta", "bot-alpha", "bot-beta"])
-    vm.select(atSidebarIndex: 3)
-    #expect(vm.selectedKey == "bot-beta")
+    #expect(store.load().lastSentAt["bot-alpha"] == t4)
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(vm.visibleEntries.map(\.key) == ["bot-gamma", "bot-delta", "bot-beta", "bot-alpha"])
     vm.select(atSidebarIndex: 2)
+    #expect(vm.selectedKey == "bot-beta")
+    vm.select(atSidebarIndex: 3)
     #expect(vm.selectedKey == "bot-alpha")
 
     vm.stop()
@@ -766,12 +767,12 @@ private struct NoopSessionSender: SessionSender {
     // bot-beta had activity (t3) newer than lastSeenAt (t1) while unselected -> unread.
     #expect(vm.isUnread("bot-beta"))
     #expect(!vm.isUnread("bot-alpha"))
-    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
 
     // Selecting bot-beta clears its unread dot and does NOT reorder Recent (P3, P4).
     vm.select("bot-beta")
     #expect(!vm.isUnread("bot-beta"))
-    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-beta"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
     vm.stop()
 }
 
@@ -1149,7 +1150,7 @@ private struct NoopSessionSender: SessionSender {
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
     try store.save(AppState(pinned: ["bot-pinned-2", "bot-pinned-1"]))
 
-    // Recent order: never messaged, equal activity timestamps, so the stable
+    // Recent order: equal activity timestamps, so the stable
     // name tie-break gives bot-recent-0 … bot-recent-8.
     let lister = FakeSessionLister(sessions: (["s-p1", "s-p2"] + names.map { "s-\($0)" })
         .enumerated()

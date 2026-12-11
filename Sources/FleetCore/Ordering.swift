@@ -72,7 +72,7 @@ public struct SidebarListState: Equatable, Sendable {
         pinned.insert(key, at: min(max(index, 0), pinned.count))
     }
 
-    /// Records a successful send for Recent ordering (P3).
+    /// Records a successful send in the persisted list state.
     public mutating func recordSent(_ key: String, at date: Date) {
         lastSentAt[key] = date
     }
@@ -369,7 +369,7 @@ public extension AppState {
         updateList(.bots, with: list)
     }
 
-    /// Records a successful send for Recent ordering (P3).
+    /// Records a successful send in the persisted Bots list state.
     mutating func recordSent(_ name: String, at date: Date) {
         var list = listState(.bots)
         list.recordSent(name, at: date)
@@ -407,7 +407,7 @@ public extension AppState {
 }
 
 /// Pure ordering function (P3), shared by both lists (#24): Pinned in user
-/// order, then Recent by last send, falling back to last activity.
+/// order, then Recent by the last activity shown on each row.
 public func orderSidebar(_ entries: [SidebarEntry], state: SidebarListState) -> SidebarSections {
     // First-wins on duplicate keys (a roster glitch): trapping here would
     // take the whole sidebar down.
@@ -417,9 +417,7 @@ public func orderSidebar(_ entries: [SidebarEntry], state: SidebarListState) -> 
     let recent = entries
         .filter { !pinnedKeys.contains($0.key) }
         .sorted { a, b in
-            let aDate = state.lastSentAt[a.key] ?? a.lastActivityAt
-            let bDate = state.lastSentAt[b.key] ?? b.lastActivityAt
-            switch (aDate, bDate) {
+            switch (a.lastActivityAt, b.lastActivityAt) {
             case let (aDate?, bDate?) where aDate != bDate: return aDate > bDate
             case (nil, _?): return false
             case (_?, nil): return true

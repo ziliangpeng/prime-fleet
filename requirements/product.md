@@ -24,12 +24,11 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Two sections: **Pinned** (top) and **Recent** (below).
 - The user pins and unpins a bot from the row's context menu. A newly pinned bot goes to the end of Pinned.
 - Pinned bots keep the order the user gives them by drag and drop (drag only within Pinned — PROPOSED).
-- Recent sorts all unpinned rows together, newest first. A row uses the time of the last successful
-  send from this app (`lastSentAt`), or its last activity (`lastActivityAt`) if never messaged from
-  this app. Rows with no timestamp sort last; ties sort by row key in ascending order.
-- Selecting a row does not change its sort timestamp. Background activity does not change the
-  sort timestamp for rows already messaged from the app.
-- Pins, order and send times persist across app restarts, keyed by bot name.
+- Recent sorts all unpinned rows by `lastActivityAt`, newest first, matching the relative time
+  displayed on each row. Rows without activity timestamps sort last; ties sort by row key in
+  ascending order.
+- Neither selection nor the app's recorded send time is a sort key.
+- Pins, manual pinned order and send times persist across app restarts.
 
 ## P4. Sidebar — CONFIRMED (v1 scope)
 
