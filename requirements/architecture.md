@@ -63,11 +63,11 @@ its own and never reads or writes session files behind the daemon's back.
   user echo, including echoes filtered out of the normal transcript, against local sends. For equal
   text, steer takes priority over follow-up, in send order within each mode. The daemon supplies no
   client turn ID, so concurrent clients sending the same text can make this match ambiguous.
-  A busy follow-up normally waits for the previous agent run to end; the next opening event is
-  retained if it has a matching echo. At `agent_end`, an eligible send with no attributable echo
-  is recorded as `unobserved`, without response timings. A send without an attachment or whose
-  attachment is lost is also `unobserved`; missing spans are omitted. Projection spans measure
-  the model publishing to the UI, not screen paint.
+  A busy follow-up normally waits for the previous agent run to end; a steer can enter that run.
+  A busy send is not considered delivered solely because the previous run ended. At `agent_end`,
+  an eligible send with no attributable echo is recorded as `unobserved`, without response timings.
+  A send without an attachment or whose attachment is lost is also `unobserved`; missing spans are
+  omitted. Projection spans measure the model publishing to the UI, not screen paint.
 - Trace records allow only generated trace IDs, timing, fixed event/mode/outcome labels, flags,
   and tool/coalescer counts. Never include any conversation or reasoning content, tool arguments or
   output, session names or keys, paths, or credentials. No abort control is implemented, so the

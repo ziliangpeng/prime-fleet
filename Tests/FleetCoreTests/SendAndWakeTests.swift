@@ -388,7 +388,7 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     #expect(!json.keys.contains("abort_clicked") && !json.keys.contains("abort_visual_stopped_ms"))
 }
 
-@MainActor private func makeAttachedTracedViewModel(dir: URL, busy: Bool) async throws
+@MainActor private func makeAttachedTracedViewModel(dir: URL, busy: Bool, sender: any SessionSender = FakeSender()) async throws
     -> (FleetViewModel, FakeHandle, TurnLatencyTracer, URL) {
     let log = dir.appendingPathComponent("turn-latency.jsonl")
     let tracer = TurnLatencyTracer(logURL: log)
@@ -400,7 +400,7 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     let vm = FleetViewModel(
         store: StateStore(url: dir.appendingPathComponent("state.json")),
         rosterService: RosterService(fleetFile: fleetFile, lister: lister), attacher: attacher,
-        sender: FakeSender(), turnLatencyTracer: tracer
+        sender: sender, turnLatencyTracer: tracer
     )
     await vm.refreshNow()
     let attached = await waitUntil { vm.connectionState == .attached }
@@ -658,6 +658,70 @@ private enum SteerInterveningEvent: CaseIterable, Sendable {
     #expect(rows.map(\.turnTraceId) == [firstID, steerID])
     #expect(rows.last?.wasBusy == true)
     #expect(rows.last?.eventKind == .messageStart)
+}
+
+private actor TraceSuspendedSender: SessionSender {
+    private var sendContinuation: CheckedContinuation<Void, Never>?
+    private var waitForDispatch: CheckedContinuation<Void, Never>?
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        await withCheckedContinuation { continuation in
+            sendContinuation = continuation
+            waitForDispatch?.resume()
+            waitForDispatch = nil
+        }
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String { "live-alpha" }
+
+    func waitUntilDispatched() async {
+        if sendContinuation != nil { return }
+        await withCheckedContinuation { waitForDispatch = $0 }
+    }
+
+    func resumeSend() {
+        sendContinuation?.resume()
+        sendContinuation = nil
+    }
+}
+
+@Test(arguments: [SendMode.steer, .followUp])
+@MainActor func turnLatencyDoesNotFinishBusySendAtOldRunEnd(mode: SendMode) async throws {
+    let dir = makeTempDir("pf-trace-old-run")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = TraceSuspendedSender()
+    let (vm, handle, tracer, log) = try await makeAttachedTracedViewModel(dir: dir, busy: true, sender: sender)
+    let prompt = "Fake prompt after the previous run"
+    let send = Task { await vm.sendQuickReply(prompt, mode: mode) }
+    await sender.waitUntilDispatched()
+    let pendingID = vm.currentPendingMessages.first?.id
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 2))
+    let oldEndApplied = await waitUntil { vm.conversation.resumeCursor?.sequence == 2 }
+    await sender.resumeSend()
+    await send.value
+    try #require(oldEndApplied)
+    await tracer.drain()
+    #expect(!FileManager.default.fileExists(atPath: log.path))
+
+    let user: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string(prompt)])]
+    let assistant: [String: JSONValue] = ["message": .object(["role": .string("assistant"), "content": .string("Fake reply")])]
+    handle.push(traceFrame("agent_start", liveId: "live-alpha", sequence: 3))
+    handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 4))
+    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 5, fields: user))
+    handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 6, fields: user))
+    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 7, fields: assistant))
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 8))
+    let newEndApplied = await waitUntil { vm.conversation.resumeCursor?.sequence == 8 }
+    try #require(newEndApplied)
+    await tracer.drain()
+    let rows = try readTraceRecords(log)
+    try #require(rows.count == 1)
+    #expect(rows[0].turnTraceId == pendingID)
+    #expect(rows[0].wasBusy)
+    #expect(rows[0].sendMode == mode)
+    #expect(rows[0].outcome == .completed)
+    #expect(rows[0].eventKind == .agentStart)
+    #expect(rows[0].sendToFirstTextMs != nil)
 }
 
 private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {

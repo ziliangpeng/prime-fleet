@@ -282,8 +282,8 @@ public final class FleetViewModel {
     private struct WaitingTurnTrace {
         let turn: TurnLatencyTracer.Turn
         let sentText: String
-        // A busy follow-up cannot belong to the agent run that was active
-        // when it was dispatched. An echo can still establish a direct match.
+        // Busy sends cannot use the previous run's end alone as evidence of
+        // delivery. A steer may still join that run if we observe its opening.
         var awaitingPreviousAgentEnd: Bool
         var openedAfterTracedCompletion = false
         var openingEvent: (kind: TurnLatencyTracer.EventKind, receipt: ContinuousClock.Instant, speculative: Bool)?
@@ -1101,7 +1101,7 @@ public final class FleetViewModel {
                 if currentTarget?.activeSessionId == activeSessionId, connectionState == .attached {
                     waitingTurnTraces.append(WaitingTurnTrace(
                         turn: trace, sentText: messageText,
-                        awaitingPreviousAgentEnd: mode == .followUp && trace.wasBusy
+                        awaitingPreviousAgentEnd: trace.wasBusy
                     ))
                 } else {
                     trace.finish(.unobserved)
@@ -3499,8 +3499,8 @@ public final class FleetViewModel {
             // trace or a new step steered by the waiting user. Only the
             // matching steer echo can claim this opening frame.
             clearSpeculativeTraceOpeningEvents()
-            for index in waitingTurnTraces.indices where !waitingTurnTraces[index].awaitingPreviousAgentEnd
-                && (!midRun || waitingTurnTraces[index].turn.mode == .steer)
+            for index in waitingTurnTraces.indices where (waitingTurnTraces[index].turn.mode == .steer
+                || (!midRun && !waitingTurnTraces[index].awaitingPreviousAgentEnd))
                 && waitingTurnTraces[index].turn.dispatchedAt.map({ $0 <= firstReceipt }) == true {
                 if kind == .turnStart, finishedTracedTurnInAgentRun {
                     // This can justify closing an unmatched send, not assigning a timestamp to it.
@@ -3529,7 +3529,8 @@ public final class FleetViewModel {
             // an opening frame from a subsequent turn before using fallback.
             if activeTurnTrace == nil,
                let index = preferredWaitingTurn(at: firstReceipt, where: {
-                   !$0.awaitingPreviousAgentEnd && (!finishedTracedTurnInAgentRun || $0.openedAfterTracedCompletion)
+                   if finishedTracedTurnInAgentRun { return $0.openedAfterTracedCompletion }
+                   return !$0.awaitingPreviousAgentEnd || $0.openingEvent != nil
                }) {
                 waitingTurnTraces.remove(at: index).turn.finish(.unobserved)
             }
