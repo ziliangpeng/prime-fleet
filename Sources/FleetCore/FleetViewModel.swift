@@ -3506,9 +3506,11 @@ public final class FleetViewModel {
             }
         } else if activeTurnTrace != nil {
             let message = event?["message"] ?? event?["assistantMessageEvent"]?["partial"]
-            let assistantOutput = (kind == .messageStart || kind == .messageUpdate || kind == .messageEnd)
-                && message?["role"]?.stringValue == "assistant"
-            if assistantOutput || kind == .toolStart || kind == .turnEnd || kind == .agentStart {
+            let role = message?["role"]?.stringValue
+            let assistantOrToolMessage = (kind == .messageStart || kind == .messageUpdate || kind == .messageEnd)
+                && (role == "assistant" || role == "toolResult")
+            let toolExecution = kind == .toolStart || kind == .toolUpdate || kind == .toolEnd
+            if assistantOrToolMessage || toolExecution || kind == .turnEnd || kind == .agentStart {
                 clearTraceOpeningEvents()
             }
         }

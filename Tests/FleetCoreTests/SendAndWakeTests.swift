@@ -539,8 +539,12 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     #expect(!rows.contains { $0.turnTraceId == followUpID })
 }
 
-@Test(arguments: [false, true])
-@MainActor func turnLatencyKeepsSteerOpeningOnlyUntilAssistantOutput(assistantContinues: Bool) async throws {
+private enum SteerInterveningEvent: CaseIterable, Sendable {
+    case none, assistant, toolUpdate, toolEnd, toolResult
+}
+
+@Test(arguments: SteerInterveningEvent.allCases)
+@MainActor private func turnLatencyKeepsSteerOpeningOnlyUntilOtherOutput(intervening: SteerInterveningEvent) async throws {
     let dir = makeTempDir("pf-trace-steer-tool-chain")
     defer { try? FileManager.default.removeItem(at: dir) }
     let (vm, handle, tracer, log) = try await makeAttachedTracedViewModel(dir: dir, busy: false)
@@ -565,9 +569,19 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     let steerID = try #require(vm.currentPendingMessages.first?.id)
     handle.push(traceFrame("tool_execution_end", liveId: "live-alpha", sequence: 7, fields: ["toolCallId": .string("fake-tool")]))
     handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 8))
-    if assistantContinues {
-        let assistant: [String: JSONValue] = ["message": .object(["role": .string("assistant"), "content": .string("Fake continuation")])]
-        handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 9, fields: assistant))
+    let tool: [String: JSONValue] = ["toolCallId": .string("fake-tool")]
+    let event: (String, [String: JSONValue])?
+    switch intervening {
+    case .none: event = nil
+    case .assistant:
+        event = ("message_start", ["message": .object(["role": .string("assistant"), "content": .string("Fake continuation")])])
+    case .toolUpdate: event = ("tool_execution_update", tool)
+    case .toolEnd: event = ("tool_execution_end", tool)
+    case .toolResult:
+        event = ("message_start", ["message": .object(["role": .string("toolResult"), "toolCallId": .string("fake-tool")])])
+    }
+    if let (type, fields) = event {
+        handle.push(traceFrame(type, liveId: "live-alpha", sequence: 9, fields: fields))
     }
     handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 10, fields: user(steer)))
     handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 11, fields: user(steer)))
@@ -579,7 +593,7 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     #expect(rows.map(\.turnTraceId) == [firstID, steerID])
     #expect(rows.map(\.outcome) == [.completed, .completed])
     #expect(rows.last?.wasBusy == true)
-    #expect(rows.last?.eventKind == (assistantContinues ? .messageStart : .turnStart))
+    #expect(rows.last?.eventKind == (intervening == .none ? .turnStart : .messageStart))
 }
 
 private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
