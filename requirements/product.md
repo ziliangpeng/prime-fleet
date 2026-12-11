@@ -55,7 +55,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   of the conversation header when hidden, including when nothing is selected. The chat uses the
   freed width; `sidebarVisible` in `state.json` remembers the choice across restarts (visible by
   default). Tab / Shift+Tab skip a hidden sidebar (P6).
-- Status dot: online (green), offline (hollow grey; the whole row greyed out).
+- A status dot distinguishes online and offline rows; its colors follow the skin. Classic
+  uses a filled green dot online and a hollow gray dot and dimmed row offline.
 - Bot name. Each skin shows label pills beside it, in the order of the bot's `labels` array in
   `fleet.json`. The optional top-level `labels` vocabulary maps IDs to `displayName`, `color`
   and optional `description`. Colors are blue, amber, green, purple, gray and red; a missing
@@ -64,11 +65,14 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   via hover and accessibility. Labels are read-only; session rows have none.
 - Quiet Instrument's Sessions count reflects the Pinned and Recent session rows, excluding
   archived rows and independent of which list is selected.
-- Right side: a spinner and `working` while the bot is running a turn; otherwise the relative time of last
-  activity (`2m`, `1h`, `3d`).
+- The trailing activity indicator can show a spinner while the row is working or its last
+  activity as a relative time (`2m`, `1h`, `3d`) when idle and known. Classic adds a `working` label;
+  Field Index uses the spinner alone. Quiet Instrument and Atmospheric Precision hide the
+  relative time while the row is hovered or selected.
 - Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
-- Pinned rows have a subtle light blue rounded background (light and dark mode) so Pinned stands out from
-  Recent; the selection highlight takes precedence when a pinned row is selected. Recent rows have no row tint.
+- Each skin distinguishes Pinned from Recent in its own style. Field Index puts a moss wash
+  behind the Pinned section; Classic tints individual pinned rows with a rounded background
+  and uses the native selection highlight instead of that tint when selected.
 - Context menu: Pin / Unpin.
 - Shortcut: `Cmd+Shift+X` (and Sidebar → Pin / Unpin) toggles pin/unpin of the selected row.
 - Shortcuts: `Cmd+1`…`Cmd+9` (and Sidebar → Go to Bot/Session 1…9) select the N-th visible row in
@@ -106,7 +110,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   column. Hovering a gutter label shows the row's exact time as a tooltip. All of it
   is ~10 pt in tertiary / quaternary label colors, correct in light and dark mode;
   12h/24h follows the system setting, and items without a timestamp show nothing.
-- A read-only status line under the input bar shows what the selected bot or session is running:
+- The status line under the input bar shows what the selected bot or session is running:
   model (`model.name`, falling back to `model.id`), thinking level, current activity detail
   (compacting, quota parked, running bash, running tools, streaming — the most specific one),
   running subagents, registered cron, queued messages (plus steering / follow-up counts), the
@@ -120,11 +124,13 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   read-only session-scoped `get_session_stats` request, fetched when an entry is selected/attached
   and after each `turn_end` / `agent_end` / compaction event of the attached session — no polling
   beyond that. The fields are optional, so older daemons keep working (a missing context field
-  simply hides the context item).
+  simply hides the context item). The status line also provides model and thinking menus when
+  editable, a subagent tree toggle when available (P10), and heartbeat details.
 - The status line shows active heartbeats, including agent-owned heartbeats not flagged by the
-  roster. One job shows its label and schedule when known; multiple jobs show a count. The
-  read-only popover lists the jobs. The app fetches them on selection and attach, refreshes on
-  `heartbeats_changed` even if the popover is closed, and refreshes when the popover opens.
+  roster. One job shows its label and schedule when known; multiple jobs show a count. In Ember
+  & Graphite, hover over the heartbeat item for details. In the other four skins, click it to
+  open a read-only popover with the jobs. The app fetches jobs on selection and attach, refreshes
+  on `heartbeats_changed` whether or not a popover is open, and refreshes when a popover opens.
 - The status line's model and thinking items offer menus when editable (issue #89). Picking a
   model switches immediately: the daemon `set_model` is sent right away, with
   no confirmation dialog — unless the target model's `contextWindow` (optional

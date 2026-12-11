@@ -36,11 +36,12 @@ same socket, same protocol, same commands — only the presentation differs. It 
 its own and never reads or writes session files behind the daemon's back.
 
 - Discover the daemon's public local socket through `prime-agent status --json`.
-  All production daemon callers share `DaemonDiscovery`'s thread-safe, process-wide cache,
+  All production app connections share `DaemonDiscovery`'s thread-safe, process-wide cache,
   keyed by resolved CLI executable path. Reuse a cached path only while its socket file exists.
   On connection failure invalidate and rediscover, then retry the connection at most once and
   only if the path changed. Explicit socket paths bypass the cache and retry. Do not replay a
-  command as part of socket recovery.
+  command as part of socket recovery. The diagnostic `fleet-daemon-probe` uses uncached
+  discovery through `DaemonDiscovery.socketPath()`.
 - Selecting an online row attaches to its session: render the attach snapshot, then apply live
   events (including streaming assistant deltas). Reconnect with the last event cursor.
 - On app quit, wait synchronously for a bounded, best-effort polite `detach` flush for the root
