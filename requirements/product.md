@@ -75,6 +75,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - User messages: right-aligned bubbles, plain text.
 - Assistant text: left, full width, rendered Markdown (paragraphs, bullet and numbered lists, headings,
   fenced code, tables, bold/italic/inline code/links). Text is selectable.
+- Markdown tables use the full available conversation width in every skin, even where prose has
+  a narrower reading measure. Cells wrap as the pane resizes. Horizontal scrolling is only used
+  when the pane cannot fit all columns at the readable minimum of 60 pt per column, plus gaps and insets.
 - Everything between two visible messages that is not user or assistant text (tool calls, tool results,
   subagent replies, heartbeats, messages from other agents, thinking) collapses into one line
   `▸ ran N tools` that expands to one line per event and, on a second click, the full content

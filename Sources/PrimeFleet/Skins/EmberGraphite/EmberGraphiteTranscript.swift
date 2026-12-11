@@ -603,16 +603,14 @@ private struct EmberGraphiteEllipsis: View {
     }
 }
 
-/// One assistant turn: editorial Markdown laid directly on the paper, up to
-/// 720 pt wide.
+/// One assistant turn: editorial prose with a 720 pt reading measure and full-width tables.
 private struct EmberGraphiteAssistantMessage: View {
     let item: AssistantMessageItem
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             EmberGraphiteGutterTime(date: item.timestamp, dimmed: false)
-            MarkdownBlocksView(blocks: item.blocks)
-                .frame(maxWidth: 720, alignment: .leading)
+            MarkdownBlocksView(blocks: item.blocks, proseMaxWidth: 720)
         }
     }
 }

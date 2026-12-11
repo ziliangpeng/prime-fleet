@@ -604,8 +604,7 @@ private struct QuietTranscriptRow: View {
         case let .user(message):
             QuietUserBubble(text: message.text, bubbleMaxWidth: bubbleMaxWidth)
         case let .assistant(message):
-            MarkdownBlocksView(blocks: message.blocks)
-                .frame(maxWidth: 760, alignment: .leading)
+            MarkdownBlocksView(blocks: message.blocks, proseMaxWidth: 760)
                 .padding(.vertical, 4)
         case let .activityGroup(group):
             QuietActivityGroupView(group: group, entryDimmed: entryDimmed)

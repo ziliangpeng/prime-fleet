@@ -137,47 +137,37 @@ private struct FieldIndexMarkdownTable: View {
     let table: MarkdownTable
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 0) {
-                GridRow {
-                    ForEach(Array(table.headers.enumerated()), id: \.offset) { col, header in
-                        Text(MarkdownParser.inlineAttributedString(header.uppercased()))
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .tracking(0.7)
-                            .foregroundStyle(FieldIndexPalette.mutedSage)
-                            .gridColumnAlignment(columnAlignment(col))
+        ResponsiveMarkdownTable(columnCount: table.headers.count, verticalSpacing: 0) {
+            GridRow(alignment: .top) {
+                ForEach(Array(table.headers.enumerated()), id: \.offset) { col, header in
+                    Text(MarkdownParser.inlineAttributedString(header.uppercased()))
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .tracking(0.7)
+                        .foregroundStyle(FieldIndexPalette.mutedSage)
+                        .markdownTableCell(in: table, column: col)
+                        .padding(.vertical, 6)
+                }
+            }
+            hairline
+            ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
+                GridRow(alignment: .top) {
+                    ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
+                        Text(MarkdownParser.inlineAttributedString(cell))
+                            .font(.system(size: 12))
+                            .foregroundStyle(FieldIndexInk.ink)
+                            .markdownTableCell(in: table, column: col)
                             .padding(.vertical, 6)
                     }
                 }
-                Rectangle()
-                    .fill(skin.hairlineColor)
-                    .frame(height: 1)
-                    .gridCellUnsizedAxes(.horizontal)
-                ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
-                    GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
-                            Text(MarkdownParser.inlineAttributedString(cell))
-                                .font(.system(size: 12))
-                                .foregroundStyle(FieldIndexInk.ink)
-                                .gridColumnAlignment(columnAlignment(col))
-                                .padding(.vertical, 6)
-                        }
-                    }
-                    Rectangle()
-                        .fill(skin.hairlineColor)
-                        .frame(height: 1)
-                        .gridCellUnsizedAxes(.horizontal)
-                }
+                hairline
             }
         }
     }
 
-    private func columnAlignment(_ index: Int) -> HorizontalAlignment {
-        guard table.alignments.indices.contains(index) else { return .leading }
-        switch table.alignments[index] {
-        case .left, .none: return .leading
-        case .center: return .center
-        case .right: return .trailing
-        }
+    private var hairline: some View {
+        Rectangle()
+            .fill(skin.hairlineColor)
+            .frame(height: 1)
+            .gridCellUnsizedAxes(.horizontal)
     }
 }
