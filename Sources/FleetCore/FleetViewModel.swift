@@ -285,6 +285,7 @@ public final class FleetViewModel {
         // A busy follow-up cannot belong to the agent run that was active
         // when it was dispatched. An echo can still establish a direct match.
         var awaitingPreviousAgentEnd: Bool
+        var openedAfterTracedCompletion = false
         var openingEvent: (kind: TurnLatencyTracer.EventKind, receipt: ContinuousClock.Instant, speculative: Bool)?
     }
 
@@ -3500,15 +3501,16 @@ public final class FleetViewModel {
             clearSpeculativeTraceOpeningEvents()
             for index in waitingTurnTraces.indices where !waitingTurnTraces[index].awaitingPreviousAgentEnd
                 && (!midRun || waitingTurnTraces[index].turn.mode == .steer)
-                && waitingTurnTraces[index].openingEvent == nil
                 && waitingTurnTraces[index].turn.dispatchedAt.map({ $0 <= firstReceipt }) == true {
-                let turn = waitingTurnTraces[index].turn
-                // A busy session may already be running work from another
-                // client. An idle opening or a turn after a known completion
-                // is not the same kind of speculative continuation.
-                let speculative = kind == .turnStart && turn.mode == .steer
-                    && (midRun || (turn.wasBusy && !finishedTracedTurnInAgentRun))
-                waitingTurnTraces[index].openingEvent = (kind, firstReceipt, speculative)
+                if kind == .turnStart, finishedTracedTurnInAgentRun {
+                    // This can justify closing an unmatched send, not assigning a timestamp to it.
+                    waitingTurnTraces[index].openedAfterTracedCompletion = true
+                }
+                if waitingTurnTraces[index].openingEvent == nil {
+                    let turn = waitingTurnTraces[index].turn
+                    let speculative = kind == .turnStart && turn.mode == .steer && (midRun || turn.wasBusy)
+                    waitingTurnTraces[index].openingEvent = (kind, firstReceipt, speculative)
+                }
             }
         } else {
             let message = event?["message"] ?? event?["assistantMessageEvent"]?["partial"]
@@ -3527,7 +3529,7 @@ public final class FleetViewModel {
             // an opening frame from a subsequent turn before using fallback.
             if activeTurnTrace == nil,
                let index = preferredWaitingTurn(at: firstReceipt, where: {
-                   !$0.awaitingPreviousAgentEnd && (!finishedTracedTurnInAgentRun || $0.openingEvent != nil)
+                   !$0.awaitingPreviousAgentEnd && (!finishedTracedTurnInAgentRun || $0.openedAfterTracedCompletion)
                }) {
                 waitingTurnTraces.remove(at: index).turn.finish(.unobserved)
             }
@@ -3585,7 +3587,10 @@ public final class FleetViewModel {
     }
 
     private func clearTraceOpeningEvents() {
-        for index in waitingTurnTraces.indices { waitingTurnTraces[index].openingEvent = nil }
+        for index in waitingTurnTraces.indices {
+            waitingTurnTraces[index].openingEvent = nil
+            waitingTurnTraces[index].openedAfterTracedCompletion = false
+        }
     }
 
     private func projectTurnLatency() {

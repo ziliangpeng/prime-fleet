@@ -523,14 +523,16 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     let stop: [String: JSONValue] = ["message": .object(["stopReason": .string("stop")])]
     handle.push(traceFrame("turn_end", liveId: "live-alpha", sequence: 4, fields: stop))
     handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 5))
-    handle.push(traceFrame("turn_end", liveId: "live-alpha", sequence: 6, fields: stop))
-    let secondEnded = await waitUntil { vm.conversation.resumeCursor?.sequence == 6 }
+    let assistant: [String: JSONValue] = ["message": .object(["role": .string("assistant"), "content": .string("Fake output")])]
+    handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 6, fields: assistant))
+    handle.push(traceFrame("turn_end", liveId: "live-alpha", sequence: 7, fields: stop))
+    let secondEnded = await waitUntil { vm.conversation.resumeCursor?.sequence == 7 }
     try #require(secondEnded)
     await tracer.drain()
     #expect(try readTraceRecords(log).map(\.turnTraceId) == [firstID])
 
-    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 7))
-    let applied = await waitUntil { vm.conversation.resumeCursor?.sequence == 7 }
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 8))
+    let applied = await waitUntil { vm.conversation.resumeCursor?.sequence == 8 }
     try #require(applied)
     await tracer.drain()
     let rows = try readTraceRecords(log)
@@ -617,6 +619,45 @@ private enum SteerInterveningEvent: CaseIterable, Sendable {
     #expect(rows.map(\.turnTraceId) == [id])
     #expect(rows.first?.wasBusy == true)
     #expect(rows.first?.eventKind == .messageStart)
+}
+
+@Test @MainActor func turnLatencyRejectsUnrelatedOpeningAfterTracedTurnCompletes() async throws {
+    let dir = makeTempDir("pf-trace-after-completion")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (vm, handle, tracer, log) = try await makeAttachedTracedViewModel(dir: dir, busy: false)
+    func push(_ type: String, _ sequence: Int64, _ fields: [String: JSONValue] = [:]) {
+        handle.push(traceFrame(type, liveId: "live-alpha", sequence: sequence, fields: fields))
+    }
+    func user(_ text: String) -> [String: JSONValue] {
+        ["message": .object(["role": .string("user"), "content": .string(text)])]
+    }
+    let first = "Fake first prompt"
+    let steer = "Fake steer prompt"
+    await vm.sendQuickReply(first)
+    let firstID = try #require(vm.currentPendingMessages.first?.id)
+    push("agent_start", 2)
+    push("message_start", 3, user(first))
+    push("message_end", 4, user(first))
+    push("turn_end", 5, ["message": .object(["stopReason": .string("stop")])])
+    let firstEnded = await waitUntil { vm.conversation.resumeCursor?.sequence == 5 }
+    try #require(firstEnded && vm.isSelectedEntryWorking)
+
+    await vm.sendQuickReply(steer, mode: .steer)
+    let steerID = try #require(vm.currentPendingMessages.first?.id)
+    push("turn_start", 6)
+    push("message_start", 7, ["message": .object([
+        "role": .string("assistant"), "content": .string("Fake unrelated continuation"),
+    ])])
+    push("message_start", 8, user(steer))
+    push("message_end", 9, user(steer))
+    push("agent_end", 10)
+    let applied = await waitUntil { vm.conversation.resumeCursor?.sequence == 10 }
+    try #require(applied)
+    await tracer.drain()
+    let rows = try readTraceRecords(log)
+    #expect(rows.map(\.turnTraceId) == [firstID, steerID])
+    #expect(rows.last?.wasBusy == true)
+    #expect(rows.last?.eventKind == .messageStart)
 }
 
 private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
