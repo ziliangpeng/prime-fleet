@@ -88,8 +88,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   (a small trailing badge); releasing Command or the app losing focus hides the badge.
   In **Atmospheric Precision**, it replaces both the activity indicator and the row action.
   In **Field Index** and **Ember & Graphite**, it replaces the activity indicator but does not
-  hide the row action. In **Classic** and **Quiet Instrument**, it appears alongside whatever
-  activity indicator and row action are already visible.
+  hide the row action. In **Ember & Graphite**, it also hides the row's unread and unopened
+  subagent failure dots while visible. In **Classic** and **Quiet Instrument**, it appears
+  alongside whatever activity indicator and row action are already visible.
 
 ## P5. Conversation pane — CONFIRMED
 
