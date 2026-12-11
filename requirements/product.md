@@ -314,13 +314,14 @@ Developer ID signing.
   header strip with a clickable breadcrumb (root › child › grandchild), status, model, duration,
   ctx and a collapsible task prompt. A child whose worker is loaded shows its live transcript
   read-only — attached only while it is viewed, detached on leaving; the input box is replaced by
-  "Read-only — talk to the parent", the status line shows the child's model/ctx and keeps the root's
-  `⑂` item except in **Ember & Graphite**, whose child view has a breadcrumb, metadata chips,
-  and a read-only footer without the `⑂` button; `Cmd+Option+I` still toggles the tree. Nothing is
-  ever sent to a child. An unloaded or finished child shows a summary page only: full task plus a
-  final answer preview (from the parent's child-terminal notice data or the
-  roster row); no wake, no load button. A deleted viewed child falls back to its parent with a
-  notice; new children never move the selection. Opening a failed child clears the red dot.
+  "Read-only — talk to the parent". Classic, Atmospheric Precision, and Quiet Instrument keep the
+  counted `⑂` button in the read-only child footer; Field Index keeps its separate tree-panel
+  toggle in the shared top bar; Ember & Graphite uses the shared menu / `Cmd+Option+I` shortcut
+  (no footer `⑂` button in the child view). Nothing is ever sent to a child. An unloaded or
+  finished child shows a summary page only: full task plus a final answer preview (from the
+  parent's child-terminal notice data or the roster row); no wake, no load button. A deleted
+  viewed child falls back to its parent with a notice; new children never move the selection.
+  Opening a failed child clears the red dot.
 - The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = live
   descendants (running + idle). The count uses the accent color while any descendant is running,
   normal text color when all live descendants are idle, and dim text when none are live. An unseen
