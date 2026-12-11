@@ -54,6 +54,19 @@ its own and never reads or writes session files behind the daemon's back.
 - `prime-agent send` is not used (it delivers an agent-to-agent message).
 - UI views use the shared view model. Daemon-backed `FleetCore` services use `DaemonClient`
   for wire operations.
+- The headless `FleetCore` `TurnLatencyTracer` writes one JSONL record per production send to
+  `~/Library/Logs/PrimeFleet/turn-latency.jsonl` (home resolved at runtime). Writes and rotation
+  are serialized off the main actor and best-effort. The 5 MB cap keeps two files: the active log
+  and its `.1` predecessor. Tests can inject a log URL or sink; demo mode does not log.
+- The trace uses `ContinuousClock` for send-to-pending, offline wake, acceptance, first socket
+  event, first projected non-empty reasoning and text, and completion. Live traces use the daemon's
+  user echo to distinguish queued sends from already-running work; projection spans measure the
+  model publishing to the UI, not screen paint. If the session is not attached or its stream is
+  lost before completion, the record is marked `unobserved` and missing spans are omitted.
+- Trace records allow only generated trace IDs, timing, fixed event/mode/outcome labels, flags,
+  and tool/coalescer counts. Never include any conversation or reasoning content, tool arguments or
+  output, session names or keys, paths, or credentials. No abort control is implemented, so the
+  optional abort-click and visual-stop fields are omitted.
 
 ## A4. Roster — CONFIRMED
 

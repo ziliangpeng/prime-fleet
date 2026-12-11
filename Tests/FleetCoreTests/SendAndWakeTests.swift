@@ -243,6 +243,151 @@ private func userMessageEventFrame(
     )
 }
 
+// MARK: - Turn latency integration
+
+private func traceFrame(_ type: String, liveId: String, sequence: Int64,
+                        fields: [String: JSONValue] = [:]) -> DaemonEventFrame {
+    var event = fields
+    event["type"] = .string(type)
+    return DaemonEventFrame(type: "session_event", value: .object([
+        "activeSessionId": .string(liveId), "event": .object(event),
+        "meta": .object(["sequence": .int(sequence)]),
+    ]))
+}
+
+@Test(arguments: [false, true])
+@MainActor func turnLatencyRecordsOnlineAndOfflineProjection(offline: Bool) async throws {
+    let dir = makeTempDir("pf-turn-latency")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let log = dir.appendingPathComponent("logs/turn-latency.jsonl")
+    let tracer = TurnLatencyTracer(logURL: log)
+    let liveId = "live-fake-trace"
+    let sessionId = "fake-session-trace"
+    let name = "bot-fake-trace"
+    let prompt = "Fake private prompt"
+    let reply = "Fake private answer"
+    let reasoning = "Fake private reasoning"
+    let toolInput = "Fake private arguments"
+    let toolResult = "Fake private tool output"
+    let fleetFile = writeFleetJSON(dir, botsJSON: """
+        {"name": "\(name)", "sessionId": "\(sessionId)", "status": "active"}
+        """)
+    let lister = FakeLister(sessions: offline ? [] : [
+        DaemonSessionInfo(activeSessionId: liveId, sessionId: sessionId, activity: "working", hasLiveWorker: true),
+    ])
+    let attacher = FakeAttacher(snapshots: [liveId: fakeSnapshot(sessionId: liveId, working: !offline)])
+    let sender = FakeSender()
+    sender.setWokenId(liveId)
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher, sender: sender, turnLatencyTracer: tracer
+    )
+    await vm.refreshNow()
+    if !offline {
+        let attached = await waitUntil { vm.connectionState == .attached }
+        try #require(attached)
+    }
+    let mode: SendMode = offline ? .steer : .followUp
+    await vm.sendQuickReply(prompt, for: name, mode: mode)
+    let handle = try #require(attacher.latestHandle(for: liveId))
+    let pending = try #require(vm.currentPendingMessages.first)
+    var sequence: Int64 = 1
+    func push(_ type: String, _ fields: [String: JSONValue] = [:]) {
+        sequence += 1
+        handle.push(traceFrame(type, liveId: liveId, sequence: sequence, fields: fields))
+    }
+    func update(_ blocks: [JSONValue]) {
+        push("message_update", ["message": .object(["role": .string("assistant"), "content": .array(blocks)])])
+    }
+    let thinkingBlock: JSONValue = .object(["type": .string("thinking"), "thinking": .string(reasoning)])
+    let textBlock: JSONValue = .object(["type": .string("text"), "text": .string(reply)])
+
+    if !offline {
+        // Earlier work on a busy session must not leak into this turn's spans.
+        update([.object(["type": .string("thinking"), "thinking": .string("Older fake thinking")])])
+        push("tool_execution_start", ["toolCallId": .string("older-fake-tool")])
+        push("agent_end")
+        let idle = await waitUntil { !vm.isSelectedEntryWorking }
+        try #require(idle)
+        #expect(!FileManager.default.fileExists(atPath: log.path))
+    } else {
+        push("agent_start")
+        push("turn_start")
+    }
+    push("message_start", ["message": .object(["role": .string("user"), "content": .string(prompt)])])
+    update([.object(["type": .string("text"), "text": .string("  ")])])
+    update([offline ? thinkingBlock : textBlock])
+    let initialProjection = await waitUntil {
+        vm.conversation.items.contains { item in
+            switch item {
+            case let .assistant(answer): !offline && answer.text == reply
+            case let .activityGroup(group): offline && group.entries.contains { $0.kind == .thinking }
+            default: false
+            }
+        }
+    }
+    try #require(initialProjection)
+    update(offline ? [thinkingBlock, textBlock] : [textBlock, thinkingBlock])
+    // Wait for the scheduled render if the next update was throttled.
+    let bothProjected = await waitUntil {
+        vm.conversation.items.contains { item in
+            if offline, case let .assistant(answer) = item { return answer.text == reply }
+            if !offline, case let .activityGroup(group) = item {
+                return group.entries.contains { $0.kind == .thinking && $0.detail.contains(reasoning) }
+            }
+            return false
+        }
+    }
+    try #require(bothProjected)
+    push("tool_execution_start", ["toolCallId": .string("fake-tool"), "args": .string(toolInput)])
+    push("turn_end", ["message": .object(["stopReason": .string("toolUse")])])
+    push("tool_execution_end", ["toolCallId": .string("fake-tool"), "result": .string(toolResult)])
+    push("agent_end", offline ? [:] : ["message": .object(["stopReason": .string("aborted")])])
+    let finished = await waitUntil { !vm.isSelectedEntryWorking }
+    try #require(finished)
+    await tracer.drain()
+
+    let line = try String(contentsOf: log, encoding: .utf8)
+    #expect(line.hasSuffix("\n"))
+    #expect(line.split(separator: "\n").count == 1)
+    for secret in [sessionId, liveId, name, prompt, reply, reasoning, toolInput, toolResult, "/tmp/"] {
+        #expect(!line.contains(secret))
+    }
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let row = try decoder.decode(TurnLatencyTracer.Record.self, from: Data(line.utf8))
+    #expect(row.turnTraceId == pending.id)
+    #expect(row.wasOffline == offline)
+    #expect(row.wasBusy == !offline)
+    #expect(row.sendMode == mode)
+    #expect(row.eventKind == (offline ? .agentStart : .messageStart))
+    #expect(row.toolCount == 1)
+    #expect(row.coalescerDropCount == 1)
+    #expect(row.outcome == (offline ? .completed : .aborted))
+    #expect(row.abortClicked == nil && row.abortVisualStoppedMs == nil)
+    let pendingMs = try #require(row.sendToPendingMs)
+    let acceptedMs = try #require(row.sendToAcceptedMs)
+    let firstEventMs = try #require(row.sendToFirstEventMs)
+    let thinkingMs = try #require(row.sendToFirstReasoningMs)
+    let textMs = try #require(row.sendToFirstTextMs)
+    let doneMs = try #require(row.sendToDoneMs)
+    #expect(pendingMs >= 0 && acceptedMs >= pendingMs)
+    if offline {
+        let wakeMs = try #require(row.sendToWakeMs)
+        #expect(pendingMs <= wakeMs && wakeMs <= acceptedMs)
+    } else {
+        #expect(row.sendToWakeMs == nil)
+    }
+    #expect(firstEventMs >= acceptedMs)
+    #expect(firstEventMs <= min(thinkingMs, textMs))
+    #expect(offline ? thinkingMs < textMs : textMs < thinkingMs)
+    #expect(doneMs >= max(thinkingMs, textMs))
+    let json = try #require(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+    #expect(json["send_to_first_text_ms"] is Double && json["send_clicked"] is String)
+    #expect(!json.keys.contains("abort_clicked") && !json.keys.contains("abort_visual_stopped_ms"))
+}
+
 // MARK: - Composer IME / Return key logic
 
 /// `ComposerKeyLogic.actionForReturnSelector` maps the real `doCommandBy:`

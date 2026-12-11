@@ -284,6 +284,11 @@ public struct DaemonResponse: Equatable, Sendable {
 public struct DaemonEventFrame: Equatable, Sendable {
     public var type: String
     public var value: JSONValue
+    var receivedAt: ContinuousClock.Instant = .now
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.type == rhs.type && lhs.value == rhs.value
+    }
 
     public init(type: String, value: JSONValue) {
         self.type = type

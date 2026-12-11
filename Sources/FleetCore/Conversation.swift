@@ -401,6 +401,7 @@ public struct ConversationModel: Equatable, Sendable {
     /// slot, `load` clears it. `nil` means "not yet computed".
     private var activityEntryCache: [ActivityEntry?] = []
     private var streamingAssistant: StreamingAssistantState?
+    private var projectedStreamingContent = (reasoning: false, text: false)
     private var hasSeenStartPrompt: Bool = false
     /// Non-assistant roles whose `message_start` already applied the message,
     /// as counts per role (not one slot): interleaved or reordered frames of
@@ -497,6 +498,13 @@ public struct ConversationModel: Equatable, Sendable {
     /// re-projection waits for the next rebuild or a scheduled flush.
     @discardableResult
     public mutating func apply(_ frame: DaemonEventFrame) -> Bool {
+        var accepted = false
+        return apply(frame, accepted: &accepted)
+    }
+
+    @discardableResult
+    mutating func apply(_ frame: DaemonEventFrame, accepted: inout Bool) -> Bool {
+        accepted = false
         if let expected = activeSessionId,
             let frameSession = frame.activeSessionId,
             frameSession != expected
@@ -538,6 +546,7 @@ public struct ConversationModel: Equatable, Sendable {
             return false
         }
 
+        accepted = true
         let previousWorking = isWorking
         let isStreamingDelta = eventType == "message_update"
         let handled = applySessionEvent(type: eventType, event: event, frameTimestamp: frameTimestamp)
@@ -565,6 +574,38 @@ public struct ConversationModel: Equatable, Sendable {
         // repeated spawn-line notice, reports no change, exactly as the array
         // diff did).
         return handled || isWorking != previousWorking
+    }
+
+    /// Committed record boundary used to exclude older assistant output from latency spans.
+    var committedRecordCount: Int { committedRecords.count }
+
+    /// Inspect only new, already-projected records. The streaming flags are
+    /// computed during the same rebuild that publishes `items`.
+    func projectedAssistantContent(since boundary: Int) -> (reasoning: Bool, text: Bool) {
+        var content = projectedStreamingContent
+        for record in committedRecords.dropFirst(boundary) {
+            Self.markAssistantContent(record, in: &content)
+            if content.reasoning && content.text { break }
+        }
+        return content
+    }
+
+    private static func markAssistantContent(_ record: Record, in content: inout (reasoning: Bool, text: Bool)) {
+        switch record {
+        case .assistant: content.text = true
+        case .activity(let activity) where activity.kind == .thinking: content.reasoning = true
+        default: break
+        }
+    }
+
+    func traceUserEcho(in frame: DaemonEventFrame) -> String? {
+        guard frame.sessionEventType == "message_start" || frame.sessionEventType == "message_end",
+              let message = frame.value["event"]?["message"], message["role"]?.stringValue == "user"
+        else { return nil }
+        guard let text = extractUserDisplayText(message)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, !text.hasPrefix("[harness-digest]"), classifyBracketedUserActivity(text) == nil
+        else { return nil }
+        return text
     }
 
     /// Whether a streaming delta was accepted but not yet re-projected
@@ -1649,7 +1690,9 @@ public struct ConversationModel: Equatable, Sendable {
             deferredSpawnLines = []
         }
 
+        projectedStreamingContent = (false, false)
         for (index, record) in allRecords.enumerated() {
+            if index >= committedCount { Self.markAssistantContent(record, in: &projectedStreamingContent) }
             switch record {
             case let .activity(activity):
                 // Memoized projection (issue #71): records that did not
