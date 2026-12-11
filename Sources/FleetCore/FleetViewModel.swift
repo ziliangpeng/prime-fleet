@@ -285,7 +285,7 @@ public final class FleetViewModel {
         // A busy follow-up cannot belong to the agent run that was active
         // when it was dispatched. An echo can still establish a direct match.
         var awaitingPreviousAgentEnd: Bool
-        var openingEvent: (kind: TurnLatencyTracer.EventKind, receipt: ContinuousClock.Instant)?
+        var openingEvent: (kind: TurnLatencyTracer.EventKind, receipt: ContinuousClock.Instant, speculative: Bool)?
     }
 
     private struct ActiveTurnTrace {
@@ -3497,21 +3497,27 @@ public final class FleetViewModel {
             // A tool continuation can open either another step of the old
             // trace or a new step steered by the waiting user. Only the
             // matching steer echo can claim this opening frame.
-            if midRun { clearTraceOpeningEvents() }
+            clearSpeculativeTraceOpeningEvents()
             for index in waitingTurnTraces.indices where !waitingTurnTraces[index].awaitingPreviousAgentEnd
                 && (!midRun || waitingTurnTraces[index].turn.mode == .steer)
                 && waitingTurnTraces[index].openingEvent == nil
                 && waitingTurnTraces[index].turn.dispatchedAt.map({ $0 <= firstReceipt }) == true {
-                waitingTurnTraces[index].openingEvent = (kind, firstReceipt)
+                let turn = waitingTurnTraces[index].turn
+                // A busy session may already be running work from another
+                // client. An idle opening or a turn after a known completion
+                // is not the same kind of speculative continuation.
+                let speculative = kind == .turnStart && turn.mode == .steer
+                    && (midRun || (turn.wasBusy && !finishedTracedTurnInAgentRun))
+                waitingTurnTraces[index].openingEvent = (kind, firstReceipt, speculative)
             }
-        } else if activeTurnTrace != nil {
+        } else {
             let message = event?["message"] ?? event?["assistantMessageEvent"]?["partial"]
             let role = message?["role"]?.stringValue
             let assistantOrToolMessage = (kind == .messageStart || kind == .messageUpdate || kind == .messageEnd)
                 && (role == "assistant" || role == "toolResult")
             let toolExecution = kind == .toolStart || kind == .toolUpdate || kind == .toolEnd
             if assistantOrToolMessage || toolExecution || kind == .turnEnd || kind == .agentStart {
-                clearTraceOpeningEvents()
+                clearSpeculativeTraceOpeningEvents()
             }
         }
         if kind == .agentEnd {
@@ -3570,6 +3576,12 @@ public final class FleetViewModel {
             if firstFollowUp == nil { firstFollowUp = index }
         }
         return firstFollowUp
+    }
+
+    private func clearSpeculativeTraceOpeningEvents() {
+        for index in waitingTurnTraces.indices where waitingTurnTraces[index].openingEvent?.speculative == true {
+            waitingTurnTraces[index].openingEvent = nil
+        }
     }
 
     private func clearTraceOpeningEvents() {
