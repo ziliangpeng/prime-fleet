@@ -2,13 +2,21 @@
 
 ## A1. Platform and build — CONFIRMED
 
-- SwiftUI app, macOS 14+, Swift Package with two targets: `FleetCore` (logic, unit-tested) and
-  `PrimeFleet` (UI). No third-party dependencies. No Xcode project.
+- SwiftUI app, macOS 14+, Swift Package with two app targets: `FleetCore` (logic, unit-tested)
+  and `PrimeFleet` (UI). The package also includes the `fleet-daemon-probe` CLI (A5).
+  No third-party dependencies. No Xcode project.
 - Must build and test with only the Xcode Command Line Tools. `scripts/test.sh` adds the flags needed for
   Swift Testing under Command Line Tools; on machines with Xcode it runs plain `swift test`.
 - Tests use Swift Testing (`import Testing`).
-- `scripts/build.sh [--install]` builds release, assembles `PrimeFleet.app` with `Info.plist`, ad-hoc signs
-  it, and with `--install` copies it to `~/Applications/`. Bundle id `local.prime-fleet`.
+- `scripts/build.sh [--install]` builds release, assembles and signs `PrimeFleet.app`, and with
+  `--install` copies it to `~/Applications/`. Bundle id `local.prime-fleet`.
+- Select the signing identity in this order: nonempty `PRIMEFLEET_CODESIGN_IDENTITY`, a valid
+  `PrimeFleet Local Dev` code-signing identity in Keychain, or ad-hoc (`-`). The optional
+  stable local signature preserves the microphone permission across rebuilds; fresh checkouts
+  and CI need no certificate.
+- `MainWindowView` routes each skin ID to its own root view. The roots share `SkinRootContext`,
+  the view model, the app-level voice player, and the window shell's focus and new-session flow.
+  Changing the skin swaps the root layout, not the shared runtime.
 
 ## A2. Paths — CONFIRMED
 
@@ -27,36 +35,48 @@ Prime Fleet is a thin client of the Prime Agent daemon, exactly like the termina
 same socket, same protocol, same commands — only the presentation differs. It adds no agent behaviour of
 its own and never reads or writes session files behind the daemon's back.
 
-- Connect to the daemon's public local socket (path from `prime-agent status --json`).
-- Selecting a bot = attaching to its session: render the attach snapshot, then apply live events
-  (including streaming assistant deltas). Reconnect with the last event cursor.
-- Sending uses the daemon's own prompt / steer / follow-up commands, so the message is a genuine user
-  message, identical to typing it in the terminal UI.
+- Discover the daemon's public local socket through `prime-agent status --json`.
+  All production app connections share `DaemonDiscovery`'s thread-safe, process-wide cache,
+  keyed by resolved CLI executable path. Reuse a cached path only while its socket file exists.
+  On connection failure invalidate and rediscover, then retry the connection at most once and
+  only if the path changed. Explicit socket paths bypass the cache and retry. Do not replay a
+  command as part of socket recovery. The diagnostic `fleet-daemon-probe` uses uncached
+  discovery through `DaemonDiscovery.socketPath()`.
+- Selecting an online row attaches to its session: render the attach snapshot, then apply live
+  events (including streaming assistant deltas). Reconnect with the last event cursor.
+- On app quit, wait synchronously for a bounded, best-effort polite `detach` flush for the root
+  and any viewed child before process exit. If attach fails after connecting, await a bounded,
+  best-effort `detach` before closing the socket, in case the daemon registered the attachment.
+- Send genuine user messages through the daemon's `prompt` command with
+  `queueIfBusy: true`; composer sends, quick replies and voice transcripts use
+  `streamingBehavior: steer` (P6).
 - An offline bot is opened through the daemon the same way the terminal UI resumes a saved session.
 - `prime-agent send` is not used (it delivers an agent-to-agent message).
-- The UI depends only on a small `DaemonClient` interface so a protocol change touches one module.
+- UI views use the shared view model. Daemon-backed `FleetCore` services use `DaemonClient`
+  for wire operations.
 
-## A4. Roster — PROPOSED
+## A4. Roster — CONFIRMED
 
 - Bots = active entries of `fleet.json` (FleetOS layer; the daemon does not know about bots).
 - Online / working / last activity come from the daemon's session list (same data as
   `prime-agent list --all --json`, so saved and draft sessions are included); a row is online
-  when the daemon reports a live worker for it (`workerState` present).
+  when the daemon reports a live worker for it (`workerState` present). For an offline bot's
+  last activity, use the daemon's `lastActivityAt` first, then the daemon's `modified` if
+  `lastActivityAt` is missing or invalid. Only if neither timestamp is usable does the app
+  stat the session file for its `mtime`; it never reads session-file contents.
 - The Sessions sidebar list (P4) = root sessions (`rlmDepth` 0) from that same list, excluding
   active `fleet.json` entries and archived sessions; drafts and live/saved sessions are shown,
   subagents are never shown.
 - On daemon errors keep the last good roster and show `daemon unreachable`.
 
-## A5. Protocol spike — OPEN until issue #1 is done
+## A5. Protocol baseline — CONFIRMED
 
-The daemon protocol of the installed Rust build is not publicly documented. Issue #1 implements a minimal
-client (handshake, list, attach + snapshot, prompt, follow-up, steer, open saved session) and verifies,
-against a throw-away non-bot session: the message lands as `role: user` without an agent header; it works
-for an online idle session, an online busy session (follow-up queues, steer inserts) and an offline
-session; the session keeps running after the client disconnects; it works while a terminal client is
-attached to the same session. Rendering rules for event types follow product P5.
+The issue #1 spike documented the daemon wire protocol in [Daemon protocol](../docs/daemon-protocol.md).
+The client must preserve these verified behaviors: messages arrive as `role: user` without an agent
+header; sends work when the session is idle, busy or resumed from disk; the session continues after the
+client disconnects; the app can attach alongside a terminal client. Event rendering follows P5.
 
-## A6. Persistence — PROPOSED
+## A6. Persistence — CONFIRMED
 
 `state.json` (atomic writes; missing or corrupt file → empty state, no crash):
 
@@ -68,18 +88,28 @@ attached to the same session. Rendering rules for event types follow product P5.
             "lastSeenAt": { "bot-beta": "2026-01-01T00:00:00Z" },
             "selected": "bot-alpha" },
   "sessions": { "pinned": ["session-42"], "lastSentAt": {}, "lastSeenAt": {}, "selected": "session-42" },
-  "sidebarList": "bots" }
+  "sidebarList": "bots",
+  "sidebarVisible": true }
 ```
 
 Both sidebar lists are stored the same way (issue #11): a `bots` object keyed by bot name and a
-`sessions` object keyed by session id, and `sidebarList` remembers which list is visible. New
-fields are optional with defaults, so state files written before the Sessions list existed keep
+`sessions` object keyed by session id. `sidebarList` remembers the selected list and
+`sidebarVisible` remembers whether the sidebar is shown (default: true). Optional fields have
+safe defaults, so state files written before the Sessions list existed keep
 working. Version 1 files carried the Bots list in flat top-level
 `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields; they are still read (never losing data from
 an existing file) and the first save rewrites them in the unified object form.
 
 Records of retired bots are kept. If a roster entry lists `previousNames`, records under an old name move
 to the new name.
+
+The voice clip store keeps WAV files and an `index.json` in the configured `voiceClipsDirectory`.
+Missing or blank uses `voice-clips/` next to `state.json`; expand a leading `~/` against the current
+user's home. `voiceClipsMaxCount` bounds the number of retained clips across all rows (default
+200, minimum 1); pruning evicts the oldest clips and their WAV files. Optional `voiceInput`
+provides the transcription endpoint and model. Record mono Float32 PCM at 16 kHz, then apply
+capped peak gain (target −3 dBFS, cap +48 dB, no boost below −80 dBFS) before encoding the
+normalized clip as a mono 16-bit PCM WAV.
 
 ## A7. Safety — CONFIRMED
 
@@ -88,5 +118,7 @@ to the new name.
   `fleet.json` edit (`.prev` backup + `.tmp` + rename, unknown keys preserved)
   that touches only `status` and `retired` of the named bot. It never deletes
   bot files or transcripts.
-- The app never sends anything automatically; every message is a user keypress.
+- Send only in response to a user action (typed submission, quick reply, stopping and sending
+  a voice recording, or retrying its transcription). Wake, attach and roster refresh do not send
+  messages by themselves.
 - Test fixtures and demo data are fake (see `AGENTS.md` section 0).

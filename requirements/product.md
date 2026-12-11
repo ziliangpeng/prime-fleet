@@ -1,20 +1,20 @@
 # Product requirements
 
-Prime Fleet is a native macOS chat app for long-running Prime Agent sessions that are registered as
+Prime Fleet is a native macOS chat app for Prime Agent sessions, including sessions registered as
 FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 ## P1. Window layout — CONFIRMED
 
 - One window, two panes, like a desktop chat-bot app.
-- Left: a sidebar with one row ("tab") per bot.
-- Right: the conversation with the selected bot: the full history of the bot's output and an input box.
+- Left: a hideable sidebar (P4) listing bots or other root sessions.
+- Right: the selected bot or session's conversation history and input box.
 
 ## P2. Which bots are shown — CONFIRMED
 
 - The Bots list shows exactly the entries of the fleet roster
   (`~/.prime/agent/fleet/fleet.json`) whose `status` is `active`.
   Ordinary sessions and retired bots are not shown (ordinary sessions have their own list; P4).
-- The roster is re-read regularly (PROPOSED: every 3 s while the app is frontmost, every 15 s otherwise).
+- The roster is re-read regularly (every 3 s while the app is active, every 15 s otherwise).
   New bots appear, retired bots disappear, without restarting the app.
 - A bot's identity is its **name**. When a bot is reborn (same name, new `sessionId`) it keeps its row,
   pin and position; the chat pane switches to the new session.
@@ -22,8 +22,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 ## P3. Sidebar ordering — CONFIRMED
 
 - Two sections: **Pinned** (top) and **Recent** (below).
-- The user pins and unpins a bot from the row's context menu. A newly pinned bot goes to the end of Pinned.
-- Pinned bots keep the order the user gives them by drag and drop (drag only within Pinned — PROPOSED).
+- The user pins and unpins a row from its context menu. A newly pinned row goes to the end of Pinned.
+- In all five skins, drag a pinned row to reorder it within Pinned. Dragging does not pin or unpin a row.
 - Recent sorts all unpinned rows by `lastActivityAt`, newest first, matching the relative time
   displayed on each row. Rows without activity timestamps sort last; ties sort by row key in
   ascending order.
@@ -51,26 +51,53 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   list has keyboard focus; in the composer, arrows keep moving the text cursor. Up/Down in the
   sidebar keep normal row selection.
 - `Cmd+D` (View → Hide Sidebar / Show Sidebar) hides or shows the sidebar in every skin without
-  changing selection. The sidebar header and, when hidden, the leading edge of the conversation
-  header provide the same toggle, including when nothing is selected. The chat uses the freed
-  width and the app remembers the choice across restarts. Keyboard focus skips a hidden sidebar.
-- Status dot: online (green), offline (hollow grey; the whole row greyed out).
-- Bot name.
-- Right side: a spinner and `working` while the bot is running a turn; otherwise the relative time of last
-  activity (`2m`, `1h`, `3d`).
+  changing selection. The `sidebar.left` button in the sidebar header moves to the leading edge
+  of the conversation header when hidden, including when nothing is selected. The chat uses the
+  freed width; `sidebarVisible` in `state.json` remembers the choice across restarts (visible by
+  default). Tab / Shift+Tab skip a hidden sidebar (P6).
+- A status dot distinguishes online and offline rows; its colors follow the skin. Classic
+  uses a filled green dot online and a hollow gray dot and dimmed row offline.
+- Bot name. Each skin shows label pills beside it, in the order of the bot's `labels` array in
+  `fleet.json`. The optional top-level `labels` vocabulary maps IDs to `displayName`, `color`
+  and optional `description`. Colors are blue, amber, green, purple, gray and red; a missing
+  or unknown color uses gray, and a missing display name uses the ID. `ViewThatFits` shows up
+  to three pills and drops trailing pills as space shrinks. The full label list stays available
+  via hover and accessibility. Labels are read-only; session rows have none.
+- Quiet Instrument's Sessions count reflects the Pinned and Recent session rows, excluding
+  archived rows and independent of which list is selected.
+- The trailing activity indicator can show a spinner while the row is working or its last
+  activity as a relative time (`2m`, `1h`, `3d`) when idle and known. Classic adds a `working` label;
+  Field Index uses the spinner alone. On hover or selection, Atmospheric Precision replaces
+  either the spinner or the time with the archive action. Quiet Instrument hides only the idle
+  relative time on hover or selection; the spinner stays visible.
 - Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
-- Pinned rows have a subtle light blue rounded background (light and dark mode) so Pinned stands out from
-  Recent; the selection highlight takes precedence when a pinned row is selected. Recent rows have no row tint.
+- Sidebar selection takes precedence over a row's hover styling. Pinned and hover styling
+  differ by skin:
+  - **Field Index:** moss wash behind the Pinned section and a moss wash on hovered rows.
+  - **Atmospheric Precision:** shared indigo card behind Pinned and a `rowHover` wash on hovered rows.
+  - **Quiet Instrument:** shared subtle wash behind Pinned and a neutral wash on hovered rows.
+  - **Ember & Graphite:** per-row ember wash for Pinned with a stronger hover wash; idle Recent
+    rows have no tint and get a neutral wash on hover.
+  - **Classic:** native list with rounded tint on pinned rows and no custom hover tint. The
+    native selection highlight replaces the pinned tint; hover still reveals the P12 row action.
 - Context menu: Pin / Unpin.
 - Shortcut: `Cmd+Shift+X` (and Sidebar → Pin / Unpin) toggles pin/unpin of the selected row.
 - Shortcuts: `Cmd+1`…`Cmd+9` (and Sidebar → Go to Bot/Session 1…9) select the N-th visible row in
   the sidebar (Pinned first, then Recent); numbers beyond the list length do nothing.
 - While the Command key is held, each of the first 9 visible rows shows its shortcut number
-  (a small trailing number capsule); releasing Command or the app losing focus hides them.
+  (a small trailing badge); releasing Command or the app losing focus hides the badge.
+  In **Atmospheric Precision**, it replaces both the activity indicator and the row action.
+  In **Field Index** and **Ember & Graphite**, it replaces the activity indicator but does not
+  hide the row action. In **Ember & Graphite**, it also hides the row's unread and unopened
+  subagent failure dots while visible. In **Classic** and **Quiet Instrument**, it appears
+  alongside whatever activity indicator and row action are already visible.
 
 ## P5. Conversation pane — CONFIRMED
 
-- Shows the current session's transcript, including history before context compactions.
+- Shows the current session's transcript, including history before context compactions. It opens
+  at the latest messages; **Show earlier messages** expands the rendered history. New output
+  follows the bottom until the user scrolls up to read history; **New messages** returns to the
+  bottom without forcing the user away from what they are reading.
 - User messages: right-aligned bubbles, plain text.
 - Assistant text: left, full width, rendered Markdown (paragraphs, bullet and numbered lists, headings,
   fenced code, tables, bold/italic/inline code/links). Text is selectable.
@@ -80,7 +107,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Everything between two visible messages that is not user or assistant text (tool calls, tool results,
   subagent replies, heartbeats, messages from other agents, thinking) collapses into one line
   `▸ ran N tools` that expands to one line per event and, on a second click, the full content
-  (truncated to a sane length).
+  (truncated to a sane length). The collapsed summary shows thinking time separately from tool
+  time when those durations are known.
 - The first user message of a session (the bot's start prompt) is collapsed into `▸ session start prompt`.
 - A compaction shows as a thin divider `context compacted`.
 - Failed or aborted assistant turns show a short red line with the error.
@@ -94,22 +122,30 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   column. Hovering a gutter label shows the row's exact time as a tooltip. All of it
   is ~10 pt in tertiary / quaternary label colors, correct in light and dark mode;
   12h/24h follows the system setting, and items without a timestamp show nothing.
-- A read-only status line under the input bar shows what the selected bot or session is running:
+- The status line under the input bar shows what the selected bot or session is running:
   model (`model.name`, falling back to `model.id`), thinking level, current activity detail
   (compacting, quota parked, running bash, running tools, streaming — the most specific one),
-  running subagents, registered cron, queued messages (plus steering / follow-up counts), the
+  live subagents (P10), registered cron, queued messages (plus steering / follow-up counts), the
   cumulative input/output token counts (`257k in / 2.4k out`, token counts in k/M, shown next to
   the context item whenever at least one side is non-zero) and the context size against the
   model's context window (`ctx 103k / 300k (34%)`). At >= 80% of the window the context item uses
   a warning color. The cumulative cost (`$0.29`, two decimals) is not a line item; it shows in the
-  context and token items' tooltips. Items that are false or empty are left out; an offline entry shows only
-  what is known (the model) or nothing. Most items come from the daemon `list` row the roster
-  refresh already fetched and update with the refresh cadence (P2); the context item comes from a
+  context and token items' tooltips. Items that are false or empty are left out. An offline row
+  can still show its known model and a read-only thinking readout. Even without `thinkingLevel`,
+  known model metadata can yield a derived label or `unknown`. A root with children retains its
+  roster-driven `⑂` toggle (P10). Most items come from the daemon
+  `list` row already fetched during roster refresh (P2); the context item comes from a
   read-only session-scoped `get_session_stats` request, fetched when an entry is selected/attached
   and after each `turn_end` / `agent_end` / compaction event of the attached session — no polling
   beyond that. The fields are optional, so older daemons keep working (a missing context field
-  simply hides the context item).
-- The status line's model and thinking items are menus (issue #89). Picking a
+  simply hides the context item). The status line also provides model and thinking menus when
+  editable, a subagent tree toggle when available (P10), and heartbeat details.
+- The status line shows active heartbeats, including agent-owned heartbeats not flagged by the
+  roster. One job shows its label and schedule when known; multiple jobs show a count. In Ember
+  & Graphite, hover over the heartbeat item for details. In the other four skins, click it to
+  open a read-only popover with the jobs. The app fetches jobs on selection and attach, refreshes
+  on `heartbeats_changed` whether or not a popover is open, and refreshes when a popover opens.
+- The status line's model and thinking items offer menus when editable (issue #89). Picking a
   model switches immediately: the daemon `set_model` is sent right away, with
   no confirmation dialog — unless the target model's `contextWindow` (optional
   in the `get_available_models` response) is known and smaller than the
@@ -119,6 +155,12 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   Picking a thinking level likewise sends `set_thinking_level` immediately
   (non-destructive, no dialog). After either switch the roster is refreshed
   (the daemon sends no session event), and a refusal shows as an error line.
+- After a model switch, refresh the thinking levels from the new model's metadata; if the switch
+  response and model catalog lack it, reattach to get a fresh snapshot. All five skins offer
+  the same choices. Fixed thinking reads `always on`; an off-only model reads `none`, or
+  `backend decides` for a routing alias. These are read-only, as is `unknown` while no levels
+  are available. If multiple levels are selectable but `off` is not, the readout indicates
+  `always on` without offering an off choice.
 
 ## P6. Input — CONFIRMED
 
@@ -131,9 +173,12 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   it into the transcript.
 - A sent message appears as a pending bubble until it shows up in the transcript.
 - On failure the text stays in the input and an error line is shown.
-- Messages must arrive at the bot as a genuine **user** message (not an agent-to-agent message).
-- Sending to an offline bot wakes it automatically and shows `waking…` meanwhile.
-- Per-bot drafts are kept while the app runs.
+- Messages arrive at the target as genuine **user** messages (not agent-to-agent messages).
+- Sending to an offline row wakes it automatically and shows `waking…` meanwhile.
+- Per-row drafts are kept while the app runs.
+- Each of the five composers has a one-click **OK** quick reply. It sends `OK` as steer,
+  automatically wakes an offline target if needed, and leaves the unsent draft untouched.
+  The button is hidden while recording.
 - Quote Selection (issue #185): select transcript text, then use Edit › Quote Selection
   (`Cmd+'`) or click the floating Quote button when shown. The selection is appended as
   a Markdown blockquote and focus moves to the end of the draft. Repeat to answer multiple
@@ -152,7 +197,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   context-window warning) and clears the composer. Accepting a skill inserts
   `/skill:<name> ` so the user types the request and sends it as a normal message. While
   the row is offline the two commands stay listed with an offline note, and accepting them
-  shows a brief inline error instead of failing silently.
+  shows a brief inline error instead of failing silently. In every skin, `/thinking` offers
+  the same selectable levels as the status line and cannot set a level on a read-only model.
 - Bot mentions (issue #107): typing `@` at the start of the composer or right after whitespace opens
   an inline popover directly above the input box listing the active bots (sidebar order, Pinned then
   Recent) with their online status dots; an `@` inside a word (e.g. an email address) never opens it.
@@ -163,25 +209,36 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   `Esc` dismisses the popover for the current token without unfocusing the composer; typing on
   re-opens it. None of the keys are intercepted while an input method has active marked text. The
   mention is plain text — no special wire protocol or routing.
-- Voice input (issues #115, #127): the mic button in the input bar records a 16 kHz WAV clip for one
-  row; Stop (or Space/Return on the focused mic button) immediately shows the recording as a
-  right-aligned **voice clip bubble** in the chat — a Play/Pause button, a clickable 24-bar waveform
-  (click a position to seek and play), and the clip duration (`0:08`, or `0:03 / 0:08` while playing) —
-  and the input bar returns to the idle mic button at once. The clip shows `Transcribing…` while
-  transcription and delivery run in the background. The transcript is sent as a normal user
-  message to the recorded row (waking it if offline, never touching the unsent draft). After
-  delivery the clip shows a compact `transcribed 1.4s` caption. An empty transcript or a failure
-  in either step shows the inline voice error and leaves a `Retry` action on the playable clip
-  in every skin (issue #179), without requiring a new recording. Clips and their failure details
-  persist across restarts (bounded to the 200 most recent) and stay playable after switching rows.
-  While recording (issues #192, #197), `Cmd+S` stops and sends the recording from anywhere in the
-  main window. Plain `Esc` cancels and discards it without transcribing, also from anywhere in the
-  main window. If the focused composer editor is handling input method composition or an open
-  popover, it keeps its normal `Esc` behavior.
+- Voice input requires a configured transcription endpoint (`voiceInput` in `state.json`). The
+  mic records for the selected row at 16 kHz in mono 32-bit float PCM and uses capped peak
+  normalization on stop before saving a 16-bit PCM WAV. Every composer shows a visible Stop
+  control while recording. Starting a recording wakes an offline target immediately (P11).
+- `Cmd+S` toggles recording from anywhere in the main window when enabled. The File menu replaces
+  Save with **Start Voice Recording** / **Stop & Send Voice Recording**. Space/Return on the
+  focused mic or Stop button performs the same action. Plain `Esc` cancels and discards an active
+  recording without transcribing from anywhere in the window, except when the focused editor
+  handles input method composition or an open popover.
+- Stop saves a right-aligned **voice clip bubble** with Play/Pause and a clickable 24-bar waveform
+  (seek and play), and returns the composer to its idle mic immediately. Clip length, playback
+  position and transcription time use the same compact format in every skin (`8.4s` or `1m 12s`;
+  `3.0s / 8.4s` while playing). The clip shows `Transcribing…` during background transcription and
+  delivery, then a caption such as `transcribed 1.4s` after delivery. The app sends the
+  transcript as steer to the original row without changing its draft; delivery waits for an
+  in-flight wake (P11).
+  An empty transcription or a transcription/delivery failure shows an inline error and leaves a
+  `Retry` action on the playable clip in every skin without requiring a new recording.
+- Saved clips interleave chronologically with the selected row's transcript. Hold them back
+  while an offline row has no loaded history or its initial attach is still loading an empty
+  transcript; show them with the transcript when the load resolves. Reconnecting with already
+  loaded history does not hide those clips. Clips and failure details persist across launches;
+  the newest 200 clips are kept by default across all rows. Configure the storage directory and
+  retention cap with `voiceClipsDirectory` and `voiceClipsMaxCount` in `state.json` (A6).
 - `Cmd+K` focuses the composer; with an empty draft it inserts `/` so the slash popover
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
   (keeping the text); with the popover closed it unfocuses the composer and returns focus
-  to the sidebar, so the arrow keys navigate the list again.
+  to the sidebar when visible, so the arrow keys navigate the list again.
+- Tab cycles through the composer, voice button and sidebar; Shift+Tab reverses the order.
+  Only present targets participate. Slash and mention popovers keep their own Tab behavior.
 
 ## P7. Open in Terminal — REMOVED (#56)
 
@@ -191,8 +248,8 @@ terminal clients attached to the same session (A3).
 
 ## P8. Out of scope for v1 — CONFIRMED
 
-Aborting a turn; showing bot state files, question counts, costs, models or
-heartbeats; notifications or Dock badges; bot lifecycle actions (create, rebirth, rename —
+Aborting a turn; showing bot state files or question counts; notifications or Dock badges;
+bot lifecycle actions (create, rebirth, rename —
 retire and reinstate are P12); archived sessions beyond the P12 archive/restore
 (the Sessions list shows drafts and live/saved sessions only); history of
 previous sessions of a reborn bot; images and attachments;
@@ -252,16 +309,31 @@ Developer ID signing.
 - Selection: the sidebar selection picks the root; the tree selection (a node in that root's tree,
   the root by default) lives in the panel. Switching the sidebar row resets the tree selection to
   the root. Arrows move the tree selection; Return selects. The main pane follows the tree
-  selection: a selected child replaces the root conversation until the user returns to the root
-  (breadcrumb click, `Cmd+[`, or selecting the root in the panel). The child view has a tinted
+  selection: a selected child replaces the root conversation. Click the root breadcrumb or
+  select the root row in the tree panel to return directly to the root. Atmospheric Precision,
+  Field Index, and Ember & Graphite also provide a return-to-root button in the child view.
+  In Atmospheric Precision, both the header's **Return to root** and the footer's **Return to
+  parent** go directly to the root. In contrast, `Cmd+[` (Go to Parent Subagent) moves up one
+  level per press. The child view has a tinted
   header strip with a clickable breadcrumb (root › child › grandchild), status, model, duration,
-  ctx and a collapsible task prompt. A child whose worker is loaded shows its live transcript
+  and ctx. Classic and Atmospheric Precision put the collapsible task prompt in the child header;
+  Quiet Instrument and Ember & Graphite put a task card in the child body, above the live
+  transcript when shown. Field Index shows the task disclosure only in the unloaded or finished
+  child's summary. A child whose worker is loaded shows its live transcript
   read-only — attached only while it is viewed, detached on leaving; the input box is replaced by
-  "Read-only — talk to the parent", the status line shows the child's model/ctx and keeps the root's
-  `⑂` item, and nothing is ever sent to a child. An unloaded or finished child shows a summary page
-  only: full task plus a final answer preview (from the parent's child-terminal notice data or the
-  roster row); no wake, no load button. A deleted viewed child falls back to its parent with a
-  notice; new children never move the selection. Opening a failed child clears the red dot.
+  "Read-only — talk to the parent". Classic, Atmospheric Precision, and Quiet Instrument keep the
+  counted `⑂` button in the read-only child footer; Quiet Instrument also has a `sidebar.right`
+  tree-panel toggle in the child header. Field Index keeps its separate toggle in the shared top
+  bar; Ember & Graphite uses the shared menu / `Cmd+Option+I` shortcut
+  (no footer `⑂` button in the child view). Nothing is ever sent to a child. An unloaded or
+  finished child shows a summary page only: full task plus a final answer preview (from the
+  parent's child-terminal notice data or the roster row); no wake, no load button. When a viewed
+  descendant disappears, the view model falls back to its parent if still listed, otherwise to
+  the root, and records a notice if the previous path identifies the missing child. Classic,
+  Field Index, and Quiet Instrument show the notice only when falling back to the root.
+  Atmospheric Precision and Ember & Graphite show it only when falling back to another child,
+  not when falling back to the root.
+  New children never move the selection. Opening a failed child clears the red dot.
 - The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = live
   descendants (running + idle). The count uses the accent color while any descendant is running,
   normal text color when all live descendants are idle, and dim text when none are live. An unseen
@@ -286,8 +358,9 @@ Developer ID signing.
   to a list whose selected row is offline starts that row's dwell (the shown row counts as
   selected); a selection restored at app launch does not dwell by itself — the user must select a
   row.
-- Online rows never schedule a dwell. Sending to an offline row still wakes it at once (P6,
-  unchanged); a dwell dies when a send-wake starts, so a row is never woken twice.
+- Online rows never schedule a dwell. Sending to an offline row or starting a voice recording
+  for it cancels the dwell and starts the wake immediately (P6). Transcription can run during
+  the wake, but delivery waits for the in-flight wake to finish rather than racing it.
 - While dwelling the conversation area shows a short note whose seconds count down live
   ("Waking in 3 s…" → "Waking in 2 s…" → "Waking in 1 s…"), then "Waking…" while
   the wake runs. A failed wake shows its error in the conversation area with a Retry button that
@@ -304,7 +377,8 @@ session data is ever deleted.
 
 - **Row action button**: a compact trailing icon button (SF Symbol
   `archivebox`), hidden at rest and shown while the row is hovered or
-  selected, on every row of both lists. Tooltip `Retire bot` in Bots,
+  selected, on every row of both lists. In Atmospheric Precision, a visible Command shortcut
+  badge replaces the row action (P4). Tooltip `Retire bot` in Bots,
   `Archive session` in Sessions. Each list's context menu carries the
   matching item (`Retire Bot…` / `Archive Session`).
 - **Retire Bot** (Bots list): opens a confirmation dialog (`Retire <name>?` —
@@ -329,13 +403,12 @@ session data is ever deleted.
   list archived sessions, each with a **Restore** button (the key leaves
   `archivedSessionKeys`).
 
-## P13. Interface skins — CONFIRMED (issues #136, #139)
+## P13. Interface skins — CONFIRMED
 
-- The app is one shell whose surfaces, colors and geometry come from an interface
-  skin: the shell is shared, a skin is a pure token set (`FleetSkin`), and the
-  `View › Interface` menu switches between the shipped skins at runtime.
-- Five skins ship: **Field Index** (the default on a fresh launch), **Atmospheric
-  Precision**, **Quiet Instrument**, **Ember & Graphite**, and **Classic**.
+- Five whole-window skins ship, each with its own root layout: **Field Index** (the default),
+  **Atmospheric Precision**, **Quiet Instrument**, **Ember & Graphite**, and **Classic**.
+  Each lays out the sidebar, conversation, composer, status line and subagent panel in its
+  own style while sharing the app's behavior and state.
 - `View › Interface` lists every skin with a checkmark on the active one, and a
   top-level `Cycle Interface` item (`Cmd+Option+Shift+U`, right below the
   submenu) steps through them for rapid side-by-side comparison.
@@ -345,34 +418,27 @@ session data is ever deleted.
   as the menu, so the two never disagree.
 - The choice persists across launches (`UserDefaults` key `primeFleet.selectedSkinID`;
   an unknown stored value falls back to `Field Index`) and applies live with zero
-  restart: the switch repaints the whole window over the same single view tree
-  (no teardown), so the scroll position, IME composition state, per-row drafts and
-  active voice-clip playback all survive. A switch also resets the mic button's
+  restart: the switch changes the routed root view without recreating the app shell. Selection,
+  per-row drafts and active voice-clip playback survive. A switch resets the mic button's
   focus flag, so no stale mic focus ring lingers.
+- The status line in every skin includes the cumulative `in / out` token counts (P5).
 - **Classic** is the native macOS look — system sidebar vibrancy, system dividers,
   system accent — and stays visually unchanged in both light and dark mode.
 - **Field Index** is an archival paper & moss-green ledger palette: a warm sage
   sidebar and subagent panel over a parchment canvas, a moss accent, archival amber
-  warnings and terracotta errors, crisp 8 pt bubble/composer/clip geometry, a wider
-  56 pt timestamp gutter, a roomier 244 pt sidebar, and a moss-tinted ledger header
-  strip over the conversation (status, `BOT`/`SESSION` badge, current model).
+  warnings and terracotta errors, a responsive sidebar and a timestamp gutter. The
+  conversation uses a moss-tinted ledger header.
 - **Atmospheric Precision** is a clean high-clarity studio palette: a cool slate
   sidebar and inspector panel over a white canvas with slate hairlines, a vivid
-  cobalt accent, solid cobalt user bubbles with white text, generous 14 pt
-  bubble/clip and 12 pt composer geometry, a 50 pt timestamp gutter, a 238 pt
-  sidebar, and a clean white/slate precision header bar with a cobalt live dot,
-  capsule model pill and bottom hairline.
+  cobalt accent, solid cobalt user bubbles with white text, and a precision header
+  bar with a cobalt live dot, capsule model pill and bottom hairline.
 - **Quiet Instrument** is a serene neutral palette: stone surfaces over charcoal,
   a calm iris-indigo accent with a whisper-soft pinned tint, quiet neutral stone
-  user bubbles with primary text at 10 pt corners, calm green/amber/red semantic
-  colors, a 52 pt timestamp gutter, a 236 pt sidebar, and an ultra-quiet
-  monochrome instrument header strip with a muted iris dot and understated
-  metadata.
+  user bubbles with primary text, calm green/amber/red status colors, and a
+  monochrome instrument header with a muted iris dot and understated metadata.
 - **Ember & Graphite** is a warm graphite studio palette: graphite sidebar and
   panel over a warm gray canvas, a rich ember amber-copper accent, warm
-  ember-tinted user and voice bubbles with primary text at crisp 6 pt corners,
-  warm green/ember/red semantic colors, a 54 pt timestamp gutter, a 242 pt
-  sidebar, and a graphite cockpit header bar with a warm ember accent indicator
-  and monospaced uppercase metadata.
-- All skin colors are dynamic light/dark pairs declared in code as hex values;
-  there are no asset catalogs.
+  ember-tinted user and voice bubbles, and a graphite header bar with a warm
+  ember status indicator and monospaced uppercase metadata.
+- All skins support light and dark appearance. Palettes are defined in code,
+  without asset catalogs.
