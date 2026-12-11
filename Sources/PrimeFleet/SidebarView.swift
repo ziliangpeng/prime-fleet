@@ -128,7 +128,12 @@ struct SidebarView: View {
                                         viewModel.movePinned(fromOffsets: source, toOffset: destination)
                                     }
                                 } header: {
-                                    SidebarSectionHeader(title: "Pinned")
+                                    HStack(spacing: 4) {
+                                        SidebarSectionHeader(title: "Pinned")
+                                        if viewModel.pinnedEntries.count >= 2 {
+                                            PinnedSortButton(ink: .secondary, action: viewModel.sortPinnedByLastActivity)
+                                        }
+                                    }
                                 }
                             }
 

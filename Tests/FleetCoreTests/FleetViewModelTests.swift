@@ -361,6 +361,77 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
     #expect(!restart().isSidebarVisible)
 }
 
+@Test @MainActor func sortPinnedByLastActivityPersistsOnlyTheVisibleListAsManualOrder() async throws {
+    let dir = makeTempDir("pf-sort-pinned")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let botPins = ["bot-alpha", "bot-beta"]
+    let originalPins = ["fake-session-alpha", "fake-session-unmatched", "fake-session-beta"]
+    try store.save(AppState(
+        pinned: botPins,
+        sessionsList: SidebarListState(pinned: originalPins),
+        sidebarList: .sessions
+    ))
+    let t1 = isoDate("2026-01-01T00:00:00Z")
+    let t2 = isoDate("2026-01-02T00:00:00Z")
+    let t3 = isoDate("2026-01-03T00:00:00Z")
+    func session(_ key: String, at date: Date) -> DaemonSessionInfo {
+        DaemonSessionInfo(activeSessionId: key, sessionId: key, lastActivityAt: date)
+    }
+    let beta = session("fake-session-beta", at: t2)
+    let lister = FakeSessionLister(sessions: [session("fake-session-alpha", at: t1), beta])
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: writeFleetJSON(dir, botsJSON: ""), lister: lister),
+        attacher: FakeSessionAttacher()
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+    #expect(vm.pinnedEntries.map(\.key) == ["fake-session-alpha", "fake-session-beta"])
+
+    vm.sortPinnedByLastActivity()
+    let sorted = ["fake-session-beta", "fake-session-alpha"]
+    let persisted = sorted + ["fake-session-unmatched"]
+    #expect(vm.pinnedEntries.map(\.key) == sorted)
+    #expect(store.load().sessionsList.pinned == persisted)
+    #expect(store.load().pinned == botPins)
+
+    lister.setSessions([session("fake-session-alpha", at: t3), beta])
+    await vm.refreshNow()
+    #expect(vm.pinnedEntries.last?.lastActivityAt == t3)
+    #expect(vm.pinnedEntries.map(\.key) == sorted)
+    #expect(store.load().sessionsList.pinned == persisted)
+
+    vm.movePinned(fromOffsets: IndexSet(integer: 1), toOffset: 0)
+    #expect(vm.pinnedEntries.map(\.key) == sorted.reversed())
+}
+
+@Test @MainActor func sortPinnedByLastActivityDoesNothingWithFewerThanTwoVisiblePins() async throws {
+    let dir = makeTempDir("pf-sort-pinned-no-op")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+    """#)
+    let url = dir.appendingPathComponent("state.json")
+    let store = StateStore(url: url)
+    let pins = ["bot-unmatched", "bot-alpha"]
+    try store.save(AppState(pinned: pins, selected: "bot-alpha"))
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: FakeSessionLister()),
+        attacher: FakeSessionAttacher()
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha"])
+    let before = try Data(contentsOf: url)
+
+    vm.sortPinnedByLastActivity()
+
+    #expect(vm.state.pinned == pins)
+    #expect(try Data(contentsOf: url) == before)
+}
+
 @Test @MainActor func sidebarOrderMatchesStateAndPinsSurviveRestart() async throws {
     let dir = makeTempDir("pf-pins")
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""

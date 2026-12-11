@@ -236,10 +236,15 @@ struct EmberGraphiteSidebar: View {
                     .font(.system(size: 8))
                     .foregroundStyle(EmberGraphitePalette.accent)
             }
-            Text(title.uppercased())
-                .font(.system(size: 10.5, weight: .bold))
-                .tracking(0.8)
-                .foregroundStyle(EmberGraphitePalette.faint)
+            HStack(spacing: 4) {
+                Text(title.uppercased())
+                    .font(.system(size: 10.5, weight: .bold))
+                    .tracking(0.8)
+                    .foregroundStyle(EmberGraphitePalette.faint)
+                if showsPin, viewModel.pinnedEntries.count >= 2 {
+                    PinnedSortButton(ink: EmberGraphitePalette.faint, action: viewModel.sortPinnedByLastActivity)
+                }
+            }
         }
         .padding(.horizontal, 6)
         .padding(.top, 12)

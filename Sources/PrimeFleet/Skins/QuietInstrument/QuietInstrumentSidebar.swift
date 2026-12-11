@@ -150,7 +150,7 @@ struct QuietInstrumentSidebarView: View {
                     TimelineView(.periodic(from: .now, by: 30)) { timeline in
                         VStack(alignment: .leading, spacing: 0) {
                             if !viewModel.pinnedEntries.isEmpty {
-                                sectionHeader("Pinned")
+                                sectionHeader("Pinned", isPinned: true)
                                 VStack(spacing: 0) {
                                     ForEach(viewModel.pinnedEntries, id: \.key) { entry in
                                         row(entry, now: timeline.date)
@@ -212,14 +212,19 @@ struct QuietInstrumentSidebarView: View {
     }
 
     /// A section label: 11 pt semibold ink-3.
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(QuietInstrumentPalette.ink3)
-            .padding(.horizontal, 8)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private func sectionHeader(_ title: String, isPinned: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+            if isPinned, viewModel.pinnedEntries.count >= 2 {
+                PinnedSortButton(ink: QuietInstrumentPalette.ink3, action: viewModel.sortPinnedByLastActivity)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// One sidebar row (issue #149): the 7 pt status dot, the name (italic
