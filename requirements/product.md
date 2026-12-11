@@ -310,14 +310,16 @@ Developer ID signing.
   the root by default) lives in the panel. Switching the sidebar row resets the tree selection to
   the root. Arrows move the tree selection; Return selects. The main pane follows the tree
   selection: a selected child replaces the root conversation. Click the root breadcrumb or
-  select the root row in the tree panel to return directly to the root. `Cmd+[` (Go to
-  Parent Subagent) moves up one level per press. The child view has a tinted header strip with
-  a clickable breadcrumb (root › child › grandchild), status, model, duration, ctx and a
+  select the root row in the tree panel to return directly to the root. Atmospheric Precision,
+  Field Index, and Ember & Graphite also provide a return-to-root button in the child view.
+  `Cmd+[` (Go to Parent Subagent) moves up one level per press. The child view has a tinted
+  header strip with a clickable breadcrumb (root › child › grandchild), status, model, duration, ctx and a
   collapsible task prompt. A child whose worker is loaded shows its live transcript
   read-only — attached only while it is viewed, detached on leaving; the input box is replaced by
   "Read-only — talk to the parent". Classic, Atmospheric Precision, and Quiet Instrument keep the
-  counted `⑂` button in the read-only child footer; Field Index keeps its separate tree-panel
-  toggle in the shared top bar; Ember & Graphite uses the shared menu / `Cmd+Option+I` shortcut
+  counted `⑂` button in the read-only child footer; Quiet Instrument also has a `sidebar.right`
+  tree-panel toggle in the child header. Field Index keeps its separate toggle in the shared top
+  bar; Ember & Graphite uses the shared menu / `Cmd+Option+I` shortcut
   (no footer `⑂` button in the child view). Nothing is ever sent to a child. An unloaded or
   finished child shows a summary page only: full task plus a final answer preview (from the
   parent's child-terminal notice data or the roster row); no wake, no load button. A deleted
