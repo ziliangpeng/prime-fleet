@@ -3507,8 +3507,10 @@ public final class FleetViewModel {
                let index = preferredWaitingTurn(at: firstReceipt, where: { !$0.awaitingPreviousAgentEnd }) {
                 waitingTurnTraces.remove(at: index).turn.finish(.unobserved)
             }
-            for index in waitingTurnTraces.indices
-                where waitingTurnTraces[index].turn.dispatchedAt.map({ $0 <= firstReceipt }) == true {
+            // Busy is sampled from the projected state. Even a boundary
+            // received before dispatch can clear that state once projected;
+            // the receipt check above still prevents it from finishing the send.
+            for index in waitingTurnTraces.indices {
                 waitingTurnTraces[index].awaitingPreviousAgentEnd = false
             }
             clearTraceOpeningEvents()

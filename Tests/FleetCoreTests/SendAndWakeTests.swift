@@ -471,6 +471,38 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     #expect(!(try String(contentsOf: log, encoding: .utf8)).contains(prompt))
 }
 
+@Test(arguments: [false, true])
+@MainActor func turnLatencyHandlesFollowUpAfterBufferedAgentEnd(includeEcho: Bool) async throws {
+    let dir = makeTempDir("pf-trace-buffered")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (vm, handle, tracer, log) = try await makeAttachedTracedViewModel(dir: dir, busy: true)
+    let prompt = "Fake queued prompt"
+    let earlierEnd = traceFrame("agent_end", liveId: "live-alpha", sequence: 2)
+    await vm.sendQuickReply(prompt, mode: .followUp)
+    let pendingID = try #require(vm.currentPendingMessages.first?.id)
+    // Socket timestamp precedes dispatch; projection of the buffered frame follows it.
+    handle.push(earlierEnd)
+    let oldEndApplied = await waitUntil { vm.conversation.resumeCursor?.sequence == 2 }
+    try #require(oldEndApplied)
+    await tracer.drain()
+    #expect(!FileManager.default.fileExists(atPath: log.path))
+    handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 3))
+    if includeEcho {
+        let fields: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string(prompt)])]
+        handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 4, fields: fields))
+        handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 5, fields: fields))
+    }
+    handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 6))
+    let applied = await waitUntil { vm.conversation.resumeCursor?.sequence == 6 }
+    try #require(applied)
+    await tracer.drain()
+    let rows = try readTraceRecords(log)
+    #expect(rows.map(\.turnTraceId) == [pendingID])
+    #expect(rows.map(\.outcome) == [includeEcho ? .completed : .unobserved])
+    #expect(rows.first?.eventKind == (includeEcho ? .turnStart : nil))
+    #expect(rows.first?.wasBusy == true)
+}
+
 private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .iso8601
