@@ -29,13 +29,79 @@ public enum SubagentOutcome: Equatable, Sendable {
 
     fileprivate var isQuiet: Bool { self != .running && self != .error }
 
-    public var statusAccessibilityLabel: String {
+    public var statusTitle: String {
         switch self {
         case .running: return "Running"
-        case .idle: return "Idle (loaded, not working)"
+        case .idle: return "Idle"
         case .done: return "Done"
         case .cancelled: return "Cancelled"
         case .error: return "Failed"
+        }
+    }
+
+    public var statusAccessibilityLabel: String {
+        switch self {
+        case .running: return "Running"
+        case .idle: return "Idle, loaded and currently not working"
+        case .done: return "Done, worker gone with no failure or cancellation reported"
+        case .cancelled: return "Cancelled"
+        case .error: return "Failed"
+        }
+    }
+
+    public var statusDescription: String {
+        switch self {
+        case .running:
+            return "Running — live worker currently executing a turn, tool, or shell command."
+        case .idle:
+            return "Idle — loaded and currently not working (not finished)."
+        case .done:
+            return "Done — worker is gone with no failure or cancellation reported; not proof of task success."
+        case .cancelled:
+            return "Cancelled — task was stopped before finishing."
+        case .error:
+            return "Failed — daemon reported an error or failure."
+        }
+    }
+}
+
+/// Which endpoints a subagent duration measures (issue #244, P10).
+public enum SubagentDurationKind: Equatable, Sendable {
+    /// Live worker (running or idle): `now - createdAt`, ticks every second.
+    case liveElapsedSinceCreation
+    /// Terminal worker (done, cancelled, or failed): static `lastActivityAt - createdAt`.
+    case terminalCreationToLastActivity
+}
+
+/// Resolved duration display for a subagent tree row or child header (issue #244, P10).
+public struct SubagentDurationDisplay: Equatable, Sendable {
+    public let seconds: TimeInterval
+    public let kind: SubagentDurationKind
+
+    public init(seconds: TimeInterval, kind: SubagentDurationKind) {
+        self.seconds = max(0, seconds)
+        self.kind = kind
+    }
+
+    public var isLive: Bool { kind == .liveElapsedSinceCreation }
+
+    public var text: String { SubagentDurationFormat.format(seconds) }
+
+    public var helpText: String {
+        switch kind {
+        case .liveElapsedSinceCreation:
+            return "Elapsed since session creation (not work time)."
+        case .terminalCreationToLastActivity:
+            return "Approximate time from creation to last activity (not completion time or work duration)."
+        }
+    }
+
+    public var accessibilityLabel: String {
+        switch kind {
+        case .liveElapsedSinceCreation:
+            return "Elapsed since session creation, not work time"
+        case .terminalCreationToLastActivity:
+            return "Approximate time from creation to last activity, not completion time or work duration"
         }
     }
 }
@@ -76,8 +142,8 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
     public let answerPreview: String?
     /// Spawn time (`created`); the stable tree order.
     public let createdAt: Date?
-    /// Last activity; a running node's duration runs from `createdAt` to
-    /// now, a finished one ends here.
+    /// Last activity; used as the approximate static endpoint for terminal
+    /// nodes when both dates exist. Live nodes always measure `now - createdAt`.
     public let lastActivityAt: Date?
     /// Children in spawn order.
     public let childNodes: [SubagentNode]
@@ -125,12 +191,35 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
         return nil
     }
 
-    /// The node's duration at `now` (issue #50): elapsed since spawn, ended
-    /// at the last activity. `nil` when the row carried no `created`.
-    public func duration(at now: Date) -> TimeInterval? {
+    /// Whether this node's duration ticks live (`now - createdAt`).
+    public var hasLiveDuration: Bool {
+        workerLoaded && (outcome == .running || outcome == .idle) && createdAt != nil
+    }
+
+    /// The node's duration display at `now` (issues #50, #244):
+    /// - Live non-terminal workers (running or idle): `now - createdAt`,
+    ///   clamped at zero; ignores stale `lastActivityAt`.
+    /// - Terminal workers: static `lastActivityAt - createdAt` only when both
+    ///   dates exist, clamped at zero; never falls back to `now`.
+    /// - Missing required dates: `nil`.
+    public func durationDisplay(at now: Date) -> SubagentDurationDisplay? {
         guard let createdAt else { return nil }
-        let end = lastActivityAt ?? now
-        return max(0, end.timeIntervalSince(createdAt))
+        if workerLoaded && (outcome == .running || outcome == .idle) {
+            return SubagentDurationDisplay(
+                seconds: max(0, now.timeIntervalSince(createdAt)),
+                kind: .liveElapsedSinceCreation
+            )
+        }
+        guard let lastActivityAt else { return nil }
+        return SubagentDurationDisplay(
+            seconds: max(0, lastActivityAt.timeIntervalSince(createdAt)),
+            kind: .terminalCreationToLastActivity
+        )
+    }
+
+    /// The node's duration in seconds at `now` (issues #50, #244).
+    public func duration(at now: Date) -> TimeInterval? {
+        durationDisplay(at: now)?.seconds
     }
 
     /// Whether this node has any descendant below it.
@@ -331,35 +420,72 @@ public struct SubagentForest: Sendable {
     }
 }
 
-/// The panel's visible rows: a tree node or one parent's folded quiet children.
+/// The panel's visible rows: a tree node or one parent's inline disclosure header
+/// controlling its direct quiet (idle/finished) children.
 public enum SubagentTreeRow: Equatable, Identifiable, Sendable {
-    case node(SubagentNode)
-    case quietFold(parentID: String, depth: Int, idleCount: Int, finishedCount: Int)
+    case node(SubagentNode, depth: Int)
+    case quietFold(
+        parentID: String,
+        parentName: String,
+        depth: Int,
+        idleCount: Int,
+        finishedCount: Int,
+        isExpanded: Bool
+    )
 
     public var id: String {
         switch self {
-        case let .node(node): return "node:\(node.id)"
-        case let .quietFold(parentID, _, _, _): return "fold:\(parentID)"
+        case let .node(node, _): return "node:\(node.id)"
+        case let .quietFold(parentID, _, _, _, _, _): return "fold:\(parentID)"
         }
     }
 
+    /// Visual indentation depth in the tree panel (rows revealed under an
+    /// expanded disclosure header sit one level deeper than the header).
     public var depth: Int {
         switch self {
-        case let .node(node): return node.depth
-        case let .quietFold(_, depth, _, _): return depth
+        case let .node(_, depth): return depth
+        case let .quietFold(_, _, depth, _, _, _): return depth
         }
     }
 
     public var node: SubagentNode? {
-        if case let .node(node) = self { return node }
+        if case let .node(node, _) = self { return node }
         return nil
     }
 
+    /// Stable inline disclosure label (no `+` prefix, unchanged on expand/collapse).
     public var foldLabel: String? {
-        guard case let .quietFold(_, _, idleCount, finishedCount) = self else { return nil }
-        if idleCount == 0 { return "+ \(finishedCount) finished" }
-        if finishedCount == 0 { return "+ \(idleCount) idle" }
-        return "+ \(idleCount) idle · \(finishedCount) finished"
+        guard case let .quietFold(_, _, _, idleCount, finishedCount, _) = self else { return nil }
+        if idleCount == 0 { return "\(finishedCount) finished" }
+        if finishedCount == 0 { return "\(idleCount) idle" }
+        return "\(idleCount) idle · \(finishedCount) finished"
+    }
+
+    /// Stable VoiceOver button label for a disclosure header.
+    public var foldAccessibilityLabel: String? {
+        guard case let .quietFold(_, parentName, _, _, _, _) = self,
+            let label = foldLabel
+        else { return nil }
+        return "\(label), direct subagents of \(parentName)"
+    }
+
+    /// VoiceOver expanded/collapsed value for a disclosure header.
+    public var foldAccessibilityValue: String? {
+        guard case let .quietFold(_, _, _, _, _, isExpanded) = self else { return nil }
+        return isExpanded ? "Expanded" : "Collapsed"
+    }
+
+    /// Contextual help tooltip explaining what the disclosure controls.
+    public var foldHelp: String? {
+        guard case let .quietFold(_, parentName, _, idleCount, finishedCount, _) = self else { return nil }
+        if idleCount > 0 && finishedCount > 0 {
+            return "Direct idle (loaded, currently not working) and finished (done or cancelled) subagents of \(parentName)."
+        }
+        if idleCount > 0 {
+            return "Direct idle subagents of \(parentName) (loaded, currently not working)."
+        }
+        return "Direct finished subagents of \(parentName) (done or cancelled; worker gone, no failure reported)."
     }
 }
 
@@ -402,31 +528,39 @@ public enum SubagentTreeLayout {
         collectVisibility(tree)
 
         var rows: [SubagentTreeRow] = []
-        func appendSubtree(_ node: SubagentNode) {
-            rows.append(.node(node))
+        func appendSubtree(_ node: SubagentNode, indentOffset: Int) {
+            let rowDepth = node.depth + indentOffset
+            rows.append(.node(node, depth: rowDepth))
             let visible = node.childNodes.filter { required.contains($0.id) }
             let quiet = node.childNodes.filter { !required.contains($0.id) }
-            for child in visible where child.outcome == .running { appendSubtree(child) }
-            for child in visible where child.outcome == .error { appendSubtree(child) }
-            for child in visible where child.outcome.isQuiet { appendSubtree(child) }
+            for child in visible where child.outcome == .running { appendSubtree(child, indentOffset: indentOffset) }
+            for child in visible where child.outcome == .error { appendSubtree(child, indentOffset: indentOffset) }
+            for child in visible where child.outcome.isQuiet { appendSubtree(child, indentOffset: indentOffset) }
 
             guard !quiet.isEmpty else { return }
-            if !needle.isEmpty || expandedFolds.contains(node.id) {
-                for child in quiet.sorted(by: quietOrder) where needle.isEmpty || matches.contains(child.id) {
-                    appendSubtree(child)
-                }
-            }
             if needle.isEmpty {
+                let isExpanded = expandedFolds.contains(node.id)
                 let idleCount = quiet.filter { $0.outcome == .idle }.count
                 rows.append(.quietFold(
                     parentID: node.id,
-                    depth: node.depth + 1,
+                    parentName: node.name,
+                    depth: rowDepth + 1,
                     idleCount: idleCount,
-                    finishedCount: quiet.count - idleCount
+                    finishedCount: quiet.count - idleCount,
+                    isExpanded: isExpanded
                 ))
+                if isExpanded {
+                    for child in quiet.sorted(by: quietOrder) {
+                        appendSubtree(child, indentOffset: indentOffset + 1)
+                    }
+                }
+            } else {
+                for child in quiet.sorted(by: quietOrder) where matches.contains(child.id) {
+                    appendSubtree(child, indentOffset: indentOffset)
+                }
             }
         }
-        appendSubtree(tree)
+        appendSubtree(tree, indentOffset: 0)
         return rows
     }
 
@@ -504,9 +638,9 @@ public enum SubagentTreeNavigation {
             let row = rows.first(where: { $0.id == targetID })
         else { return nil }
         switch row {
-        case let .node(node):
+        case let .node(node, _):
             return .selectNode(node.id)
-        case let .quietFold(parentID, _, _, _):
+        case let .quietFold(parentID, _, _, _, _, _):
             return .toggleFold(parentID)
         }
     }

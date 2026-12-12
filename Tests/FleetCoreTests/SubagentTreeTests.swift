@@ -410,16 +410,40 @@ private func layoutTree() -> SubagentNode {
 @Test func layoutFoldsQuietChildrenWithCountsAndKeepsRunningAndFailedVisible() {
     let rows = SubagentTreeLayout.rows(tree: layoutTree(), expandedFolds: [], selectedNodeID: nil)
     #expect(rows.compactMap(\.node?.id) == ["root", "worker-running", "worker-error"])
-    #expect(rows.last == .quietFold(parentID: "root", depth: 1, idleCount: 2, finishedCount: 2))
-    #expect(rows.last?.foldLabel == "+ 2 idle · 2 finished")
+    #expect(rows.last == .quietFold(
+        parentID: "root",
+        parentName: "root",
+        depth: 1,
+        idleCount: 2,
+        finishedCount: 2,
+        isExpanded: false
+    ))
+    #expect(rows.last?.foldLabel == "2 idle · 2 finished")
+    #expect(rows.last?.foldAccessibilityLabel == "2 idle · 2 finished, direct subagents of root")
+    #expect(rows.last?.foldAccessibilityValue == "Collapsed")
 }
 
 @Test func layoutExpandsIdleBeforeFinishedAndNewestFirstWithinEachGroup() {
     let expanded = SubagentTreeLayout.rows(tree: layoutTree(), expandedFolds: ["root"], selectedNodeID: nil)
-    #expect(expanded.compactMap(\.node?.id) == [
-        "root", "worker-running", "worker-error", "idle-new", "idle-old", "finished-new", "finished-old",
+    #expect(expanded.map(\.id) == [
+        "node:root", "node:worker-running", "node:worker-error",
+        "fold:root",
+        "node:idle-new", "node:idle-old", "node:finished-new", "node:finished-old",
     ])
-    #expect(expanded.last?.foldLabel == "+ 2 idle · 2 finished")
+    let fold = expanded[3]
+    #expect(fold == .quietFold(
+        parentID: "root",
+        parentName: "root",
+        depth: 1,
+        idleCount: 2,
+        finishedCount: 2,
+        isExpanded: true
+    ))
+    #expect(fold.foldLabel == "2 idle · 2 finished")
+    #expect(fold.foldAccessibilityValue == "Expanded")
+    // Expanded rows sit directly below the fold header, one level deeper.
+    #expect(expanded[4].depth == 2)
+    #expect(expanded[7].depth == 2)
 }
 
 @Test func layoutNeverFoldsAwayTheSelectedIdleRow() {
@@ -428,7 +452,7 @@ private func layoutTree() -> SubagentNode {
     #expect(rows.allSatisfy { $0.node != nil })
 
     let unfiltered = SubagentTreeLayout.rows(tree: layoutTree(), expandedFolds: [], selectedNodeID: "idle-old")
-    #expect(unfiltered.last?.foldLabel == "+ 1 idle · 2 finished")
+    #expect(unfiltered.last?.foldLabel == "1 idle · 2 finished")
 }
 
 @Test func layoutKeepsQuietAncestorsOfRunningFailedAndSelectedNodesVisible() {
@@ -442,7 +466,7 @@ private func layoutTree() -> SubagentNode {
     #expect(rows.compactMap(\.node?.id) == [
         "root", "parent-running", "child-running", "parent-failed", "child-failed", "parent-selected", "child-selected",
     ])
-    #expect(rows.last?.foldLabel == "+ 1 idle")
+    #expect(rows.last?.foldLabel == "1 idle")
 }
 
 @Test func layoutFilterMatchesIdleAndFinishedRowsWithoutShowingFoldControls() {
@@ -472,7 +496,14 @@ private func layoutTree() -> SubagentNode {
         selectedNodeID: nil,
         filter: SubagentTreeLayout.activeFilter("unmatched", in: atThreshold)
     )
-    #expect(atThresholdRows.last == .quietFold(parentID: "root", depth: 1, idleCount: 10, finishedCount: 10))
+    #expect(atThresholdRows.last == .quietFold(
+        parentID: "root",
+        parentName: "root",
+        depth: 1,
+        idleCount: 10,
+        finishedCount: 10,
+        isExpanded: false
+    ))
 }
 
 @Test func layoutFoldsFinishedRowsUnderTheirOwnParent() {
@@ -481,8 +512,43 @@ private func layoutTree() -> SubagentNode {
     ])
     let rows = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil)
     #expect(rows.compactMap(\.node?.id) == ["root", "parent"])
-    #expect(rows.last == .quietFold(parentID: "parent", depth: 2, idleCount: 0, finishedCount: 1))
-    #expect(rows.last?.foldLabel == "+ 1 finished")
+    #expect(rows.last == .quietFold(
+        parentID: "parent",
+        parentName: "parent",
+        depth: 2,
+        idleCount: 0,
+        finishedCount: 1,
+        isExpanded: false
+    ))
+    #expect(rows.last?.foldLabel == "1 finished")
+}
+
+@Test func layoutIndentsNestedFoldsAndKeepsFilterModeUnindented() {
+    let tree = layoutNode("root", .running, depth: 0, children: [
+        layoutNode("idle-parent", .idle, created: 10, depth: 1, children: [
+            layoutNode("grand-done", .done, created: 20, depth: 2),
+        ]),
+    ])
+    let collapsed = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil)
+    #expect(collapsed.map(\.id) == ["node:root", "fold:root"])
+    #expect(collapsed.map(\.depth) == [0, 1])
+
+    let rootExpanded = SubagentTreeLayout.rows(tree: tree, expandedFolds: ["root"], selectedNodeID: nil)
+    #expect(rootExpanded.map(\.id) == ["node:root", "fold:root", "node:idle-parent", "fold:idle-parent"])
+    #expect(rootExpanded.map(\.depth) == [0, 1, 2, 3])
+    #expect(rootExpanded[3].foldLabel == "1 finished")
+    #expect(rootExpanded[3].foldAccessibilityLabel == "1 finished, direct subagents of idle-parent")
+    #expect(rootExpanded[3].foldAccessibilityValue == "Collapsed")
+
+    let bothExpanded = SubagentTreeLayout.rows(tree: tree, expandedFolds: ["root", "idle-parent"], selectedNodeID: nil)
+    #expect(bothExpanded.map(\.id) == ["node:root", "fold:root", "node:idle-parent", "fold:idle-parent", "node:grand-done"])
+    #expect(bothExpanded.map(\.depth) == [0, 1, 2, 3, 4])
+    #expect(bothExpanded[3].foldAccessibilityValue == "Expanded")
+
+    // Filter mode removes folds and restores normal tree depths.
+    let filtered = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil, filter: "grand")
+    #expect(filtered.map(\.id) == ["node:root", "node:idle-parent", "node:grand-done"])
+    #expect(filtered.map(\.depth) == [0, 1, 2])
 }
 
 // MARK: - Row decoding
@@ -604,10 +670,10 @@ private func layoutTree() -> SubagentNode {
 
     let expanded = SubagentTreeLayout.rows(tree: alpha, expandedFolds: expandedFolds, selectedNodeID: nil)
     #expect(expanded.count > collapsed.count)
-    // Moving up from the fold lands on the newly revealed quiet child and Return selects it.
+    // Moving down from the fold header lands on the newly revealed quiet child directly below it.
     let revealed = SubagentTreeNavigation.move(
         from: cursor,
-        delta: -1,
+        delta: 1,
         selectedNodeID: alpha.id,
         in: expanded
     )
@@ -845,13 +911,13 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
     #expect(SubagentTreeNavigation.move(from: c2, delta: 1, selectedNodeID: "root", in: collapsedRows) == "fold:root")
     #expect(SubagentTreeNavigation.move(from: "node:root", delta: -1, selectedNodeID: "root", in: collapsedRows) == "node:root")
 
-    // Expanding the fold exposes done-1; collapsing it while cursor was on done-1 falls back to selected node.
+    // Expanding the fold exposes done-1 directly below the fold header; collapsing it while cursor was on done-1 falls back to selected node.
     let expandedRows = SubagentTreeLayout.rows(
         tree: root,
         expandedFolds: ["root"],
         selectedNodeID: "run-1"
     )
-    #expect(expandedRows.map(\.id) == ["node:root", "node:run-1", "node:done-1", "fold:root"])
+    #expect(expandedRows.map(\.id) == ["node:root", "node:run-1", "fold:root", "node:done-1"])
     #expect(
         SubagentTreeNavigation.resolvedCursor(currentRowID: "node:done-1", selectedNodeID: "run-1", in: collapsedRows)
             == "node:run-1"
@@ -863,6 +929,162 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
     )
     #expect(SubagentTreeNavigation.move(from: nil, delta: 1, selectedNodeID: nil, in: []) == nil)
     #expect(SubagentTreeNavigation.activate(currentRowID: nil, selectedNodeID: nil, in: []) == nil)
+}
+
+@Test func navigationWalksNestedFoldsAndSelectedRequiredAncestorsInOrder() {
+    let tree = layoutNode("root", .idle, depth: 0, children: [
+        layoutNode("ancestor", .idle, created: 10, depth: 1, children: [
+            layoutNode("selected-leaf", .done, created: 20, depth: 2),
+            layoutNode("sibling-done", .done, created: 30, depth: 2),
+        ]),
+        layoutNode("quiet-branch", .idle, created: 40, depth: 1, children: [
+            layoutNode("nested-done", .cancelled, created: 50, depth: 2),
+        ]),
+    ])
+    // With selected-leaf selected, ancestor is required (visible before root's fold),
+    // ancestor's fold counts only sibling-done (1 finished), and root's fold counts only quiet-branch (1 idle).
+    let rows = SubagentTreeLayout.rows(
+        tree: tree,
+        expandedFolds: ["ancestor", "root", "quiet-branch"],
+        selectedNodeID: "selected-leaf"
+    )
+    #expect(rows.map(\.id) == [
+        "node:root",
+        "node:ancestor",
+        "node:selected-leaf",
+        "fold:ancestor",
+        "node:sibling-done",
+        "fold:root",
+        "node:quiet-branch",
+        "fold:quiet-branch",
+        "node:nested-done",
+    ])
+    #expect(rows[3].foldLabel == "1 finished")
+    #expect(rows[5].foldLabel == "1 idle")
+    #expect(rows[7].foldLabel == "1 finished")
+
+    // Stepping down from root traverses every visible node and fold in exact order.
+    var visited: [String] = []
+    var cursor = SubagentTreeNavigation.resolvedCursor(currentRowID: nil, selectedNodeID: "root", in: rows)
+    while let current = cursor {
+        visited.append(current)
+        let next = SubagentTreeNavigation.move(from: current, delta: 1, selectedNodeID: "root", in: rows)
+        if next == current { break }
+        cursor = next
+    }
+    #expect(visited == rows.map(\.id))
+}
+
+// MARK: - Status explanations and duration semantics (issue #244)
+
+@Test func statusCopyExplainsIdleAndDoneWithoutImplyingSuccess() {
+    #expect(SubagentOutcome.idle.statusAccessibilityLabel.localizedCaseInsensitiveContains("loaded"))
+    #expect(SubagentOutcome.idle.statusAccessibilityLabel.localizedCaseInsensitiveContains("not working"))
+    #expect(SubagentOutcome.idle.statusDescription.localizedCaseInsensitiveContains("not finished"))
+
+    #expect(SubagentOutcome.done.statusAccessibilityLabel.localizedCaseInsensitiveContains("worker gone"))
+    #expect(SubagentOutcome.done.statusDescription.localizedCaseInsensitiveContains("not proof"))
+
+    #expect(SubagentOutcome.running.statusTitle == "Running")
+    #expect(SubagentOutcome.cancelled.statusTitle == "Cancelled")
+    #expect(SubagentOutcome.error.statusTitle == "Failed")
+}
+
+@Test func liveRunningIdleAndRootDurationsUseElapsedSinceCreationIgnoringStaleLastActivity() throws {
+    let created = date(0)
+    let staleActivity = date(30)
+    let t1 = date(3_909) // 1h 05m 09s
+    let t2 = date(3_910) // 1h 05m 10s
+
+    let running = SubagentNode(
+        id: "run-1", name: "run", depth: 1, outcome: .running, workerLoaded: true,
+        createdAt: created, lastActivityAt: staleActivity
+    )
+    let idle = SubagentNode(
+        id: "idle-1", name: "idle", depth: 1, outcome: .idle, workerLoaded: true,
+        createdAt: created, lastActivityAt: staleActivity
+    )
+    let liveRoot = SubagentNode(
+        id: "root-1", name: "root", depth: 0, outcome: .idle, workerLoaded: true,
+        createdAt: created, lastActivityAt: staleActivity
+    )
+
+    for node in [running, idle, liveRoot] {
+        #expect(node.hasLiveDuration)
+        let d1 = try #require(node.durationDisplay(at: t1))
+        let d2 = try #require(node.durationDisplay(at: t2))
+        #expect(d1.kind == .liveElapsedSinceCreation)
+        #expect(d1.isLive)
+        #expect(d1.text == "1h 05m 09s")
+        #expect(d2.text == "1h 05m 10s")
+        #expect(d1.helpText.localizedCaseInsensitiveContains("creation"))
+        #expect(d1.helpText.localizedCaseInsensitiveContains("not work time"))
+        // Clock skew (now before createdAt) clamps at zero.
+        let skewed = try #require(node.durationDisplay(at: date(-50)))
+        #expect(skewed.seconds == 0)
+        #expect(skewed.text == "0s")
+    }
+}
+
+@Test func terminalDurationsFreezeCreationToLastActivityAndOmitMissingDates() throws {
+    let created = date(100)
+    let lastActivity = date(225) // 2m 05s
+    let later = date(10_000)
+
+    let done = SubagentNode(
+        id: "done-1", name: "done", depth: 1, outcome: .done, workerLoaded: false,
+        createdAt: created, lastActivityAt: lastActivity
+    )
+    let cancelled = SubagentNode(
+        id: "cancel-1", name: "cancelled", depth: 1, outcome: .cancelled, workerLoaded: false,
+        createdAt: created, lastActivityAt: lastActivity
+    )
+    // Error outcome is terminal even if workerLoaded is still true.
+    let failedLoaded = SubagentNode(
+        id: "err-1", name: "failed", depth: 1, outcome: .error, workerLoaded: true,
+        createdAt: created, lastActivityAt: lastActivity
+    )
+
+    for node in [done, cancelled, failedLoaded] {
+        #expect(!node.hasLiveDuration)
+        let d1 = try #require(node.durationDisplay(at: date(300)))
+        let d2 = try #require(node.durationDisplay(at: later))
+        #expect(d1.kind == .terminalCreationToLastActivity)
+        #expect(!d1.isLive)
+        #expect(d1.text == "2m 05s")
+        #expect(d2 == d1)
+        #expect(d1.helpText.localizedCaseInsensitiveContains("approximate"))
+        #expect(d1.helpText.localizedCaseInsensitiveContains("last activity"))
+    }
+
+    // Missing lastActivityAt on a terminal node -> nil (never falls back to now).
+    let terminalNoLast = SubagentNode(
+        id: "done-nolast", name: "done-nolast", depth: 1, outcome: .done, workerLoaded: false,
+        createdAt: created, lastActivityAt: nil
+    )
+    #expect(!terminalNoLast.hasLiveDuration)
+    #expect(terminalNoLast.durationDisplay(at: later) == nil)
+    #expect(terminalNoLast.duration(at: later) == nil)
+
+    // Missing createdAt on live or terminal node -> nil.
+    let unknownCreatedLive = SubagentNode(
+        id: "live-nocreate", name: "live-nocreate", depth: 1, outcome: .running, workerLoaded: true,
+        createdAt: nil, lastActivityAt: lastActivity
+    )
+    let unknownCreatedDone = SubagentNode(
+        id: "done-nocreate", name: "done-nocreate", depth: 1, outcome: .done, workerLoaded: false,
+        createdAt: nil, lastActivityAt: lastActivity
+    )
+    #expect(!unknownCreatedLive.hasLiveDuration)
+    #expect(unknownCreatedLive.durationDisplay(at: later) == nil)
+    #expect(unknownCreatedDone.durationDisplay(at: later) == nil)
+
+    // Clock skew (lastActivityAt before createdAt) clamps at zero.
+    let skewedTerminal = SubagentNode(
+        id: "done-skew", name: "done-skew", depth: 1, outcome: .done, workerLoaded: false,
+        createdAt: date(200), lastActivityAt: date(150)
+    )
+    #expect(skewedTerminal.durationDisplay(at: later)?.text == "0s")
 }
 
 /// An attacher that never attaches (offline roots in these tests).

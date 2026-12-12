@@ -370,15 +370,32 @@ Developer ID signing.
   `isBashRunning` is running even when the row's activity is idle. Only running uses a solid
   green/live dot. Idle uses a hollow neutral ring; done and cancelled use a dim hollow ring
   or neutral glyph. Failed uses a solid red dot. Worker liveness does not independently style
-  the dot. A row shows status, name (middle-truncated), short model and duration.
+  the dot. Row, legend and child-header help and VoiceOver explain each status — in particular
+  that idle means loaded and currently not working (not finished), and done means the worker is
+  gone with no failure or cancellation reported (not proof of task success). A row shows status,
+  name (middle-truncated), short model and duration.
+- Live non-terminal rows (running or idle, including a live root row) show `now - createdAt`
+  (elapsed since session creation, not work time) updating once per second without increasing
+  roster polling, using a compact subagent-specific tabular-digit format that keeps seconds at
+  every duration (for example `1h 05m 09s`). Terminal rows (done, cancelled or failed) show a
+  frozen `lastActivityAt - createdAt` span only when both dates exist, labeled as approximate
+  time from creation to last activity (not completion time or work duration); missing dates
+  omit the number, and clock skew clamps at zero. Live ticks pause/stop when the panel is hidden
+  or on terminal rows, never attach live accessibility announcements, and apply matching
+  semantics and native help/accessibility labels in both the tree and the child header.
 - The panel header shows `N running` and appends ` · M idle` in secondary text when M is
-  nonzero. Children are indented and grandchildren further. Running, failed and selected
-  nodes, and every ancestor needed to reach them, stay visible. The remaining idle, done and
-  cancelled children share one fold per parent: `+ N idle`, `+ M finished`, or
-  `+ N idle · M finished`. Expanded folds show idle before finished, newest first within
-  each group. Above 20 idle or finished descendants, a case-insensitive name filter reveals
-  matching quiet rows and their ancestors without hiding running, failed or selected nodes.
-  A root without children shows "No subagents".
+  nonzero (counting all running/idle descendants, with scope explained in help). Children are
+  indented and grandchildren further. Running, failed and selected nodes, and every ancestor
+  needed to reach them, stay visible. The remaining direct idle, done and cancelled children
+  share one inline disclosure per parent: a stable chevron header (`N idle`, `M finished`, or
+  `N idle · M finished`, with no `+` prefix and unchanged label/position on expand/collapse)
+  placed before its controlled rows, with native button label and expanded/collapsed
+  accessibility value. Expanding rotates the chevron and reveals those rows directly below,
+  one level deeper (idle before finished, newest first within each group); counts exclude any
+  already visible selected or required ancestors. Above 20 idle or finished descendants, a
+  case-insensitive name filter reveals matching quiet rows and their ancestors with no fold
+  and without hiding running, failed or selected nodes. A root without children shows
+  "No subagents".
 - Selection: the sidebar selection picks the root; the tree selection (a node in that root's tree,
   the root by default) lives in the panel. Switching the sidebar row resets the tree selection to
   the root. When the tree panel has keyboard focus, Up/Down move a visible cursor through the

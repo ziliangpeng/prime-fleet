@@ -177,14 +177,7 @@ private struct QuietChildHeaderStrip: View {
                 QuietPill(text: model)
             }
 
-            TimelineView(.periodic(from: .now, by: 5)) { timeline in
-                if let duration = node.duration(at: timeline.date) {
-                    Text(DurationFormat.format(duration))
-                        .font(.system(size: 12))
-                        .monospacedDigit()
-                        .foregroundStyle(QuietInstrumentPalette.ink3)
-                }
-            }
+            SubagentDurationLabel(node: node, fontSize: 12)
 
             if let stats = viewModel.childContextStats {
                 Text(StatusLineFormat.contextText(stats))
@@ -222,15 +215,19 @@ private struct QuietChildHeaderStrip: View {
         .background(QuietInstrumentPalette.accentSoft)
     }
 
-    @ViewBuilder
     private var statusPill: some View {
-        switch node.outcome {
-        case .running: QuietPill(text: "running", tone: .accent)
-        case .idle: QuietPill(text: "idle")
-        case .done: QuietPill(text: "done")
-        case .cancelled: QuietPill(text: "cancelled")
-        case .error: QuietPill(text: "error", tone: .red)
+        Group {
+            switch node.outcome {
+            case .running: QuietPill(text: "running", tone: .accent)
+            case .idle: QuietPill(text: "idle")
+            case .done: QuietPill(text: "done")
+            case .cancelled: QuietPill(text: "cancelled")
+            case .error: QuietPill(text: "failed", tone: .red)
+            }
         }
+        .help(node.outcome.statusDescription)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(node.outcome.statusAccessibilityLabel)
     }
 }
 
