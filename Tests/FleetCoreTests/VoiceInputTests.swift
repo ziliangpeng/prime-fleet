@@ -1314,7 +1314,7 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(current.sessionId == newID)
     #expect(voiceClips(in: vm.conversationItems).map(\.id) == [current.id])
     #expect(sender.recordedSends() == [
-        .init(activeSessionId: "live-alpha-new", message: "Fake voice transcript.", mode: .steer)
+        .init(activeSessionId: "live-alpha-new", message: "[agent-effort: balanced]\nFake voice transcript.", mode: .steer)
     ])
 
     vm.setVisibleList(.sessions)
@@ -1450,7 +1450,7 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(vm.wakeError(for: key) == nil)
     await vm.sendQuickReply("Fake reply after rebirth.")
     #expect(sender.recordedSends() == [
-        .init(activeSessionId: "live-alpha-new", message: "Fake reply after rebirth.", mode: .steer)
+        .init(activeSessionId: "live-alpha-new", message: "[agent-effort: balanced]\nFake reply after rebirth.", mode: .steer)
     ])
 }
 
@@ -1490,7 +1490,7 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
 
     gate.continuation.finish()
     await vm.awaitPendingVoiceTranscriptions()
-    #expect(sender.recordedSends() == [.init(activeSessionId: liveID, message: "Fake voice transcript.", mode: .steer)])
+    #expect(sender.recordedSends() == [.init(activeSessionId: liveID, message: "[agent-effort: balanced]\nFake voice transcript.", mode: .steer)])
     let stored = try #require(vm.voiceClipStore.clips(forKey: durableID, sessionId: durableID).first)
     #expect(stored.id == clip.id)
     #expect(stored.transcriptionDuration != nil)
