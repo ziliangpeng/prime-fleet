@@ -79,10 +79,10 @@ struct MainWindowView: View {
             focusState.appFocus = target
         }
         .onChange(of: hasSubagentTree) { _, available in
-            guard !available, appFocus == .subagentTree || focusState.appFocus == .subagentTree else { return }
-            let target: AppFocusTarget? = showsBTWTab
-                ? nil
-                : (hasComposer ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil))
+            // Let the BTW draft take focus when the tree unmounts.
+            guard !available, !showsBTWTab,
+                  appFocus == .subagentTree || focusState.appFocus == .subagentTree else { return }
+            let target: AppFocusTarget? = hasComposer ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil)
             appFocus = target
             focusState.appFocus = target
         }
