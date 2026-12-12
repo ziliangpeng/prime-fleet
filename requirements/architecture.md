@@ -56,8 +56,9 @@ its own and never reads or writes session files behind the daemon's back.
   tracing compares against the wire echo. Unknown tags and tags later in the message are left intact.
   Track each local send by its pending bubble's ID, independently of the bubble's lifetime. The
   provisional-to-durable Sessions rekey moves the in-flight send to the confirmed row, where its
-  completion clears the guard and reconciles pending state. Apply completion state only to the same
-  session, not a reborn bot that reuses the row key.
+  completion clears the guard and reconciles pending state. A live-only roster row can also rekey
+  when the next roster replaces it with a single durable row for the same live worker. Apply
+  completion state only to the same session, not a reborn bot that reuses the row key.
 - Changing Agent Effort on an online session uses `set_thinking_level` only, then refreshes
   the roster on success. Interactive prefers `off`, `minimal`, then `low` (else the first
   supported level); Balanced prefers `medium`, `low`, `high`, `minimal`, `off`, `xhigh`, then

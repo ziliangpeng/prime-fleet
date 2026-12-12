@@ -341,7 +341,7 @@ Developer ID signing.
   provisional row stands in if the roster lags), is selected and attached, and the input bar is
   focused. The first message is typed by the user as usual (P6). If the roster confirms the row
   under a different durable ID during that send, the sending indicator, pending bubble, and send
-  result follow it to the confirmed row.
+  result follow it to the confirmed row, even if an earlier listing showed only its live ID.
 - Errors (daemon unreachable, create rejected, malformed model) show inline in the sheet, which
   stays open; a create already in flight disables Create, so a double-click never creates two
   sessions; a second quick trigger while a create is in flight does nothing (no second create, no

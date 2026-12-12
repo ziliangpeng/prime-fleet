@@ -3246,16 +3246,6 @@ public final class FleetViewModel {
             }
             if let realKey, let confirmed = entries[realKey] {
                 if realKey != provisionalKey {
-                    if provisional.sessionId == provisional.activeSessionId {
-                        rekeyProvisionalVoiceClips(from: provisional, to: confirmed)
-                    }
-                    let oldSideKey = SideQuestionSessionKey(provisional)
-                    let newSideKey = SideQuestionSessionKey(confirmed)
-                    if oldSideKey != newSideKey, let existingSide = sideQuestionsBySession.removeValue(forKey: oldSideKey) {
-                        if sideQuestionsBySession[newSideKey] == nil {
-                            sideQuestionsBySession[newSideKey] = existingSide
-                        }
-                    }
                     migrateSessionsRowState(from: provisional, to: confirmed)
                     stateChanged = true
                 }
@@ -3281,12 +3271,42 @@ public final class FleetViewModel {
         }
     }
 
-    /// Move one Sessions row's selection and per-row records from a
-    /// provisional key to the real roster key (#36), mirroring the bot-rename
-    /// migration: persisted list state via `SidebarListState.moveRecord`,
-    /// plus the in-memory records.
-    private func migrateSessionsRowState(from provisional: SidebarEntry, to confirmed: SidebarEntry) {
-        let old = provisional.listID
+    /// A live-only roster row can already have replaced (or bypassed) a
+    /// provisional row. When its key disappears, migrate only to an unambiguous
+    /// durable row that the roster reports for the very same live worker.
+    private func reconcileLiveOnlySessions(
+        previous: [String: SidebarEntry], next: [String: SidebarEntry]
+    ) -> Bool {
+        let confirmedByLiveID = Dictionary(grouping: next.values.filter {
+            $0.durableSessionId != nil && $0.activeSessionId != nil
+        }, by: \.activeSessionId)
+        var stateChanged = false
+        for entry in previous.values where entry.durableSessionId == nil && next[entry.key] == nil {
+            guard provisionalSessions[entry.key] == nil,  // handled by the provisional merge below
+                entry.activeSessionId == entry.key,
+                let matches = confirmedByLiveID[entry.key], matches.count == 1,
+                let confirmed = matches.first
+            else { continue }
+            migrateSessionsRowState(from: entry, to: confirmed)
+            stateChanged = true
+        }
+        return stateChanged
+    }
+
+    /// Move one Sessions row's selection and records to the confirmed roster
+    /// key (#36, #219), including in-memory operations and persisted state.
+    private func migrateSessionsRowState(from previous: SidebarEntry, to confirmed: SidebarEntry) {
+        if previous.sessionId == previous.activeSessionId {
+            rekeyProvisionalVoiceClips(from: previous, to: confirmed)
+        }
+        let oldSideKey = SideQuestionSessionKey(previous)
+        let newSideKey = SideQuestionSessionKey(confirmed)
+        if oldSideKey != newSideKey, let existingSide = sideQuestionsBySession.removeValue(forKey: oldSideKey) {
+            if sideQuestionsBySession[newSideKey] == nil {
+                sideQuestionsBySession[newSideKey] = existingSide
+            }
+        }
+        let old = previous.listID
         let new = confirmed.listID
         let oldKey = old.key
         let newKey = new.key
@@ -3325,7 +3345,7 @@ public final class FleetViewModel {
         if let sendErr = sendErrorByEntry.removeValue(forKey: old), sendErrorByEntry[new] == nil {
             sendErrorByEntry[new] = sendErr
         }
-        for (token, send) in inFlightSends where send.row == old && send.sessionId == provisional.sessionId {
+        for (token, send) in inFlightSends where send.row == old && send.sessionId == previous.sessionId {
             inFlightSends[token] = InFlightSend(row: new, sessionId: confirmed.sessionId)
         }
         wakeCoordinator.rekey(from: old, to: new)
@@ -3412,11 +3432,15 @@ public final class FleetViewModel {
         for entry in snapshot.sessions where archivedKeys.contains(entry.key) {
             archivedEntries[entry.key] = entry
         }
+        let previousSessions = entriesByList[.sessions] ?? [:]
         entriesByList[.sessions] = applyingRosterRows(
             list: .sessions,
-            previous: entriesByList[.sessions] ?? [:],
+            previous: previousSessions,
             next: nextSessions
         )
+        if reconcileLiveOnlySessions(previous: previousSessions, next: nextSessions) {
+            stateChanged = true
+        }
         // Provisional rows of just-created sessions survive refreshes while
         // the roster lags and merge away once the real row appears (#36).
         reconcileProvisionalSessions()

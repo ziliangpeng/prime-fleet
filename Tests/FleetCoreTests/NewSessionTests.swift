@@ -886,14 +886,25 @@ private func makeViewModel(
     #expect(creator.recordedCalls().count == 2)
 }
 
-@Test(arguments: [false, true])
-@MainActor func sendFinishesOnConfirmedSessionAfterProvisionalRekey(fails: Bool) async throws {
+private enum FirstRosterListing: CaseIterable {
+    case durable
+    case liveOnlyAfterCreate
+    case liveOnlyAtCreate
+}
+
+@Test(arguments: [false, true], FirstRosterListing.allCases)
+@MainActor private func sendFinishesOnConfirmedSessionAfterProvisionalRekey(
+    fails: Bool, firstListing: FirstRosterListing
+) async throws {
     let dir = makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let liveID = "new-live-1"
     let durableID = "fake-session-new-1"
     let text = "Send to the new session."
-    let lister = FakeLister()
+    let liveOnly = DaemonSessionInfo(
+        activeSessionId: liveID, sessionId: nil, name: "Live-only roster row", hasLiveWorker: true
+    )
+    let lister = FakeLister(sessions: firstListing == .liveOnlyAtCreate ? [liveOnly] : [])
     let attacher = FakeAttacher(snapshots: [liveID: fakeSnapshot(sessionId: liveID)])
     let creator = FakeCreator()
     creator.setOmitSessionId(true)
@@ -912,27 +923,45 @@ private func makeViewModel(
     #expect(vm.isSending(liveID))
     let pending = try #require(vm.pendingMessages(for: liveID).first)
 
-    // Do not let newer roster activity reconcile the migrated bubble. Only
-    // the confirmed row's transcript (success) or send completion (failure) should.
-    lister.setSessions([
-        listRow(liveID, durableId: durableID, lastActivityAt: pending.sentAt),
-    ])
-    await vm.refreshNow()
-    #expect(vm.selectedKey == durableID)
-    #expect(!vm.isSending(liveID))
-    #expect(vm.isSending(durableID))
-    #expect(vm.pendingMessages(for: durableID).map(\.id) == [pending.id])
+    if firstListing != .durable {
+        // The daemon lists the online row without a durable ID before it
+        // publishes that ID. At create time this can bypass the overlay entirely.
+        lister.setSessions([liveOnly])
+        await vm.refreshNow()
+        #expect(vm.recentEntries.map(\.key) == [liveID])
+        #expect(vm.selectedEntry?.displayName == "Live-only roster row")
+        #expect(vm.selectedEntry?.durableSessionId == nil)
+        #expect(vm.isSending(liveID))
+        #expect(vm.pendingMessages(for: liveID).map(\.id) == [pending.id])
+    }
 
-    if !fails {
-        // The echo can arrive before prompt acceptance. The send guard must
-        // still be cleared, even though the pending bubble is already gone.
+    func showEcho(on key: String) async throws {
         attacher.setSnapshot(fakeSnapshot(sessionId: liveID, messages: [
             .object(["role": .string("user"), "content": .string("[agent-effort: interactive]\n\(text)")]),
         ]), for: liveID)
         vm.retryAttach()
-        try #require(await waitUntil { vm.pendingMessages(for: durableID).isEmpty })
-        #expect(vm.isSending(durableID))
+        try #require(await waitUntil { vm.pendingMessages(for: key).isEmpty })
+        #expect(vm.isSending(key))
     }
+
+    // Exercise an echo both before and after migration. The in-flight
+    // guard cannot depend on the already-reconciled bubble.
+    let echoBeforeRekey = !fails && firstListing == .liveOnlyAtCreate
+    if echoBeforeRekey { try await showEcho(on: liveID) }
+
+    // Do not let newer roster activity reconcile the migrated bubble.
+    lister.setSessions([
+        listRow(liveID, durableId: durableID, lastActivityAt: pending.sentAt),
+    ])
+    await vm.refreshNow()
+    #expect(vm.recentEntries.map(\.key) == [durableID])
+    #expect(vm.selectedKey == durableID)
+    #expect(vm.selectedEntry?.durableSessionId == durableID)
+    #expect(!vm.isSending(liveID))
+    #expect(vm.isSending(durableID))
+    #expect(vm.pendingMessages(for: durableID).map(\.id) == (echoBeforeRekey ? [] : [pending.id]))
+
+    if !fails && !echoBeforeRekey { try await showEcho(on: durableID) }
 
     sender.release()
     await send.value
