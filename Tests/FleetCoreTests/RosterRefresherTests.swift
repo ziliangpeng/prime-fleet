@@ -170,3 +170,9 @@ final class FakeListDaemon: FakeSocketDaemon {
         Issue.record("unexpected error: \(error)")
     }
 }
+
+@Test func daemonSessionListerDefaultsToRequestTimeout() {
+    let lister = DaemonSessionLister()
+    #expect(lister.listTimeout == DaemonClient.requestTimeout)
+    #expect(lister.listTimeout >= 30)
+}
