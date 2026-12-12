@@ -578,6 +578,7 @@ private struct QuietShowEarlierButton: View {
 /// the item's bespoke body to its right. The design keeps "when" and "what"
 /// in separate columns so the text never jitters.
 private struct QuietTranscriptRow: View {
+    @Environment(\.transcriptWorkingDirectory) private var transcriptWorkingDirectory
     let item: ConversationItem
     let gutterDimmed: Bool
     let entryDimmed: [Bool]
@@ -604,7 +605,7 @@ private struct QuietTranscriptRow: View {
         case let .user(message):
             QuietUserBubble(text: message.text, bubbleMaxWidth: bubbleMaxWidth)
         case let .assistant(message):
-            MarkdownBlocksView(blocks: message.blocks, proseMaxWidth: 760)
+            MarkdownBlocksView(blocks: message.blocks, proseMaxWidth: 760, baseDirectory: transcriptWorkingDirectory)
                 .padding(.vertical, 4)
         case let .activityGroup(group):
             QuietActivityGroupView(group: group, entryDimmed: entryDimmed)

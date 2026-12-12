@@ -97,6 +97,7 @@ struct MainWindowView: View {
         // skins swaps the routed root view (issue #144); the shell —
         // runtime, monitors, sheets, voice player — stays mounted.
         .environment(\.fleetSkin, skin)
+        .environment(\.transcriptWorkingDirectory, viewModel.transcriptWorkingDirectory)
         .sheet(isPresented: $newSessionFlow.isPresented) {
             NewSessionSheetView(viewModel: viewModel, flow: newSessionFlow)
         }

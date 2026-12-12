@@ -105,6 +105,9 @@ its own and never reads or writes session files behind the daemon's back.
   last activity, use the daemon's `lastActivityAt` first, then the daemon's `modified` if
   `lastActivityAt` is missing or invalid. Only if neither timestamp is usable does the app
   stat the session file for its `mtime`; it never reads session-file contents.
+- The same daemon list supplies optional `cwd` for relative Markdown image paths (P5). Resolve
+  against the viewed root or subagent's own directory. If it is unknown, do not guess a base
+  directory or read a session file to obtain one; no extra daemon request is needed.
 - The Sessions sidebar list (P4) = root sessions (`rlmDepth` 0) from that same list, excluding
   active `fleet.json` entries and archived sessions; drafts and live/saved sessions are shown,
   subagents are never shown.

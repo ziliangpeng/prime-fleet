@@ -985,6 +985,7 @@ private struct VoiceClipBubbleView: View {
 }
 
 private struct AssistantMessageView: View {
+    @Environment(\.transcriptWorkingDirectory) private var transcriptWorkingDirectory
     @Environment(\.fleetSkin) private var skin
     let item: AssistantMessageItem
 
@@ -998,11 +999,11 @@ private struct AssistantMessageView: View {
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .tracking(1.0)
                     .foregroundStyle(FieldIndexPalette.mutedSage)
-                MarkdownBlocksView(blocks: item.blocks)
+                MarkdownBlocksView(blocks: item.blocks, baseDirectory: transcriptWorkingDirectory)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         } else {
-            MarkdownBlocksView(blocks: item.blocks)
+            MarkdownBlocksView(blocks: item.blocks, baseDirectory: transcriptWorkingDirectory)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }

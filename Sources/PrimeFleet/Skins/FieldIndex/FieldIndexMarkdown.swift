@@ -10,6 +10,7 @@ import SwiftUI
 struct FieldIndexMarkdown: View {
     @Environment(\.fleetSkin) private var skin
     let blocks: [MarkdownBlock]
+    var baseDirectory: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -73,27 +74,16 @@ struct FieldIndexMarkdown: View {
             .padding(.leading, 19)
 
         case let .codeBlock(language, code):
-            VStack(alignment: .leading, spacing: 4) {
-                if let language, !language.isEmpty {
-                    Text(language)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(FieldIndexInk.hint)
+            if language?.lowercased() == "svg" {
+                InlineDiagramView(code: code, style: .fieldIndex(skin: skin)) {
+                    codeBlock(language: language, code: code)
                 }
-                ScrollView(.horizontal, showsIndicators: true) {
-                    Text(code)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(FieldIndexInk.codeText)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            } else {
+                codeBlock(language: language, code: code)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                FieldIndexInk.codeGround,
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
+
+        case let .image(alt, source):
+            InlineImageView(alt: alt, source: source, baseDirectory: baseDirectory, style: .fieldIndex(skin: skin))
 
         case let .table(table):
             FieldIndexMarkdownTable(table: table)
@@ -103,7 +93,7 @@ struct FieldIndexMarkdown: View {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(FieldIndexInk.hint.opacity(0.4))
                     .frame(width: 3)
-                FieldIndexMarkdown(blocks: blocks)
+                FieldIndexMarkdown(blocks: blocks, baseDirectory: baseDirectory)
             }
             .padding(.vertical, 2)
             .padding(.leading, 2)
@@ -114,6 +104,30 @@ struct FieldIndexMarkdown: View {
                 .frame(height: 1)
                 .padding(.vertical, 6)
         }
+    }
+
+    private func codeBlock(language: String?, code: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let language, !language.isEmpty {
+                Text(language)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(FieldIndexInk.hint)
+            }
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(code)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(FieldIndexInk.codeText)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            FieldIndexInk.codeGround,
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
     }
 
     /// The study styles its article's h2 at 21 pt with the tight display

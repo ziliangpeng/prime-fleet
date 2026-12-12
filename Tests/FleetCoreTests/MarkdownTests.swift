@@ -2,6 +2,35 @@ import Foundation
 import Testing
 @testable import FleetCore
 
+@Test func parsesStandaloneMarkdownImages() {
+    let markdown = """
+    Before
+      ![Diagram](chart.png)
+    ![](plain.jpg)
+    ![With spaces](</art/path with spaces/chart.png>)
+    ![With title](chart.png "caption")
+    ![Both](<path with spaces/chart.png> 'caption')
+    After
+    """
+    #expect(MarkdownParser.parse(markdown) == [
+        .paragraph("Before"),
+        .image(alt: "Diagram", source: "chart.png"),
+        .image(alt: "", source: "plain.jpg"),
+        .image(alt: "With spaces", source: "/art/path with spaces/chart.png"),
+        .image(alt: "With title", source: "chart.png"),
+        .image(alt: "Both", source: "path with spaces/chart.png"),
+        .paragraph("After"),
+    ])
+}
+
+@Test func preservesInlineImageProseAndParsesQuotedImages() {
+    let markdown = "See ![diagram](chart.png).\n![diagram](chart.png) is ready.\n> ![](quoted.svg)"
+    #expect(MarkdownParser.parse(markdown) == [
+        .paragraph("See ![diagram](chart.png).\n![diagram](chart.png) is ready."),
+        .blockquote([.image(alt: "", source: "quoted.svg")]),
+    ])
+}
+
 // Block-level Markdown parsing and inline AttributedString rendering (product.md P5).
 
 @Test func emptyAndWhitespaceInputProducesNoBlocks() {

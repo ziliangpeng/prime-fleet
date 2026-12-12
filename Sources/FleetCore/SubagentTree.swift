@@ -62,6 +62,7 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
     public let workerLoaded: Bool
     /// The short model name from the row's status fields, if any.
     public let modelName: String?
+    public let workingDirectory: String?
     /// The subagent task prompt: the roster row's `firstMessage` (issue #51;
     /// the spawn task as the daemon reports it). `nil` on rows without one.
     public let taskText: String?
@@ -88,6 +89,7 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
         outcome: SubagentOutcome,
         workerLoaded: Bool,
         modelName: String? = nil,
+        workingDirectory: String? = nil,
         taskText: String? = nil,
         rlmChildId: String? = nil,
         answerPreview: String? = nil,
@@ -101,6 +103,7 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
         self.outcome = outcome
         self.workerLoaded = workerLoaded
         self.modelName = modelName
+        self.workingDirectory = workingDirectory
         self.taskText = taskText
         self.rlmChildId = rlmChildId
         self.answerPreview = answerPreview
@@ -283,6 +286,7 @@ public struct SubagentForest: Sendable {
             outcome: outcome(of: row),
             workerLoaded: row.hasLiveWorker,
             modelName: row.status?.modelName,
+            workingDirectory: row.workingDirectory,
             taskText: row.firstMessage.map { AgentEffortTag.strip(from: $0).text },
             rlmChildId: row.rlmChildId,
             answerPreview: row.answerPreview,

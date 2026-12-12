@@ -522,6 +522,12 @@ public final class FleetViewModel {
         return entriesByList[visibleList]?[key]
     }
 
+    /// Resolve relative image paths against the conversation actually on screen.
+    public var transcriptWorkingDirectory: String? {
+        if let child = viewedSubagentChild { return child.workingDirectory }
+        return selectedEntry?.workingDirectory
+    }
+
     /// The selected row's transcript merged with its voice clips (issue
     /// #127): the conversation model's own projection with the row's clips
     /// interleaved chronologically. Reads both observable sources, so clip
