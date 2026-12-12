@@ -431,7 +431,9 @@ struct QuietInstrumentTranscriptView: View {
                                 bubbleMaxWidth: bubbleMaxWidth,
                                 traceDisclosure: $traceDisclosure,
                                 focusedTraceControl: $focusedTraceControl,
-                                activeTraceControl: focusState?.focusedActivityTraceControl ?? focusedTraceControl
+                                activeTraceControl: focusState != nil
+                                    ? focusState?.focusedActivityTraceControl
+                                    : focusedTraceControl
                             )
                         }
 
@@ -499,7 +501,9 @@ struct QuietInstrumentTranscriptView: View {
                 .onChange(of: sessionId) { _, _ in
                     window.reset()
                     traceDisclosure.reset()
-                    focusedTraceControl = nil
+                    if focusState == nil {
+                        focusedTraceControl = nil
+                    }
                     focusState?.clearActivityTraceFocus()
                     follow.resume()
                     scrollToBottom(proxy)
@@ -526,10 +530,15 @@ struct QuietInstrumentTranscriptView: View {
                     syncTraceFocusState()
                 }
                 .onChange(of: focusState?.focusedActivityTraceControl) { _, newControl in
-                    if focusedTraceControl != newControl {
-                        focusedTraceControl = newControl
-                    }
+                    // Only write native @FocusState when actively transferring
+                    // focus TO a trace control. Never write `nil` on relinquish:
+                    // async `focusedTraceControl = nil` would call AppKit's
+                    // `makeFirstResponder(nil)`, ejecting a newly clicked
+                    // text field's caret or wiping a detail text selection.
                     if let newControl {
+                        if focusedTraceControl != newControl {
+                            focusedTraceControl = newControl
+                        }
                         // Deliberate keyboard navigation to a trace control
                         // pauses bottom-follow before scrolling so
                         // TranscriptScrollObserver does not yank the viewport
@@ -599,9 +608,6 @@ struct QuietInstrumentTranscriptView: View {
             controls: controls
         ) { control in
             activateTraceControl(control)
-        }
-        if focusState.focusedActivityTraceControl == nil && focusedTraceControl != nil {
-            focusedTraceControl = nil
         }
     }
 

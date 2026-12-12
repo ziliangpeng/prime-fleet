@@ -81,7 +81,7 @@ final class WindowFocusState {
             clearActivityTraceFocus()
             return
         }
-        isVoiceButtonFocused = false
+        clearVoiceButtonFocus()
         activeTraceFocus = ActivityTraceFocus(
             ownerID: ownerID,
             sessionID: sessionID,
@@ -95,6 +95,15 @@ final class WindowFocusState {
     func clearActivityTraceFocus() {
         activeTraceFocus = nil
         if appFocus == .activityTrace {
+            appFocus = nil
+        }
+    }
+
+    /// Atomically clears mic-button focus and any `.voiceButton` `appFocus`
+    /// ownership in one operation.
+    func clearVoiceButtonFocus() {
+        isVoiceButtonFocused = false
+        if appFocus == .voiceButton {
             appFocus = nil
         }
     }

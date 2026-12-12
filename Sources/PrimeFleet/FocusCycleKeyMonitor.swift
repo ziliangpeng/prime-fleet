@@ -76,13 +76,14 @@ final class FocusCycleKeyMonitor {
             current = .composer
             // The user clicked back into the text box with the mouse: the
             // mic-button and trace focus flags die immediately (issues #123, #242).
-            focusState.isVoiceButtonFocused = false
+            focusState.clearVoiceButtonFocus()
             focusState.clearActivityTraceFocus()
         } else if isOtherActiveTextResponder {
             // Another editable field (subagent filter, BTW draft, etc.) or an
             // active transcript text selection owns focus: clear stale
-            // transient focus atomically so Space/Return/Esc behave natively.
-            focusState.isVoiceButtonFocused = false
+            // transient mic and trace focus atomically so Space/Return/Esc
+            // behave natively and never activate mic or trace.
+            focusState.clearVoiceButtonFocus()
             focusState.clearActivityTraceFocus()
             current = focusState.appFocus
         } else if focusState.isVoiceButtonFocused {
@@ -90,10 +91,13 @@ final class FocusCycleKeyMonitor {
         } else if focusState.focusedActivityTraceControl != nil {
             current = .activityTrace
         } else {
-            // If `appFocus` still says `.activityTrace` without a valid active
-            // control, clear it atomically so later keys never see a stale stop.
+            // If `appFocus` still holds a transient stop without its active
+            // owner, clear it atomically so later keys never see a stale stop.
             if focusState.appFocus == .activityTrace {
                 focusState.clearActivityTraceFocus()
+            }
+            if focusState.appFocus == .voiceButton {
+                focusState.clearVoiceButtonFocus()
             }
             current = focusState.appFocus
         }
@@ -203,7 +207,7 @@ final class FocusCycleKeyMonitor {
                 if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() ? .composer : nil) {
                     moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
                 } else {
-                    focusState.isVoiceButtonFocused = false
+                    focusState.clearVoiceButtonFocus()
                     window.makeFirstResponder(nil)
                     setAppFocus(nil)
                 }
@@ -213,7 +217,7 @@ final class FocusCycleKeyMonitor {
                 if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() ? .composer : nil) {
                     moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
                 } else {
-                    focusState.isVoiceButtonFocused = false
+                    focusState.clearVoiceButtonFocus()
                     window.makeFirstResponder(nil)
                     setAppFocus(nil)
                 }
@@ -317,8 +321,13 @@ final class FocusCycleKeyMonitor {
         // after genuine focus loss (issue #242).
         tokens.mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
             MainActor.assumeIsolated {
-                if event.window === NSApp.mainWindow, focusState.activeTraceFocus != nil {
-                    focusState.clearActivityTraceFocus()
+                if event.window === NSApp.mainWindow {
+                    if focusState.activeTraceFocus != nil {
+                        focusState.clearActivityTraceFocus()
+                    }
+                    if focusState.isVoiceButtonFocused || focusState.appFocus == .voiceButton {
+                        focusState.clearVoiceButtonFocus()
+                    }
                 }
             }
             return event

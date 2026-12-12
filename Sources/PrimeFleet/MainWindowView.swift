@@ -69,7 +69,7 @@ struct MainWindowView: View {
         .onChange(of: appFocus) { _, newValue in
             if let newValue {
                 if newValue != .voiceButton {
-                    focusState.isVoiceButtonFocused = false
+                    focusState.clearVoiceButtonFocus()
                 }
                 if newValue != .activityTrace {
                     focusState.clearActivityTraceFocus()
@@ -99,12 +99,12 @@ struct MainWindowView: View {
         // (issue #123).
         .onChange(of: viewModel.isViewingSubagentChild) { _, viewingChild in
             if viewingChild {
-                focusState.isVoiceButtonFocused = false
+                focusState.clearVoiceButtonFocus()
             }
         }
         .onChange(of: viewModel.selectedEntry) { _, entry in
             if entry == nil {
-                focusState.isVoiceButtonFocused = false
+                focusState.clearVoiceButtonFocus()
             }
         }
         .onAppear {
