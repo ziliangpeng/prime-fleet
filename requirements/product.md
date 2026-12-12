@@ -43,7 +43,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - The Sessions list shows root sessions (`rlmDepth` 0) from the daemon session list that are not
   active `fleet.json` entries and are not archived; drafts and live/saved sessions are shown,
   subagents are never shown. A session's display name is its `sessionName`; an unnamed session
-  shows the first characters of its first message (single line, truncated) in italics.
+  shows the first characters of its first message (single line, truncated) in italics, omitting
+  a valid leading Agent Effort tag.
 - Ctrl+Tab toggles between Bots and Sessions, also while the input bar has focus (the composer
   inserts no tab and keyboard focus does not move). `Cmd+E` (and Sidebar → Switch List) toggles the
   same way — a left-hand alternative that also works while the input bar has focus (the app's Edit
@@ -344,7 +345,8 @@ Developer ID signing.
   bar; Ember & Graphite uses the shared menu / `Cmd+Option+I` shortcut
   (no footer `⑂` button in the child view). Nothing is ever sent to a child. An unloaded or
   finished child shows a summary page only: full task plus a final answer preview (from the
-  parent's child-terminal notice data or the roster row); no wake, no load button. When a viewed
+  parent's child-terminal notice data or the roster row); no wake, no load button. Both the
+  live and summary task views omit a valid leading Agent Effort tag. When a viewed
   descendant disappears, the view model falls back to its parent if still listed, otherwise to
   the root, and records a notice if the previous path identifies the missing child. Classic,
   Field Index, and Quiet Instrument show the notice only when falling back to the root.

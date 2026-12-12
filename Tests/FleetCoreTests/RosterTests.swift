@@ -455,6 +455,17 @@ private func row(
     #expect(unnamed.isDisplayNameDerived)
 }
 
+@Test func unnamedSessionTitlesIgnoreOnlyValidLeadingEffortTags() {
+    let rows = [
+        DaemonSessionInfo(activeSessionId: "fake-tagged", firstMessage: "[agent-effort: balanced]\nSummarize this report"),
+        DaemonSessionInfo(activeSessionId: "fake-bracketed", firstMessage: "[draft]\nSummarize this report"),
+        DaemonSessionInfo(activeSessionId: "fake-crlf", firstMessage: "[agent-effort: deep]\r\nFirst line\r\nSecond line"),
+    ]
+    let entries = mergeSessions(sessions: rows, excludingBotSessionIds: [])
+    #expect(entries.map(\.displayName) == ["Summarize this report", "[draft]", "First line"])
+    #expect(entries.map(\.isDisplayNameDerived) == [true, true, true])
+}
+
 @Test func onlineBotExcludedFromSessionsByActiveSessionIdMatch() {
     // A bot's online row may be matched by either id shape.
     let sessions = [
