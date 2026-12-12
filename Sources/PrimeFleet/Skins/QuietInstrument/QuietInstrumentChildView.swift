@@ -168,7 +168,7 @@ private struct QuietChildHeaderStrip: View {
                 }
                 .padding(.vertical, 6)
             } else {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     if !viewModel.isSidebarVisible {
                         SidebarVisibilityButton(viewModel: viewModel)
                     }
@@ -177,20 +177,23 @@ private struct QuietChildHeaderStrip: View {
                     statusPill
                     if let model = node.modelName, !model.isEmpty {
                         modelPill(model, maxWidth: 140)
+                            .layoutPriority(2)
                     }
                     SubagentDurationLabel(node: node, fontSize: 12)
-                        .layoutPriority(2)
+                        .layoutPriority(3)
                     if let stats = viewModel.childContextStats {
                         contextStatsView(stats)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(2)
                     }
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 4)
                     readOnlyLabel
                     inspectorToggleButton
                 }
             }
         }
-        .padding(.leading, 18)
-        .padding(.trailing, 16)
+        .padding(.leading, 16)
+        .padding(.trailing, 14)
         .frame(minHeight: 52)
         .background {
             GeometryReader { geo in
@@ -223,6 +226,7 @@ private struct QuietChildHeaderStrip: View {
                         .foregroundStyle(QuietInstrumentPalette.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .layoutPriority(1)
                 } else {
                     Button {
                         viewModel.selectSubagentNode(segment.id)
@@ -240,6 +244,7 @@ private struct QuietChildHeaderStrip: View {
                     }
                     .buttonStyle(.plain)
                     .help("Show \(segment.name)")
+                    .layoutPriority(index == 0 ? 1 : 0)
                 }
             }
         }

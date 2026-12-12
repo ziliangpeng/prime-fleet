@@ -282,22 +282,13 @@ private struct QuietTreeNodeRow: View {
         HStack(spacing: 6) {
             statusMark
 
+            nameText
+                .frame(minWidth: 44, alignment: .leading)
+
+            Spacer(minLength: 4)
+
             if let model = node.modelName, !model.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 4) {
-                        nameText(includeModelInHelp: false)
-                            .frame(minWidth: 56, maxWidth: .infinity, alignment: .leading)
-                        modelChip(model)
-                            .frame(minWidth: 36, maxWidth: 72, alignment: .trailing)
-                    }
-                    nameText(includeModelInHelp: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .layoutPriority(1)
-            } else {
-                nameText(includeModelInHelp: false)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .layoutPriority(1)
+                modelChip(model)
             }
 
             SubagentDurationLabel(node: node, fontSize: 11)
@@ -323,14 +314,8 @@ private struct QuietTreeNodeRow: View {
         .onHover { isHovered = $0 }
     }
 
-    private func nameText(includeModelInHelp: Bool) -> some View {
-        let modelSuffix: String
-        if includeModelInHelp, let model = node.modelName, !model.isEmpty {
-            modelSuffix = " (\(model))"
-        } else {
-            modelSuffix = ""
-        }
-        return Text(node.name)
+    private var nameText: some View {
+        Text(node.name)
             .font(.system(size: 12.5))
             .lineLimit(1)
             .truncationMode(.middle)
@@ -339,7 +324,7 @@ private struct QuietTreeNodeRow: View {
                     ? QuietInstrumentPalette.red
                     : QuietInstrumentPalette.ink
             )
-            .help("\(node.name)\(modelSuffix) — \(node.outcome.statusDescription)")
+            .help("\(node.name) — \(node.outcome.statusDescription)")
     }
 
     private func modelChip(_ model: String) -> some View {
