@@ -52,12 +52,13 @@ its own and never reads or writes session files behind the daemon's back.
   `streamingBehavior: steer` (P6). For non-slash prompts, add one leading
   `[agent-effort: interactive|balanced|deep]` line unless a valid effort line is already present.
   Transcript projection strips one recognized leading line (LF or CRLF) and retains its tier as
-  message metadata; pending bubbles reconcile against clean text and latency tracing compares
-  against the wire echo. Unknown tags and tags later in the message are left intact.
+  message metadata; pending bubbles reconcile against clean text and the wire tier, and latency
+  tracing compares against the wire echo. Unknown tags and tags later in the message are left intact.
 - Changing Agent Effort on an online session uses `set_thinking_level` only, then refreshes
   the roster on success. Interactive prefers `off`, `minimal`, then `low` (else the first
-  supported level); Balanced prefers `medium`, `low`, `high`, `minimal`, then `off`; Deep
-  prefers `high` (else the last supported level). Empty and single-level sets cause no write.
+  supported level); Balanced prefers `medium`, `low`, `high`, `minimal`, `off`, `xhigh`, then
+  `max`; Deep prefers `high` (else the last supported level). Unknown capabilities and empty or
+  single-level sets cause no write.
   Sending a prompt does not change the thinking level or use `append_custom_message`.
   Because `set_thinking_level` also updates the daemon's global default, creating a session
   best-effort reapplies the mapped Balanced level if it detects an inherited mismatch (P9).

@@ -1053,7 +1053,7 @@ public final class FleetViewModel {
 
         let effort = agentEffort(for: entry)
         let wireMessage = AgentEffortTag.prepend(effort, to: messageText)
-        let displayText = AgentEffortTag.strip(from: wireMessage).text
+        let tagged = AgentEffortTag.strip(from: wireMessage)
         let trace = turnLatencyTracer.map {
             TurnLatencyTracer.Turn(tracer: $0, wasOffline: !entry.isOnline || entry.activeSessionId == nil,
                                    wasBusy: isWorking(entry), mode: mode, agentEffort: effort)
@@ -1064,13 +1064,14 @@ public final class FleetViewModel {
         }
         sendingEntries.insert(id)
 
-        let baseline = computePendingBaseline(for: id, text: displayText)
+        let baseline = computePendingBaseline(for: id, text: tagged.text, effort: tagged.effort)
         let pending = PendingMessage(
             id: trace?.id ?? UUID(),
-            text: displayText,
+            text: tagged.text,
             mode: mode,
             sentAt: now(),
-            baselineMatchingCount: baseline
+            baselineMatchingCount: baseline,
+            agentEffort: tagged.effort
         )
         pendingMessagesByEntry[id, default: []].append(pending)
         trace?.pendingShown()
@@ -1093,11 +1094,7 @@ public final class FleetViewModel {
                 // the exact baseline (this text's matches in the transcript
                 // plus earlier pendings) can replace the pre-wake estimate —
                 // required for exact pending-bubble reconciliation (#62).
-                updatePendingBaseline(
-                    id: pending.id,
-                    for: id,
-                    text: displayText
-                )
+                updatePendingBaseline(id: pending.id, for: id)
                 activeSessionId = wokenId
             }
 
@@ -1737,13 +1734,15 @@ public final class FleetViewModel {
         let isAttached = currentTarget?.activeSessionId == activeId && connectionState == .attached
         let modelId = status?.modelId ?? (isAttached ? attachedStatus?.modelId : nil)
         let provider = status?.modelProvider ?? (isAttached ? attachedStatus?.modelProvider : nil)
-        let reasoning = status?.modelReasoning ?? (isAttached ? attachedStatus?.modelReasoning : nil)
+        var reasoning = status?.modelReasoning ?? (isAttached ? attachedStatus?.modelReasoning : nil)
         var levels = isAttached ? reportedThinkingLevels : nil
         if levels == nil, reasoning != false, let modelId,
            let models = try? await controller.availableModels(activeSessionId: activeId),
            let model = models.first(where: { $0.id == modelId && (provider == nil || $0.provider == provider) }) {
             levels = ThinkingLevelMenu.levels(for: model)
+            reasoning = reasoning ?? model.reasoning
         }
+        guard levels != nil || reasoning != nil else { return [] }
         return ThinkingLevelMenu.supportedLevels(availableThinkingLevels: levels, modelReasoning: reasoning)
     }
 
@@ -3711,35 +3710,36 @@ public final class FleetViewModel {
 
     // MARK: - Pending message reconciliation
 
-    private func computePendingBaseline(for id: SidebarEntryID, text: String) -> Int {
+    private func computePendingBaseline(for id: SidebarEntryID, text: String, effort: AgentEffort?) -> Int {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let transcriptMatches = (loadedTarget == id)
-            ? matchingUserMessageCount(for: normalized)
+            ? matchingUserMessageCount(for: normalized, effort: effort)
             : 0
         let existingPendingMatches = (pendingMessagesByEntry[id] ?? []).filter {
-            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
+            $0.agentEffort == effort && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
         }.count
         return transcriptMatches + existingPendingMatches
     }
 
-    private func updatePendingBaseline(id: UUID, for entryID: SidebarEntryID, text: String) {
+    private func updatePendingBaseline(id: UUID, for entryID: SidebarEntryID) {
         guard var list = pendingMessagesByEntry[entryID],
             let idx = list.firstIndex(where: { $0.id == id })
         else { return }
-        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let old = list[idx]
+        let normalized = old.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let transcriptMatches = (loadedTarget == entryID)
-            ? matchingUserMessageCount(for: normalized)
+            ? matchingUserMessageCount(for: normalized, effort: old.agentEffort)
             : 0
         let earlierMatches = list[..<idx].filter {
-            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
+            $0.agentEffort == old.agentEffort && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
         }.count
-        let old = list[idx]
         list[idx] = PendingMessage(
             id: old.id,
             text: old.text,
             mode: old.mode,
             sentAt: old.sentAt,
-            baselineMatchingCount: transcriptMatches + earlierMatches
+            baselineMatchingCount: transcriptMatches + earlierMatches,
+            agentEffort: old.agentEffort
         )
         pendingMessagesByEntry[entryID] = list
     }
@@ -3790,7 +3790,8 @@ public final class FleetViewModel {
         else { return }
         let remaining = existing.filter { pending in
             let normalized = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return matchingUserMessageCount(for: normalized) <= pending.baselineMatchingCount
+            return matchingUserMessageCount(for: normalized, effort: pending.agentEffort)
+                <= pending.baselineMatchingCount
         }
         if remaining.isEmpty {
             pendingMessagesByEntry.removeValue(forKey: id)
@@ -3799,12 +3800,12 @@ public final class FleetViewModel {
         }
     }
 
-    private func matchingUserMessageCount(for normalizedText: String) -> Int {
+    private func matchingUserMessageCount(for normalizedText: String, effort: AgentEffort?) -> Int {
         conversation.items.reduce(0) { count, item in
             switch item {
             case let .startPrompt(user), let .user(user):
                 let trimmed = user.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed == normalizedText ? count + 1 : count
+                return user.agentEffort == effort && trimmed == normalizedText ? count + 1 : count
             default:
                 return count
             }

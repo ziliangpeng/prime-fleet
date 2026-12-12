@@ -1077,12 +1077,12 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
 
     // Once the daemon emits the live user message events, each pending bubble clears cleanly.
     let handle = try #require(attacher.latestHandle(for: "live-beta"))
-    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "Stop and answer", sequence: 3))
+    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "[agent-effort: balanced]\nStop and answer", sequence: 3))
     let steerCleared = await waitUntil { vm.currentPendingMessages.count == 1 }
     #expect(steerCleared)
     #expect(vm.currentPendingMessages.first?.text == "Ping")
 
-    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "Ping", sequence: 4))
+    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "[agent-effort: balanced]\nPing", sequence: 4))
     let allCleared = await waitUntil { vm.currentPendingMessages.isEmpty }
     #expect(allCleared)
 

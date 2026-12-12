@@ -20,7 +20,7 @@ public enum AgentEffort: String, CaseIterable, Codable, Equatable, Sendable {
         case .interactive:
             return [.off, .minimal, .low].first(where: supportedLevels.contains) ?? supportedLevels.first
         case .balanced:
-            return [.medium, .low, .high, .minimal, .off].first(where: supportedLevels.contains)
+            return [.medium, .low, .high, .minimal, .off, .xhigh, .max].first(where: supportedLevels.contains)
         case .deep:
             return supportedLevels.contains(.high) ? .high : supportedLevels.last
         }

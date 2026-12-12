@@ -29,7 +29,7 @@ func agentEffortCodableRoundTrip(effort: AgentEffort) throws {
     #expect(mapping([.low, .medium, .high, .xhigh]) == [.low, .medium, .high])
     #expect(mapping([.minimal, .low]) == [.minimal, .low, .low])
     #expect(mapping([.medium, .xhigh]) == [.medium, .medium, .xhigh])
-    #expect(mapping([.xhigh, .max]) == [.xhigh, nil, .max])
+    #expect(mapping([.xhigh, .max]) == [.xhigh, .xhigh, .max])
 }
 
 @Test func agentEffortTagUsesOnlyOneExactLeadingLine() {
@@ -115,6 +115,7 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(await fixture.daemon.prompts == ["[agent-effort: balanced]\nFake typed prompt", "/skill:fake",
                                              "[agent-effort: deep]\nFake pretagged prompt"])
     #expect(vm.currentPendingMessages.map(\.text) == ["Fake typed prompt", "/skill:fake", "Fake pretagged prompt"])
+    #expect(vm.currentPendingMessages.map(\.agentEffort) == [.balanced, nil, .deep])
     #expect(await fixture.daemon.thinkingWrites.map(\.level) == ["low", "high"])
     #expect(await fixture.daemon.modelWrites == 0)
 }
@@ -131,6 +132,60 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(vm.selectedAgentEffort == .interactive)
     #expect(await fixture.daemon.thinkingWrites.isEmpty)
     #expect(await fixture.daemon.modelWrites == 0)
+}
+
+@Test @MainActor func agentEffortSkipsOnlineSessionWithoutCapabilityMetadata() async throws {
+    let fixture = try EffortFixture()
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("session-alpha")
+    #expect(vm.selectedEntry?.isOnline == true)
+    #expect(vm.selectedEntry?.status == nil)
+    #expect(vm.connectionState == .attaching)
+    await vm.setAgentEffort(.deep)
+    #expect(vm.selectedAgentEffort == .deep)
+    #expect(await fixture.daemon.thinkingWrites.isEmpty)
+}
+
+@Test @MainActor func agentEffortReconcilesIdenticalBodiesDeliveredOutOfSendOrder() async throws {
+    let fixture = try EffortFixture(levels: ["off", "medium", "high"])
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("session-alpha")
+    try #require(await effortWaitUntil { vm.connectionState == .attached })
+    await vm.sendQuickReply("Same", mode: .followUp)
+    let followUp = try #require(vm.currentPendingMessages.first)
+    await vm.setAgentEffort(.deep)
+    await vm.sendQuickReply("Same", mode: .steer)
+    #expect(vm.currentPendingMessages.map(\.agentEffort) == [.balanced, .deep])
+
+    await fixture.daemon.echoPrompt(at: 1, sequence: 1)
+    try #require(await effortWaitUntil { vm.conversation.lastEventSequence == 1 })
+    #expect(vm.currentPendingMessages == [followUp])
+    let first = try #require(vm.conversation.items.first)
+    guard case let .startPrompt(user) = first else {
+        Issue.record("Expected a delivered user prompt")
+        return
+    }
+    #expect(user.text == "Same" && user.agentEffort == .deep)
+
+    await fixture.daemon.echoPrompt(at: 0, sequence: 2)
+    try #require(await effortWaitUntil { vm.conversation.lastEventSequence == 2 })
+    #expect(vm.currentPendingMessages.isEmpty)
+}
+
+@MainActor private func effortWaitUntil(_ condition: () -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition(), ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return condition()
 }
 
 @Test(arguments: [true, false])
@@ -163,7 +218,7 @@ private struct EffortFixture {
     let store: StateStore
     let daemon: EffortDaemon
 
-    init(levels: [String] = [], rosterListsSession: Bool = true, refuseThinkingWrite: Bool = false) throws {
+    init(levels: [String]? = nil, rosterListsSession: Bool = true, refuseThinkingWrite: Bool = false) throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("fake-effort-\(UUID())")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         store = StateStore(url: dir.appendingPathComponent("state.json"))
@@ -188,15 +243,16 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
         let level: String
     }
 
-    let levels: [String]
+    let levels: [String]?
     let rosterListsSession: Bool
     let refuseThinkingWrite: Bool
     private(set) var thinkingWrites: [ThinkingWrite] = []
     private(set) var modelWrites = 0
     private(set) var prompts: [String] = []
     private var level = "off"
+    private var onEvent: (@Sendable (DaemonEventFrame) -> Void)?
 
-    init(levels: [String], rosterListsSession: Bool, refuseThinkingWrite: Bool) {
+    init(levels: [String]?, rosterListsSession: Bool, refuseThinkingWrite: Bool) {
         self.levels = levels
         self.rosterListsSession = rosterListsSession
         self.refuseThinkingWrite = refuseThinkingWrite
@@ -204,17 +260,19 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
 
     func listSessions() async throws -> [DaemonSessionInfo] {
         guard rosterListsSession else { return [] }
+        let status = levels.map { _ in SessionStatus(modelId: "fake-model", thinkingLevel: level) }
         return [DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "session-alpha",
-                                  hasLiveWorker: true, status: SessionStatus(modelId: "fake-model", thinkingLevel: level))]
+                                  hasLiveWorker: true, status: status)]
     }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
+        self.onEvent = onEvent
+        var state: [String: JSONValue] = ["thinkingLevel": .string(level)]
+        if let levels { state["availableThinkingLevels"] = .array(levels.map(JSONValue.string)) }
         let snapshot = DaemonSnapshot(
-            activeSessionId: activeSessionId, sessionFile: nil,
-            snapshot: .object(["state": .object(["thinkingLevel": .string(level),
-                                                "availableThinkingLevels": .array(levels.map(JSONValue.string))])]),
+            activeSessionId: activeSessionId, sessionFile: nil, snapshot: .object(["state": .object(state)]),
             messages: [], lastEventSequence: nil, lastEventGeneration: nil, chunkCount: 1
         )
         return AttachResult(snapshot: snapshot, handle: EffortHandle())
@@ -242,6 +300,17 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     }
 
     func send(activeSessionId: String, message: String, mode: SendMode) async throws { prompts.append(message) }
+    func echoPrompt(at index: Int, sequence: Int64) {
+        onEvent?(DaemonEventFrame(type: "session_event", value: .object([
+            "activeSessionId": .string("live-alpha"),
+            "event": .object([
+                "type": .string("message_start"),
+                "message": .object(["role": .string("user"), "content": .string(prompts[index])]),
+            ]),
+            "meta": .object(["sequence": .int(sequence)]),
+        ])))
+    }
+
     func openSavedSession(sessionPath: String) async throws -> String { "live-alpha" }
     func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] { [] }
     func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
