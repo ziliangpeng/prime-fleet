@@ -46,17 +46,25 @@ final class FocusCycleKeyMonitor {
         activateVoiceButton: () -> Void,
         voiceInputState: () -> VoiceInputState,
         cancelVoiceRecordingIfActive: () -> Bool,
-        exitSideQuestionIfActive: () -> Bool = { false }
+        exitSideQuestionIfActive: () -> Bool = { false },
+        targetWindow: NSWindow? = nil
     ) -> Bool {
         // Only while the app's main window itself is key and free of any
         // sheet or modal session (the New Session sheet, alerts, the retire
         // dialog): a sheet or alert becomes the key window in place of the
         // main window, so the guard below keeps their Tab behavior intact.
-        guard let window = NSApp.keyWindow,
-            window === NSApp.mainWindow,
-            window.attachedSheet == nil,
-            NSApp.modalWindow == nil
-        else { return false }
+        let window: NSWindow
+        if let targetWindow {
+            guard targetWindow.attachedSheet == nil, NSApp.modalWindow == nil else { return false }
+            window = targetWindow
+        } else {
+            guard let keyWindow = NSApp.keyWindow,
+                keyWindow === NSApp.mainWindow,
+                keyWindow.attachedSheet == nil,
+                NSApp.modalWindow == nil
+            else { return false }
+            window = keyWindow
+        }
         // The effective current focus (issues #123, #131), derived from
         // live AppKit state plus the reference-backed `WindowFocusState` —
         // a captured `FocusState.Binding` reads back stale or `nil` inside
@@ -66,6 +74,7 @@ final class FocusCycleKeyMonitor {
         // field editors inside `TextField`s (the subagent panel's filter
         // field) and wrongly apply composer Tab behavior there.
         let composerTextView = window.firstResponder as? ComposerTextView
+        let isEditableTextResponder = (window.firstResponder as? NSTextView)?.isEditable == true
         let current: AppFocusTarget?
         if composerTextView != nil {
             current = .composer
@@ -73,6 +82,13 @@ final class FocusCycleKeyMonitor {
             // mic-button and trace focus flags die immediately (issues #123, #242).
             focusState.isVoiceButtonFocused = false
             focusState.focusedActivityTraceControl = nil
+        } else if isEditableTextResponder {
+            // Another editable field (subagent filter, BTW draft, etc.) owns
+            // typing: clear stale transient focus so Space/Return stay in the
+            // editor (issue #242).
+            focusState.isVoiceButtonFocused = false
+            focusState.focusedActivityTraceControl = nil
+            current = focusState.appFocus == .activityTrace ? nil : focusState.appFocus
         } else if focusState.isVoiceButtonFocused {
             current = .voiceButton
         } else if focusState.focusedActivityTraceControl != nil {
@@ -120,7 +136,7 @@ final class FocusCycleKeyMonitor {
             {
                 focusState.focusedActivityTraceControl = nextControl
                 focusState.isVoiceButtonFocused = false
-                setAppFocus(.activityTrace)
+                focusState.appFocus = .activityTrace
                 return true
             }
 
@@ -246,10 +262,14 @@ final class FocusCycleKeyMonitor {
         if target != .activityTrace {
             focusState.focusedActivityTraceControl = nil
         }
+        focusState.appFocus = target
         if target == .voiceButton || target == .activityTrace {
             window.makeFirstResponder(nil)
         }
-        setAppFocus(target)
+        // Activity trace controls live inside the transcript with
+        // WindowFocusState as the single live owner; clear any other
+        // @FocusState target instead of writing an unbound .activityTrace.
+        setAppFocus(target == .activityTrace ? nil : target)
     }
 
     init(

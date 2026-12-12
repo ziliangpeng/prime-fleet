@@ -1,4 +1,5 @@
 import FleetCore
+import Foundation
 import Observation
 
 /// Reference-backed, observable keyboard-focus state for the main window
@@ -47,4 +48,36 @@ final class WindowFocusState {
     /// Activates (toggles) one activity trace control on Space / Return when
     /// `.activityTrace` owns keyboard focus (issue #242).
     var activateActivityTraceControl: ((ActivityTraceControlID) -> Void)? = nil
+
+    /// Identifies the transcript view that currently owns the activity trace
+    /// registration so an outgoing view's `.onDisappear` never wipes an
+    /// incoming root/child view's `.onAppear` registration (issue #242).
+    private var activeTraceOwnerID: UUID? = nil
+
+    func registerActivityTrace(
+        ownerID: UUID,
+        controls: [ActivityTraceControlID],
+        activate: @escaping (ActivityTraceControlID) -> Void
+    ) {
+        activeTraceOwnerID = ownerID
+        activityTraceControls = controls
+        activateActivityTraceControl = activate
+        if let active = focusedActivityTraceControl, !controls.contains(active) {
+            focusedActivityTraceControl = nil
+            if appFocus == .activityTrace {
+                appFocus = nil
+            }
+        }
+    }
+
+    func unregisterActivityTrace(ownerID: UUID) {
+        guard activeTraceOwnerID == ownerID else { return }
+        activeTraceOwnerID = nil
+        activityTraceControls = []
+        focusedActivityTraceControl = nil
+        activateActivityTraceControl = nil
+        if appFocus == .activityTrace {
+            appFocus = nil
+        }
+    }
 }

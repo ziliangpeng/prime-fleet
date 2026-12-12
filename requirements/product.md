@@ -298,9 +298,11 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
   (keeping the text); with the popover closed it unfocuses the composer and returns focus
   to the sidebar when visible, so the arrow keys navigate the list again.
-- Tab cycles through the composer, voice button, subagent tree (when visible with subagents),
-  and sidebar; Shift+Tab reverses the order. Only present targets participate. Slash and mention
-  popovers keep their own Tab behavior.
+- Tab cycles through the composer, voice button, visible activity trace controls (when the
+  transcript has activity groups; stepping through each group header and open group's expandable
+  rows before exiting), subagent tree (when visible with subagents), and sidebar; Shift+Tab
+  reverses the order. Only present targets participate. Slash and mention popovers keep their
+  own Tab behavior.
 
 - `Cmd+B`, the status line's `/btw` button, or a bare `/btw` toggles Side Question mode.
   `/btw <question>` (case-insensitive) always routes the question to the side thread, not to

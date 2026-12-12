@@ -359,6 +359,9 @@ struct QuietInstrumentTranscriptView: View {
     @State private var traceDisclosure = ActivityTraceDisclosureState()
     /// Native SwiftUI focus for individual activity trace buttons (issue #242).
     @FocusState private var focusedTraceControl: ActivityTraceControlID?
+    /// Ownership token so an outgoing transcript's `.onDisappear` never clears
+    /// an incoming root/child transcript's focus registration (issue #242).
+    @State private var traceOwnerID = UUID()
     /// Tail snapshot of the previously observed revision (issue #71).
     @State private var previousTailItem: ConversationItem?
     @State private var previousItemCount = 0
@@ -513,6 +516,12 @@ struct QuietInstrumentTranscriptView: View {
                         }
                     }
                 }
+                .onChange(of: items.count) { _, _ in
+                    syncTraceFocusState()
+                }
+                .onChange(of: window) { _, _ in
+                    syncTraceFocusState()
+                }
                 .onChange(of: traceDisclosure) { _, _ in
                     syncTraceFocusState()
                 }
@@ -521,19 +530,27 @@ struct QuietInstrumentTranscriptView: View {
                         focusedTraceControl = newControl
                     }
                     if let newControl {
+                        // Deliberate keyboard navigation to a trace control
+                        // pauses bottom-follow before scrolling so
+                        // TranscriptScrollObserver does not yank the viewport
+                        // back to the bottom (without raising hasNewMessages).
+                        // If the control is already near the bottom,
+                        // observeBottomDistance resumes following naturally.
+                        let wasFollowing = follow.isFollowing
+                        follow.userScrolled(leftBottom: true)
+                        if wasFollowing {
+                            window.pin(itemCount: items.count)
+                        }
                         proxy.scrollTo(newControl, anchor: .center)
                     }
                 }
                 .onChange(of: focusedTraceControl) { _, newControl in
-                    guard let focusState else { return }
-                    if let newControl {
-                        if focusState.focusedActivityTraceControl != newControl {
-                            focusState.focusedActivityTraceControl = newControl
-                        }
-                        focusState.isVoiceButtonFocused = false
-                    } else if focusState.appFocus != .activityTrace {
-                        focusState.focusedActivityTraceControl = nil
+                    guard let focusState, let newControl else { return }
+                    if focusState.focusedActivityTraceControl != newControl {
+                        focusState.focusedActivityTraceControl = newControl
                     }
+                    focusState.isVoiceButtonFocused = false
+                    focusState.appFocus = .activityTrace
                 }
                 .onChange(of: pendingMessages.count) { oldCount, newCount in
                     if newCount > oldCount {
@@ -563,21 +580,16 @@ struct QuietInstrumentTranscriptView: View {
     private func syncTraceFocusState() {
         guard let focusState else { return }
         let controls = traceDisclosure.focusableControls(in: windowedItems)
-        focusState.activityTraceControls = controls
-        focusState.activateActivityTraceControl = { control in
+        focusState.registerActivityTrace(ownerID: traceOwnerID, controls: controls) { control in
             activateTraceControl(control)
         }
-        if let active = focusState.focusedActivityTraceControl, !controls.contains(active) {
-            focusState.focusedActivityTraceControl = nil
+        if focusState.focusedActivityTraceControl == nil && focusedTraceControl != nil {
             focusedTraceControl = nil
         }
     }
 
     private func clearTraceFocusState() {
-        guard let focusState else { return }
-        focusState.activityTraceControls = []
-        focusState.focusedActivityTraceControl = nil
-        focusState.activateActivityTraceControl = nil
+        focusState?.unregisterActivityTrace(ownerID: traceOwnerID)
     }
 
     private func activateTraceControl(_ control: ActivityTraceControlID) {
