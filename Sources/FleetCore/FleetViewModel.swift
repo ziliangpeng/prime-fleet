@@ -405,6 +405,8 @@ public final class FleetViewModel {
     private var attachTask: Task<Void, Never>?
     @ObservationIgnored private var attachedStatus: SessionStatus?
     @ObservationIgnored private var pendingEffortSync: (activeId: String, effort: AgentEffort)?
+    @ObservationIgnored private var automaticThinkingWrites: [String: Task<Void, Error>] = [:]
+    @ObservationIgnored private var switchingModels: Set<String> = []
     private var activeHandle: (any AttachedSessionHandle)?
     private var isStarted: Bool = false
 
@@ -1144,16 +1146,31 @@ public final class FleetViewModel {
     // bubble before the daemon returns the send result.
     private var inFlightSends: [UUID: InFlightSend] = [:]
 
+    private func currentSendTarget(_ send: InFlightSend) -> SidebarEntry? {
+        guard let current = entriesByList[send.row.list]?[send.row.key],
+            current.sessionId == send.sessionId else { return nil }
+        return current
+    }
+
     private func finishSend(_ token: UUID, didWake: Bool) -> SidebarEntry? {
         guard let send = inFlightSends.removeValue(forKey: token) else { return nil }
         if didWake { wakeCoordinator.endWake(send.row) }
-        guard let current = entriesByList[send.row.list]?[send.row.key],
-            current.sessionId == send.sessionId
-        else {
+        guard let current = currentSendTarget(send) else {
             removePendingMessage(id: token, for: send.row)
             return nil
         }
         return current
+    }
+
+    private enum SendPreparationError: Error, CustomStringConvertible {
+        case targetChanged, settingsChanged
+
+        var description: String {
+            switch self {
+            case .targetChanged: "The session changed before the message could be sent. Please retry."
+            case .settingsChanged: "Agent Effort or the model changed before the message could be sent. Please retry."
+            }
+        }
     }
 
     /// Shared send pipeline for typed drafts, voice transcripts and quick replies:
@@ -1219,8 +1236,22 @@ public final class FleetViewModel {
                 // the exact baseline (this text's matches in the transcript
                 // plus earlier pendings) can replace the pre-wake estimate —
                 // required for exact pending-bubble reconciliation (#62).
-                updatePendingBaseline(id: pending.id, for: id)
+                updatePendingBaseline(id: pending.id, for: inFlightSends[pending.id]?.row ?? id)
                 activeSessionId = wokenId
+            }
+
+            func liveTarget() throws -> SidebarEntry {
+                guard let send = inFlightSends[pending.id], let target = currentSendTarget(send),
+                      target.activeSessionId == activeSessionId else { throw SendPreparationError.targetChanged }
+                guard agentEffort(for: target) == effort else { throw SendPreparationError.settingsChanged }
+                return target
+            }
+            let target = try liveTarget()
+            var didSyncConversion = false
+            if target.kind == .bots, effort == .balanced, let durableID = target.durableSessionId,
+               state.pendingBalancedSessionIDs.contains(durableID) {
+                didSyncConversion = try await syncConvertedBotBeforeSend(target: target, liveTarget: liveTarget)
+                _ = try liveTarget()
             }
 
             if let trace {
@@ -1248,18 +1279,15 @@ public final class FleetViewModel {
             var listState = state.listState(list)
             listState.recordSent(current.key, at: sentAt)
             state.updateList(list, with: listState)
-            if current.kind == .sessions {
-                let effortKey = effortKey(for: current)
-                if state.agentEffortBySession[effortKey] == nil {
-                    state.agentEffortBySession[effortKey] = effort
-                }
+            if current.kind == .sessions, effort == .interactive {
+                state.recordInteractiveDefault(for: current)
             }
             markEntrySeen(current.listID)
             persistState()
             recomputeSections(list)
             reconcilePendingMessages(for: current.listID)
 
-            if didWake {
+            if didWake || didSyncConversion {
                 Task { [weak self] in
                     await self?.refreshNow()
                 }
@@ -2109,12 +2137,14 @@ public final class FleetViewModel {
     public func setAgentEffort(_ effort: AgentEffort, for entry: SidebarEntry? = nil) async {
         guard let target = entry ?? selectedEntry else { return }
         let key = effortKey(for: target)
-        state.agentEffortBySession[key] = effort
+        state.chooseAgentEffort(effort, for: target)
         persistState()
 
         pendingEffortSync = nil
         guard target.isOnline, let activeId = target.activeSessionId, let statusController else { return }
         statusActionError = nil
+        if let write = automaticThinkingWrites[activeId] { _ = await write.result }
+        guard state.agentEffortBySession[key] == effort else { return }
         let levels = await effortThinkingLevels(activeId: activeId, status: target.status, using: statusController)
         guard state.agentEffortBySession[key] == effort else { return }
         if levels.isEmpty, currentTarget?.activeSessionId == activeId, connectionState == .attaching {
@@ -2123,6 +2153,108 @@ public final class FleetViewModel {
         }
         guard let level = effort.mappedThinkingLevel(supportedLevels: levels) else { return }
         await writeThinkingLevel(level, activeId: activeId, using: statusController)
+    }
+
+    private struct EffortModel: Equatable {
+        let id: String
+        let provider: String?
+
+        init(id: String, provider: String?) {
+            self.id = id
+            self.provider = provider
+        }
+
+        init?(_ status: SessionStatus?) {
+            guard let id = status?.modelId else { return nil }
+            self.init(id: id, provider: status?.modelProvider)
+        }
+
+        func catalogEntry(in models: [AvailableModel]) -> AvailableModel? {
+            // #218: a reported provider must match exactly; a bare id must be unique.
+            let matches = models.filter { $0.id == id }
+            if let provider { return matches.first { $0.provider == provider } }
+            return matches.count == 1 ? matches[0] : nil
+        }
+    }
+
+    private func conversionAttachStatus(for target: SidebarEntry) -> SessionStatus? {
+        guard currentTarget?.sessionId == target.sessionId,
+              currentTarget?.activeSessionId == target.activeSessionId,
+              connectionState == .attached else { return nil }
+        return attachedStatus
+    }
+
+    /// The only main send that changes thinking is a proven same-session bot conversion.
+    private func syncConvertedBotBeforeSend(
+        target: SidebarEntry, liveTarget: @escaping @MainActor () throws -> SidebarEntry
+    ) async throws -> Bool {
+        guard let durableID = target.durableSessionId, let activeId = target.activeSessionId,
+              let statusController else { return false }
+        guard !switchingModels.contains(activeId) else { throw SendPreparationError.settingsChanged }
+
+        func model(for row: SidebarEntry) -> EffortModel? {
+            let roster = EffortModel(row.status)
+            let attached = EffortModel(conversionAttachStatus(for: row))
+            guard let roster, let attached else { return roster ?? attached }
+            // If the two sources disagree, a catalog listing cannot say which is current.
+            guard roster.id == attached.id, roster.provider == nil || attached.provider == nil
+                    || roster.provider == attached.provider else { return nil }
+            return EffortModel(id: roster.id, provider: roster.provider ?? attached.provider)
+        }
+        guard var expectedModel = model(for: target) else { return false }
+        func attachedLevels(for row: SidebarEntry) -> [String]? {
+            guard EffortModel(conversionAttachStatus(for: row)) == expectedModel else { return nil }
+            return reportedThinkingLevels
+        }
+        var writeProvider: String?
+        func validate(allowProviderResolution: Bool = false) throws -> SidebarEntry {
+            let row = try liveTarget()
+            guard row.durableSessionId == durableID, let observedModel = model(for: row),
+                  !switchingModels.contains(activeId), state.pendingBalancedSessionIDs.contains(durableID),
+                  observedModel == expectedModel || (expectedModel.provider == nil && observedModel.id == expectedModel.id
+                      && (allowProviderResolution || observedModel.provider == writeProvider)) else {
+                throw SendPreparationError.settingsChanged
+            }
+            expectedModel = observedModel
+            return row
+        }
+
+        var levels = attachedLevels(for: target)
+        if levels == nil, target.status?.modelReasoning != false {
+            let catalog = try? await statusController.availableModels(activeSessionId: activeId)
+            let current = try validate(allowProviderResolution: true)
+            levels = attachedLevels(for: current)
+            if levels == nil, let model = catalog.flatMap({ expectedModel.catalogEntry(in: $0) }) {
+                levels = ThinkingLevelMenu.levels(for: model)
+                writeProvider = model.provider
+            }
+        }
+        guard let levels, let level = AgentEffort.balanced.mappedThinkingLevel(
+            supportedLevels: ThinkingLevelMenu.supportedLevels(availableThinkingLevels: levels, modelReasoning: nil)
+        ) else { return false }
+
+        // An explicit choice removes the marker immediately, then waits for an
+        // already-issued write so the newer choice takes effect last.
+        try await writeAutomaticThinking(level, activeId: activeId, using: statusController) {
+            _ = try validate()
+        }
+        let validation = Result { _ = try validate() }
+        if state.pendingBalancedSessionIDs.remove(durableID) != nil { persistState() }
+        try validation.get()
+        return true
+    }
+
+    private func writeAutomaticThinking(_ level: ThinkingLevel, activeId: String,
+                                        using controller: SessionStatusController,
+                                        validate: @escaping @MainActor () throws -> Void) async throws {
+        guard automaticThinkingWrites[activeId] == nil else { throw SendPreparationError.settingsChanged }
+        let write = Task {
+            try validate()
+            try await controller.setThinkingLevel(activeSessionId: activeId, level: level.rawValue)
+        }
+        automaticThinkingWrites[activeId] = write
+        defer { automaticThinkingWrites.removeValue(forKey: activeId) }
+        try await write.value
     }
 
     private func syncEffortAfterAttach(activeId: String) async {
@@ -2159,23 +2291,8 @@ public final class FleetViewModel {
         var levels = isAttached ? reportedThinkingLevels : nil
         if levels == nil, reasoning != false, let modelId,
            let models = try? await controller.availableModels(activeSessionId: activeId) {
-            // Two providers can serve the same bare id (#87), so never pick
-            // one arbitrarily (#218): use the exact provider + id pair when
-            // the row reports a provider, and require a single id match
-            // otherwise. No match or an ambiguous id stays unknown and the
-            // caller defers to the attach snapshot.
-            let matches = models.filter { $0.id == modelId }
-            let model: AvailableModel?
-            if let provider {
-                // A reported provider must match exactly; never fall back to a
-                // sole bare id that belongs to a different provider.
-                model = matches.first { $0.provider == provider }
-            } else {
-                model = matches.count == 1 ? matches[0] : nil
-            }
-            if let model {
-                levels = ThinkingLevelMenu.levels(for: model)
-            }
+            let identity = EffortModel(id: modelId, provider: provider)
+            levels = identity.catalogEntry(in: models).flatMap(ThinkingLevelMenu.levels(for:))
         }
         // The attach may have finished while the model catalog was loading.
         if currentTarget?.activeSessionId == activeId, connectionState == .attached, let reportedThinkingLevels {
@@ -2277,7 +2394,11 @@ public final class FleetViewModel {
             entry.isOnline,
             let activeId = entry.activeSessionId
         else { return }
+        guard switchingModels.insert(activeId).inserted else { return }
+        defer { switchingModels.remove(activeId) }
         statusActionError = nil
+        if let write = automaticThinkingWrites[activeId] { _ = await write.result }
+        guard selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId else { return }
         do {
             let switched = try await statusController.setModel(
                 activeSessionId: activeId,
@@ -2285,6 +2406,8 @@ public final class FleetViewModel {
                 modelId: model.id
             )
             if selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId {
+                attachedStatus = SessionStatus(modelId: switched.id, modelProvider: switched.provider,
+                                               modelReasoning: switched.reasoning)
                 if let levels = ThinkingLevelMenu.levels(for: switched) ?? ThinkingLevelMenu.levels(for: model) {
                     reportedThinkingLevels = levels
                 } else {
@@ -2322,7 +2445,10 @@ public final class FleetViewModel {
             let activeId = entry.activeSessionId
         else { return }
         pendingEffortSync = nil
+        if state.pendingBalancedSessionIDs.remove(effortKey(for: entry)) != nil { persistState() }
         statusActionError = nil
+        if let write = automaticThinkingWrites[activeId] { _ = await write.result }
+        guard entriesByList[entry.kind]?[entry.key]?.activeSessionId == activeId else { return }
         await writeThinkingLevel(level, activeId: activeId, using: statusController)
     }
 
@@ -3118,7 +3244,7 @@ public final class FleetViewModel {
 
     private func initializeNewSessionEffort(_ entry: SidebarEntry, activeId: String) async {
         let effort = AgentEffort.interactive
-        state.agentEffortBySession[effortKey(for: entry)] = effort
+        guard state.recordInteractiveDefault(for: entry) else { return }
         persistState()
         guard let statusController else { return }
 
@@ -3134,13 +3260,18 @@ public final class FleetViewModel {
             return
         }
         let levels = await effortThinkingLevels(activeId: activeId, status: status, using: statusController)
-        let currentEntry = entriesByList[.sessions]?.values.first { $0.activeSessionId == activeId } ?? entry
-        guard agentEffort(for: currentEntry) == effort,
-              let target = effort.mappedThinkingLevel(supportedLevels: levels),
+        guard let target = effort.mappedThinkingLevel(supportedLevels: levels),
               target.rawValue != currentLevel else { return }
         do {
-            try await statusController.setThinkingLevel(activeSessionId: activeId, level: target.rawValue)
+            try await writeAutomaticThinking(target, activeId: activeId, using: statusController) {
+                guard let row = self.entriesByList[.sessions]?.values.first(where: { $0.activeSessionId == activeId }),
+                      self.state.agentEffortOrigins[self.effortKey(for: row)]?.isAutomatic == true,
+                      self.agentEffort(for: row) == effort, !self.switchingModels.contains(activeId)
+                else { throw CancellationError() }
+            }
             await refreshNow()
+        } catch is CancellationError {
+            // The session or its explicit tier selection changed before the write.
         } catch {
             // Creating the session succeeded even if restoring its thinking level failed.
             statusActionError = String(describing: error)
@@ -3263,6 +3394,8 @@ public final class FleetViewModel {
                 if realKey != provisionalKey {
                     migrateSessionsRowState(from: provisional, to: confirmed)
                     stateChanged = true
+                } else if provisional.durableSessionId == nil, let durableID = confirmed.durableSessionId {
+                    stateChanged = state.confirmEffortAlias(provisional.sessionId, as: durableID) || stateChanged
                 }
                 provisionalSessions.removeValue(forKey: provisionalKey)
                 continue
@@ -3331,10 +3464,8 @@ public final class FleetViewModel {
         var listState = state.listState(.sessions)
         listState.moveRecord(from: oldKey, to: newKey)
         state.updateList(.sessions, with: listState)
-        // This is the same session gaining a durable id, not a bot rebirth.
-        if let effort = state.agentEffortBySession.removeValue(forKey: oldKey),
-           state.agentEffortBySession[newKey] == nil {
-            state.agentEffortBySession[newKey] = effort
+        if previous.durableSessionId == nil, let durableID = confirmed.durableSessionId {
+            state.confirmEffortAlias(previous.sessionId, as: durableID)
         }
         if unreadByList[.sessions]?.remove(oldKey) != nil {
             unreadByList[.sessions]?.insert(newKey)
@@ -3456,6 +3587,9 @@ public final class FleetViewModel {
         if reconcileLiveOnlySessions(previous: previousSessions, next: nextSessions) {
             stateChanged = true
         }
+        if snapshot.failure == nil, projectEffortConversions(snapshot, previousSessions: previousSessions) {
+            stateChanged = true
+        }
         // Provisional rows of just-created sessions survive refreshes while
         // the roster lags and merge away once the real row appears (#36).
         reconcileProvisionalSessions()
@@ -3507,6 +3641,38 @@ public final class FleetViewModel {
 
         syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)
+    }
+
+    /// Recognize the same durable session across lists, never a bot name or a
+    /// replacement worker. A live alias needs explicit confirmation from the daemon.
+    private func projectEffortConversions(_ snapshot: RosterSnapshot, previousSessions: [String: SidebarEntry]) -> Bool {
+        let plainDurableIDs = Set(previousSessions.values.compactMap(\.durableSessionId))
+        let liveRows = Dictionary(grouping: snapshot.rawSessions.filter { $0.hasLiveWorker && $0.rlmDepth == 0 },
+                                  by: \.activeSessionId)
+        var changed = false
+        for row in snapshot.sessions + snapshot.bots {
+            guard let durableID = row.durableSessionId else { continue }
+            if let liveID = row.activeSessionId, let matches = liveRows[liveID], matches.count == 1,
+               matches[0].sessionId == durableID {
+                let plainAlias = previousSessions[liveID].flatMap {
+                    $0.durableSessionId == nil && $0.activeSessionId == liveID ? $0 : nil
+                }
+                if let plainAlias, row.kind == .bots {
+                    provisionalSessions.removeValue(forKey: plainAlias.key)
+                    state.recordInteractiveDefault(for: plainAlias)
+                }
+                if plainAlias != nil || state.agentEffortOrigins[liveID]?.isAlias == true {
+                    changed = state.confirmEffortAlias(liveID, as: durableID) || changed
+                }
+            }
+            guard row.kind == .bots else { continue }
+            if plainDurableIDs.contains(durableID) {
+                provisionalSessions.removeValue(forKey: durableID)
+                changed = state.recordInteractiveDefault(for: row) || changed
+            }
+            changed = state.promoteInteractiveDefault(for: durableID) || changed
+        }
+        return changed
     }
 
     /// Applies a fresh roster snapshot's rows to one list: pending bubbles
