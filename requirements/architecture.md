@@ -59,6 +59,9 @@ its own and never reads or writes session files behind the daemon's back.
   supported level); Balanced prefers `medium`, `low`, `high`, `minimal`, `off`, `xhigh`, then
   `max`; Deep prefers `high` (else the last supported level). Automatic writes require explicit
   supported levels from the attach snapshot or model catalog; a reasoning flag alone is not enough.
+  A catalog lookup must identify one model unambiguously: the exact provider + id pair when the
+  roster row reports a provider, otherwise exactly one catalog entry with that id — a bare id
+  served by several providers never picks one, so the write defers to the attach snapshot.
   Empty and single-level sets cause no write. If an online row is still attaching without confirmed
   thinking levels, defer the latest effort change until its snapshot arrives, unless the user switches
   away or sets a manual thinking level first.
