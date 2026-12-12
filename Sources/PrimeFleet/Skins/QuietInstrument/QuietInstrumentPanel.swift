@@ -12,8 +12,14 @@ struct QuietInstrumentInspectorView: View {
     @State private var expandedFolds: Set<String> = []
     /// Narrows the quiet rows above the layout's threshold (issue #50).
     @State private var filter = ""
+    /// The row currently highlighted by keyboard cursor navigation (P10).
+    @State private var focusedRowID: String?
 
     private var tree: SubagentNode? { viewModel.selectedSubagentTree }
+
+    private var isTreeFocused: Bool {
+        context.subagentTreeFocus.wrappedValue == .subagentTree
+    }
 
     private var rows: [SubagentTreeRow] {
         guard let tree else { return [] }
@@ -22,6 +28,14 @@ struct QuietInstrumentInspectorView: View {
             expandedFolds: expandedFolds,
             selectedNodeID: viewModel.selectedSubagentNodeID,
             filter: SubagentTreeLayout.activeFilter(filter, in: tree)
+        )
+    }
+
+    private var resolvedCursorRowID: String? {
+        SubagentTreeNavigation.resolvedCursor(
+            currentRowID: focusedRowID,
+            selectedNodeID: viewModel.selectedSubagentNode?.id,
+            in: rows
         )
     }
 
@@ -96,14 +110,47 @@ struct QuietInstrumentInspectorView: View {
             }
 
             TimelineView(.periodic(from: .now, by: 5)) { timeline in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(rows) { row in
-                            rowView(row, now: timeline.date)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(rows) { row in
+                                rowView(row, now: timeline.date)
+                                    .id(row.id)
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 8)
+                    }
+                    .focusable(true)
+                    .focused(context.subagentTreeFocus, equals: .subagentTree)
+                    .focusEffectDisabled()
+                    .onKeyPress(keys: [.upArrow, .downArrow, .return]) { press in
+                        guard press.modifiers.isEmpty else { return .ignored }
+                        switch press.key {
+                        case .upArrow: return moveCursor(-1, proxy: proxy)
+                        case .downArrow: return moveCursor(1, proxy: proxy)
+                        case .return: return activateFocusedRow()
+                        default: return .ignored
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 8)
+                    .onChange(of: isTreeFocused) { _, focused in
+                        guard focused else { return }
+                        let target = SubagentTreeNavigation.resolvedCursor(
+                            currentRowID: focusedRowID,
+                            selectedNodeID: viewModel.selectedSubagentNode?.id,
+                            in: rows
+                        )
+                        focusedRowID = target
+                        if let target {
+                            proxy.scrollTo(target)
+                        }
+                    }
+                    .onChange(of: tree.id) { _, _ in
+                        focusedRowID = nil
+                    }
+                    .onChange(of: viewModel.selectedSubagentNode?.id) { _, newID in
+                        focusedRowID = newID.map { "node:\($0)" }
+                    }
                 }
             }
 
@@ -127,22 +174,66 @@ struct QuietInstrumentInspectorView: View {
 
     @ViewBuilder
     private func rowView(_ row: SubagentTreeRow, now: Date) -> some View {
+        let isCursorFocused = isTreeFocused && resolvedCursorRowID == row.id
         switch row {
         case let .node(node):
             QuietTreeNodeRow(
                 node: node,
                 isSelected: viewModel.selectedSubagentNode?.id == node.id,
+                isCursorFocused: isCursorFocused,
                 now: now,
-                onSelect: { viewModel.selectSubagentNode(node.id) }
+                onSelect: {
+                    focusedRowID = row.id
+                    context.subagentTreeFocus.wrappedValue = .subagentTree
+                    viewModel.selectSubagentNode(node.id)
+                }
             )
         case let .quietFold(parentID, depth, _, _):
             QuietFoldRow(
                 label: row.foldLabel ?? "",
                 depth: depth,
                 isExpanded: expandedFolds.contains(parentID),
-                onToggle: { toggleFold(parentID) }
+                isCursorFocused: isCursorFocused,
+                onToggle: {
+                    focusedRowID = row.id
+                    context.subagentTreeFocus.wrappedValue = .subagentTree
+                    toggleFold(parentID)
+                }
             )
         }
+    }
+
+    private func moveCursor(_ delta: Int, proxy: ScrollViewProxy) -> KeyPress.Result {
+        guard let next = SubagentTreeNavigation.move(
+            from: focusedRowID,
+            delta: delta,
+            selectedNodeID: viewModel.selectedSubagentNode?.id,
+            in: rows
+        ) else {
+            return .ignored
+        }
+        focusedRowID = next
+        proxy.scrollTo(next)
+        return .handled
+    }
+
+    private func activateFocusedRow() -> KeyPress.Result {
+        guard let activation = SubagentTreeNavigation.activate(
+            currentRowID: focusedRowID,
+            selectedNodeID: viewModel.selectedSubagentNode?.id,
+            in: rows
+        ) else {
+            return .ignored
+        }
+        switch activation {
+        case let .selectNode(nodeID):
+            focusedRowID = "node:\(nodeID)"
+            viewModel.selectSubagentNode(nodeID)
+        case let .toggleFold(parentID):
+            focusedRowID = "fold:\(parentID)"
+            toggleFold(parentID)
+        }
+        return .handled
     }
 
     private func toggleFold(_ parentID: String) {
@@ -158,6 +249,7 @@ struct QuietInstrumentInspectorView: View {
 private struct QuietTreeNodeRow: View {
     let node: SubagentNode
     let isSelected: Bool
+    let isCursorFocused: Bool
     let now: Date
     let onSelect: () -> Void
 
@@ -207,6 +299,13 @@ private struct QuietTreeNodeRow: View {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(rowBackground)
         )
+        .overlay {
+            if isCursorFocused {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(QuietInstrumentPalette.accentLine, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .onTapGesture { onSelect() }
         .onHover { isHovered = $0 }
         .help(node.name)
@@ -214,7 +313,7 @@ private struct QuietTreeNodeRow: View {
 
     private var rowBackground: Color {
         if isSelected { return QuietInstrumentPalette.selection }
-        if isHovered { return QuietInstrumentPalette.hover }
+        if isHovered || isCursorFocused { return QuietInstrumentPalette.hover }
         return .clear
     }
 
@@ -243,6 +342,7 @@ private struct QuietFoldRow: View {
     let label: String
     let depth: Int
     let isExpanded: Bool
+    let isCursorFocused: Bool
     let onToggle: () -> Void
 
     @State private var isHovered = false
@@ -256,7 +356,7 @@ private struct QuietFoldRow: View {
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 Text(label)
                     .font(.system(size: 11.5))
-                    .foregroundStyle(isHovered ? QuietInstrumentPalette.ink : QuietInstrumentPalette.ink3)
+                    .foregroundStyle((isHovered || isCursorFocused) ? QuietInstrumentPalette.ink : QuietInstrumentPalette.ink3)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)
@@ -265,6 +365,17 @@ private struct QuietFoldRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isCursorFocused ? QuietInstrumentPalette.hover : Color.clear)
+        )
+        .overlay {
+            if isCursorFocused {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(QuietInstrumentPalette.accentLine, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .onHover { isHovered = $0 }
         .help("Show or hide idle and finished subagents")
     }

@@ -68,13 +68,19 @@ struct MainWindowView: View {
         // reference object instead of a captured `FocusState.Binding`.
         .onChange(of: appFocus) { _, newValue in
             focusState.appFocus = newValue
-            if newValue == .composer || newValue == .sidebar {
+            if newValue == .composer || newValue == .sidebar || newValue == .subagentTree {
                 focusState.isVoiceButtonFocused = false
             }
         }
         .onChange(of: viewModel.isSidebarVisible) { _, visible in
             guard !visible, appFocus == .sidebar || focusState.appFocus == .sidebar else { return }
-            let target: AppFocusTarget? = hasComposer ? .composer : nil
+            let target: AppFocusTarget? = hasComposer ? .composer : (hasSubagentTree ? .subagentTree : nil)
+            appFocus = target
+            focusState.appFocus = target
+        }
+        .onChange(of: hasSubagentTree) { _, available in
+            guard !available, appFocus == .subagentTree || focusState.appFocus == .subagentTree else { return }
+            let target: AppFocusTarget? = hasComposer ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil)
             appFocus = target
             focusState.appFocus = target
         }
@@ -105,6 +111,18 @@ struct MainWindowView: View {
         !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
     }
 
+    private var hasSubagentTree: Bool {
+        let inspectorFits = viewModel.sideQuestionWindowWidth >= SideQuestionLayoutMode.panelMinWindowWidth
+        let showsBTWTab = viewModel.effectiveSideQuestionLayout == .panel
+            && viewModel.selectedEntry != nil
+            && !viewModel.isViewingSubagentChild
+            && viewModel.rightInspectorTab == .btw
+        return inspectorFits
+            && viewModel.isSubagentPanelVisible
+            && !showsBTWTab
+            && (viewModel.selectedSubagentTree?.hasDescendants == true)
+    }
+
     /// Installs the window's Tab-cycle key monitor (issue #119) once. The
     /// monitor reads the live state at event time — the `WindowFocusState`
     /// reference (focus, popover flag), the composer's presence, and the
@@ -125,6 +143,7 @@ struct MainWindowView: View {
             focusState: focusState,
             hasComposer: { hasComposer },
             hasSidebar: { viewModel.isSidebarVisible },
+            hasSubagentTree: { hasSubagentTree },
             activateVoiceButton: {
                 // Space/Return on the mic button (issue #119): start a
                 // recording, or stop the running one — the clip shows at

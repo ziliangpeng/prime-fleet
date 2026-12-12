@@ -38,6 +38,7 @@ struct SkinRootContext {
     /// same window binding.
     var sidebarFocus: FocusState<AppFocusTarget?>.Binding { appFocus }
     var composerFocus: FocusState<AppFocusTarget?>.Binding { appFocus }
+    var subagentTreeFocus: FocusState<AppFocusTarget?>.Binding { appFocus }
 
     // MARK: - Subagent inspector bindings
 

@@ -126,13 +126,16 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - New output appears live, as in the terminal UI (streamed from daemon events); a `working` indicator
   shows at the bottom while the bot is busy.
 - Transcript timestamps (issues #76, #124): a narrow left gutter carries a tiny
-  `HH:MM` per item and per tool row, aligned to the item's first line; a time equal to
-  the previous row's minute is dimmed further. A timestamp on a day other than the
-  current one also shows its date (`Dec 1, 14:02`, with the year when it differs from
+  `HH:MM` per main transcript item, aligned to the item's first line; a time equal to
+  the previous row's minute is dimmed further. A main item timestamp on a day other than
+  the current one also shows its date (`Dec 1, 14:02`, with the year when it differs from
   the current year; issue #93); the gutter label stays on one line in its fixed
-  column. Hovering a gutter label shows the row's exact time as a tooltip. All of it
-  is ~10 pt in tertiary / quaternary label colors, correct in light and dark mode;
-  12h/24h follows the system setting, and items without a timestamp show nothing.
+  column. Expanded activity/tool rows show seconds-level time (`HH:MM:SS`) in their own
+  gutter column, dimmed when the minute repeats the previous row's, without an inline
+  date. Hovering any item or activity-row gutter label shows the row's exact date and
+  time (weekday, date, and seconds) as a tooltip. All of it is ~10–11 pt in tertiary /
+  quaternary label colors, correct in light and dark mode; 12h/24h follows the system
+  setting, and items without a timestamp show nothing.
 - The status line under the input bar shows what the selected bot or session is running:
   model (`model.name`, falling back to `model.id`), thinking level, current activity detail
   (compacting, quota parked, running bash, running tools, streaming — the most specific one),
@@ -219,7 +222,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   is not a tier choice. Side questions do not run this update.
 - Sending to an offline row wakes it automatically and shows `waking…` meanwhile.
 - Per-row drafts are kept while the app runs.
-- Each of the five composers has a one-click **OK** quick reply. It sends `OK` as steer,
+- The composer has a one-click **OK** quick reply. It sends `OK` as steer,
   automatically wakes an offline target if needed, and leaves the unsent draft untouched.
   The button is hidden while recording.
 - Quote Selection (issue #185): select transcript text, then use Edit › Quote Selection
@@ -254,7 +257,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   mention is plain text — no special wire protocol or routing.
 - Voice input requires a configured transcription endpoint (`voiceInput` in `state.json`). The
   mic records for the selected row at 16 kHz in mono 32-bit float PCM and uses capped peak
-  normalization on stop before saving a 16-bit PCM WAV. Every composer shows a visible Stop
+  normalization on stop before saving a 16-bit PCM WAV. The composer shows a visible Stop
   control while recording. Starting a recording wakes an offline target immediately (P11).
 - `Cmd+S` toggles recording from anywhere in the main window when enabled. The File menu replaces
   Save with **Start Voice Recording** / **Stop & Send Voice Recording**. Space/Return on the
@@ -283,8 +286,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
   (keeping the text); with the popover closed it unfocuses the composer and returns focus
   to the sidebar when visible, so the arrow keys navigate the list again.
-- Tab cycles through the composer, voice button and sidebar; Shift+Tab reverses the order.
-  Only present targets participate. Slash and mention popovers keep their own Tab behavior.
+- Tab cycles through the composer, voice button, subagent tree (when visible with subagents),
+  and sidebar; Shift+Tab reverses the order. Only present targets participate. Slash and mention
+  popovers keep their own Tab behavior.
 
 - `Cmd+B`, the status line's `/btw` button, or a bare `/btw` toggles Side Question mode.
   `/btw <question>` (case-insensitive) always routes the question to the side thread, not to
@@ -377,7 +381,9 @@ Developer ID signing.
   A root without children shows "No subagents".
 - Selection: the sidebar selection picks the root; the tree selection (a node in that root's tree,
   the root by default) lives in the panel. Switching the sidebar row resets the tree selection to
-  the root. Arrows move the tree selection; Return selects. The main pane follows the tree
+  the root. When the tree panel has keyboard focus, Up/Down move a visible cursor through the
+  tree rows, Return selects the focused node (or toggles a focused fold), and Esc leaves tree
+  focus without closing the panel. The main pane follows the tree
   selection: a selected child replaces the root conversation. Click the root breadcrumb or
   select the root row in the tree panel to return directly to the root (there is no separate
   return-to-root button). In contrast, `Cmd+[` (Go to Parent Subagent) moves up one level per
@@ -492,7 +498,7 @@ session data is ever deleted.
 - Sidebar row background tints (P4) adapt to light and dark mode and crossfade over 0.25 s. Hover
   strengthens the tint of an unselected row. Status tints overlay the resting pinned wash when
   unselected; a selected running row combines green over the sidebar ground with a 1 pt inset
-  accent outline and retains its selection bar.
+  accent outline.
 - BTW controls and answers (P6) use slate-teal (`#0D9488` light, `#2DD4BF` dark); the inactive
   toggle stays muted and the normal composer keeps the iris accent.
 - Light and dark appearance are both supported. The palette is defined in code, without asset

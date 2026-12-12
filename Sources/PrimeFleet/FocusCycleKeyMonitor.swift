@@ -38,10 +38,11 @@ final class FocusCycleKeyMonitor {
     static func intercept(
         keyCode: Int,
         flags: NSEvent.ModifierFlags,
-        setAppFocus: (AppFocusTarget) -> Void,
+        setAppFocus: (AppFocusTarget?) -> Void,
         focusState: WindowFocusState,
         hasComposer: () -> Bool,
         hasSidebar: () -> Bool,
+        hasSubagentTree: () -> Bool = { false },
         activateVoiceButton: () -> Void,
         voiceInputState: () -> VoiceInputState,
         cancelVoiceRecordingIfActive: () -> Bool,
@@ -77,6 +78,8 @@ final class FocusCycleKeyMonitor {
             current = focusState.appFocus
         }
 
+        let hasMarkedText = (window.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+
         // Plain Tab or Shift+Tab only: both always arrive as virtual
         // keyCode 48 (`kVK_Tab`), so that is the only keyCode intercepted —
         // never 25, which is `kVK_ANSI_9` (the "9"/"(" key), not the
@@ -87,18 +90,31 @@ final class FocusCycleKeyMonitor {
             shift: flags.contains(.shift),
             hasOtherModifiers: !flags.intersection([.control, .option, .command]).isEmpty
         ) {
-            // While the composer holds focus, its open popover or an active
-            // input-method session owns the Tab (issues #94, #107).
-            if current == .composer || composerTextView != nil {
-                if focusState.isComposerPopoverOpen || (composerTextView?.hasMarkedText() ?? false) {
-                    return false
-                }
+            // An active input-method session in any text field (composer,
+            // subagent filter, BTW input) or an open composer popover owns
+            // Tab (issues #94, #107).
+            if hasMarkedText {
+                return false
+            }
+            if (current == .composer || composerTextView != nil) && focusState.isComposerPopoverOpen {
+                return false
             }
             let composer = hasComposer()
             let sidebar = hasSidebar()
+            let subagentTree = hasSubagentTree()
             let target = tab == .plain
-                ? AppFocusCycle.next(from: current, hasComposer: composer, hasSidebar: sidebar)
-                : AppFocusCycle.previous(from: current, hasComposer: composer, hasSidebar: sidebar)
+                ? AppFocusCycle.next(
+                    from: current,
+                    hasComposer: composer,
+                    hasSidebar: sidebar,
+                    hasSubagentTree: subagentTree
+                )
+                : AppFocusCycle.previous(
+                    from: current,
+                    hasComposer: composer,
+                    hasSidebar: sidebar,
+                    hasSubagentTree: subagentTree
+                )
             guard let target else { return false }
             moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
             // Swallow the event so AppKit neither inserts a tab nor runs
@@ -109,7 +125,6 @@ final class FocusCycleKeyMonitor {
         // The active editor's marked text and composer popovers take priority,
         // then recording cancellation, then leaving BTW without moving focus.
         if keyCode == 53 {
-            let hasMarkedText = (window.firstResponder as? NSTextView)?.hasMarkedText() ?? false
             let hasActivePopover = FocusCycleEscape.hasActiveComposerPopover(
                 isComposerFirstResponder: composerTextView != nil,
                 isComposerPopoverOpen: focusState.isComposerPopoverOpen
@@ -131,6 +146,16 @@ final class FocusCycleKeyMonitor {
                     to: hasSidebar() ? .sidebar : .composer,
                     in: window, focusState: focusState, setAppFocus: setAppFocus
                 )
+                return true
+            case .leaveSubagentTree:
+                if exitSideQuestionIfActive() { return true }
+                if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() ? .composer : nil) {
+                    moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
+                } else {
+                    focusState.isVoiceButtonFocused = false
+                    window.makeFirstResponder(nil)
+                    setAppFocus(nil)
+                }
                 return true
             case nil:
                 return exitSideQuestionIfActive()
@@ -163,7 +188,7 @@ final class FocusCycleKeyMonitor {
         to target: AppFocusTarget,
         in window: NSWindow,
         focusState: WindowFocusState,
-        setAppFocus: (AppFocusTarget) -> Void
+        setAppFocus: (AppFocusTarget?) -> Void
     ) {
         focusState.isVoiceButtonFocused = target == .voiceButton
         if target == .voiceButton {
@@ -173,10 +198,11 @@ final class FocusCycleKeyMonitor {
     }
 
     init(
-        setAppFocus: @escaping (AppFocusTarget) -> Void,
+        setAppFocus: @escaping (AppFocusTarget?) -> Void,
         focusState: WindowFocusState,
         hasComposer: @escaping () -> Bool,
         hasSidebar: @escaping () -> Bool,
+        hasSubagentTree: @escaping () -> Bool = { false },
         activateVoiceButton: @escaping () -> Void,
         voiceInputState: @escaping () -> VoiceInputState,
         cancelVoiceRecordingIfActive: @escaping () -> Bool,
@@ -198,6 +224,7 @@ final class FocusCycleKeyMonitor {
                     focusState: focusState,
                     hasComposer: hasComposer,
                     hasSidebar: hasSidebar,
+                    hasSubagentTree: hasSubagentTree,
                     activateVoiceButton: activateVoiceButton,
                     voiceInputState: voiceInputState,
                     cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive,

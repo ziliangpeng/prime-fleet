@@ -164,3 +164,44 @@ func escapeWhileIdleOnlyHandlesLeavingTheVoiceButton(current: AppFocusTarget?) {
         voiceInputState: .recording(targetKey: "bot-alpha", startedAt: Date()), current: .composer
     ) == .cancelRecording)
 }
+
+// MARK: - Subagent tree stop in Tab cycle and Escape (P10)
+
+@Test func subagentTreeParticipatesInTabCycleWhenVisible() {
+    let stops: [AppFocusTarget] = [.composer, .voiceButton, .subagentTree, .sidebar]
+    #expect(AppFocusCycle.next(from: .composer, hasComposer: true, hasSidebar: true, hasSubagentTree: true) == .voiceButton)
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: true, hasSidebar: true, hasSubagentTree: true) == .subagentTree)
+    #expect(AppFocusCycle.next(from: .subagentTree, hasComposer: true, hasSidebar: true, hasSubagentTree: true) == .sidebar)
+    #expect(AppFocusCycle.next(from: .sidebar, hasComposer: true, hasSidebar: true, hasSubagentTree: true) == .composer)
+    for stop in stops {
+        #expect(
+            AppFocusCycle.previous(
+                from: AppFocusCycle.next(from: stop, hasComposer: true, hasSidebar: true, hasSubagentTree: true),
+                hasComposer: true, hasSidebar: true, hasSubagentTree: true
+            ) == stop
+        )
+    }
+}
+
+@Test func subagentTreeCyclesWithSidebarWhenViewingReadOnlyChild() {
+    #expect(AppFocusCycle.next(from: .sidebar, hasComposer: false, hasSidebar: true, hasSubagentTree: true) == .subagentTree)
+    #expect(AppFocusCycle.next(from: .subagentTree, hasComposer: false, hasSidebar: true, hasSubagentTree: true) == .sidebar)
+    #expect(AppFocusCycle.previous(from: .sidebar, hasComposer: false, hasSidebar: true, hasSubagentTree: true) == .subagentTree)
+    #expect(AppFocusCycle.previous(from: .subagentTree, hasComposer: false, hasSidebar: true, hasSubagentTree: true) == .sidebar)
+    #expect(AppFocusCycle.next(from: nil, hasComposer: false, hasSidebar: false, hasSubagentTree: true) == .subagentTree)
+}
+
+@Test func escapeLeavesSubagentTreeWhenIdleAndCancelsRecordingWhenActive() {
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, hasActiveComposerPopover: false,
+        voiceInputState: .idle, current: .subagentTree
+    ) == .leaveSubagentTree)
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, hasActiveComposerPopover: false,
+        voiceInputState: .recording(targetKey: "bot-alpha", startedAt: Date()), current: .subagentTree
+    ) == .cancelRecording)
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: true, hasActiveComposerPopover: false,
+        voiceInputState: .idle, current: .subagentTree
+    ) == nil)
+}
