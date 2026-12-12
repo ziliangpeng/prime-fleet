@@ -14,6 +14,8 @@ struct QuietInstrumentInspectorView: View {
     @State private var filter = ""
     /// The row currently highlighted by keyboard cursor navigation (P10).
     @State private var focusedRowID: String?
+    /// Measured panel width for responsive row indentation and narrow-width model deferral.
+    @State private var panelWidth: CGFloat = 260
 
     private var tree: SubagentNode? { viewModel.selectedSubagentTree }
 
@@ -52,7 +54,15 @@ struct QuietInstrumentInspectorView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(QuietInstrumentPalette.panel)
+        .background {
+            GeometryReader { geo in
+                QuietInstrumentPalette.panel
+                    .onAppear { panelWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, newWidth in
+                        panelWidth = newWidth
+                    }
+            }
+        }
         // The panel records the open time exactly when it appears on screen
         // (issue #61), so the red failure dot clears only on a real look.
         .onAppear {
@@ -63,16 +73,19 @@ struct QuietInstrumentInspectorView: View {
     @ViewBuilder
     private func panelBody(tree: SubagentNode) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text("⑂")
                     .foregroundStyle(QuietInstrumentPalette.accent)
                     .fontWeight(.semibold)
                 Text("Subagents")
                     .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .foregroundStyle(QuietInstrumentPalette.ink)
                 Spacer(minLength: 4)
                 SubagentPanelCounts(tree: tree, running: QuietInstrumentPalette.ink, idle: QuietInstrumentPalette.ink2)
                     .font(.system(size: 11))
+                    .layoutPriority(1)
                 QuietIconButton(
                     systemImage: "xmark",
                     action: { viewModel.toggleSubagentPanel() },
@@ -109,92 +122,113 @@ struct QuietInstrumentInspectorView: View {
                 .padding(.vertical, 6)
             }
 
-            TimelineView(.periodic(from: .now, by: 5)) { timeline in
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(rows) { row in
-                                rowView(row, now: timeline.date)
-                                    .id(row.id)
-                            }
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 8)
-                    }
-                    .focusable(true)
-                    .focused(context.subagentTreeFocus, equals: .subagentTree)
-                    .focusEffectDisabled()
-                    .onKeyPress(keys: [.upArrow, .downArrow, .return]) { press in
-                        let choiceModifiers: EventModifiers = [.shift, .control, .option, .command]
-                        guard press.modifiers.intersection(choiceModifiers).isEmpty else { return .ignored }
-                        switch press.key {
-                        case .upArrow: return moveCursor(-1, proxy: proxy)
-                        case .downArrow: return moveCursor(1, proxy: proxy)
-                        case .return: return activateFocusedRow()
-                        default: return .ignored
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(rows) { row in
+                            rowView(row)
+                                .id(row.id)
                         }
                     }
-                    .onChange(of: isTreeFocused) { _, focused in
-                        guard focused else { return }
-                        let target = SubagentTreeNavigation.resolvedCursor(
-                            currentRowID: focusedRowID,
-                            selectedNodeID: viewModel.selectedSubagentNode?.id,
-                            in: rows
-                        )
-                        focusedRowID = target
-                        if let target {
-                            proxy.scrollTo(target)
-                        }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 8)
+                }
+                .focusable(true)
+                .focused(context.subagentTreeFocus, equals: .subagentTree)
+                .focusEffectDisabled()
+                .onKeyPress(keys: [.upArrow, .downArrow, .return]) { press in
+                    let choiceModifiers: EventModifiers = [.shift, .control, .option, .command]
+                    guard press.modifiers.intersection(choiceModifiers).isEmpty else { return .ignored }
+                    switch press.key {
+                    case .upArrow: return moveCursor(-1, proxy: proxy)
+                    case .downArrow: return moveCursor(1, proxy: proxy)
+                    case .return: return activateFocusedRow()
+                    default: return .ignored
                     }
-                    .onChange(of: tree.id) { _, _ in
-                        focusedRowID = nil
+                }
+                .onChange(of: isTreeFocused) { _, focused in
+                    guard focused else { return }
+                    let target = SubagentTreeNavigation.resolvedCursor(
+                        currentRowID: focusedRowID,
+                        selectedNodeID: viewModel.selectedSubagentNode?.id,
+                        in: rows
+                    )
+                    focusedRowID = target
+                    if let target {
+                        proxy.scrollTo(target)
                     }
-                    .onChange(of: viewModel.selectedSubagentNode?.id) { _, newID in
-                        focusedRowID = newID.map { "node:\($0)" }
-                    }
+                }
+                .onChange(of: tree.id) { _, _ in
+                    focusedRowID = nil
+                }
+                .onChange(of: viewModel.selectedSubagentNode?.id) { _, newID in
+                    focusedRowID = newID.map { "node:\($0)" }
                 }
             }
 
             QuietHairline()
 
-            // The same outcome vocabulary as the rows.
-            HStack(spacing: 5) {
-                Text("●").foregroundStyle(QuietInstrumentPalette.green)
-                Text("running  ○ idle  ✓ done  – cancelled")
-                Text("●").foregroundStyle(QuietInstrumentPalette.red)
-                Text("failed")
-                    .font(.system(size: 11))
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+            // The same outcome vocabulary as the rows, wrapping cleanly to two rows
+            // on narrow inspector widths so all five labels stay readable without truncation.
+            SubagentLegendFlowLayout(horizontalSpacing: 8, verticalSpacing: 4) {
+                legendItem(mark: "●", markColor: QuietInstrumentPalette.green, label: "running", outcome: .running)
+                legendItem(mark: "○", markColor: QuietInstrumentPalette.ink3, label: "idle", outcome: .idle)
+                legendItem(mark: "✓", markColor: QuietInstrumentPalette.ink3, label: "done", outcome: .done)
+                legendItem(mark: "–", markColor: QuietInstrumentPalette.ink3, label: "cancelled", outcome: .cancelled)
+                legendItem(mark: "●", markColor: QuietInstrumentPalette.red, label: "failed", outcome: .error)
             }
-            .padding(.horizontal, 14)
+            .font(.system(size: 11))
+            .foregroundStyle(QuietInstrumentPalette.ink3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
     }
 
+    private func legendItem(
+        mark: String,
+        markColor: Color,
+        label: String,
+        outcome: SubagentOutcome
+    ) -> some View {
+        HStack(spacing: 3) {
+            Text(mark).foregroundStyle(markColor)
+            Text(label)
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+        .help(outcome.statusDescription)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(outcome.statusDescription)
+    }
+
     @ViewBuilder
-    private func rowView(_ row: SubagentTreeRow, now: Date) -> some View {
+    private func rowView(_ row: SubagentTreeRow) -> some View {
         let isCursorFocused = isTreeFocused && resolvedCursorRowID == row.id
         switch row {
-        case let .node(node):
+        case let .node(node, depth):
             QuietTreeNodeRow(
                 node: node,
+                depth: depth,
+                panelWidth: panelWidth,
                 isSelected: viewModel.selectedSubagentNode?.id == node.id,
                 isCursorFocused: isCursorFocused,
-                now: now,
                 onSelect: {
                     focusedRowID = row.id
                     context.subagentTreeFocus.wrappedValue = .subagentTree
                     viewModel.selectSubagentNode(node.id)
                 }
             )
-        case let .quietFold(parentID, depth, _, _):
+        case let .quietFold(parentID, _, depth, _, _, isExpanded):
             QuietFoldRow(
                 label: row.foldLabel ?? "",
                 depth: depth,
-                isExpanded: expandedFolds.contains(parentID),
+                panelWidth: panelWidth,
+                isExpanded: isExpanded,
                 isCursorFocused: isCursorFocused,
+                accessibilityLabel: row.foldAccessibilityLabel ?? (row.foldLabel ?? ""),
+                accessibilityValue: row.foldAccessibilityValue ?? (isExpanded ? "Expanded" : "Collapsed"),
+                helpText: row.foldHelp ?? "Direct idle and finished subagents.",
                 onToggle: {
                     focusedRowID = row.id
                     context.subagentTreeFocus.wrappedValue = .subagentTree
@@ -249,51 +283,47 @@ struct QuietInstrumentInspectorView: View {
 /// One tree node row with its outcome, name, model and duration.
 private struct QuietTreeNodeRow: View {
     let node: SubagentNode
+    let depth: Int
+    let panelWidth: CGFloat
     let isSelected: Bool
     let isCursorFocused: Bool
-    let now: Date
     let onSelect: () -> Void
 
     @State private var isHovered = false
 
+    private var indentWidth: CGFloat {
+        let step: CGFloat = panelWidth < 230 ? 10 : 14
+        return CGFloat(min(depth, 4)) * step
+    }
+
+    /// Defer the visual model chip only when remaining horizontal space after
+    /// indent, padding, status mark and an unbroken >1h duration is genuinely
+    /// insufficient to show both a readable name and a model chip.
+    private var showsModelChip: Bool {
+        guard let model = node.modelName, !model.isEmpty else { return false }
+        let reserved: CGFloat = 12 + 16 + indentWidth + 14 + 66 + 15
+        return (panelWidth - reserved) >= 68
+    }
+
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             statusMark
 
-            Text(node.name)
-                .font(.system(size: 12.5))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .foregroundStyle(
-                    node.outcome == .error
-                        ? QuietInstrumentPalette.red
-                        : QuietInstrumentPalette.ink
-                )
+            nameText
+                .frame(minWidth: 0, alignment: .leading)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
-            if let model = node.modelName, !model.isEmpty {
-                Text(model)
-                    .font(.system(size: 10))
-                    .lineLimit(1)
-                    .padding(.horizontal, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(QuietInstrumentPalette.chip)
-                    )
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
+            if showsModelChip, let model = node.modelName, !model.isEmpty {
+                modelChip(model)
             }
 
-            if let duration = node.duration(at: now) {
-                Text(DurationFormat.format(duration))
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
-            }
+            SubagentDurationLabel(node: node, fontSize: 11)
+                .layoutPriority(2)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .padding(.leading, CGFloat(node.depth) * 16)
+        .padding(.leading, indentWidth)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .background(
@@ -309,7 +339,40 @@ private struct QuietTreeNodeRow: View {
         }
         .onTapGesture { onSelect() }
         .onHover { isHovered = $0 }
-        .help(node.name)
+    }
+
+    private var nameText: some View {
+        let modelSuffix: String
+        if !showsModelChip, let model = node.modelName, !model.isEmpty {
+            modelSuffix = " (\(model))"
+        } else {
+            modelSuffix = ""
+        }
+        return Text(node.name)
+            .font(.system(size: 12.5))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .foregroundStyle(
+                node.outcome == .error
+                    ? QuietInstrumentPalette.red
+                    : QuietInstrumentPalette.ink
+            )
+            .help("\(node.name)\(modelSuffix) — \(node.outcome.statusDescription)")
+    }
+
+    private func modelChip(_ model: String) -> some View {
+        Text(model)
+            .font(.system(size: 10))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(QuietInstrumentPalette.chip)
+            )
+            .foregroundStyle(QuietInstrumentPalette.ink3)
+            .help("Model: \(model)")
+            .accessibilityLabel("Model \(model)")
     }
 
     private var rowBackground: Color {
@@ -335,6 +398,7 @@ private struct QuietTreeNodeRow: View {
         }
         .font(.system(size: 10))
         .frame(width: 14)
+        .help(node.outcome.statusDescription)
         .accessibilityLabel(node.outcome.statusAccessibilityLabel)
     }
 }
@@ -342,8 +406,12 @@ private struct QuietTreeNodeRow: View {
 private struct QuietFoldRow: View {
     let label: String
     let depth: Int
+    let panelWidth: CGFloat
     let isExpanded: Bool
     let isCursorFocused: Bool
+    let accessibilityLabel: String
+    let accessibilityValue: String
+    let helpText: String
     let onToggle: () -> Void
 
     @State private var isHovered = false
@@ -355,6 +423,7 @@ private struct QuietFoldRow: View {
                     .font(.system(size: 9))
                     .foregroundStyle(QuietInstrumentPalette.ink3)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .accessibilityHidden(true)
                 Text(label)
                     .font(.system(size: 11.5))
                     .foregroundStyle((isHovered || isCursorFocused) ? QuietInstrumentPalette.ink : QuietInstrumentPalette.ink3)
@@ -362,7 +431,7 @@ private struct QuietFoldRow: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .padding(.leading, CGFloat(depth) * 16)
+            .padding(.leading, CGFloat(min(depth, 4)) * (panelWidth < 230 ? 10 : 14))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -378,6 +447,73 @@ private struct QuietFoldRow: View {
             }
         }
         .onHover { isHovered = $0 }
-        .help("Show or hide idle and finished subagents")
+        .help(helpText)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(accessibilityValue)
+        .accessibilityHint("Expand or collapse direct idle and finished subagents")
+    }
+}
+
+/// Simple left-aligned flow layout for the inspector status legend so all five
+/// status labels stay unbroken on one row when wide and wrap cleanly to two
+/// rows on narrow widths (200–260 pt).
+private struct SubagentLegendFlowLayout: Layout {
+    let horizontalSpacing: CGFloat
+    let verticalSpacing: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxRowWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + horizontalSpacing + size.width > maxWidth {
+                maxRowWidth = max(maxRowWidth, x)
+                x = 0
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > 0 { x += horizontalSpacing }
+            x += size.width
+            rowHeight = max(rowHeight, size.height)
+        }
+        maxRowWidth = max(maxRowWidth, x)
+        let width = maxWidth.isFinite ? maxWidth : maxRowWidth
+        return CGSize(width: width, height: y + rowHeight)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + horizontalSpacing + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > bounds.minX { x += horizontalSpacing }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(size)
+            )
+            x += size.width
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }

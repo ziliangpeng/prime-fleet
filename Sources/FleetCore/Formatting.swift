@@ -48,6 +48,28 @@ public enum DurationFormat {
     }
 }
 
+/// Compact subagent elapsed/span formatting that retains seconds at every
+/// duration (`0s`, `42s`, `1m 05s`, `1h 05m 09s`) for tabular-digit ticking
+/// in the subagent tree and child header (issue #244, P10).
+/// Kept separate from `DurationFormat` so activity-trace durations stay unchanged.
+public enum SubagentDurationFormat {
+    public static func format(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite else { return "0s" }
+        let total = Int(max(0, seconds))
+        if total < 60 {
+            return "\(total)s"
+        }
+        let minutes = total / 60
+        let remSeconds = total % 60
+        if minutes < 60 {
+            return String(format: "%dm %02ds", minutes, remSeconds)
+        }
+        let hours = minutes / 60
+        let remMinutes = minutes % 60
+        return String(format: "%dh %02dm %02ds", hours, remMinutes, remSeconds)
+    }
+}
+
 /// Compact token count label for compaction dividers (`157k tokens`, `1.2k tokens`).
 /// A value that rounds up to 10k uses the integer form (`9999` is `10k
 /// tokens`, never `10.0k tokens`; issue #61).

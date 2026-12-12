@@ -25,6 +25,8 @@ struct SubagentPanelCounts: View {
     let running: Color
     let idle: Color
 
+    static let scopeHelp = "Counts all running and idle subagents under this session, including nested ones."
+
     var body: some View {
         HStack(spacing: 0) {
             let runningCount = tree.runningDescendants.count
@@ -36,7 +38,44 @@ struct SubagentPanelCounts: View {
                     .foregroundStyle(idle)
             }
         }
+        .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
+        .help(Self.scopeHelp)
         .accessibilityElement(children: .combine)
+        .accessibilityHint(Self.scopeHelp)
+    }
+}
+
+/// Compact tabular-digit elapsed/span label for subagent rows and child headers
+/// (issue #244, P10). Uses a local 1-second `TimelineView` only for live nodes
+/// so ticking never rebuilds the tree hierarchy, counts, or terminal rows, and
+/// stops automatically when the view is hidden or removed.
+struct SubagentDurationLabel: View {
+    let node: SubagentNode
+    let fontSize: CGFloat
+    var color: Color = QuietInstrumentPalette.ink3
+
+    var body: some View {
+        if node.hasLiveDuration {
+            TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                if let display = node.durationDisplay(at: timeline.date) {
+                    durationText(display)
+                }
+            }
+        } else if let display = node.durationDisplay(at: .now) {
+            durationText(display)
+        }
+    }
+
+    private func durationText(_ display: SubagentDurationDisplay) -> some View {
+        Text(display.text)
+            .font(.system(size: fontSize))
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(color)
+            .help(display.helpText)
+            .accessibilityLabel(display.accessibilityLabel)
+            .accessibilityValue(display.text)
     }
 }

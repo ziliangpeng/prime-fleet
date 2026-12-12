@@ -22,6 +22,20 @@ import Testing
     #expect(DurationFormat.format(3720) == "1h 2m")
 }
 
+@Test func subagentDurationFormatsWithSecondsAtEveryDuration() {
+    #expect(SubagentDurationFormat.format(-15) == "0s")
+    #expect(SubagentDurationFormat.format(0) == "0s")
+    #expect(SubagentDurationFormat.format(0.9) == "0s")
+    #expect(SubagentDurationFormat.format(9) == "9s")
+    #expect(SubagentDurationFormat.format(59.9) == "59s")
+    #expect(SubagentDurationFormat.format(60) == "1m 00s")
+    #expect(SubagentDurationFormat.format(65) == "1m 05s")
+    #expect(SubagentDurationFormat.format(3599) == "59m 59s")
+    #expect(SubagentDurationFormat.format(3600) == "1h 00m 00s")
+    #expect(SubagentDurationFormat.format(3909) == "1h 05m 09s")
+    #expect(SubagentDurationFormat.format(.nan) == "0s")
+}
+
 @Test func tokenCountFormatsCompactLabels() {
     #expect(TokenCountFormat.format(450) == "450 tokens")
     #expect(TokenCountFormat.format(1_234) == "1.2k tokens")
