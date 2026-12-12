@@ -59,8 +59,12 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
     public let displayName: String
     /// True when `displayName` was derived from the first message (P4).
     public let isDisplayNameDerived: Bool
-    /// The durable session id; changes on bot rebirth.
+    /// The session routing id (durable session id when known, else the bot
+    /// name or live `activeSessionId` alias); changes on bot rebirth.
     public let sessionId: String
+    /// The confirmed durable session id when reported by `fleet.json` or the
+    /// daemon, or `nil` when `sessionId` is only a bot-name or live-id fallback.
+    public let durableSessionId: String?
     /// The daemon's live session id while online; what `attach` needs.
     public let activeSessionId: String?
     public let isOnline: Bool
@@ -83,6 +87,7 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
         displayName: String? = nil,
         isDisplayNameDerived: Bool = false,
         sessionId: String? = nil,
+        hasDurableSessionId: Bool? = nil,
         activeSessionId: String? = nil,
         isOnline: Bool = false,
         isWorking: Bool = false,
@@ -95,7 +100,13 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
         self.key = key
         self.displayName = displayName ?? key
         self.isDisplayNameDerived = isDisplayNameDerived
-        self.sessionId = sessionId ?? key
+        let resolvedSessionId = sessionId ?? key
+        self.sessionId = resolvedSessionId
+        if let hasDurableSessionId {
+            self.durableSessionId = hasDurableSessionId ? resolvedSessionId : nil
+        } else {
+            self.durableSessionId = (kind == .sessions) ? resolvedSessionId : sessionId
+        }
         self.activeSessionId = activeSessionId
         self.isOnline = isOnline
         self.isWorking = isWorking
@@ -123,6 +134,7 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
             displayName: displayName,
             isDisplayNameDerived: isDisplayNameDerived,
             sessionId: sessionId,
+            hasDurableSessionId: durableSessionId != nil,
             activeSessionId: activeSessionId,
             isOnline: isOnline,
             isWorking: isWorking,
