@@ -1,16 +1,11 @@
 import FleetCore
 import SwiftUI
 
-/// The live window state a skin root view renders from (issue #144). The
-/// window shell (`MainWindowView`) owns the runtime, the key monitors, the
-/// New Session sheet and the modal dialogs, so switching skins never
-/// disturbs them; a skin root owns everything inside the window's canvas.
-/// This context is the seam between the two: it carries the shared state,
-/// the focus bindings and small helpers down, so any skin can lay out its
-/// own sidebar, header, transcript, subagent inspector and composer while
-/// reusing the shared building blocks (`SidebarView`, `ConversationView`,
-/// `SubagentPanelView`, `InputBarView`, `ComposerTextEditor`,
-/// `MarkdownBlocksView`, `SkinPickerMenu`, `VoiceClipPlayer`). It is
+/// The live window state passed from `MainWindowView` to the window's root
+/// layout (`QuietInstrumentRootView`). The window shell owns the runtime,
+/// key monitors, New Session sheet and modal dialogs; this context carries
+/// the shared state, focus bindings and small helpers down to the panes
+/// (`ComposerTextEditor`, `MarkdownBlocksView`, `VoiceClipPlayer`). It is
 /// `@MainActor` like the view model and focus state it carries, so the
 /// helper methods and bindings stay synchronous on the main actor.
 @MainActor
@@ -24,7 +19,7 @@ struct SkinRootContext {
     /// (owned by `AppRuntime`, #62).
     let commandKeyMonitor: CommandKeyMonitor
     /// The app-level shared single-clip voice player (issue #131): playback
-    /// survives any skin switch, so every transcript plays through it.
+    /// survives view-tree refreshes, so every transcript plays through it.
     let voiceClipPlayer: VoiceClipPlayer
     /// The window's live reference-backed focus state (issue #123): the
     /// mic-button focus flag, the composer popover flag and the mirrored
@@ -43,6 +38,7 @@ struct SkinRootContext {
     /// same window binding.
     var sidebarFocus: FocusState<AppFocusTarget?>.Binding { appFocus }
     var composerFocus: FocusState<AppFocusTarget?>.Binding { appFocus }
+    var subagentTreeFocus: FocusState<AppFocusTarget?>.Binding { appFocus }
 
     // MARK: - Subagent inspector bindings
 

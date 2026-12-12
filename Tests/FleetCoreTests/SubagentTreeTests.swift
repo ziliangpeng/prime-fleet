@@ -563,6 +563,66 @@ private func layoutTree() -> SubagentNode {
     #expect(alpha?.errorDescendants.count == 1)
 }
 
+@Test func demoFixturesSubagentTreeSupportsKeyboardNavigation() throws {
+    let sessions = DemoFixtures.defaultSessions()
+    let forest = SubagentForest.build(rows: sessions.map { info($0) })
+    let alpha = try #require(forest.trees["fake-session-alpha"])
+
+    var expandedFolds: Set<String> = []
+    let collapsed = SubagentTreeLayout.rows(tree: alpha, expandedFolds: expandedFolds, selectedNodeID: nil)
+    // Root -> running child -> its quiet fold -> error child -> root's quiet fold.
+    let foldRow = try #require(collapsed.first(where: { $0.node == nil }))
+    var cursor = SubagentTreeNavigation.resolvedCursor(
+        currentRowID: nil,
+        selectedNodeID: alpha.id,
+        in: collapsed
+    )
+    #expect(cursor == "node:\(alpha.id)")
+
+    // Walk down until we land on the first fold, then activate it.
+    while cursor != foldRow.id {
+        let next = SubagentTreeNavigation.move(
+            from: cursor,
+            delta: 1,
+            selectedNodeID: alpha.id,
+            in: collapsed
+        )
+        if next == cursor { break }
+        cursor = next
+    }
+    #expect(cursor == foldRow.id)
+    let activation = SubagentTreeNavigation.activate(
+        currentRowID: cursor,
+        selectedNodeID: alpha.id,
+        in: collapsed
+    )
+    guard case let .toggleFold(parentID) = activation else {
+        Issue.record("Expected toggleFold activation on demo fold row")
+        return
+    }
+    expandedFolds.insert(parentID)
+
+    let expanded = SubagentTreeLayout.rows(tree: alpha, expandedFolds: expandedFolds, selectedNodeID: nil)
+    #expect(expanded.count > collapsed.count)
+    // Moving up from the fold lands on the newly revealed quiet child and Return selects it.
+    let revealed = SubagentTreeNavigation.move(
+        from: cursor,
+        delta: -1,
+        selectedNodeID: alpha.id,
+        in: expanded
+    )
+    let selectAction = SubagentTreeNavigation.activate(
+        currentRowID: revealed,
+        selectedNodeID: alpha.id,
+        in: expanded
+    )
+    if case let .selectNode(nodeID) = selectAction {
+        #expect(nodeID != alpha.id)
+    } else {
+        Issue.record("Expected selectNode activation on revealed demo child")
+    }
+}
+
 /// The `list` row a `DemoSession` serves, decoded the way production does.
 private func info(_ session: DemoSession) -> DaemonSessionInfo {
     var row: [String: JSONValue] = [
@@ -747,6 +807,62 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
     // A root without children: "No subagents" (nil readout for the status line).
     #expect(vm.selectedSubagentLineInfo == nil)
     vm.stop()
+}
+
+// MARK: - Keyboard cursor navigation (P10)
+
+@Test func subagentTreeNavigationMovesCursorAndActivatesNodesAndFolds() {
+    let root = SubagentNode(
+        id: "root",
+        name: "bot-alpha",
+        depth: 0,
+        outcome: .running,
+        workerLoaded: true,
+        childNodes: [
+            SubagentNode(id: "run-1", name: "worker-run", depth: 1, outcome: .running, workerLoaded: true),
+            SubagentNode(id: "done-1", name: "worker-done", depth: 1, outcome: .done, workerLoaded: false),
+        ]
+    )
+    let collapsedRows = SubagentTreeLayout.rows(
+        tree: root,
+        expandedFolds: [],
+        selectedNodeID: nil
+    )
+    #expect(collapsedRows.map(\.id) == ["node:root", "node:run-1", "fold:root"])
+
+    // Initial cursor resolves to the selected node (root), moves down to run-1, then fold:root, and clamps.
+    let c0 = SubagentTreeNavigation.resolvedCursor(currentRowID: nil, selectedNodeID: "root", in: collapsedRows)
+    #expect(c0 == "node:root")
+    let c1 = SubagentTreeNavigation.move(from: c0, delta: 1, selectedNodeID: "root", in: collapsedRows)
+    #expect(c1 == "node:run-1")
+    #expect(SubagentTreeNavigation.activate(currentRowID: c1, selectedNodeID: "root", in: collapsedRows) == .selectNode("run-1"))
+
+    let c2 = SubagentTreeNavigation.move(from: c1, delta: 1, selectedNodeID: "root", in: collapsedRows)
+    #expect(c2 == "fold:root")
+    #expect(SubagentTreeNavigation.activate(currentRowID: c2, selectedNodeID: "root", in: collapsedRows) == .toggleFold("root"))
+
+    // Clamping at bottom and top.
+    #expect(SubagentTreeNavigation.move(from: c2, delta: 1, selectedNodeID: "root", in: collapsedRows) == "fold:root")
+    #expect(SubagentTreeNavigation.move(from: "node:root", delta: -1, selectedNodeID: "root", in: collapsedRows) == "node:root")
+
+    // Expanding the fold exposes done-1; collapsing it while cursor was on done-1 falls back to selected node.
+    let expandedRows = SubagentTreeLayout.rows(
+        tree: root,
+        expandedFolds: ["root"],
+        selectedNodeID: "run-1"
+    )
+    #expect(expandedRows.map(\.id) == ["node:root", "node:run-1", "node:done-1", "fold:root"])
+    #expect(
+        SubagentTreeNavigation.resolvedCursor(currentRowID: "node:done-1", selectedNodeID: "run-1", in: collapsedRows)
+            == "node:run-1"
+    )
+    // Switching to another root whose rows contain neither previous cursor nor selection falls back to the first row.
+    #expect(
+        SubagentTreeNavigation.resolvedCursor(currentRowID: "node:stale", selectedNodeID: "other-stale", in: collapsedRows)
+            == "node:root"
+    )
+    #expect(SubagentTreeNavigation.move(from: nil, delta: 1, selectedNodeID: nil, in: []) == nil)
+    #expect(SubagentTreeNavigation.activate(currentRowID: nil, selectedNodeID: nil, in: []) == nil)
 }
 
 /// An attacher that never attaches (offline roots in these tests).

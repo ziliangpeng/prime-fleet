@@ -50,7 +50,6 @@ private struct StatusLineHoverTooltip: ViewModifier {
 }
 
 private struct StatusLineHoverTooltipHost: ViewModifier {
-    @Environment(\.fleetSkin) private var skin
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
@@ -78,14 +77,14 @@ private struct StatusLineHoverTooltipHost: ViewModifier {
         return Text(text)
             .font(.system(size: 11))
             .monospacedDigit()
-            .foregroundStyle(skin.composerTextColor)
+            .foregroundStyle(Color(nsColor: .labelColor))
             .lineLimit(1)
             .truncationMode(.tail)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(skin.composerBackground, in: shape)
-            .overlay(shape.strokeBorder(skin.hairlineColor, lineWidth: 1))
+            .background(QuietInstrumentPalette.card, in: shape)
+            .overlay(shape.strokeBorder(QuietInstrumentPalette.cardLine, lineWidth: 1))
             .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 2)
     }
 }

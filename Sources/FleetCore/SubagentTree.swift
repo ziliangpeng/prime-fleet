@@ -441,6 +441,77 @@ public enum SubagentTreeLayout {
     }
 }
 
+/// Pure keyboard cursor navigation over `SubagentTreeRow` (P10).
+/// Up/Down move a visible cursor without immediately switching the main pane;
+/// Return activates the focused row (selecting a node or toggling a fold).
+public enum SubagentTreeNavigation {
+    public enum Activation: Equatable, Sendable {
+        case selectNode(String)
+        case toggleFold(String)
+    }
+
+    /// Resolves the active cursor row id within `rows`: keeps `currentRowID`
+    /// when still visible, otherwise falls back to the selected node's row,
+    /// otherwise the first row.
+    public static func resolvedCursor(
+        currentRowID: String?,
+        selectedNodeID: String?,
+        in rows: [SubagentTreeRow]
+    ) -> String? {
+        if let currentRowID, rows.contains(where: { $0.id == currentRowID }) {
+            return currentRowID
+        }
+        if let selectedNodeID {
+            let selectedRowID = "node:\(selectedNodeID)"
+            if rows.contains(where: { $0.id == selectedRowID }) {
+                return selectedRowID
+            }
+        }
+        return rows.first?.id
+    }
+
+    /// Moves the cursor by `delta` (`-1` for Up, `+1` for Down), clamping at
+    /// the ends of `rows`. Returns `nil` only when `rows` is empty.
+    public static func move(
+        from currentRowID: String?,
+        delta: Int,
+        selectedNodeID: String?,
+        in rows: [SubagentTreeRow]
+    ) -> String? {
+        guard !rows.isEmpty else { return nil }
+        guard let anchor = resolvedCursor(
+            currentRowID: currentRowID,
+            selectedNodeID: selectedNodeID,
+            in: rows
+        ),
+            let index = rows.firstIndex(where: { $0.id == anchor })
+        else { return rows.first?.id }
+        let nextIndex = min(max(index + delta, 0), rows.count - 1)
+        return rows[nextIndex].id
+    }
+
+    /// Resolves the Return action for the focused cursor row.
+    public static func activate(
+        currentRowID: String?,
+        selectedNodeID: String?,
+        in rows: [SubagentTreeRow]
+    ) -> Activation? {
+        guard let targetID = resolvedCursor(
+            currentRowID: currentRowID,
+            selectedNodeID: selectedNodeID,
+            in: rows
+        ),
+            let row = rows.first(where: { $0.id == targetID })
+        else { return nil }
+        switch row {
+        case let .node(node):
+            return .selectNode(node.id)
+        case let .quietFold(parentID, _, _, _):
+            return .toggleFold(parentID)
+        }
+    }
+}
+
 /// The red-dot rule (issue #50): a failed descendant needs attention until
 /// the user has opened the panel for that root after the failure.
 public enum SubagentAttention {

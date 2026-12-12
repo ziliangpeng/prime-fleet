@@ -3,13 +3,11 @@ import FleetCore
 import SwiftUI
 
 /// The main window shell (P1): hosts the New Session sheet (issue #27),
-/// the window-level key monitors, and the per-skin root router (issue
-/// #144). The shell owns everything that must survive a skin switch —
-/// `AppRuntime`-level state, the `VoiceClipPlayer`, the `WindowFocusState`,
-/// the `FocusCycleKeyMonitor`, `NewSessionSheetView`, the modal dialogs and
-/// the persisted skin id — and hands the live window state to the active
-/// skin's root view through a `SkinRootContext`, so a skin owns its whole
-/// layout inside the window canvas without the shell re-rendering it.
+/// the window-level key monitors, and the single window root view
+/// (`QuietInstrumentRootView`, issue #241). The shell owns `AppRuntime`-level
+/// state, `VoiceClipPlayer`, `WindowFocusState`, `FocusCycleKeyMonitor`,
+/// `NewSessionSheetView`, and modal dialogs, handing the live window state
+/// down through `SkinRootContext`.
 struct MainWindowView: View {
     let viewModel: FleetViewModel
     @Bindable var newSessionFlow: NewSessionFlow
@@ -20,20 +18,6 @@ struct MainWindowView: View {
     /// `AppRuntime` so playback survives view-tree refreshes, passed down to
     /// the conversation pane's transcript.
     let voiceClipPlayer: VoiceClipPlayer
-    /// The selected interface skin (issues #136, #139), persisted via
-    /// `@AppStorage` so the View › Interface menu, the header picker and
-    /// this window observe the same UserDefaults key instantly; Field Index
-    /// is the default and an unknown stored value falls back to it.
-    @AppStorage("primeFleet.selectedSkinID") private var selectedSkinIDRaw = FleetSkinID.fieldIndex.rawValue
-
-    /// The active skin's tokens (issue #136): resolved from the persisted
-    /// selection and injected into the window's whole tree below, so every
-    /// pane reads `@Environment(\.fleetSkin)`. Switching skins swaps the
-    /// routed root view (issue #144); drafts live in the view model and
-    /// voice playback in the app-level player, so they survive the swap.
-    private var skin: FleetSkin {
-        (FleetSkinID(rawValue: selectedSkinIDRaw) ?? .fieldIndex).skin
-    }
 
     /// The window's keyboard focus (issue #94): the sidebar list, the
     /// composer, and the mic button (issue #119) register here, so `Esc` in
@@ -52,10 +36,8 @@ struct MainWindowView: View {
     /// `@FocusState` binding; installed once on appear.
     @State private var focusCycleMonitor: FocusCycleKeyMonitor?
 
-    /// The shared window state handed to the active skin's root view
-    /// (issue #144): one struct, so a skin root sees everything the shell
-    /// keeps alive across a skin switch (model, runtime state, voice
-    /// player, live focus, focus binding) plus small helpers.
+    /// The shared window state handed to the root view (model, runtime
+    /// state, voice player, live focus, focus binding) plus small helpers.
     private var rootContext: SkinRootContext {
         SkinRootContext(
             viewModel: viewModel,
@@ -67,39 +49,13 @@ struct MainWindowView: View {
         )
     }
 
-    /// The window's content: routed by the active skin id, exhaustively
-    /// (no `default:`), so a new skin without a root view is a compile
-    /// error, not a silent Classic (issue #144). Each root gets the same
-    /// context; a bespoke layout renders entirely inside its own file, so
-    /// parallel mockup implementations cannot conflict with each other.
-    @ViewBuilder
-    private var skinRoot: some View {
-        switch skin.id {
-        case .fieldIndex:
-            FieldIndexRootView(context: rootContext)
-        case .atmosphericPrecision:
-            AtmosphericPrecisionRootView(context: rootContext)
-        case .quietInstrument:
-            QuietInstrumentRootView(context: rootContext)
-        case .emberGraphite:
-            EmberGraphiteRootView(context: rootContext)
-        case .classic:
-            ClassicRootView(context: rootContext)
-        }
-    }
-
     var body: some View {
-        skinRoot
+        QuietInstrumentRootView(context: rootContext)
             .frame(minWidth: 740, minHeight: 480)
             .overlay { TranscriptQuoteOverlay(viewModel: viewModel) }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
                 viewModel.sideQuestionWindowWidth = $0
             }
-        // Issue #136: the skin is injected once at the window's root, so
-        // every pane below reads `@Environment(\.fleetSkin)`. Switching
-        // skins swaps the routed root view (issue #144); the shell —
-        // runtime, monitors, sheets, voice player — stays mounted.
-        .environment(\.fleetSkin, skin)
         .environment(\.transcriptWorkingDirectory, viewModel.transcriptWorkingDirectory)
         .sheet(isPresented: $newSessionFlow.isPresented) {
             NewSessionSheetView(viewModel: viewModel, flow: newSessionFlow)
@@ -112,13 +68,21 @@ struct MainWindowView: View {
         // reference object instead of a captured `FocusState.Binding`.
         .onChange(of: appFocus) { _, newValue in
             focusState.appFocus = newValue
-            if newValue == .composer || newValue == .sidebar {
+            if newValue == .composer || newValue == .sidebar || newValue == .subagentTree {
                 focusState.isVoiceButtonFocused = false
             }
         }
         .onChange(of: viewModel.isSidebarVisible) { _, visible in
             guard !visible, appFocus == .sidebar || focusState.appFocus == .sidebar else { return }
-            let target: AppFocusTarget? = hasComposer ? .composer : nil
+            let target: AppFocusTarget? = hasComposer ? .composer : (hasSubagentTree ? .subagentTree : nil)
+            appFocus = target
+            focusState.appFocus = target
+        }
+        .onChange(of: hasSubagentTree) { _, available in
+            // Let the BTW draft take focus when the tree unmounts.
+            guard !available, !showsBTWTab,
+                  appFocus == .subagentTree || focusState.appFocus == .subagentTree else { return }
+            let target: AppFocusTarget? = hasComposer ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil)
             appFocus = target
             focusState.appFocus = target
         }
@@ -136,11 +100,6 @@ struct MainWindowView: View {
                 focusState.isVoiceButtonFocused = false
             }
         }
-        // Issue #136: switching skins repaints the input bar; the mic
-        // button's focus flag does not survive as a stale accent ring.
-        .onChange(of: skin.id) { _, _ in
-            focusState.isVoiceButtonFocused = false
-        }
         .onAppear {
             installFocusCycleMonitor()
         }
@@ -152,6 +111,21 @@ struct MainWindowView: View {
 
     private var hasComposer: Bool {
         !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
+    }
+
+    private var showsBTWTab: Bool {
+        viewModel.effectiveSideQuestionLayout == .panel
+            && viewModel.selectedEntry != nil
+            && !viewModel.isViewingSubagentChild
+            && viewModel.rightInspectorTab == .btw
+    }
+
+    private var hasSubagentTree: Bool {
+        let inspectorFits = viewModel.sideQuestionWindowWidth >= SideQuestionLayoutMode.panelMinWindowWidth
+        return inspectorFits
+            && viewModel.isSubagentPanelVisible
+            && !showsBTWTab
+            && (viewModel.selectedSubagentTree?.hasDescendants == true)
     }
 
     /// Installs the window's Tab-cycle key monitor (issue #119) once. The
@@ -174,6 +148,7 @@ struct MainWindowView: View {
             focusState: focusState,
             hasComposer: { hasComposer },
             hasSidebar: { viewModel.isSidebarVisible },
+            hasSubagentTree: { hasSubagentTree },
             activateVoiceButton: {
                 // Space/Return on the mic button (issue #119): start a
                 // recording, or stop the running one — the clip shows at

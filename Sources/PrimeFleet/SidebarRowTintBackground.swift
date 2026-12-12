@@ -8,13 +8,13 @@ struct SidebarRowTintColor {
     let hovered: Color
 
     init(light: String, lightAlpha: CGFloat, dark: String, darkAlpha: CGFloat) {
-        let lightColor = FleetSkin.nsColor(hex: light) ?? .black
-        let darkColor = FleetSkin.nsColor(hex: dark) ?? .black
-        resting = FleetSkin.color(
+        let lightColor = AdaptiveColor.nsColor(hex: light) ?? .black
+        let darkColor = AdaptiveColor.nsColor(hex: dark) ?? .black
+        resting = AdaptiveColor.color(
             light: lightColor.withAlphaComponent(lightAlpha),
             dark: darkColor.withAlphaComponent(darkAlpha)
         )
-        hovered = FleetSkin.color(
+        hovered = AdaptiveColor.color(
             light: lightColor.withAlphaComponent(lightAlpha * 1.35),
             dark: darkColor.withAlphaComponent(darkAlpha * 1.35)
         )

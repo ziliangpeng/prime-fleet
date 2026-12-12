@@ -1,36 +1,71 @@
 /// The window's keyboard-focus targets for the Tab cycle (issue #119): the
-/// composer, the voice mic/stop button, and the sidebar list. Lives in
-/// `FleetCore` so both the app layer (`@FocusState`) and pure logic share
-/// one definition; `nil` means "no target currently focused".
+/// composer, the voice mic/stop button, the subagent tree (when visible with
+/// subagents), and the sidebar list. Lives in `FleetCore` so both the app
+/// layer (`@FocusState`) and pure logic share one definition; `nil` means
+/// "no target currently focused".
 public enum AppFocusTarget: Hashable, Sendable {
     case composer
     case voiceButton
+    case subagentTree
     case sidebar
 }
 
 /// Pure helpers for Tab / Shift+Tab (issue #119). Only visible regions
-/// participate; with neither a composer nor a sidebar, AppKit handles Tab.
+/// participate; when none are present, AppKit handles Tab.
 public enum AppFocusCycle {
-    public static func next(
-        from current: AppFocusTarget?, hasComposer: Bool, hasSidebar: Bool = true
-    ) -> AppFocusTarget? {
-        guard hasComposer else { return hasSidebar ? .sidebar : nil }
-        switch current {
-        case .composer: return .voiceButton
-        case .voiceButton: return hasSidebar ? .sidebar : .composer
-        case .sidebar, nil: return .composer
+    private static func stops(
+        hasComposer: Bool,
+        hasSidebar: Bool,
+        hasSubagentTree: Bool
+    ) -> [AppFocusTarget] {
+        var result: [AppFocusTarget] = []
+        if hasComposer {
+            result.append(.composer)
+            result.append(.voiceButton)
         }
+        if hasSubagentTree {
+            result.append(.subagentTree)
+        }
+        if hasSidebar {
+            result.append(.sidebar)
+        }
+        return result
+    }
+
+    public static func next(
+        from current: AppFocusTarget?,
+        hasComposer: Bool,
+        hasSidebar: Bool = true,
+        hasSubagentTree: Bool = false
+    ) -> AppFocusTarget? {
+        let stops = Self.stops(
+            hasComposer: hasComposer,
+            hasSidebar: hasSidebar,
+            hasSubagentTree: hasSubagentTree
+        )
+        guard !stops.isEmpty else { return nil }
+        guard let current, let index = stops.firstIndex(of: current) else {
+            return stops.first
+        }
+        return stops[(index + 1) % stops.count]
     }
 
     public static func previous(
-        from current: AppFocusTarget?, hasComposer: Bool, hasSidebar: Bool = true
+        from current: AppFocusTarget?,
+        hasComposer: Bool,
+        hasSidebar: Bool = true,
+        hasSubagentTree: Bool = false
     ) -> AppFocusTarget? {
-        guard hasComposer else { return hasSidebar ? .sidebar : nil }
-        switch current {
-        case .composer, nil: return hasSidebar ? .sidebar : .voiceButton
-        case .voiceButton: return .composer
-        case .sidebar: return .voiceButton
+        let stops = Self.stops(
+            hasComposer: hasComposer,
+            hasSidebar: hasSidebar,
+            hasSubagentTree: hasSubagentTree
+        )
+        guard !stops.isEmpty else { return nil }
+        guard let current, let index = stops.firstIndex(of: current) else {
+            return stops.last
         }
+        return stops[(index - 1 + stops.count) % stops.count]
     }
 }
 
@@ -55,10 +90,12 @@ public enum FocusCycleTab: Equatable, Sendable {
     }
 }
 
-/// Escape either cancels a recording anywhere in the window or leaves an idle mic button.
+/// Escape cancels a recording anywhere in the window, leaves an idle mic
+/// button, or leaves keyboard focus in the subagent tree without closing it.
 public enum FocusCycleEscape: Equatable, Sendable {
     case cancelRecording
     case leaveVoiceButton
+    case leaveSubagentTree
 
     /// Only a focused composer editor can consume Escape for its popover.
     public static func hasActiveComposerPopover(
@@ -77,6 +114,10 @@ public enum FocusCycleEscape: Equatable, Sendable {
     ) -> FocusCycleEscape? {
         guard keyCode == 53, !hasModifiers, !hasMarkedText, !hasActiveComposerPopover else { return nil }
         if case .recording = voiceInputState { return .cancelRecording }
-        return current == .voiceButton ? .leaveVoiceButton : nil
+        switch current {
+        case .voiceButton: return .leaveVoiceButton
+        case .subagentTree: return .leaveSubagentTree
+        default: return nil
+        }
     }
 }

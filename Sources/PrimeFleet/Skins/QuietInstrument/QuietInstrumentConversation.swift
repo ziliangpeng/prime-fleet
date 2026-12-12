@@ -231,8 +231,8 @@ struct QuietInstrumentMainPaneView: View {
 
 /// The conversation header bar (issue #149): 52 pt tall, closed by a
 /// hairline — the status dot, the 13.5 pt semibold name, the kind and pinned
-/// pills, the model caption, then the pin star, the inspector toggle and
-/// the skin picker on the trailing edge.
+/// pills, the model caption, then the pin star and the inspector toggle on
+/// the trailing edge.
 struct QuietConversationHeaderView: View {
     let context: SkinRootContext
     let entry: SidebarEntry
@@ -287,8 +287,6 @@ struct QuietConversationHeaderView: View {
                 isOn: viewModel.isSubagentPanelVisible,
                 help: "Subagent panel (⌥⌘I)"
             )
-
-            QuietSkinPickerMenu()
         }
         .padding(.leading, 18)
         .padding(.trailing, 16)
@@ -1306,5 +1304,35 @@ private struct QuietActivityEntryRow: View {
         case .heartbeat: return "♥"
         case .other: return "•"
         }
+    }
+}
+
+/// The one-line notice after a viewed child disappeared from the roster and
+/// the view fell back to its parent (issue #51).
+struct ChildFallbackNoticeView: View {
+    let notice: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(QuietInstrumentPalette.amber)
+                .font(.caption)
+            Text(notice)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer()
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(QuietInstrumentPalette.amber.opacity(0.08))
     }
 }

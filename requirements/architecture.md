@@ -14,9 +14,11 @@
   `PrimeFleet Local Dev` code-signing identity in Keychain, or ad-hoc (`-`). The optional
   stable local signature preserves the microphone permission across rebuilds; fresh checkouts
   and CI need no certificate.
-- `MainWindowView` routes each skin ID to its own root view. The roots share `SkinRootContext`,
-  the view model, the app-level voice player, and the window shell's focus and new-session flow.
-  Changing the skin swaps the root layout, not the shared runtime.
+- `MainWindowView` is the window shell: it owns the key monitors, the New Session sheet and the
+  window focus state, and directly renders the single root view (`QuietInstrumentRootView`). The
+  root receives a `SkinRootContext` carrying the view model, the app-level voice player, the focus
+  state and bindings, and the new-session flow. There is no skin registry and no skin environment
+  value; views read colors from the shared palette.
 
 ## A2. Paths — CONFIRMED
 

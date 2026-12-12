@@ -95,6 +95,14 @@ enum QuietInstrumentPalette {
     static let code = hex(0xF6F6F9, 0x141519)
     /// Chips: the segmented control's track, small pills, kbd-style badges.
     static let chip = hex(0xEFEFF3, 0x272830)
+    /// Shared floating/inline card surface (side-question inline card, status-line hover bubble).
+    static let card = hex(0xFFFFFF, 0x202128)
+    /// Shared hairline border for floating bubbles.
+    static let cardLine = hex(0xE6E6EC, 0x2D2F39)
+    /// Shared Markdown code block and inline media header surface.
+    static let markdownCode = hex(0xF3F3F7, 0x202128)
+    /// Shared right-side inspector container ground.
+    static let inspectorGround = hex(0xF7F7F9, 0x18191E)
 }
 
 /// A hairline horizontal separator in the palette's line color.
@@ -219,47 +227,5 @@ struct QuietSpinner: View {
             )
             .onAppear { isSpinning = true }
             .accessibilityLabel("Working")
-    }
-}
-
-/// The in-window interface switcher (issue #149): the same `UserDefaults`
-/// key as the View › Interface menu (`primeFleet.selectedSkinID`), rendered
-/// as the design's quiet caption-styled menu on the header's trailing edge,
-/// so switching between the shipped skins works from inside this skin.
-struct QuietSkinPickerMenu: View {
-    @AppStorage("primeFleet.selectedSkinID") private var selectedSkinRaw = FleetSkinID.fieldIndex.rawValue
-
-    private var selectedSkinID: FleetSkinID {
-        FleetSkinID(rawValue: selectedSkinRaw) ?? .fieldIndex
-    }
-
-    var body: some View {
-        Menu {
-            ForEach(FleetSkinID.allCases) { skinID in
-                Button {
-                    selectedSkinRaw = skinID.rawValue
-                } label: {
-                    HStack {
-                        Text(skinID.displayName)
-                        if skinID == selectedSkinID {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "paintpalette")
-                    .font(.system(size: 10))
-                Text(selectedSkinID.displayName)
-            }
-            .font(.system(size: 11.5))
-            .foregroundStyle(QuietInstrumentPalette.ink2)
-            .lineLimit(1)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.visible)
-        .fixedSize()
-        .help("Switch interface skin")
     }
 }
