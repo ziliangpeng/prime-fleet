@@ -190,7 +190,7 @@ public struct DaemonSessionLister: SessionLister {
     public init(
         cliPath: String = DaemonDiscovery.cliPath,
         socketPath: String? = nil,
-        listTimeout: TimeInterval = 5
+        listTimeout: TimeInterval = DaemonClient.requestTimeout
     ) {
         self.cliPath = cliPath
         self.socketPath = socketPath
@@ -219,7 +219,7 @@ public struct DaemonSessionLister: SessionLister {
                         cliPath: cliPath,
                         explicitSocketPath: explicitSocketPath,
                         clientId: "prime-fleet-roster",
-                        timeout: listTimeout
+                        timeout: min(listTimeout, DaemonClient.handshakeTimeout)
                     )
                     continuation.resume(returning: client)
                 } catch {
