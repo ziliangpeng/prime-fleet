@@ -1245,8 +1245,10 @@ public final class FleetViewModel {
                 activeSessionId = wokenId
             }
 
-            func liveTarget() throws -> SidebarEntry {
-                guard let send = inFlightSends[pending.id], let target = currentSendTarget(send),
+            let pendingID = pending.id
+            let liveTarget: @MainActor @Sendable () throws -> SidebarEntry = {
+                [self, pendingID, activeSessionId, effort] in
+                guard let send = inFlightSends[pendingID], let target = currentSendTarget(send),
                       target.activeSessionId == activeSessionId else { throw SendPreparationError.targetChanged }
                 guard agentEffort(for: target) == effort else { throw SendPreparationError.settingsChanged }
                 return target
@@ -2191,7 +2193,7 @@ public final class FleetViewModel {
 
     /// The only main send that changes thinking is a proven same-session bot conversion.
     private func syncConvertedBotBeforeSend(
-        target: SidebarEntry, liveTarget: @escaping @MainActor () throws -> SidebarEntry
+        target: SidebarEntry, liveTarget: @escaping @MainActor @Sendable () throws -> SidebarEntry
     ) async throws -> Bool {
         guard let durableID = target.durableSessionId, let activeId = target.activeSessionId,
               let statusController else { return false }
