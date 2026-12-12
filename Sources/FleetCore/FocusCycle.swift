@@ -6,6 +6,7 @@
 public enum AppFocusTarget: Hashable, Sendable {
     case composer
     case voiceButton
+    case activityTrace
     case subagentTree
     case sidebar
 }
@@ -16,12 +17,16 @@ public enum AppFocusCycle {
     private static func stops(
         hasComposer: Bool,
         hasSidebar: Bool,
-        hasSubagentTree: Bool
+        hasSubagentTree: Bool,
+        hasActivityTrace: Bool
     ) -> [AppFocusTarget] {
         var result: [AppFocusTarget] = []
         if hasComposer {
             result.append(.composer)
             result.append(.voiceButton)
+        }
+        if hasActivityTrace {
+            result.append(.activityTrace)
         }
         if hasSubagentTree {
             result.append(.subagentTree)
@@ -36,12 +41,14 @@ public enum AppFocusCycle {
         from current: AppFocusTarget?,
         hasComposer: Bool,
         hasSidebar: Bool = true,
-        hasSubagentTree: Bool = false
+        hasSubagentTree: Bool = false,
+        hasActivityTrace: Bool = false
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
             hasSidebar: hasSidebar,
-            hasSubagentTree: hasSubagentTree
+            hasSubagentTree: hasSubagentTree,
+            hasActivityTrace: hasActivityTrace
         )
         guard !stops.isEmpty else { return nil }
         guard let current, let index = stops.firstIndex(of: current) else {
@@ -54,12 +61,14 @@ public enum AppFocusCycle {
         from current: AppFocusTarget?,
         hasComposer: Bool,
         hasSidebar: Bool = true,
-        hasSubagentTree: Bool = false
+        hasSubagentTree: Bool = false,
+        hasActivityTrace: Bool = false
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
             hasSidebar: hasSidebar,
-            hasSubagentTree: hasSubagentTree
+            hasSubagentTree: hasSubagentTree,
+            hasActivityTrace: hasActivityTrace
         )
         guard !stops.isEmpty else { return nil }
         guard let current, let index = stops.firstIndex(of: current) else {
@@ -95,6 +104,7 @@ public enum FocusCycleTab: Equatable, Sendable {
 public enum FocusCycleEscape: Equatable, Sendable {
     case cancelRecording
     case leaveVoiceButton
+    case leaveActivityTrace
     case leaveSubagentTree
 
     /// Only a focused composer editor can consume Escape for its popover.
@@ -116,6 +126,7 @@ public enum FocusCycleEscape: Equatable, Sendable {
         if case .recording = voiceInputState { return .cancelRecording }
         switch current {
         case .voiceButton: return .leaveVoiceButton
+        case .activityTrace: return .leaveActivityTrace
         case .subagentTree: return .leaveSubagentTree
         default: return nil
         }

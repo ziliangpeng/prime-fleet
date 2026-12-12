@@ -68,8 +68,11 @@ struct MainWindowView: View {
         // reference object instead of a captured `FocusState.Binding`.
         .onChange(of: appFocus) { _, newValue in
             focusState.appFocus = newValue
-            if newValue == .composer || newValue == .sidebar || newValue == .subagentTree {
+            if newValue == .composer || newValue == .sidebar || newValue == .subagentTree || newValue == .activityTrace {
                 focusState.isVoiceButtonFocused = false
+            }
+            if newValue != .activityTrace {
+                focusState.focusedActivityTraceControl = nil
             }
         }
         .onChange(of: viewModel.isSidebarVisible) { _, visible in

@@ -126,9 +126,9 @@ public struct ActivityEntry: Equatable, Sendable, Identifiable {
     public let id: String
     public let toolCallId: String?
     public let kind: Kind
-    /// One-line summary shown on the first expansion click.
+    /// One-line summary shown in the compact row when its group is open.
     public let title: String
-    /// Full content shown on the second expansion click, truncated to `maxActivityDetailLength`.
+    /// Full content shown when this row's detail card is expanded, truncated to `maxActivityDetailLength`.
     public let detail: String
     public let isTruncated: Bool
     public let isError: Bool

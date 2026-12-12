@@ -34,4 +34,17 @@ final class WindowFocusState {
     /// back stale or `nil` inside the `NSEvent` monitor (the issue #123
     /// lesson), so the monitor now reads zero captured bindings.
     var appFocus: AppFocusTarget? = nil
+
+    /// Currently focused activity trace control in the active transcript when
+    /// `.activityTrace` owns keyboard focus (issue #242).
+    var focusedActivityTraceControl: ActivityTraceControlID? = nil
+
+    /// Ordered list of visible, keyboard-focusable activity trace controls in
+    /// the active transcript, kept live by `QuietInstrumentTranscriptView`
+    /// (issue #242).
+    var activityTraceControls: [ActivityTraceControlID] = []
+
+    /// Activates (toggles) one activity trace control on Space / Return when
+    /// `.activityTrace` owns keyboard focus (issue #242).
+    var activateActivityTraceControl: ((ActivityTraceControlID) -> Void)? = nil
 }
