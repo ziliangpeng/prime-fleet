@@ -458,6 +458,48 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(await fixture.daemon.thinkingWrites.isEmpty)
 }
 
+private enum LegacyAliasConversion: CaseIterable {
+    case unique, storedDestination, duplicateWorker, duplicateDurableID, aliasIsDurable, reborn
+}
+
+@Test(arguments: LegacyAliasConversion.allCases)
+@MainActor private func firstBotRosterRecoversOnlyAProvenLegacyAlias(scenario: LegacyAliasConversion) async throws {
+    let fixture = try EffortFixture(levels: ["off", "medium", "high"])
+    defer { fixture.cleanUp() }
+    var tiers: [String: AgentEffort] = ["live-alpha": .interactive]
+    if scenario == .storedDestination { tiers["session-alpha"] = .deep }
+    try fixture.store.save(AppState(agentEffortBySession: tiers))
+    switch scenario {
+    case .duplicateWorker:
+        await fixture.daemon.setExtraRosterRows([
+            DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "session-other", hasLiveWorker: true),
+        ])
+    case .duplicateDurableID:
+        await fixture.daemon.setExtraRosterRows([
+            DaemonSessionInfo(activeSessionId: "live-other", sessionId: "session-alpha", hasLiveWorker: true),
+        ])
+    case .aliasIsDurable:
+        await fixture.daemon.setExtraRosterRows([
+            DaemonSessionInfo(activeSessionId: "live-old", sessionId: "live-alpha", hasLiveWorker: false),
+        ])
+    default: break
+    }
+    try fixture.convertSessionToBot(wasReborn: scenario == .reborn)
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    vm.select("bot-alpha")
+    let expected = scenario == .unique ? .interactive : (tiers["session-alpha"] ?? .balanced)
+    #expect(vm.selectedAgentEffort == expected)
+    let stored = fixture.store.load()
+    #expect(stored.agentEffortBySession == (scenario == .unique ? ["session-alpha": .interactive] : tiers))
+    #expect(stored.agentEffortOrigins.isEmpty)
+    #expect(stored.pendingBalancedSessionIDs.isEmpty)
+    await vm.sendQuickReply("Fake bot prompt")
+    #expect(await fixture.daemon.thinkingWrites.isEmpty)
+}
+
 @Test(arguments: [nil, .interactive, .deep] as [AgentEffort?])
 @MainActor func provisionalSessionCanFirstAppearInRosterAsBot(choice: AgentEffort?) async throws {
     let fixture = try EffortFixture(levels: ["off", "medium", "high"], rosterListsSession: false,
@@ -662,7 +704,8 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(fixture.store.load().pendingBalancedSessionIDs == (hasExactMatch ? [] : ["session-alpha"]))
 }
 
-@Test @MainActor func convertedBotRechecksModelAfterCatalogLookup() async throws {
+@Test(arguments: [false, true])
+@MainActor func convertedBotRechecksModelAfterCatalogLookup(switchRefreshFails: Bool) async throws {
     let attachGate = AsyncStream<Void>.makeStream()
     defer { attachGate.continuation.finish() }
     let catalogGate = AsyncStream<Void>.makeStream()
@@ -679,13 +722,24 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     vm.setDraft("Fake prompt", for: "bot-alpha")
     let sending = Task { await vm.sendMessage() }
     try #require(await effortWaitUntil { await fixture.daemon.catalogRequests == 1 })
+    if switchRefreshFails { await fixture.daemon.setRosterFailure(true) }
     await vm.switchModel(to: AvailableModel(provider: "fake-provider", id: "other-fake-model"))
+    #expect((vm.rosterFailure != nil) == switchRefreshFails)
     catalogGate.continuation.finish()
     await sending.value
     #expect(await fixture.daemon.prompts.isEmpty)
     #expect(await fixture.daemon.thinkingWrites.isEmpty)
     #expect(fixture.store.load().pendingBalancedSessionIDs == ["session-alpha"])
     #expect(vm.draft(for: "bot-alpha") == "Fake prompt")
+    if switchRefreshFails {
+        await vm.sendMessage()
+        #expect(await fixture.daemon.catalogRequests == 1)
+        #expect(await fixture.daemon.prompts.isEmpty)
+        #expect(await fixture.daemon.thinkingWrites.isEmpty)
+        #expect(vm.draft(for: "bot-alpha") == "Fake prompt")
+        await fixture.daemon.setRosterFailure(false)
+        await vm.refreshNow()
+    }
     await vm.sendMessage()
     #expect(await fixture.daemon.actions.suffix(2) == [
         "thinking live-alpha medium", "prompt live-alpha [agent-effort: balanced]\nFake prompt",
@@ -765,8 +819,9 @@ private struct EffortFixture {
         )
     }
 
-    func convertSessionToBot(durableID: String = "session-alpha") throws {
-        let fleetJSON = #"{"version":1,"bots":[{"name":"bot-alpha","sessionId":"\#(durableID)","status":"active"}]}"#
+    func convertSessionToBot(durableID: String = "session-alpha", wasReborn: Bool = false) throws {
+        let history = wasReborn ? #"["session-old"]"# : "[]"
+        let fleetJSON = #"{"version":1,"bots":[{"name":"bot-alpha","sessionId":"\#(durableID)","status":"active","previousSessionIds":\#(history)}]}"#
         try Data(fleetJSON.utf8).write(to: dir.appendingPathComponent("fleet.json"))
     }
 
@@ -795,7 +850,9 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     let modelReasoning: Bool?
     private let attachGate: AsyncStream<Void>?
     private let duplicateCatalogModel: Bool
-    private let modelProvider: String?
+    private var modelProvider: String?
+    private var rosterFailure = false
+    private var extraRosterRows: [DaemonSessionInfo] = []
     private var attachLevels: [String]?
     private(set) var thinkingWrites: [ThinkingWrite] = []
     private(set) var modelWrites = 0
@@ -825,19 +882,22 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     func allowThinkingWrite() { refuseThinkingWrite = false }
     func gateNextWrite(_ gate: AsyncStream<Void>) { writeGate = gate }
     func gateNextCatalogLookup(_ gate: AsyncStream<Void>) { catalogGate = gate }
+    func setRosterFailure(_ fail: Bool) { rosterFailure = fail }
+    func setExtraRosterRows(_ rows: [DaemonSessionInfo]) { extraRosterRows = rows }
     func replaceSession() {
         durableID = "session-beta"
         liveID = "live-beta"
     }
 
     func listSessions() async throws -> [DaemonSessionInfo] {
+        if rosterFailure { throw CancellationError() }
         guard rosterListsSession else { return [] }
         let status = catalogLevels != nil || modelReasoning != nil
             ? SessionStatus(modelId: currentModelID, modelProvider: modelProvider,
                             modelReasoning: modelReasoning, thinkingLevel: level)
             : nil
         return [DaemonSessionInfo(activeSessionId: liveID, sessionId: durableID,
-                                  hasLiveWorker: online, status: status)]
+                                  hasLiveWorker: online, status: status)] + extraRosterRows
     }
 
     func setAttachLevels(_ levels: [String]?) { attachLevels = levels }
@@ -898,6 +958,7 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
         modelWrites += 1
         currentModelID = modelId
+        modelProvider = provider
         return AvailableModel(provider: provider, id: modelId, availableThinkingLevels: catalogLevels)
     }
 

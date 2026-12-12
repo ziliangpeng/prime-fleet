@@ -407,6 +407,11 @@ public final class FleetViewModel {
     @ObservationIgnored private var pendingEffortSync: (activeId: String, effort: AgentEffort)?
     @ObservationIgnored private var automaticThinkingWrites: [String: Task<Void, Error>] = [:]
     @ObservationIgnored private var switchingModels: Set<String> = []
+    private struct ModelSwitchEvidence {
+        let revision = UUID()
+        var awaitingRosterConfirmation: EffortModel?
+    }
+    @ObservationIgnored private var modelSwitchEvidence: [String: ModelSwitchEvidence] = [:]
     private var activeHandle: (any AttachedSessionHandle)?
     private var isStarted: Bool = false
 
@@ -2191,17 +2196,25 @@ public final class FleetViewModel {
         guard let durableID = target.durableSessionId, let activeId = target.activeSessionId,
               let statusController else { return false }
         guard !switchingModels.contains(activeId) else { throw SendPreparationError.settingsChanged }
+        let modelRevision = modelSwitchEvidence[activeId]?.revision
+        let unconfirmedModel = modelSwitchEvidence[activeId]?.awaitingRosterConfirmation
 
         func model(for row: SidebarEntry) -> EffortModel? {
             let roster = EffortModel(row.status)
             let attached = EffortModel(conversionAttachStatus(for: row))
+            // A failed refresh can still expose the old roster model. Only a
+            // matching attachment can confirm the switch until a fresh list does.
+            if let unconfirmedModel { return attached == unconfirmedModel ? attached : nil }
             guard let roster, let attached else { return roster ?? attached }
             // If the two sources disagree, a catalog listing cannot say which is current.
             guard roster.id == attached.id, roster.provider == nil || attached.provider == nil
                     || roster.provider == attached.provider else { return nil }
             return EffortModel(id: roster.id, provider: roster.provider ?? attached.provider)
         }
-        guard var expectedModel = model(for: target) else { return false }
+        guard var expectedModel = model(for: target) else {
+            if unconfirmedModel != nil { throw SendPreparationError.settingsChanged }
+            return false
+        }
         func attachedLevels(for row: SidebarEntry) -> [String]? {
             guard EffortModel(conversionAttachStatus(for: row)) == expectedModel else { return nil }
             return reportedThinkingLevels
@@ -2210,7 +2223,8 @@ public final class FleetViewModel {
         func validate(allowProviderResolution: Bool = false) throws -> SidebarEntry {
             let row = try liveTarget()
             guard row.durableSessionId == durableID, let observedModel = model(for: row),
-                  !switchingModels.contains(activeId), state.pendingBalancedSessionIDs.contains(durableID),
+                  !switchingModels.contains(activeId), modelSwitchEvidence[activeId]?.revision == modelRevision,
+                  state.pendingBalancedSessionIDs.contains(durableID),
                   observedModel == expectedModel || (expectedModel.provider == nil && observedModel.id == expectedModel.id
                       && (allowProviderResolution || observedModel.provider == writeProvider)) else {
                 throw SendPreparationError.settingsChanged
@@ -2220,7 +2234,9 @@ public final class FleetViewModel {
         }
 
         var levels = attachedLevels(for: target)
-        if levels == nil, target.status?.modelReasoning != false {
+        let reasoning = unconfirmedModel == nil ? target.status?.modelReasoning
+            : conversionAttachStatus(for: target)?.modelReasoning
+        if levels == nil, reasoning != false {
             let catalog = try? await statusController.availableModels(activeSessionId: activeId)
             let current = try validate(allowProviderResolution: true)
             levels = attachedLevels(for: current)
@@ -2405,9 +2421,14 @@ public final class FleetViewModel {
                 provider: model.provider,
                 modelId: model.id
             )
+            modelSwitchEvidence[activeId] = ModelSwitchEvidence(
+                awaitingRosterConfirmation: EffortModel(id: switched.id, provider: switched.provider)
+            )
             if selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId {
-                attachedStatus = SessionStatus(modelId: switched.id, modelProvider: switched.provider,
-                                               modelReasoning: switched.reasoning)
+                if currentTarget?.activeSessionId == activeId, connectionState == .attached {
+                    attachedStatus = SessionStatus(modelId: switched.id, modelProvider: switched.provider,
+                                                   modelReasoning: switched.reasoning)
+                }
                 if let levels = ThinkingLevelMenu.levels(for: switched) ?? ThinkingLevelMenu.levels(for: model) {
                     reportedThinkingLevels = levels
                 } else {
@@ -3502,6 +3523,19 @@ public final class FleetViewModel {
     func applyRosterSnapshot(_ snapshot: RosterSnapshot) {
         hasLoadedRoster = true
         rosterFailure = snapshot.failure
+        if snapshot.failure == nil, !modelSwitchEvidence.isEmpty {
+            let liveRows = Dictionary(grouping: snapshot.rawSessions.filter(\.hasLiveWorker), by: \.activeSessionId)
+            for (activeID, switchEvidence) in modelSwitchEvidence {
+                if let rows = liveRows[activeID] {
+                    if let expected = switchEvidence.awaitingRosterConfirmation,
+                       rows.count == 1, EffortModel(rows[0].status) == expected {
+                        modelSwitchEvidence[activeID]?.awaitingRosterConfirmation = nil
+                    }
+                } else if !switchingModels.contains(activeID) {
+                    modelSwitchEvidence.removeValue(forKey: activeID)
+                }
+            }
+        }
 
         // The subagent trees follow the raw rows of every refresh (issue #50).
         // The previous forest is kept for the viewed-child reconciliation
@@ -3562,9 +3596,10 @@ public final class FleetViewModel {
         // stay untouched by it.
         retiredBots = snapshot.retiredBots
 
+        let previousBots = entriesByList[.bots] ?? [:]
         entriesByList[.bots] = applyingRosterRows(
             list: .bots,
-            previous: entriesByList[.bots] ?? [:],
+            previous: previousBots,
             next: Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.key, $0) })
         )
         // Archived sessions (issue #99) leave the active list and keep their
@@ -3587,7 +3622,9 @@ public final class FleetViewModel {
         if reconcileLiveOnlySessions(previous: previousSessions, next: nextSessions) {
             stateChanged = true
         }
-        if snapshot.failure == nil, projectEffortConversions(snapshot, previousSessions: previousSessions) {
+        if snapshot.failure == nil, projectEffortConversions(
+            snapshot, previousSessions: previousSessions, previousBots: previousBots
+        ) {
             stateChanged = true
         }
         // Provisional rows of just-created sessions survive refreshes while
@@ -3645,10 +3682,15 @@ public final class FleetViewModel {
 
     /// Recognize the same durable session across lists, never a bot name or a
     /// replacement worker. A live alias needs explicit confirmation from the daemon.
-    private func projectEffortConversions(_ snapshot: RosterSnapshot, previousSessions: [String: SidebarEntry]) -> Bool {
+    private func projectEffortConversions(
+        _ snapshot: RosterSnapshot, previousSessions: [String: SidebarEntry], previousBots: [String: SidebarEntry]
+    ) -> Bool {
         let plainDurableIDs = Set(previousSessions.values.compactMap(\.durableSessionId))
-        let liveRows = Dictionary(grouping: snapshot.rawSessions.filter { $0.hasLiveWorker && $0.rlmDepth == 0 },
-                                  by: \.activeSessionId)
+        let liveRoots = snapshot.rawSessions.filter { $0.hasLiveWorker && $0.rlmDepth == 0 }
+        let liveRows = Dictionary(grouping: liveRoots, by: \.activeSessionId)
+        let liveRowsByDurableID = Dictionary(grouping: liveRoots, by: \.sessionId)
+        let durableIDs = Set(snapshot.rawSessions.compactMap(\.sessionId))
+        let botsByDurableID = Dictionary(grouping: snapshot.bots, by: \.durableSessionId)
         var changed = false
         for row in snapshot.sessions + snapshot.bots {
             guard let durableID = row.durableSessionId else { continue }
@@ -3661,7 +3703,16 @@ public final class FleetViewModel {
                     provisionalSessions.removeValue(forKey: plainAlias.key)
                     state.recordInteractiveDefault(for: plainAlias)
                 }
-                if plainAlias != nil || state.agentEffortOrigins[liveID]?.isAlias == true {
+                // A cold-start bot row can be the first durable row for a legacy alias.
+                // Keep that value unverified and leave the source alone if the move is unsafe.
+                let recoverLegacyAlias = row.kind == .bots && liveID != durableID
+                    && previousBots[row.key] == nil && !snapshot.rebornBotNames.contains(row.key)
+                    && !snapshot.renames.contains { $0.to == row.key && previousBots[$0.from] != nil }
+                    && !durableIDs.contains(liveID) && liveRowsByDurableID[durableID]?.count == 1
+                    && botsByDurableID[durableID]?.count == 1
+                    && state.agentEffortOrigins[liveID] == nil && state.agentEffortBySession[liveID] != nil
+                    && state.agentEffortBySession[durableID] == nil
+                if plainAlias != nil || state.agentEffortOrigins[liveID]?.isAlias == true || recoverLegacyAlias {
                     changed = state.confirmEffortAlias(liveID, as: durableID) || changed
                 }
             }

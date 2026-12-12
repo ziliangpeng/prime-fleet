@@ -73,7 +73,9 @@ its own and never reads or writes session files behind the daemon's back.
   Sending never uses `append_custom_message`. It normally leaves thinking unchanged; the only
   exception is the pending Balanced update from a same-session bot conversion. The shared main-send
   path uses `set_thinking_level` before `prompt` on the confirmed live target and its current model.
-  It rechecks session identity, model and pending intent after waits. Missing selectable levels leave
+  It rechecks session identity, model and pending intent after waits. A successful app model switch
+  invalidates older catalog results; a retry cannot use the last good roster's previous model while
+  the app is still waiting for confirmation. Missing selectable levels leave
   the update pending; a refused write fails the send. The app clears the marker after a successful
   update or an explicit override. An explicit write waits for any already-issued conversion write
   to the same live session. There is no daemon-side atomic model-check-and-write operation.
@@ -179,10 +181,12 @@ is known. Without a stored tier, Sessions rows use Interactive and Bots rows use
 are keyed by a live alias. A legacy tier without provenance is not assumed to be a default. On
 confirmation of a provisional row, its tier and provenance move to the durable key without
 replacing an explicit or legacy tier there. If the first durable row is already a bot, a live alias
-is linked only by the same daemon live identity. An exact durable bot match promotes a proven automatic default (or an
-unset plain row observed on the same session) and persists its id in `pendingBalancedSessionIDs`
-until the update is applied or overridden. Neither marker follows a bot name or a rebirth. Both
-provenance and pending fields are optional and default to empty in older files.
+is linked only by the same daemon live identity. A legacy alias without provenance can move to an
+empty durable key when the raw roster uniquely links those IDs to a bot with no rebirth evidence;
+this does not give it automatic provenance. An exact durable bot match promotes a proven automatic
+default (or an unset plain row observed on the same session) and persists its id in
+`pendingBalancedSessionIDs` until the update is applied or overridden. Neither marker follows a bot
+name or a rebirth. Both provenance and pending fields are optional and default to empty in older files.
 
 `sideQuestionLayoutMode` stores `inline` (the default for older files) or `panel`. A window
 narrower than 900 pt uses the inline surface without rewriting this preference. Side-question

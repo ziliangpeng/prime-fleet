@@ -342,6 +342,8 @@ public struct RosterSnapshot: Equatable, Sendable {
     /// Retired `fleet.json` entries, in file order: the sidebar's Retired
     /// footer and the Reinstate action (issue #99).
     public let retiredBots: [FleetEntry]
+    /// Active fleet entries with previous durable IDs in `fleet.json`.
+    let rebornBotNames: Set<String>
     /// The daemon's raw `list` rows, subagents included: the source of the
     /// subagent tree panel (issue #50). Empty on the failure fallbacks.
     public let rawSessions: [DaemonSessionInfo]
@@ -358,12 +360,14 @@ public struct RosterSnapshot: Equatable, Sendable {
         retiredBots: [FleetEntry] = [],
         renames: [Rename],
         fetchedAt: Date,
-        failure: RosterFailure? = nil
+        failure: RosterFailure? = nil,
+        rebornBotNames: Set<String> = []
     ) {
         self.bots = bots
         self.sessions = sessions
         self.rawSessions = rawSessions
         self.retiredBots = retiredBots
+        self.rebornBotNames = rebornBotNames
         self.renames = renames
         self.fetchedAt = fetchedAt
         self.failure = failure
@@ -457,7 +461,8 @@ public final class RosterService: @unchecked Sendable {
             rawSessions: sessions,
             retiredBots: retiredBots,
             renames: merged.renames,
-            fetchedAt: Date()
+            fetchedAt: Date(),
+            rebornBotNames: Set(entries.lazy.filter { $0.isActive && !$0.previousSessionIds.isEmpty }.map(\.name))
         )
     }
 
