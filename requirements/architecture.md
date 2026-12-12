@@ -70,10 +70,20 @@ its own and never reads or writes session files behind the daemon's back.
   Empty and single-level sets cause no write. If an online row is still attaching without confirmed
   thinking levels, defer the latest effort change until its snapshot arrives, unless the user switches
   away or sets a manual thinking level first.
-  Sending a prompt does not change the thinking level or use `append_custom_message`.
+  Sending never uses `append_custom_message`. It normally leaves thinking unchanged; the only
+  exception is the pending Balanced update from a same-session bot conversion. The shared main-send
+  path uses `set_thinking_level` before `prompt` on the confirmed live target and its current model.
+  It rechecks session identity, model and pending intent after waits. A successful app model switch
+  invalidates older catalog results; a retry cannot use the last good roster's previous model while
+  the app is still waiting for confirmation. Roster requests are ordered at start so a delayed
+  result or fallback cannot replace newer rows. Missing selectable levels leave
+  the update pending; a refused write fails the send. The app clears the marker after a successful
+  update or an explicit override. An explicit write waits for any already-issued conversion write
+  to the same live session. There is no daemon-side atomic model-check-and-write operation.
   Because `set_thinking_level` also updates the daemon's global default, creating a plain session
   best-effort applies the mapped Interactive level if it detects an inherited mismatch and has
-  explicit supported levels (P9).
+  explicit supported levels (P9). It skips the automatic write if a model switch invalidates
+  those levels during initialization.
 - An offline bot is opened through the daemon the same way the terminal UI resumes a saved session.
 - `prime-agent send` is not used (it delivers an agent-to-agent message).
 - UI views use the shared view model. Daemon-backed `FleetCore` services use `DaemonClient`
@@ -167,13 +177,18 @@ working. Version 1 files carried the Bots list in flat top-level
 `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields; they are still read (never losing data from
 an existing file) and the first save rewrites them in the unified object form.
 
-`agentEffortBySession` stores each chosen tier under the durable session id, or the sidebar key
-if no id is available. Older files without this field load an empty map. Without a stored tier,
-Sessions rows use Interactive and Bots rows use Balanced. Creating a plain session stores
-Interactive; a successful send on a plain session stores its resolved tier if none is stored.
-When a provisional Sessions row is rekeyed to its durable id, its stored tier moves unless the
-new key already has one. A session converted into a bot with the same durable id keeps the stored
-tier; a bot rebirth does not migrate the tier to the new session id.
+`agentEffortBySession` stores tiers under the durable session id, or a live alias before a durable id
+is known. Without a stored tier, Sessions rows use Interactive and Bots rows use Balanced.
+`agentEffortOrigins` records which Interactive tiers were saved automatically and which choices
+are keyed by a live alias. A legacy tier without provenance is not assumed to be a default. On
+confirmation of a provisional row, its tier and provenance move to the durable key without
+replacing an explicit or legacy tier there. If the first durable row is already a bot, a live alias
+is linked only by the same daemon live identity. A legacy alias without provenance can move to an
+empty durable key when the raw roster uniquely links those IDs to a bot with no rebirth evidence;
+this does not give it automatic provenance. An exact durable bot match promotes a proven automatic
+default (or an unset plain row observed on the same session) and persists its id in
+`pendingBalancedSessionIDs` until the update is applied or overridden. Neither marker follows a bot
+name or a rebirth. Both provenance and pending fields are optional and default to empty in older files.
 
 `sideQuestionLayoutMode` stores `inline` (the default for older files) or `panel`. A window
 narrower than 900 pt uses the inline surface without rewriting this preference. Side-question

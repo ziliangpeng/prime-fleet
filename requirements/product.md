@@ -191,10 +191,12 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - All five skins show a compact **Agent Effort** menu for the selected session, even when it is
   offline or has no daemon status. It offers `⚡ Interactive`, `⚖️ Balanced`, and `🔬 Deep`, with
   a checkmark on the current tier. Without a saved tier, plain Sessions rows use Interactive and
-  Bots rows use Balanced. A session converted into a bot with the same durable session id keeps
-  its saved tier. Changing an online session's tier adjusts its thinking level when the current
-  model supports selectable levels. A change made while an online row is still attaching without
-  confirmed thinking levels takes effect once selectable levels are reported; the same deferral
+  Bots rows use Balanced. A plain session converted into a bot with the same durable id promotes
+  an untouched Interactive default to Balanced. An explicitly selected tier (including Interactive)
+  or a legacy saved tier with no record of its origin stays unchanged. Rebirth does not copy effort
+  from the previous session. Changing an online session's tier adjusts its thinking level when the
+  current model supports selectable levels. A change made while an online row is still attaching
+  without confirmed levels takes effect once selectable levels are reported; the same deferral
   applies when the roster row's bare model id matches several providers and no provider is
   reported, until the attach confirms the model's levels. It never switches
   models. The existing thinking picker can override that level without changing the saved tier.
@@ -222,9 +224,15 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Typed prompts, voice transcripts, and quick replies carry the selected session's Agent Effort
   as a leading `[agent-effort: <tier>]` line on the wire. Slash commands and prompts that already
   carry a valid effort line are sent unchanged. Pending and transcript bubbles hide that one
-  leading line. After a successful send on a plain session, the app saves its resolved tier if
-  none was saved, so the tier is retained if the session is later converted into a bot. Sending
-  never reapplies a thinking level, so a manual override stays in place.
+  leading line. A successful plain-session send stores Interactive as an automatic default only if
+  no tier was saved. Sending normally never reapplies a thinking level. After a same-session
+  promotion to Balanced, the first main send with confirmed selectable levels applies the mapped
+  Balanced thinking level before dispatch, including after an offline wake. Without confirmed
+  selectable levels, send without writing a level and keep the update pending. If a supported
+  update fails, do not dispatch the prompt; use the normal send failure and retry behavior. After
+  a successful update, an explicit tier selection, or a manual thinking change made after
+  conversion, do not apply the conversion update again. A manual thinking change before conversion
+  is not a tier choice. Side questions do not run this update.
 - Sending to an offline row wakes it automatically and shows `waking…` meanwhile.
 - Per-row drafts are kept while the app runs.
 - Each of the five composers has a one-click **OK** quick reply. It sends `OK` as steer,
@@ -348,10 +356,11 @@ Developer ID signing.
   stays open; a create already in flight disables Create, so a double-click never creates two
   sessions; a second quick trigger while a create is in flight does nothing (no second create, no
   sheet). A failed quick create opens the sheet with the error.
-- The new plain session starts with **Interactive** Agent Effort, which the app saves for that
-  session. If the app detects an inherited thinking level that differs from the model's mapped
-  Interactive level, it applies the mapped level when explicit supported levels are available.
-  A failed thinking-level update does not fail session creation.
+- The new plain session starts with **Interactive** Agent Effort, which the app saves as an
+  automatic default. If the app detects an inherited thinking level that differs from the model's
+  mapped Interactive level, it applies the mapped level when explicit supported levels are
+  available. If the model changes while determining that level, the app skips the automatic
+  write. Skipping or failing the thinking-level update does not fail session creation.
 - The new session is a normal non-bot session; it is not added to `fleet.json`.
 
 
