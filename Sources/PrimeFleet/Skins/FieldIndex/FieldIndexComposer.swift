@@ -438,6 +438,8 @@ struct FieldIndexStatsLine: View {
 
     @State private var isHeartbeatPopoverShown = false
 
+    private var hasContextItem: Bool { entry.isOnline && viewModel.contextStats != nil }
+
     private var items: [StatusLineItem] {
         let effort = viewModel.agentEffort(for: entry)
         if let status = entry.status {
@@ -479,7 +481,8 @@ struct FieldIndexStatsLine: View {
         }
         .font(.system(size: 9, design: .monospaced))
         .foregroundStyle(FieldIndexPalette.mutedSage)
-        .help(StatusLineFormat.lineUsageTooltip(entry.status))
+        .statusLineHoverTooltipHost()
+        .help(hasContextItem ? "" : StatusLineFormat.lineUsageTooltip(entry.status))
         .task(id: statusLoadKey) {
             if entry.isOnline {
                 await viewModel.loadAvailableModels()
@@ -561,7 +564,7 @@ struct FieldIndexStatsLine: View {
             Text(item.text)
                 .monospacedDigit()
                 .foregroundStyle(stats.isWarning ? skin.statusWarning : FieldIndexPalette.mutedSage)
-                .help(StatusLineFormat.contextTooltip(entry.status))
+                .statusLineHoverTooltip(StatusLineFormat.contextTooltip(entry.status))
 
         default:
             Text(item.text)

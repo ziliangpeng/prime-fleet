@@ -10,6 +10,8 @@ struct EmberGraphiteStatusLine: View {
     let viewModel: FleetViewModel
     let entry: SidebarEntry
 
+    private var hasContextItem: Bool { entry.isOnline && viewModel.contextStats != nil }
+
     private var items: [StatusLineItem] {
         let effort = viewModel.agentEffort(for: entry)
         if let status = entry.status {
@@ -90,7 +92,8 @@ struct EmberGraphiteStatusLine: View {
             }
             .font(EmberGraphitePalette.mono(11))
             .foregroundStyle(EmberGraphitePalette.faint)
-            .help(StatusLineFormat.lineUsageTooltip(entry.status))
+            .statusLineHoverTooltipHost()
+            .help(hasContextItem ? "" : StatusLineFormat.lineUsageTooltip(entry.status))
             .task(id: statusLoadKey) {
                 if entry.isOnline {
                     await viewModel.loadAvailableModels()
@@ -216,7 +219,7 @@ struct EmberGraphiteStatusLine: View {
                     Text(item.text)
                         .monospacedDigit()
                         .foregroundStyle(stats.isWarning ? EmberGraphitePalette.red : EmberGraphitePalette.dim)
-                        .help(StatusLineFormat.contextTooltip(entry.status))
+                        .statusLineHoverTooltip(StatusLineFormat.contextTooltip(entry.status))
                 case let .subagents(info):
                     treeToggle(info: info)
                 default:

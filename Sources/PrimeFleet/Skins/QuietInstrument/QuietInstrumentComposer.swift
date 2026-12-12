@@ -730,6 +730,8 @@ struct QuietInstrumentStatusLine: View {
 
     @State private var isHeartbeatPopoverShown = false
 
+    private var hasContextItem: Bool { entry.isOnline && viewModel.contextStats != nil }
+
     private var items: [StatusLineItem] {
         let effort = viewModel.agentEffort(for: entry)
         if let status = entry.status {
@@ -783,7 +785,8 @@ struct QuietInstrumentStatusLine: View {
             }
             .font(.system(size: 11.5))
             .foregroundStyle(QuietInstrumentPalette.ink3)
-            .help(StatusLineFormat.lineUsageTooltip(entry.status))
+            .statusLineHoverTooltipHost()
+            .help(hasContextItem ? "" : StatusLineFormat.lineUsageTooltip(entry.status))
             .task(id: statusLoadKey) {
                 if entry.isOnline {
                     await viewModel.loadAvailableModels()
@@ -919,7 +922,7 @@ struct QuietInstrumentStatusLine: View {
                 .foregroundStyle(
                     stats.isWarning ? QuietInstrumentPalette.amber : QuietInstrumentPalette.ink3
                 )
-                .help(StatusLineFormat.contextTooltip(entry.status))
+                .statusLineHoverTooltip(StatusLineFormat.contextTooltip(entry.status))
 
         case .activity, .queued, .steering, .followUps:
             segmentText(item.text)

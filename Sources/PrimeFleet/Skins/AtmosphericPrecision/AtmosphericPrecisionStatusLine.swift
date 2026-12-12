@@ -18,8 +18,10 @@ struct AtmosphericPrecisionStatusLine: View {
     /// The selected entry's context stats, whichever source reported them
     /// (the shared items already fall back the same way).
     private var contextStats: ContextStats? {
-        viewModel.contextStats
+        entry.isOnline ? viewModel.contextStats : nil
     }
+
+    private var hasContextItem: Bool { contextStats != nil }
 
     private var items: [StatusLineItem] {
         let effort = viewModel.agentEffort(for: entry)
@@ -60,7 +62,8 @@ struct AtmosphericPrecisionStatusLine: View {
         }
         .font(.system(size: 11.5))
         .foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
-        .help(StatusLineFormat.lineUsageTooltip(entry.status))
+        .statusLineHoverTooltipHost()
+        .help(hasContextItem ? "" : StatusLineFormat.lineUsageTooltip(entry.status))
         .task(id: statusLoadKey) {
             if entry.isOnline {
                 await viewModel.loadAvailableModels()
@@ -209,7 +212,7 @@ struct AtmosphericPrecisionStatusLine: View {
                         : AtmosphericPrecisionPalette.textSecondary
                 )
                 .fontWeight(stats.isWarning ? .semibold : .regular)
-                .help(StatusLineFormat.contextTooltip(entry.status))
+                .statusLineHoverTooltip(StatusLineFormat.contextTooltip(entry.status))
         }
         if let info = viewModel.selectedSubagentLineInfo {
             Button {
