@@ -347,8 +347,13 @@ public final class FleetViewModel {
     }
 
     private var loadedVoiceClipSelection: VoiceClipSelection?
-    // Transcriptions follow the clip across sidebar aliases and reloads.
-    private var transcribingVoiceClips: [String: VoiceClipItem] = [:]
+    private struct VoiceTranscriptionAttempt {
+        let sessionId: String
+        var clip: VoiceClipItem
+    }
+
+    // Even a legacy clip's active retry belongs to the session that started it.
+    private var transcribingVoiceClips: [String: VoiceTranscriptionAttempt] = [:]
     private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
@@ -1290,22 +1295,22 @@ public final class FleetViewModel {
     public func retryVoiceClip(_ clipID: String, for targetKey: String? = nil) {
         guard !isViewingSubagentChild,
             let key = targetKey ?? selectedKey,
+            transcribingVoiceClips[clipID] == nil,
             let clip = voiceClipsByKey[key]?.first(where: { $0.id == clipID }),
             clip.canRetryTranscription
         else { return }
 
-        guard FileManager.default.fileExists(atPath: clip.audioURL.path) else {
-            recordVoiceClipFailure("Audio file is no longer available", clipID: clipID)
-            return
-        }
         let target = entriesByList[visibleList]?[key]
             ?? SidebarListKind.allCases.lazy.compactMap { self.entriesByList[$0]?[key] }.first
-        guard let target, clip.sessionId == nil || clip.sessionId == target.sessionId else {
-            recordVoiceClipFailure(voiceInputErrorMessage(VoiceInputError.targetMissing), clipID: clipID)
+        guard let target, clip.sessionId == nil || clip.sessionId == target.sessionId else { return }
+        guard FileManager.default.fileExists(atPath: clip.audioURL.path) else {
+            recordVoiceClipFailure("Audio file is no longer available", clipID: clipID, target: target)
             return
         }
 
-        voiceInputError = nil
+        if selectedEntry?.listID == target.listID, selectedEntry?.sessionId == target.sessionId {
+            voiceInputError = nil
+        }
         var retry = clip
         retry.isTranscribing = true
         retry.transcriptionError = nil
@@ -1314,7 +1319,7 @@ public final class FleetViewModel {
     }
 
     private func launchVoiceTranscription(clip: VoiceClipItem, target: SidebarEntry) {
-        transcribingVoiceClips[clip.id] = clip
+        transcribingVoiceClips[clip.id] = VoiceTranscriptionAttempt(sessionId: target.sessionId, clip: clip)
         voiceTranscriptionTasks.append(
             Task { [weak self] in
                 await self?.transcribeAndDeliver(clip: clip, target: target)
@@ -1369,18 +1374,20 @@ public final class FleetViewModel {
             case .failed(let error):
                 recordVoiceClipFailure(
                     "Could not deliver transcript: \(error)",
-                    clipID: clip.id, duration: elapsed
+                    clipID: clip.id, target: target, duration: elapsed
                 )
             }
         } catch {
-            recordVoiceClipFailure(voiceInputErrorMessage(error), clipID: clip.id, duration: elapsed)
+            recordVoiceClipFailure(voiceInputErrorMessage(error), clipID: clip.id, target: target, duration: elapsed)
         }
     }
 
     private func recordVoiceClipFailure(
-        _ error: String, clipID: String, duration: TimeInterval? = nil
+        _ error: String, clipID: String, target: SidebarEntry, duration: TimeInterval? = nil
     ) {
-        voiceInputError = error
+        if selectedEntry?.listID == target.listID, selectedEntry?.sessionId == target.sessionId {
+            voiceInputError = error
+        }
         updateVoiceClip(clipID: clipID) {
             $0.transcriptionError = error
             if let duration { $0.transcriptionDuration = duration }
@@ -1392,7 +1399,7 @@ public final class FleetViewModel {
     /// the merged transcript re-renders.
     private func updateVoiceClip(clipID: String, mutate: (inout VoiceClipItem) -> Void) {
         if var active = transcribingVoiceClips[clipID] {
-            mutate(&active)
+            mutate(&active.clip)
             transcribingVoiceClips[clipID] = active
         }
         for key in Array(voiceClipsByKey.keys) {
@@ -1410,10 +1417,16 @@ public final class FleetViewModel {
         let entry = selectedEntry
         let selection = entry.map { VoiceClipSelection(row: $0.listID, sessionId: $0.sessionId) }
         guard selection != loadedVoiceClipSelection else { return }
+        voiceInputError = nil
         loadedVoiceClipSelection = selection
         guard let entry else { return }
         voiceClipsByKey[entry.key] = voiceClipStore.clips(forKey: entry.key, sessionId: entry.sessionId)
-            .map { transcribingVoiceClips[$0.id] ?? $0 }
+            .map { clip in
+                guard let active = transcribingVoiceClips[clip.id], active.sessionId == entry.sessionId else {
+                    return clip
+                }
+                return active.clip
+            }
         voiceClipsRevision &+= 1
     }
 

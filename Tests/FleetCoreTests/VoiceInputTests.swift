@@ -1312,6 +1312,56 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(voiceClips(in: vm.conversationItems).map(\.id) == [old.id])
 }
 
+@Test @MainActor func legacyRetryStaysWithItsSessionAndCannotOverwriteTheNewSessionsError() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let key = "bot-alpha"
+    let lister = FakeVoiceLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "live-alpha-new", sessionId: "fake-session-alpha-new", hasLiveWorker: true),
+    ])
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let transcriber = FakeVoiceTranscriber()
+    let failure = VoiceInputError.transcriptionFailed("Fake retry failure")
+    transcriber.result = .failure(failure)
+    transcriber.onCall = { for await _ in gate.stream {} }
+    let clips = VoiceClipStore(baseDirectory: dir)
+    let legacy = try clips.save(
+        wavData: makeWavData(samples: [1_000]), targetKey: key, timestamp: isoDate("2026-03-01T09:10:00Z")
+    )
+    let recorder = FakeVoiceRecorder()
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: recorder, transcriber: transcriber, sender: FakeVoiceSender(),
+        withVoiceInput: true, voiceClipStore: clips, attacher: RebirthTranscriptAttacher(), lister: lister
+    )
+    defer { vm.stop() }
+    #expect(await waitUntil { vm.connectionState == .attached })
+    #expect(voiceClips(in: vm.conversationItems).map(\.id) == [legacy.id])
+    vm.retryVoiceClip(legacy.id)
+    #expect(await waitUntil { transcriber.calls.count == 1 })
+    #expect(voiceClips(in: vm.conversationItems).first?.isTranscribing == true)
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha-new", "status": "active"}
+    """#)
+    await vm.refreshNow()
+    #expect(vm.selectedKey == key)
+    #expect(vm.selectedEntry?.sessionId == "fake-session-alpha-new")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    #expect(voiceClips(in: vm.conversationItems).isEmpty)
+    #expect(vm.voiceInputError == nil)
+
+    let newError = VoiceInputError.recordingFailed("Fake mic error")
+    recorder.startError = newError
+    vm.startVoiceRecording(for: try #require(vm.selectedEntry))
+    #expect(vm.voiceInputError == newError.errorDescription)
+    gate.continuation.finish()
+    await vm.awaitPendingVoiceTranscriptions()
+    #expect(vm.voiceInputError == newError.errorDescription)
+    #expect(clips.clips(forKey: key).first?.transcriptionError == failure.errorDescription)
+}
+
 @Test @MainActor func failedVoiceDeliveryStaysRetryableAndRetryWakesTheNowOfflineRow() async throws {
     let dir = makeTempDir("pf-voice-delivery")
     defer { try? FileManager.default.removeItem(at: dir) }

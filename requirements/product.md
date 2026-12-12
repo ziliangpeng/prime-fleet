@@ -107,7 +107,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   the previous session still shows its tagged clips when opened from Sessions. For clips
   from older indexes, match the sidebar key and hide clips more than 60 seconds before the
   earliest timestamp in the loaded transcript. Keep clips within that grace period and
-  clips still transcribing for the selected session. With no timestamp, keep the legacy clips.
+  clips still transcribing for the selected session. Retrying a legacy clip does not bypass the
+  cutoff in a replacement session. With no timestamp, keep the legacy clips.
 - User messages: right-aligned bubbles, plain text.
 - Assistant text: left, full width, rendered Markdown (paragraphs, bullet and numbered lists, headings,
   fenced code, tables, bold/italic/inline code/links). Text is selectable.
@@ -236,8 +237,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   delivery, then a caption such as `transcribed 1.4s` after delivery. The app sends the
   transcript as steer to the original session without changing its draft; delivery waits for an
   in-flight wake (P11) and does not send to a reborn replacement.
-  An empty transcription or a transcription/delivery failure shows an inline error and leaves a
-  `Retry` action on the playable clip in every skin without requiring a new recording.
+  An empty transcription or a transcription/delivery failure leaves a `Retry` action on the
+  playable clip in every skin without requiring a new recording. Show the inline composer error
+  only if the original row and session are still selected.
 - New clips belong to the durable session selected when recording began, not the bot name
   (P5, A6). Hold saved clips back while an offline row has no loaded history or its initial
   attach is still loading an empty transcript; show them with the transcript when the load
