@@ -108,7 +108,9 @@ public final class FleetViewModel {
     public private(set) var draftsByEntry: [SidebarEntryID: String] = [:]
     public private(set) var pendingMessagesByEntry: [SidebarEntryID: [PendingMessage]] = [:]
     public private(set) var sendErrorByEntry: [SidebarEntryID: String] = [:]
-    public private(set) var sendingEntries: Set<SidebarEntryID> = []
+    public var sendingEntries: Set<SidebarEntryID> {
+        Set(inFlightSends.values.map(\.row))
+    }
     public let isDemoMode: Bool
 
     // MARK: - Side questions (issue #235)
@@ -1133,6 +1135,27 @@ public final class FleetViewModel {
         case failed(String)
     }
 
+    private struct InFlightSend {
+        var row: SidebarEntryID
+        var sessionId: String
+    }
+
+    // Keep the identity separate from the bubble: an echo can reconcile the
+    // bubble before the daemon returns the send result.
+    private var inFlightSends: [UUID: InFlightSend] = [:]
+
+    private func finishSend(_ token: UUID, didWake: Bool) -> SidebarEntry? {
+        guard let send = inFlightSends.removeValue(forKey: token) else { return nil }
+        if didWake { wakeCoordinator.endWake(send.row) }
+        guard let current = entriesByList[send.row.list]?[send.row.key],
+            current.sessionId == send.sessionId
+        else {
+            removePendingMessage(id: token, for: send.row)
+            return nil
+        }
+        return current
+    }
+
     /// Shared send pipeline for typed drafts, voice transcripts and quick replies:
     /// wakes offline rows, attaches, and records `lastSentAt`.
     /// Only a typed send supplies `draftToRestoreOnFailure`; it consumes the
@@ -1165,8 +1188,6 @@ public final class FleetViewModel {
         if draftToRestoreOnFailure != nil {
             draftsByEntry.removeValue(forKey: id)
         }
-        sendingEntries.insert(id)
-
         let baseline = computePendingBaseline(for: id, text: tagged.text, effort: tagged.effort)
         let pending = PendingMessage(
             id: trace?.id ?? UUID(),
@@ -1176,6 +1197,7 @@ public final class FleetViewModel {
             baselineMatchingCount: baseline,
             agentEffort: tagged.effort
         )
+        inFlightSends[pending.id] = InFlightSend(row: id, sessionId: entry.sessionId)
         pendingMessagesByEntry[id, default: []].append(pending)
         trace?.pendingShown()
 
@@ -1220,25 +1242,22 @@ public final class FleetViewModel {
             )
             trace?.accepted()
 
-            wakeCoordinator.endWake(id)
-            sendingEntries.remove(id)
+            guard let current = finishSend(pending.id, didWake: didWake) else { return .sent }
 
             let sentAt = now()
             var listState = state.listState(list)
-            listState.recordSent(key, at: sentAt)
+            listState.recordSent(current.key, at: sentAt)
             state.updateList(list, with: listState)
-            if entry.kind == .sessions {
-                // The roster may have confirmed a durable id while the send was in flight.
-                let currentEntry = entriesByList[.sessions]?.values.first { $0.activeSessionId == activeSessionId }
-                let effortKey = effortKey(for: currentEntry ?? entry)
+            if current.kind == .sessions {
+                let effortKey = effortKey(for: current)
                 if state.agentEffortBySession[effortKey] == nil {
                     state.agentEffortBySession[effortKey] = effort
                 }
             }
-            markEntrySeen(id)
+            markEntrySeen(current.listID)
             persistState()
             recomputeSections(list)
-            reconcilePendingMessages(for: id)
+            reconcilePendingMessages(for: current.listID)
 
             if didWake {
                 Task { [weak self] in
@@ -1249,15 +1268,16 @@ public final class FleetViewModel {
             trace?.sendFailed()
             waitingTurnTraces.removeAll { $0.turn.id == pending.id }
             if activeTurnTrace?.turn.id == pending.id { activeTurnTrace = nil }
-            wakeCoordinator.endWake(id)
-            sendingEntries.remove(id)
-            removePendingMessage(id: pending.id, for: id)
-            if let originalDraft = draftToRestoreOnFailure, draftsByEntry[id]?.isEmpty ?? true {
-                draftsByEntry[id] = originalDraft
-            }
             let message = String(describing: error)
-            if publishSendError, entriesByList[list]?[key]?.sessionId == entry.sessionId {
-                sendErrorByEntry[id] = message
+            if let current = finishSend(pending.id, didWake: didWake) {
+                let row = current.listID
+                removePendingMessage(id: pending.id, for: row)
+                if let originalDraft = draftToRestoreOnFailure, draftsByEntry[row]?.isEmpty ?? true {
+                    draftsByEntry[row] = originalDraft
+                }
+                if publishSendError {
+                    sendErrorByEntry[row] = message
+                }
             }
             return .failed(message)
         }
@@ -3236,7 +3256,7 @@ public final class FleetViewModel {
                             sideQuestionsBySession[newSideKey] = existingSide
                         }
                     }
-                    migrateSessionsRowState(from: provisionalKey, to: realKey)
+                    migrateSessionsRowState(from: provisional, to: confirmed)
                     stateChanged = true
                 }
                 provisionalSessions.removeValue(forKey: provisionalKey)
@@ -3265,9 +3285,11 @@ public final class FleetViewModel {
     /// provisional key to the real roster key (#36), mirroring the bot-rename
     /// migration: persisted list state via `SidebarListState.moveRecord`,
     /// plus the in-memory records.
-    private func migrateSessionsRowState(from oldKey: String, to newKey: String) {
-        let old = SidebarEntryID(.sessions, oldKey)
-        let new = SidebarEntryID(.sessions, newKey)
+    private func migrateSessionsRowState(from provisional: SidebarEntry, to confirmed: SidebarEntry) {
+        let old = provisional.listID
+        let new = confirmed.listID
+        let oldKey = old.key
+        let newKey = new.key
         if selectedKeys[.sessions] == oldKey {
             selectedKeys[.sessions] = newKey
         }
@@ -3303,8 +3325,8 @@ public final class FleetViewModel {
         if let sendErr = sendErrorByEntry.removeValue(forKey: old), sendErrorByEntry[new] == nil {
             sendErrorByEntry[new] = sendErr
         }
-        if sendingEntries.remove(old) != nil {
-            sendingEntries.insert(new)
+        for (token, send) in inFlightSends where send.row == old && send.sessionId == provisional.sessionId {
+            inFlightSends[token] = InFlightSend(row: new, sessionId: confirmed.sessionId)
         }
         wakeCoordinator.rekey(from: old, to: new)
     }
@@ -3361,13 +3383,12 @@ public final class FleetViewModel {
                 {
                     sendErrorByEntry[SidebarEntryID(.bots, rename.to)] = sendErr
                 }
-                if sendingEntries.remove(SidebarEntryID(.bots, rename.from)) != nil {
-                    sendingEntries.insert(SidebarEntryID(.bots, rename.to))
+                let old = SidebarEntryID(.bots, rename.from)
+                let new = SidebarEntryID(.bots, rename.to)
+                for (token, send) in inFlightSends where send.row == old {
+                    inFlightSends[token]?.row = new
                 }
-                wakeCoordinator.rekey(
-                    from: SidebarEntryID(.bots, rename.from),
-                    to: SidebarEntryID(.bots, rename.to)
-                )
+                wakeCoordinator.rekey(from: old, to: new)
             }
         }
 
