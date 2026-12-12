@@ -503,6 +503,8 @@ struct StatusLineView: View {
 
     @State private var isHeartbeatPopoverShown = false
 
+    private var hasContextItem: Bool { entry.isOnline && viewModel.contextStats != nil }
+
     private var items: [StatusLineItem] {
         let effort = viewModel.agentEffort(for: entry)
         if let status = entry.status {
@@ -577,7 +579,8 @@ struct StatusLineView: View {
                     : .caption2
             )
             .foregroundStyle(.secondary)
-            .help(StatusLineFormat.lineUsageTooltip(entry.status))
+            .statusLineHoverTooltipHost()
+            .help(hasContextItem ? "" : StatusLineFormat.lineUsageTooltip(entry.status))
             .task(id: statusLoadKey) {
                 if entry.isOnline {
                     await viewModel.loadAvailableModels()
@@ -674,7 +677,7 @@ struct StatusLineView: View {
         case let .context(stats):
             Text(item.text)
                 .foregroundStyle(stats.isWarning ? skin.statusWarning : Color.secondary)
-                .help(StatusLineFormat.contextTooltip(entry.status))
+                .statusLineHoverTooltip(StatusLineFormat.contextTooltip(entry.status))
 
         default:
             Text(item.text)

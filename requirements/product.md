@@ -140,9 +140,10 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   live subagents (P10), registered cron, queued messages (plus steering / follow-up counts), and
   the context size against the model's context window (`ctx 103k / 300k (34%)`). At >= 80% of the
   window the context item uses a warning color. Cumulative input/output tokens and cost are not
-  shown inline. Hovering over `ctx` shows the session totals (`Session total: 257k in / 2.4k out · $0.29`,
-  with cost shown only when reported). When `ctx` is absent, hover over the status line for the
-  same totals. Items that are false or empty are left out. An offline row
+  shown inline. Hovering over `ctx` for about 250 ms shows the session totals in a custom,
+  non-interactive bubble above the status line (`Session total: 257k in / 2.4k out · $0.29`,
+  with cost shown only when reported). The status line's native fallback tooltip shows the same
+  totals only when `ctx` is absent. Items that are false or empty are left out. An offline row
   can still show its known model and a read-only thinking readout. Even without `thinkingLevel`,
   known model metadata can yield a derived label or `unknown`. A root with children retains its
   roster-driven `⑂` toggle (P10). Most items come from the daemon
@@ -454,8 +455,9 @@ session data is ever deleted.
   restart: the switch changes the routed root view without recreating the app shell. Selection,
   per-row drafts and active voice-clip playback survive. A switch resets the mic button's
   focus flag, so no stale mic focus ring lingers.
-- Every skin shows cumulative `in / out` token counts in the context tooltip, with the status-line
-  tooltip as a fallback (P5).
+- In every skin, hovering over `ctx` for about 250 ms shows the session's cumulative `in / out`
+  token counts and reported cost in a custom, non-interactive bubble above the status line. The
+  status line's native fallback tooltip is available only when `ctx` is absent (P5).
 - **Classic** is the native macOS look — system sidebar vibrancy, system dividers,
   system accent — and stays visually unchanged in both light and dark mode.
 - **Field Index** is an archival paper & moss-green ledger palette: a warm sage
