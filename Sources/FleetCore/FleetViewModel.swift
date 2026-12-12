@@ -2158,9 +2158,24 @@ public final class FleetViewModel {
         let reasoning = status?.modelReasoning ?? (isAttached ? attachedStatus?.modelReasoning : nil)
         var levels = isAttached ? reportedThinkingLevels : nil
         if levels == nil, reasoning != false, let modelId,
-           let models = try? await controller.availableModels(activeSessionId: activeId),
-           let model = models.first(where: { $0.id == modelId && (provider == nil || $0.provider == provider) }) {
-            levels = ThinkingLevelMenu.levels(for: model)
+           let models = try? await controller.availableModels(activeSessionId: activeId) {
+            // Two providers can serve the same bare id (#87), so never pick
+            // one arbitrarily (#218): use the exact provider + id pair when
+            // the row reports a provider, and require a single id match
+            // otherwise. No match or an ambiguous id stays unknown and the
+            // caller defers to the attach snapshot.
+            let matches = models.filter { $0.id == modelId }
+            let model: AvailableModel?
+            if let provider {
+                // A reported provider must match exactly; never fall back to a
+                // sole bare id that belongs to a different provider.
+                model = matches.first { $0.provider == provider }
+            } else {
+                model = matches.count == 1 ? matches[0] : nil
+            }
+            if let model {
+                levels = ThinkingLevelMenu.levels(for: model)
+            }
         }
         // The attach may have finished while the model catalog was loading.
         if currentTarget?.activeSessionId == activeId, connectionState == .attached, let reportedThinkingLevels {

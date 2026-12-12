@@ -194,7 +194,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   Bots rows use Balanced. A session converted into a bot with the same durable session id keeps
   its saved tier. Changing an online session's tier adjusts its thinking level when the current
   model supports selectable levels. A change made while an online row is still attaching without
-  confirmed thinking levels takes effect once selectable levels are reported. It never switches
+  confirmed thinking levels takes effect once selectable levels are reported; the same deferral
+  applies when the roster row's bare model id matches several providers and no provider is
+  reported, until the attach confirms the model's levels. It never switches
   models. The existing thinking picker can override that level without changing the saved tier.
 
 - Side questions (issue #235) use live session context without interrupting the main turn.

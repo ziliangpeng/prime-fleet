@@ -188,6 +188,88 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     }
 }
 
+@Test @MainActor func agentEffortDefersAmbiguousBareModelIdUntilAttachResolvesLevels() async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let fixture = try EffortFixture(levels: ["off", "low", "high"], modelReasoning: true,
+                                    attachGate: gate.stream, duplicateCatalogModel: true)
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("session-alpha")
+    #expect(vm.selectedEntry?.status?.modelId == "fake-model")
+    #expect(vm.selectedEntry?.status?.modelProvider == nil)
+    #expect(vm.connectionState == .attaching)
+
+    await vm.setAgentEffort(.deep)
+    #expect(vm.selectedAgentEffort == .deep)
+    // The bare id matches two catalog providers, so no provider is picked and
+    // no premature write happens while the attach snapshot is still pending.
+    #expect(await fixture.daemon.thinkingWrites.isEmpty)
+
+    gate.continuation.finish()
+    try #require(await effortWaitUntil { vm.connectionState == .attached })
+    try #require(await effortWaitUntil { await !fixture.daemon.thinkingWrites.isEmpty })
+    #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "high")])
+    #expect(await fixture.daemon.modelWrites == 0)
+}
+
+@Test @MainActor func agentEffortUsesExactProviderMatchFromPartialStatus() async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let fixture = try EffortFixture(modelReasoning: true, attachGate: gate.stream,
+                                    duplicateCatalogModel: true, modelProvider: "provider-alpha")
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("session-alpha")
+    #expect(vm.selectedEntry?.status?.modelId == "fake-model")
+    #expect(vm.selectedEntry?.status?.modelProvider == "provider-alpha")
+    #expect(vm.connectionState == .attaching)
+
+    // The exact provider + id pair resolves provider-alpha's levels from the
+    // catalog even before the attach snapshot arrives.
+    await vm.setAgentEffort(.deep)
+    #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "high")])
+    #expect(await fixture.daemon.modelWrites == 0)
+    gate.continuation.finish()
+    try #require(await effortWaitUntil { vm.connectionState == .attached })
+    #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "high")])
+}
+
+@Test @MainActor func agentEffortDefersProviderMismatchEvenWithASingleCatalogEntry() async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let fixture = try EffortFixture(levels: ["off", "low", "high"], modelReasoning: true,
+                                    attachGate: gate.stream, modelProvider: "provider-gamma")
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("session-alpha")
+    #expect(vm.selectedEntry?.status?.modelId == "fake-model")
+    #expect(vm.selectedEntry?.status?.modelProvider == "provider-gamma")
+    #expect(vm.connectionState == .attaching)
+
+    await vm.setAgentEffort(.deep)
+    #expect(vm.selectedAgentEffort == .deep)
+    // The roster names provider-gamma but the catalog serves the id only under
+    // fake-provider, so even a sole id match is not accepted: no premature
+    // write happens while the attach snapshot is still pending.
+    #expect(await fixture.daemon.thinkingWrites.isEmpty)
+
+    gate.continuation.finish()
+    try #require(await effortWaitUntil { vm.connectionState == .attached })
+    try #require(await effortWaitUntil { await !fixture.daemon.thinkingWrites.isEmpty })
+    #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "high")])
+    #expect(await fixture.daemon.modelWrites == 0)
+}
+
 @Test @MainActor func agentEffortRequiresExplicitLevelsEvenForAReasoningModel() async throws {
     let fixture = try EffortFixture(modelReasoning: true)
     defer { fixture.cleanUp() }
@@ -338,14 +420,16 @@ private struct EffortFixture {
 
     init(levels: [String]? = nil, rosterListsSession: Bool = true, refuseThinkingWrite: Bool = false,
          modelReasoning: Bool? = nil, attachGate: AsyncStream<Void>? = nil,
-         createReportsDurableID: Bool = true, initialThinkingLevel: String = "off") throws {
+         createReportsDurableID: Bool = true, initialThinkingLevel: String = "off",
+         duplicateCatalogModel: Bool = false, modelProvider: String? = nil) throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("fake-effort-\(UUID())")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         store = StateStore(url: dir.appendingPathComponent("state.json"))
         daemon = EffortDaemon(levels: levels, rosterListsSession: rosterListsSession,
                               refuseThinkingWrite: refuseThinkingWrite, modelReasoning: modelReasoning,
                               attachGate: attachGate, createReportsDurableID: createReportsDurableID,
-                              initialThinkingLevel: initialThinkingLevel)
+                              initialThinkingLevel: initialThinkingLevel,
+                              duplicateCatalogModel: duplicateCatalogModel, modelProvider: modelProvider)
     }
 
     @MainActor func viewModel() -> FleetViewModel {
@@ -376,6 +460,8 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     let refuseThinkingWrite: Bool
     let modelReasoning: Bool?
     private let attachGate: AsyncStream<Void>?
+    private let duplicateCatalogModel: Bool
+    private let modelProvider: String?
     private var attachLevels: [String]?
     private(set) var thinkingWrites: [ThinkingWrite] = []
     private(set) var modelWrites = 0
@@ -384,7 +470,8 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     private var onEvent: (@Sendable (DaemonEventFrame) -> Void)?
 
     init(levels: [String]?, rosterListsSession: Bool, refuseThinkingWrite: Bool, modelReasoning: Bool?,
-         attachGate: AsyncStream<Void>?, createReportsDurableID: Bool, initialThinkingLevel: String) {
+         attachGate: AsyncStream<Void>?, createReportsDurableID: Bool, initialThinkingLevel: String,
+         duplicateCatalogModel: Bool, modelProvider: String?) {
         self.levels = levels
         self.attachLevels = levels
         self.attachGate = attachGate
@@ -393,6 +480,8 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
         self.modelReasoning = modelReasoning
         self.createReportsDurableID = createReportsDurableID
         self.level = initialThinkingLevel
+        self.duplicateCatalogModel = duplicateCatalogModel
+        self.modelProvider = modelProvider
     }
 
     func showSessionInRoster() { rosterListsSession = true }
@@ -400,7 +489,8 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     func listSessions() async throws -> [DaemonSessionInfo] {
         guard rosterListsSession else { return [] }
         let status = levels != nil || modelReasoning != nil
-            ? SessionStatus(modelId: "fake-model", modelReasoning: modelReasoning, thinkingLevel: level)
+            ? SessionStatus(modelId: "fake-model", modelProvider: modelProvider,
+                            modelReasoning: modelReasoning, thinkingLevel: level)
             : nil
         return [DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "session-alpha",
                                   hasLiveWorker: true, status: status)]
@@ -427,8 +517,18 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     }
 
     func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
-        [AvailableModel(provider: "fake-provider", id: "fake-model", reasoning: modelReasoning,
-                        availableThinkingLevels: levels)]
+        // Two providers serving the same bare id (#218): only an exact
+        // provider match or a unique id can tell their levels apart.
+        if duplicateCatalogModel {
+            return [
+                AvailableModel(provider: "provider-alpha", id: "fake-model", reasoning: modelReasoning,
+                               availableThinkingLevels: ["off", "low", "high"]),
+                AvailableModel(provider: "provider-beta", id: "fake-model", reasoning: modelReasoning,
+                               availableThinkingLevels: ["off", "minimal"]),
+            ]
+        }
+        return [AvailableModel(provider: "fake-provider", id: "fake-model", reasoning: modelReasoning,
+                               availableThinkingLevels: levels)]
     }
 
     func setThinkingLevel(activeSessionId: String, level: String) async throws {
