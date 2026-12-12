@@ -150,6 +150,35 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(await fixture.daemon.thinkingWrites.isEmpty)
 }
 
+@Test(arguments: [true, false])
+@MainActor func agentEffortSyncsOnceWhenAttachingSessionReportsSupportedLevels(reportsLevels: Bool) async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let fixture = try EffortFixture(attachGate: gate.stream)
+    defer { fixture.cleanUp() }
+    await fixture.daemon.setAttachLevels(reportsLevels ? ["low", "high"] : nil)
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("session-alpha")
+    #expect(vm.selectedEntry?.isOnline == true)
+    #expect(vm.selectedEntry?.status == nil)
+    #expect(vm.connectionState == .attaching)
+
+    await vm.setAgentEffort(.deep)
+    #expect(vm.selectedAgentEffort == .deep)
+    #expect(await fixture.daemon.thinkingWrites.isEmpty)
+    gate.continuation.finish()
+    try #require(await effortWaitUntil { vm.connectionState == .attached })
+    if reportsLevels {
+        try #require(await effortWaitUntil { await !fixture.daemon.thinkingWrites.isEmpty })
+        #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "high")])
+    } else {
+        #expect(await fixture.daemon.thinkingWrites.isEmpty)
+    }
+}
+
 @Test @MainActor func agentEffortRequiresExplicitLevelsEvenForAReasoningModel() async throws {
     let fixture = try EffortFixture(modelReasoning: true)
     defer { fixture.cleanUp() }
@@ -199,12 +228,12 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(vm.currentPendingMessages.isEmpty)
 }
 
-@MainActor private func effortWaitUntil(_ condition: () -> Bool) async -> Bool {
+@MainActor private func effortWaitUntil(_ condition: () async -> Bool) async -> Bool {
     let deadline = ContinuousClock.now + .seconds(5)
-    while !condition(), ContinuousClock.now < deadline {
+    while !(await condition()), ContinuousClock.now < deadline {
         try? await Task.sleep(for: .milliseconds(10))
     }
-    return condition()
+    return await condition()
 }
 
 @Test(arguments: [true, false])
@@ -238,12 +267,12 @@ private struct EffortFixture {
     let daemon: EffortDaemon
 
     init(levels: [String]? = nil, rosterListsSession: Bool = true, refuseThinkingWrite: Bool = false,
-         modelReasoning: Bool? = nil) throws {
+         modelReasoning: Bool? = nil, attachGate: AsyncStream<Void>? = nil) throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("fake-effort-\(UUID())")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         store = StateStore(url: dir.appendingPathComponent("state.json"))
         daemon = EffortDaemon(levels: levels, rosterListsSession: rosterListsSession,
-                              refuseThinkingWrite: refuseThinkingWrite, modelReasoning: modelReasoning)
+                              refuseThinkingWrite: refuseThinkingWrite, modelReasoning: modelReasoning, attachGate: attachGate)
     }
 
     @MainActor func viewModel() -> FleetViewModel {
@@ -267,14 +296,19 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     let rosterListsSession: Bool
     let refuseThinkingWrite: Bool
     let modelReasoning: Bool?
+    private let attachGate: AsyncStream<Void>?
+    private var attachLevels: [String]?
     private(set) var thinkingWrites: [ThinkingWrite] = []
     private(set) var modelWrites = 0
     private(set) var prompts: [String] = []
     private var level = "off"
     private var onEvent: (@Sendable (DaemonEventFrame) -> Void)?
 
-    init(levels: [String]?, rosterListsSession: Bool, refuseThinkingWrite: Bool, modelReasoning: Bool?) {
+    init(levels: [String]?, rosterListsSession: Bool, refuseThinkingWrite: Bool, modelReasoning: Bool?,
+         attachGate: AsyncStream<Void>?) {
         self.levels = levels
+        self.attachLevels = levels
+        self.attachGate = attachGate
         self.rosterListsSession = rosterListsSession
         self.refuseThinkingWrite = refuseThinkingWrite
         self.modelReasoning = modelReasoning
@@ -289,12 +323,15 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
                                   hasLiveWorker: true, status: status)]
     }
 
+    func setAttachLevels(_ levels: [String]?) { attachLevels = levels }
+
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
+        if let attachGate { for await _ in attachGate {} }
         self.onEvent = onEvent
         var state: [String: JSONValue] = ["thinkingLevel": .string(level)]
-        if let levels { state["availableThinkingLevels"] = .array(levels.map(JSONValue.string)) }
+        if let attachLevels { state["availableThinkingLevels"] = .array(attachLevels.map(JSONValue.string)) }
         let snapshot = DaemonSnapshot(
             activeSessionId: activeSessionId, sessionFile: nil, snapshot: .object(["state": .object(state)]),
             messages: [], lastEventSequence: nil, lastEventGeneration: nil, chunkCount: 1

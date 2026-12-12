@@ -350,6 +350,7 @@ public final class FleetViewModel {
     private var attachGeneration: UInt64 = 0
     private var attachTask: Task<Void, Never>?
     @ObservationIgnored private var attachedStatus: SessionStatus?
+    @ObservationIgnored private var pendingEffortSync: (activeId: String, effort: AgentEffort)?
     private var activeHandle: (any AttachedSessionHandle)?
     private var isStarted: Bool = false
 
@@ -1715,11 +1716,35 @@ public final class FleetViewModel {
         state.agentEffortBySession[key] = effort
         persistState()
 
+        pendingEffortSync = nil
         guard target.isOnline, let activeId = target.activeSessionId, let statusController else { return }
         statusActionError = nil
+        if currentTarget?.activeSessionId == activeId, connectionState == .attaching, target.status == nil {
+            pendingEffortSync = (activeId, effort)
+            return
+        }
         let levels = await effortThinkingLevels(activeId: activeId, status: target.status, using: statusController)
         guard state.agentEffortBySession[key] == effort,
               let level = effort.mappedThinkingLevel(supportedLevels: levels) else { return }
+        await writeThinkingLevel(level, activeId: activeId, using: statusController)
+    }
+
+    private func syncEffortAfterAttach(activeId: String) async {
+        guard let pending = pendingEffortSync, pending.activeId == activeId else { return }
+        pendingEffortSync = nil
+        guard let entry = selectedEntry, entry.activeSessionId == activeId,
+              agentEffort(for: entry) == pending.effort, let statusController,
+              let reportedThinkingLevels else { return }
+        let levels = ThinkingLevelMenu.supportedLevels(
+            availableThinkingLevels: reportedThinkingLevels,
+            modelReasoning: attachedStatus?.modelReasoning
+        )
+        guard let level = pending.effort.mappedThinkingLevel(supportedLevels: levels) else { return }
+        await writeThinkingLevel(level, activeId: activeId, using: statusController)
+    }
+
+    private func writeThinkingLevel(_ level: ThinkingLevel, activeId: String,
+                                    using statusController: any SessionStatusController) async {
         do {
             try await statusController.setThinkingLevel(activeSessionId: activeId, level: level.rawValue)
             await refreshNow()
@@ -1881,16 +1906,9 @@ public final class FleetViewModel {
             entry.isOnline,
             let activeId = entry.activeSessionId
         else { return }
+        pendingEffortSync = nil
         statusActionError = nil
-        do {
-            try await statusController.setThinkingLevel(
-                activeSessionId: activeId,
-                level: level.rawValue
-            )
-            await refreshNow()
-        } catch {
-            statusActionError = String(describing: error)
-        }
+        await writeThinkingLevel(level, activeId: activeId, using: statusController)
     }
 
     public func clearStatusActionError() {
@@ -3258,6 +3276,7 @@ public final class FleetViewModel {
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
                 self.markEntrySeen(SidebarEntryID(target.list, target.key))
                 result.handle.startDeliveringEvents()
+                await self.syncEffortAfterAttach(activeId: target.activeSessionId)
                 // The context item follows the (possibly new) attached
                 // session (issue #42), including rebirths and reconnects;
                 // the ⏱ item's heartbeats follow the same refresh (issue
@@ -3280,6 +3299,7 @@ public final class FleetViewModel {
                         reason: String(describing: error)
                     )
                 } else {
+                    self.pendingEffortSync = nil
                     self.connectionState = .error(String(describing: error))
                 }
             }
@@ -3470,6 +3490,7 @@ public final class FleetViewModel {
         streamingRenderFlushTask = nil
         stopTracingAttachment()
         currentTarget = nil
+        pendingEffortSync = nil
         attachedStatus = nil
         reconnectAttempts = 0
         let handle = activeHandle
@@ -3548,12 +3569,14 @@ public final class FleetViewModel {
             reconcilePendingMessages(for: id)
             markEntrySeen(id)
             result.handle.startDeliveringEvents()
+            await syncEffortAfterAttach(activeId: activeSessionId)
             await loadContextStats(for: id, activeSessionId: activeSessionId)
             await loadHeartbeats()
         } catch {
             // Do not abort the send if pre-send attach failed; the post-wake roster
             // refresh or user retry will attach cleanly.
             if attachGeneration == generation, currentTarget == target {
+                pendingEffortSync = nil
                 connectionState = .error(String(describing: error))
             }
         }

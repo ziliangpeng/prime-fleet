@@ -59,7 +59,9 @@ its own and never reads or writes session files behind the daemon's back.
   supported level); Balanced prefers `medium`, `low`, `high`, `minimal`, `off`, `xhigh`, then
   `max`; Deep prefers `high` (else the last supported level). Automatic writes require explicit
   supported levels from the attach snapshot or model catalog; a reasoning flag alone is not enough.
-  Empty and single-level sets cause no write.
+  Empty and single-level sets cause no write. If an online row has no status and is still
+  attaching, defer the latest effort change until its snapshot arrives, unless the user switches
+  away or sets a manual thinking level first.
   Sending a prompt does not change the thinking level or use `append_custom_message`.
   Because `set_thinking_level` also updates the daemon's global default, creating a session
   best-effort reapplies the mapped Balanced level if it detects an inherited mismatch (P9).
