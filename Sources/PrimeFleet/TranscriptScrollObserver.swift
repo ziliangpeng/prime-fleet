@@ -432,6 +432,17 @@ final class TranscriptBottomScroller {
     /// observer's coordinator.
     private(set) var isScrollingToBottom = false
 
+    /// Current measured distance from the visible area's bottom to the
+    /// document's bottom (`nil` while detached).
+    var currentBottomDistance: CGFloat? {
+        guard let scrollView, let documentView = scrollView.documentView else { return nil }
+        return ConversationFollowState.bottomDistance(
+            contentBounds: documentView.bounds,
+            visibleBounds: scrollView.contentView.bounds,
+            isFlipped: documentView.isFlipped
+        )
+    }
+
     /// Called by `TranscriptScrollObserver` when it locates the scroll view.
     fileprivate func attach(_ scrollView: NSScrollView) {
         self.scrollView = scrollView

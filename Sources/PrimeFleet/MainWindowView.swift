@@ -68,13 +68,13 @@ struct MainWindowView: View {
         // reference object instead of a captured `FocusState.Binding`.
         .onChange(of: appFocus) { _, newValue in
             if let newValue {
-                focusState.appFocus = newValue
                 if newValue != .voiceButton {
                     focusState.isVoiceButtonFocused = false
                 }
                 if newValue != .activityTrace {
-                    focusState.focusedActivityTraceControl = nil
+                    focusState.clearActivityTraceFocus()
                 }
+                focusState.appFocus = newValue
             } else if !focusState.isVoiceButtonFocused && focusState.focusedActivityTraceControl == nil {
                 focusState.appFocus = nil
             }

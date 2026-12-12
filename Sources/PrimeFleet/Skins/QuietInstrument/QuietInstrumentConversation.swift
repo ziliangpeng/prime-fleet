@@ -500,7 +500,7 @@ struct QuietInstrumentTranscriptView: View {
                     window.reset()
                     traceDisclosure.reset()
                     focusedTraceControl = nil
-                    focusState?.focusedActivityTraceControl = nil
+                    focusState?.clearActivityTraceFocus()
                     follow.resume()
                     scrollToBottom(proxy)
                     recordTailBaseline()
@@ -534,23 +534,36 @@ struct QuietInstrumentTranscriptView: View {
                         // pauses bottom-follow before scrolling so
                         // TranscriptScrollObserver does not yank the viewport
                         // back to the bottom (without raising hasNewMessages).
-                        // If the control is already near the bottom,
-                        // observeBottomDistance resumes following naturally.
                         let wasFollowing = follow.isFollowing
                         follow.userScrolled(leftBottom: true)
                         if wasFollowing {
                             window.pin(itemCount: items.count)
                         }
                         proxy.scrollTo(newControl, anchor: .center)
+                        // In a short or already-at-bottom transcript, scrollTo
+                        // may not move the clip bounds (so boundsDidChange
+                        // never fires). Re-check the measured bottom distance
+                        // on the next run-loop turn so short / bottom-anchored
+                        // transcripts stay following and unpinned.
+                        DispatchQueue.main.async {
+                            if let distance = bottomScroller.currentBottomDistance {
+                                follow.observeBottomDistance(distance)
+                                if follow.isFollowing {
+                                    window.unpin()
+                                }
+                            }
+                        }
                     }
                 }
-                .onChange(of: focusedTraceControl) { _, newControl in
-                    guard let focusState, let newControl else { return }
-                    if focusState.focusedActivityTraceControl != newControl {
-                        focusState.focusedActivityTraceControl = newControl
+                .onChange(of: focusedTraceControl) { oldControl, newControl in
+                    guard let focusState else { return }
+                    if let newControl {
+                        focusState.focusActivityTrace(newControl)
+                    } else if oldControl != nil, focusState.focusedActivityTraceControl == oldControl {
+                        // Genuine native focus loss after the button held
+                        // SwiftUI focus (click, text selection, another control).
+                        focusState.clearActivityTraceFocus()
                     }
-                    focusState.isVoiceButtonFocused = false
-                    focusState.appFocus = .activityTrace
                 }
                 .onChange(of: pendingMessages.count) { oldCount, newCount in
                     if newCount > oldCount {
@@ -580,7 +593,11 @@ struct QuietInstrumentTranscriptView: View {
     private func syncTraceFocusState() {
         guard let focusState else { return }
         let controls = traceDisclosure.focusableControls(in: windowedItems)
-        focusState.registerActivityTrace(ownerID: traceOwnerID, controls: controls) { control in
+        focusState.registerActivityTrace(
+            ownerID: traceOwnerID,
+            sessionID: sessionId,
+            controls: controls
+        ) { control in
             activateTraceControl(control)
         }
         if focusState.focusedActivityTraceControl == nil && focusedTraceControl != nil {
