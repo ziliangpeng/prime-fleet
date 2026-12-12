@@ -93,73 +93,81 @@ struct QuietInstrumentComposerView: View {
         }
     }
 
-    var body: some View {
+    private var composerWithLifecycle: some View {
         composerStack
-        .padding(.horizontal, 18)
-        .padding(.top, 6)
-        .padding(.bottom, 10)
-        .onAppear {
-            refreshSlashSession()
-            refreshMentionSession()
-            syncPopoverOpenFlag()
-        }
-        .onDisappear {
-            composerPopoverOpen.wrappedValue = false
-        }
-        .onChange(of: isRecording) { _, recording in
-            if recording {
-                // The editor is replaced by the recording view.
-                _ = slashSession.escape()
-                _ = mentionSession.escape()
-            } else {
+            .padding(.horizontal, 18)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
+            .onAppear {
+                refreshSlashSession()
+                refreshMentionSession()
+                syncPopoverOpenFlag()
+            }
+            .onDisappear {
+                composerPopoverOpen.wrappedValue = false
+            }
+            .onChange(of: isRecording) { _, recording in
+                if recording {
+                    // The editor is replaced by the recording view.
+                    _ = slashSession.escape()
+                    _ = mentionSession.escape()
+                } else {
+                    refreshSlashSession()
+                    refreshMentionSession()
+                }
+                syncPopoverOpenFlag()
+            }
+            .onChange(of: viewModel.isInlineSideQuestionComposerActive) { _, active in
+                refreshSlashSession()
+                refreshMentionSession()
+                syncPopoverOpenFlag()
+                if active, case .idle = viewModel.voiceInputState {
+                    viewModel.requestInputFocus()
+                }
+            }
+    }
+
+    private var composerWithDraftObservers: some View {
+        composerWithLifecycle
+            .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
                 refreshSlashSession()
                 refreshMentionSession()
             }
-            syncPopoverOpenFlag()
-        }
-        .onChange(of: viewModel.isInlineSideQuestionComposerActive) { _, active in
-            refreshSlashSession()
-            refreshMentionSession()
-            syncPopoverOpenFlag()
-            if active, case .idle = viewModel.voiceInputState {
-                viewModel.requestInputFocus()
+            .onChange(of: entry) { _, _ in
+                refreshSlashSession()
+                refreshMentionSession()
+                syncPopoverOpenFlag()
             }
-        }
-        .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
-            refreshSlashSession()
-            refreshMentionSession()
-        }
-        .onChange(of: entry) { _, _ in
-            refreshSlashSession()
-            refreshMentionSession()
-            syncPopoverOpenFlag()
-        }
-        .onChange(of: slashSession.isOpen) { _, _ in syncPopoverOpenFlag() }
-        .onChange(of: mentionSession.isOpen) { _, _ in syncPopoverOpenFlag() }
-        .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
-        .onChange(of: viewModel.supportedThinkingLevels) { _, _ in refreshSlashSession() }
-        .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
-        .onChange(of: cursorUTF16) { _, _ in refreshMentionSession() }
-        .onChange(of: viewModel.activeBots) { _, _ in refreshMentionSession() }
-        .onChange(of: slashSession.isOpen) { _, open in
-            if open {
-                Task { await viewModel.loadSkillCommands() }
+            .onChange(of: slashSession.isOpen) { _, open in
+                syncPopoverOpenFlag()
+                if open {
+                    Task { await viewModel.loadSkillCommands() }
+                }
             }
-        }
-        // The live wave follows the recording (issue #115's timer, restyled):
-        // bars accumulate while the recording runs, then the strip resets.
-        .task(id: recordingStartedAt) {
-            guard recordingStartedAt != nil else {
+            .onChange(of: mentionSession.isOpen) { _, _ in syncPopoverOpenFlag() }
+    }
+
+    var body: some View {
+        composerWithDraftObservers
+            .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
+            .onChange(of: viewModel.supportedThinkingLevels) { _, _ in refreshSlashSession() }
+            .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
+            .onChange(of: cursorUTF16) { _, _ in refreshMentionSession() }
+            .onChange(of: viewModel.activeBots) { _, _ in refreshMentionSession() }
+            // The live wave follows the recording (issue #115's timer, restyled):
+            // bars accumulate while the recording runs, then the strip resets.
+            .task(id: recordingStartedAt) {
+                guard recordingStartedAt != nil else {
+                    liveWave = []
+                    return
+                }
                 liveWave = []
-                return
+                while !Task.isCancelled {
+                    liveWave.append(4 + CGFloat.random(in: 0...18))
+                    if liveWave.count > 70 { liveWave.removeFirst() }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
             }
-            liveWave = []
-            while !Task.isCancelled {
-                liveWave.append(4 + CGFloat.random(in: 0...18))
-                if liveWave.count > 70 { liveWave.removeFirst() }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-        }
     }
 
     // MARK: - Composer card
