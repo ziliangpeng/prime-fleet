@@ -426,7 +426,7 @@ private func fakeSnapshot(
 
     #expect(sender.recordedOpens().count == 1)
     #expect(sender.recordedSends() == [
-        FakeSender.SendCall(activeSessionId: "woken-gamma-8", message: "Hello again", mode: .steer),
+        FakeSender.SendCall(activeSessionId: "woken-gamma-8", message: "[agent-effort: balanced]\nHello again", mode: .steer),
     ])
 }
 

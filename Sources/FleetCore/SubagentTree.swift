@@ -268,7 +268,7 @@ public struct SubagentForest: Sendable {
             outcome: outcome(of: row),
             workerLoaded: row.hasLiveWorker,
             modelName: row.status?.modelName,
-            taskText: row.firstMessage,
+            taskText: row.firstMessage.map { AgentEffortTag.strip(from: $0).text },
             rlmChildId: row.rlmChildId,
             answerPreview: row.answerPreview,
             createdAt: row.createdAt,

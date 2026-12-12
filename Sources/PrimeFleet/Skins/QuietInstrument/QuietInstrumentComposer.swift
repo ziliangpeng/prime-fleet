@@ -731,6 +731,7 @@ struct QuietInstrumentStatusLine: View {
     @State private var isHeartbeatPopoverShown = false
 
     private var items: [StatusLineItem] {
+        let effort = viewModel.agentEffort(for: entry)
         if let status = entry.status {
             return StatusLineFormat.items(
                 status,
@@ -738,10 +739,11 @@ struct QuietInstrumentStatusLine: View {
                 subagents: viewModel.selectedSubagentLineInfo,
                 heartbeats: viewModel.heartbeatJobs,
                 thinkingDisplay: viewModel.thinkingDisplay,
+                agentEffort: effort,
                 isOnline: entry.isOnline
             )
         }
-        var fallback: [StatusLineItem] = []
+        var fallback: [StatusLineItem] = [.effort(effort)]
         if let subagents = viewModel.selectedSubagentLineInfo {
             fallback.append(.subagents(subagents))
         }
@@ -856,6 +858,17 @@ struct QuietInstrumentStatusLine: View {
             } else {
                 segmentText(name)
             }
+
+        case let .effort(effort):
+            AgentEffortMenu(current: effort, onSelect: { choice in
+                Task { await viewModel.setAgentEffort(choice, for: entry) }
+            }) {
+                Text(effort.compactLabel)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
 
         case .thinking:
             let display = viewModel.thinkingDisplay

@@ -22,6 +22,7 @@ struct AtmosphericPrecisionStatusLine: View {
     }
 
     private var items: [StatusLineItem] {
+        let effort = viewModel.agentEffort(for: entry)
         if let status = entry.status {
             return StatusLineFormat.items(
                 status,
@@ -29,10 +30,11 @@ struct AtmosphericPrecisionStatusLine: View {
                 subagents: viewModel.selectedSubagentLineInfo,
                 heartbeats: viewModel.heartbeatJobs,
                 thinkingDisplay: viewModel.thinkingDisplay,
+                agentEffort: effort,
                 isOnline: entry.isOnline
             )
         }
-        var fallback: [StatusLineItem] = []
+        var fallback: [StatusLineItem] = [.effort(effort)]
         if let subagents = viewModel.selectedSubagentLineInfo {
             fallback.append(.subagents(subagents))
         }
@@ -113,6 +115,16 @@ struct AtmosphericPrecisionStatusLine: View {
             } else {
                 Text(name)
             }
+
+        case let .effort(effort):
+            AgentEffortMenu(current: effort, onSelect: { choice in
+                Task { await viewModel.setAgentEffort(choice, for: entry) }
+            }) {
+                Text(effort.compactLabel)
+                    .foregroundStyle(AtmosphericPrecisionPalette.textSecondary)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
 
         case .thinking:
             let display = viewModel.thinkingDisplay

@@ -49,7 +49,22 @@ its own and never reads or writes session files behind the daemon's back.
   best-effort `detach` before closing the socket, in case the daemon registered the attachment.
 - Send genuine user messages through the daemon's `prompt` command with
   `queueIfBusy: true`; composer sends, quick replies and voice transcripts use
-  `streamingBehavior: steer` (P6).
+  `streamingBehavior: steer` (P6). For non-slash prompts, add one leading
+  `[agent-effort: interactive|balanced|deep]` line unless a valid effort line is already present.
+  Transcript projection strips one recognized leading line (LF or CRLF) and retains its tier as
+  message metadata; pending bubbles reconcile against clean text and the wire tier, and latency
+  tracing compares against the wire echo. Unknown tags and tags later in the message are left intact.
+- Changing Agent Effort on an online session uses `set_thinking_level` only, then refreshes
+  the roster on success. Interactive prefers `off`, `minimal`, then `low` (else the first
+  supported level); Balanced prefers `medium`, `low`, `high`, `minimal`, `off`, `xhigh`, then
+  `max`; Deep prefers `high` (else the last supported level). Automatic writes require explicit
+  supported levels from the attach snapshot or model catalog; a reasoning flag alone is not enough.
+  Empty and single-level sets cause no write. If an online row is still attaching without confirmed
+  thinking levels, defer the latest effort change until its snapshot arrives, unless the user switches
+  away or sets a manual thinking level first.
+  Sending a prompt does not change the thinking level or use `append_custom_message`.
+  Because `set_thinking_level` also updates the daemon's global default, creating a session
+  best-effort reapplies the mapped Balanced level if it detects an inherited mismatch (P9).
 - An offline bot is opened through the daemon the same way the terminal UI resumes a saved session.
 - `prime-agent send` is not used (it delivers an agent-to-agent message).
 - UI views use the shared view model. Daemon-backed `FleetCore` services use `DaemonClient`
@@ -70,9 +85,9 @@ its own and never reads or writes session files behind the daemon's back.
   `turn_start` followed by `turn_end`; a bare speculative `turn_start` leaves it open for the next run.
   A send without an attachment or whose attachment is lost is also `unobserved`; missing spans are
   omitted. Projection spans measure the model publishing to the UI, not screen paint.
-- Trace records allow only generated trace IDs, timing, fixed event/mode/outcome labels, flags,
-  and tool/coalescer counts. Never include any conversation or reasoning content, tool arguments or
-  output, session names or keys, paths, or credentials. No abort control is implemented, so the
+- Trace records allow only generated trace IDs, timing, fixed event/mode/outcome labels, the
+  selected `agent_effort` tier, flags, and tool/coalescer counts. Never include any conversation
+  or reasoning content, tool arguments or output, session names or keys, paths, or credentials. No abort control is implemented, so the
   optional abort-click and visual-stop fields are omitted.
 
 ## A4. Roster — CONFIRMED
@@ -109,7 +124,8 @@ client disconnects; the app can attach alongside a terminal client. Event render
             "selected": "bot-alpha" },
   "sessions": { "pinned": ["session-42"], "lastSentAt": {}, "lastSeenAt": {}, "selected": "session-42" },
   "sidebarList": "bots",
-  "sidebarVisible": true }
+  "sidebarVisible": true,
+  "agentEffortBySession": { "session-42": "deep" } }
 ```
 
 Both sidebar lists are stored the same way (issue #11): a `bots` object keyed by bot name and a
@@ -119,6 +135,10 @@ safe defaults, so state files written before the Sessions list existed keep
 working. Version 1 files carried the Bots list in flat top-level
 `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields; they are still read (never losing data from
 an existing file) and the first save rewrites them in the unified object form.
+
+`agentEffortBySession` stores each selected tier under the durable session id, or the sidebar
+key if no id is available. A bot row and session row with the same durable id share the tier.
+Older files without this field load an empty map; a session without a stored tier uses Balanced.
 
 Records of retired bots are kept. If a roster entry lists `previousNames`, records under an old name move
 to the new name.

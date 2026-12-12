@@ -245,7 +245,7 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
     #expect(vm.canSendQuickReply(for: "bot-alpha"))
     await vm.sendQuickReply("  OK\n")
 
-    #expect(await sender.sends == [.init(activeSessionId: "live-alpha", message: "OK", mode: .steer)])
+    #expect(await sender.sends == [.init(activeSessionId: "live-alpha", message: "[agent-effort: balanced]\nOK", mode: .steer)])
     #expect(await sender.openedPaths.isEmpty)
     #expect(vm.draft(for: "bot-alpha") == draft)
     #expect(vm.pendingMessages(for: "bot-alpha").map(\.text) == ["OK"])
@@ -290,7 +290,7 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
     await reply.value
 
     #expect(await sender.openedPaths == [dir.appendingPathComponent("fake-beta.jsonl").path])
-    #expect(await sender.sends == [.init(activeSessionId: "woken-beta", message: "OK", mode: .followUp)])
+    #expect(await sender.sends == [.init(activeSessionId: "woken-beta", message: "[agent-effort: balanced]\nOK", mode: .followUp)])
     #expect(!vm.isWaking("bot-beta"))
     #expect(vm.draft(for: "bot-beta") == "Draft for another row")
 }
@@ -327,7 +327,7 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
     sendGate.continuation.finish()
     await first.value
 
-    #expect(await sender.sends == [.init(activeSessionId: "live-alpha", message: "OK", mode: .steer)])
+    #expect(await sender.sends == [.init(activeSessionId: "live-alpha", message: "[agent-effort: balanced]\nOK", mode: .steer)])
     #expect(vm.pendingMessages(for: "bot-alpha").count == 1)
     #expect(vm.canSendQuickReply(for: "bot-alpha"))
 }

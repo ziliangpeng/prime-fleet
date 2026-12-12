@@ -43,7 +43,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - The Sessions list shows root sessions (`rlmDepth` 0) from the daemon session list that are not
   active `fleet.json` entries and are not archived; drafts and live/saved sessions are shown,
   subagents are never shown. A session's display name is its `sessionName`; an unnamed session
-  shows the first characters of its first message (single line, truncated) in italics.
+  shows the first characters of its first message (single line, truncated) in italics, omitting
+  a valid leading Agent Effort tag.
 - Ctrl+Tab toggles between Bots and Sessions, also while the input bar has focus (the composer
   inserts no tab and keyboard focus does not move). `Cmd+E` (and Sidebar → Switch List) toggles the
   same way — a left-hand alternative that also works while the input bar has focus (the app's Edit
@@ -165,6 +166,13 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   `backend decides` for a routing alias. These are read-only, as is `unknown` while no levels
   are available. If multiple levels are selectable but `off` is not, the readout indicates
   `always on` without offering an off choice.
+- All five skins show a compact **Agent Effort** menu for the selected session, even when it is
+  offline or has no daemon status. It offers `⚡ Interactive`, `⚖️ Balanced` (the default), and
+  `🔬 Deep`, with a checkmark on the saved tier. Changing an online session's tier adjusts its
+  thinking level when the current model supports selectable levels. A change made while an online
+  row is still attaching without confirmed thinking levels takes effect once selectable levels
+  are reported. It never switches models. The existing thinking picker can override that level
+  without changing the saved tier.
 
 ## P6. Input — CONFIRMED
 
@@ -179,6 +187,10 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - A sent message appears as a pending bubble until it shows up in the transcript.
 - On failure the text stays in the input and an error line is shown.
 - Messages arrive at the target as genuine **user** messages (not agent-to-agent messages).
+- Typed prompts, voice transcripts, and quick replies carry the selected session's Agent Effort
+  as a leading `[agent-effort: <tier>]` line on the wire. Slash commands and prompts that already
+  carry a valid effort line are sent unchanged. Pending and transcript bubbles hide that one
+  leading line. Sending never reapplies a thinking level, so a manual override stays in place.
 - Sending to an offline row wakes it automatically and shows `waking…` meanwhile.
 - Per-row drafts are kept while the app runs.
 - Each of the five composers has a one-click **OK** quick reply. It sends `OK` as steer,
@@ -285,6 +297,9 @@ Developer ID signing.
   stays open; a create already in flight disables Create, so a double-click never creates two
   sessions; a second quick trigger while a create is in flight does nothing (no second create, no
   sheet). A failed quick create opens the sheet with the error.
+- The new session starts with **Balanced** Agent Effort. If it inherited a different thinking
+  level from the daemon's global default, the app best-effort restores the current model's mapped
+  Balanced level where supported. A failed thinking-level update does not fail session creation.
 - The new session is a normal non-bot session; it is not added to `fleet.json`.
 
 
@@ -332,7 +347,8 @@ Developer ID signing.
   bar; Ember & Graphite uses the shared menu / `Cmd+Option+I` shortcut
   (no footer `⑂` button in the child view). Nothing is ever sent to a child. An unloaded or
   finished child shows a summary page only: full task plus a final answer preview (from the
-  parent's child-terminal notice data or the roster row); no wake, no load button. When a viewed
+  parent's child-terminal notice data or the roster row); no wake, no load button. Both the
+  live and summary task views omit a valid leading Agent Effort tag. When a viewed
   descendant disappears, the view model falls back to its parent if still listed, otherwise to
   the root, and records a notice if the previous path identifies the missing child. Classic,
   Field Index, and Quiet Instrument show the notice only when falling back to the root.

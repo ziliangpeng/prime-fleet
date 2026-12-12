@@ -549,7 +549,7 @@ private func makeVoiceViewModel(
     #expect(sender.recordedSends() == [
         FakeVoiceSender.SendCall(
             activeSessionId: "live-alpha",
-            message: "Hello from voice.",
+            message: "[agent-effort: balanced]\nHello from voice.",
             mode: .steer
         )
     ])
@@ -678,7 +678,7 @@ private func makeVoiceViewModel(
     #expect(vm.voiceInputError == nil)
     await vm.stopAndSendVoiceRecording()
     await vm.awaitPendingVoiceTranscriptions()
-    #expect(sender.recordedSends().map(\.message) == ["Second try works"])
+    #expect(sender.recordedSends().map(\.message) == ["[agent-effort: balanced]\nSecond try works"])
     #expect(vm.voiceInputState == .idle)
     #expect(recorder.recordedFiles.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
 }
@@ -754,7 +754,7 @@ private func makeVoiceViewModel(
     #expect(recorder.stopCount == 1)
     #expect(transcriber.calls.count == 1)
     #expect(sender.recordedSends() == [
-        .init(activeSessionId: "live-beta", message: "Hello from voice.", mode: .steer)
+        .init(activeSessionId: "live-beta", message: "[agent-effort: balanced]\nHello from voice.", mode: .steer)
     ])
 
     await vm.toggleVoiceRecording()
@@ -907,7 +907,7 @@ private func makeVoiceViewModel(
     await vm.awaitPendingVoiceTranscriptions()
     #expect(sender.recordedOpens().count == 1)
     #expect(sender.recordedSends() == [
-        .init(activeSessionId: "woken-alpha", message: "Send after wake.", mode: .steer)
+        .init(activeSessionId: "woken-alpha", message: "[agent-effort: balanced]\nSend after wake.", mode: .steer)
     ])
     #expect(vm.voiceInputError == nil)
     let clip = try #require(vm.voiceClipsByKey[alpha.key]?.first)
@@ -947,7 +947,7 @@ private func makeVoiceViewModel(
     await vm.awaitPendingVoiceTranscriptions()
     #expect(sender.recordedOpens().isEmpty)
     #expect(sender.recordedSends() == [
-        .init(activeSessionId: "live-alpha", message: "Already online.", mode: .steer)
+        .init(activeSessionId: "live-alpha", message: "[agent-effort: balanced]\nAlready online.", mode: .steer)
     ])
 }
 
@@ -1010,7 +1010,7 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     // `Date` arithmetic at epoch magnitude rounds to ~1e-7, so the exact
     // 1.4 s the fake clock advanced is compared with a tight tolerance.
     #expect(abs((finished[0].transcriptionDuration ?? -1) - 1.4) < 0.001)
-    #expect(sender.recordedSends().map(\.message) == ["Hello from a fake bot."])
+    #expect(sender.recordedSends().map(\.message) == ["[agent-effort: balanced]\nHello from a fake bot."])
     #expect(vm.voiceInputError == nil)
 
     // The duration is persisted in the store, so it survives a reload.
@@ -1110,7 +1110,7 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     let betaAttached = await waitUntil { vm.connectionState == .attached }
     #expect(betaAttached)
     #expect(voiceClips(in: vm.conversationItems).isEmpty)
-    #expect(sender.recordedSends().map(\.message) == ["Sent to the recorded row"])
+    #expect(sender.recordedSends().map(\.message) == ["[agent-effort: balanced]\nSent to the recorded row"])
     #expect(sender.recordedSends().first?.activeSessionId == "live-alpha")
     vm.select(alpha.key)
     // Held back while alpha's transcript reloads (issue #157)…
@@ -1188,7 +1188,7 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(restarted.voiceInputError == nil)
     #expect(restarted.voiceClipStore.clips(forKey: key).first?.transcriptionError == nil)
     #expect(transcriber.calls.map(\.audioPath) == [failed.audioURL.path, failed.audioURL.path])
-    #expect(sender.recordedSends() == [.init(activeSessionId: "live-alpha", message: "Recovered transcript.", mode: .steer)])
+    #expect(sender.recordedSends() == [.init(activeSessionId: "live-alpha", message: "[agent-effort: balanced]\nRecovered transcript.", mode: .steer)])
     #expect(recorder.startCount == 1)
 }
 
@@ -1260,7 +1260,7 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     await vm.awaitPendingVoiceTranscriptions()
 
     #expect(sender.recordedOpens().count == 1)
-    #expect(sender.recordedSends() == [.init(activeSessionId: "woken-alpha", message: "Send this transcript.", mode: .steer)])
+    #expect(sender.recordedSends() == [.init(activeSessionId: "woken-alpha", message: "[agent-effort: balanced]\nSend this transcript.", mode: .steer)])
     #expect(vm.voiceClipsByKey[key]?.first?.canRetryTranscription == false)
     #expect(vm.voiceClipStore.clips(forKey: key).first?.transcriptionError == nil)
     #expect(vm.voiceInputError == nil)

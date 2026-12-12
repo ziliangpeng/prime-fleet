@@ -5,7 +5,7 @@
 ///
 /// Every field is optional so older daemons whose `list` rows lack them keep
 /// working: a row with none of these fields decodes to `nil` and the status
-/// line simply stays hidden.
+/// line still offers local controls such as Agent Effort.
 import Foundation
 
 /// The status fields of one daemon `list` row, as reported by the roster
@@ -149,6 +149,7 @@ public enum StatusLineItem: Equatable, Sendable {
     case model(String)
     /// The thinking level; a menu switching it (issue #38).
     case thinking(String)
+    case effort(AgentEffort)
     /// The most specific current activity detail.
     case activity(String)
     /// Running subagents (issue #38); issue #50 turns it into the subagent
@@ -176,6 +177,7 @@ public enum StatusLineItem: Equatable, Sendable {
         switch self {
         case let .model(name): return name
         case let .thinking(level): return "thinking \(level)"
+        case let .effort(effort): return effort.compactLabel
         case let .activity(detail): return detail
         case let .subagents(info):
             if let info {
@@ -221,6 +223,7 @@ public enum StatusLineFormat {
         subagents: SubagentLineInfo? = nil,
         heartbeats: [HeartbeatJob] = [],
         thinkingDisplay: ThinkingLevelDisplay? = nil,
+        agentEffort: AgentEffort? = nil,
         isOnline: Bool
     ) -> [StatusLineItem] {
         var items: [StatusLineItem] = []
@@ -240,6 +243,9 @@ public enum StatusLineFormat {
             hasThinkingLevel || !display.isInteractive || (thinkingDisplay != nil && hasModel)
         {
             items.append(.thinking(display.valueText))
+        }
+        if let agentEffort {
+            items.append(.effort(agentEffort))
         }
         guard isOnline else {
             // The subagent tree is roster-driven and works while the root is

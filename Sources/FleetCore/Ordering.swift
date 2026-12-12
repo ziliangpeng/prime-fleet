@@ -202,6 +202,8 @@ public struct AppState: Equatable, Sendable {
     /// Optional voice clip retention cap (issue #169), `>= 1`. `nil` means
     /// `VoiceClipStore.defaultMaxClips` (200).
     public var voiceClipsMaxCount: Int?
+    /// Agent Effort keyed by durable session id (sidebar key when unavailable).
+    public var agentEffortBySession: [String: AgentEffort]
 
     public init(
         version: Int = currentVersion,
@@ -217,7 +219,8 @@ public struct AppState: Equatable, Sendable {
         archivedSessionKeys: [String] = [],
         voiceInput: VoiceInputConfig? = nil,
         voiceClipsDirectory: String? = nil,
-        voiceClipsMaxCount: Int? = nil
+        voiceClipsMaxCount: Int? = nil,
+        agentEffortBySession: [String: AgentEffort] = [:]
     ) {
         self.version = version
         self.pinned = pinned
@@ -233,6 +236,7 @@ public struct AppState: Equatable, Sendable {
         self.voiceInput = voiceInput
         self.voiceClipsDirectory = voiceClipsDirectory
         self.voiceClipsMaxCount = voiceClipsMaxCount
+        self.agentEffortBySession = agentEffortBySession
     }
 }
 
@@ -252,6 +256,7 @@ extension AppState: Codable {
         case voiceInput
         case voiceClipsDirectory
         case voiceClipsMaxCount
+        case agentEffortBySession
     }
 
     /// Tolerates missing keys (the file is user-editable) but stays strict
@@ -294,6 +299,7 @@ extension AppState: Codable {
         // instead of failing the whole state.
         voiceClipsDirectory = (try? c.decodeIfPresent(String.self, forKey: .voiceClipsDirectory)) ?? nil
         voiceClipsMaxCount = (try? c.decodeIfPresent(Int.self, forKey: .voiceClipsMaxCount)) ?? nil
+        agentEffortBySession = try c.decodeIfPresent([String: AgentEffort].self, forKey: .agentEffortBySession) ?? [:]
     }
 
     /// Writes only the unified form (issue #11): both lists as objects, the
@@ -317,6 +323,9 @@ extension AppState: Codable {
         try c.encodeIfPresent(voiceInput, forKey: .voiceInput)
         try c.encodeIfPresent(voiceClipsDirectory, forKey: .voiceClipsDirectory)
         try c.encodeIfPresent(voiceClipsMaxCount, forKey: .voiceClipsMaxCount)
+        if !agentEffortBySession.isEmpty {
+            try c.encode(agentEffortBySession, forKey: .agentEffortBySession)
+        }
     }
 }
 

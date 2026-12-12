@@ -349,6 +349,8 @@ public final class FleetViewModel {
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
     private var attachTask: Task<Void, Never>?
+    @ObservationIgnored private var attachedStatus: SessionStatus?
+    @ObservationIgnored private var pendingEffortSync: (activeId: String, effort: AgentEffort)?
     private var activeHandle: (any AttachedSessionHandle)?
     private var isStarted: Bool = false
 
@@ -1050,9 +1052,12 @@ public final class FleetViewModel {
         guard let entry = entriesByList[list]?[key] else { return .targetMissing }
         guard !sendingEntries.contains(id), !wakeCoordinator.isWaking(id) else { return .busy }
 
+        let effort = agentEffort(for: entry)
+        let wireMessage = AgentEffortTag.prepend(effort, to: messageText)
+        let tagged = AgentEffortTag.strip(from: wireMessage)
         let trace = turnLatencyTracer.map {
             TurnLatencyTracer.Turn(tracer: $0, wasOffline: !entry.isOnline || entry.activeSessionId == nil,
-                                   wasBusy: isWorking(entry), mode: mode)
+                                   wasBusy: isWorking(entry), mode: mode, agentEffort: effort)
         }
         sendErrorByEntry.removeValue(forKey: id)
         if draftToRestoreOnFailure != nil {
@@ -1060,13 +1065,14 @@ public final class FleetViewModel {
         }
         sendingEntries.insert(id)
 
-        let baseline = computePendingBaseline(for: id, text: messageText)
+        let baseline = computePendingBaseline(for: id, text: tagged.text, effort: tagged.effort)
         let pending = PendingMessage(
             id: trace?.id ?? UUID(),
-            text: messageText,
+            text: tagged.text,
             mode: mode,
             sentAt: now(),
-            baselineMatchingCount: baseline
+            baselineMatchingCount: baseline,
+            agentEffort: tagged.effort
         )
         pendingMessagesByEntry[id, default: []].append(pending)
         trace?.pendingShown()
@@ -1089,11 +1095,7 @@ public final class FleetViewModel {
                 // the exact baseline (this text's matches in the transcript
                 // plus earlier pendings) can replace the pre-wake estimate —
                 // required for exact pending-bubble reconciliation (#62).
-                updatePendingBaseline(
-                    id: pending.id,
-                    for: id,
-                    text: messageText
-                )
+                updatePendingBaseline(id: pending.id, for: id)
                 activeSessionId = wokenId
             }
 
@@ -1101,7 +1103,8 @@ public final class FleetViewModel {
                 trace.dispatched()
                 if currentTarget?.activeSessionId == activeSessionId, connectionState == .attached {
                     waitingTurnTraces.append(WaitingTurnTrace(
-                        turn: trace, sentText: messageText,
+                        // traceUserEcho compares the trimmed wire text, before transcript projection.
+                        turn: trace, sentText: wireMessage.trimmingCharacters(in: .whitespacesAndNewlines),
                         awaitingPreviousAgentEnd: trace.wasBusy
                     ))
                 } else {
@@ -1110,7 +1113,7 @@ public final class FleetViewModel {
             }
             try await sender.send(
                 activeSessionId: activeSessionId,
-                message: messageText,
+                message: wireMessage,
                 mode: mode
             )
             trace?.accepted()
@@ -1694,6 +1697,83 @@ public final class FleetViewModel {
         )
     }
 
+    private func effortKey(for entry: SidebarEntry) -> String {
+        // SidebarEntry already falls back to its key when the durable id is missing.
+        entry.sessionId
+    }
+
+    public func agentEffort(for entry: SidebarEntry) -> AgentEffort {
+        state.agentEffortBySession[effortKey(for: entry)] ?? .balanced
+    }
+
+    public var selectedAgentEffort: AgentEffort {
+        selectedEntry.map { agentEffort(for: $0) } ?? .balanced
+    }
+
+    public func setAgentEffort(_ effort: AgentEffort, for entry: SidebarEntry? = nil) async {
+        guard let target = entry ?? selectedEntry else { return }
+        let key = effortKey(for: target)
+        state.agentEffortBySession[key] = effort
+        persistState()
+
+        pendingEffortSync = nil
+        guard target.isOnline, let activeId = target.activeSessionId, let statusController else { return }
+        statusActionError = nil
+        let levels = await effortThinkingLevels(activeId: activeId, status: target.status, using: statusController)
+        guard state.agentEffortBySession[key] == effort else { return }
+        if levels.isEmpty, currentTarget?.activeSessionId == activeId, connectionState == .attaching {
+            pendingEffortSync = (activeId, effort)
+            return
+        }
+        guard let level = effort.mappedThinkingLevel(supportedLevels: levels) else { return }
+        await writeThinkingLevel(level, activeId: activeId, using: statusController)
+    }
+
+    private func syncEffortAfterAttach(activeId: String) async {
+        guard let pending = pendingEffortSync, pending.activeId == activeId else { return }
+        pendingEffortSync = nil
+        guard let entry = selectedEntry, entry.activeSessionId == activeId,
+              agentEffort(for: entry) == pending.effort, let statusController,
+              let reportedThinkingLevels else { return }
+        let levels = ThinkingLevelMenu.supportedLevels(
+            availableThinkingLevels: reportedThinkingLevels,
+            modelReasoning: attachedStatus?.modelReasoning
+        )
+        guard let level = pending.effort.mappedThinkingLevel(supportedLevels: levels) else { return }
+        await writeThinkingLevel(level, activeId: activeId, using: statusController)
+    }
+
+    private func writeThinkingLevel(_ level: ThinkingLevel, activeId: String,
+                                    using statusController: any SessionStatusController) async {
+        do {
+            try await statusController.setThinkingLevel(activeSessionId: activeId, level: level.rawValue)
+            await refreshNow()
+        } catch {
+            statusActionError = String(describing: error)
+        }
+    }
+
+    private func effortThinkingLevels(
+        activeId: String, status: SessionStatus?, using controller: SessionStatusController
+    ) async -> [ThinkingLevel] {
+        let isAttached = currentTarget?.activeSessionId == activeId && connectionState == .attached
+        let modelId = status?.modelId ?? (isAttached ? attachedStatus?.modelId : nil)
+        let provider = status?.modelProvider ?? (isAttached ? attachedStatus?.modelProvider : nil)
+        let reasoning = status?.modelReasoning ?? (isAttached ? attachedStatus?.modelReasoning : nil)
+        var levels = isAttached ? reportedThinkingLevels : nil
+        if levels == nil, reasoning != false, let modelId,
+           let models = try? await controller.availableModels(activeSessionId: activeId),
+           let model = models.first(where: { $0.id == modelId && (provider == nil || $0.provider == provider) }) {
+            levels = ThinkingLevelMenu.levels(for: model)
+        }
+        // The attach may have finished while the model catalog was loading.
+        if currentTarget?.activeSessionId == activeId, connectionState == .attached, let reportedThinkingLevels {
+            levels = reportedThinkingLevels
+        }
+        guard let levels else { return [] }
+        return ThinkingLevelMenu.supportedLevels(availableThinkingLevels: levels, modelReasoning: reasoning)
+    }
+
     public var thinkingDisplay: ThinkingLevelDisplay {
         ThinkingLevelDisplay.resolve(
             supportedLevels: supportedThinkingLevels,
@@ -1830,16 +1910,9 @@ public final class FleetViewModel {
             entry.isOnline,
             let activeId = entry.activeSessionId
         else { return }
+        pendingEffortSync = nil
         statusActionError = nil
-        do {
-            try await statusController.setThinkingLevel(
-                activeSessionId: activeId,
-                level: level.rawValue
-            )
-            await refreshNow()
-        } catch {
-            statusActionError = String(describing: error)
-        }
+        await writeThinkingLevel(level, activeId: activeId, using: statusController)
     }
 
     public func clearStatusActionError() {
@@ -2618,8 +2691,41 @@ public final class FleetViewModel {
 
         setVisibleList(.sessions)
         select(key)
+        if let entry = entriesByList[.sessions]?[key] {
+            await initializeNewSessionEffort(entry, activeId: created.activeSessionId)
+        }
         inputFocusRequestID &+= 1
         return true
+    }
+
+    private func initializeNewSessionEffort(_ entry: SidebarEntry, activeId: String) async {
+        let key = effortKey(for: entry)
+        state.agentEffortBySession[key] = .balanced
+        persistState()
+        guard let statusController else { return }
+
+        // A provisional row may have no roster status yet; the new attachment
+        // can supply both the inherited level and the model's supported levels.
+        if currentTarget?.activeSessionId == activeId, connectionState == .attaching {
+            await attachTask?.value
+        }
+        let isAttached = currentTarget?.activeSessionId == activeId && connectionState == .attached
+        let status = entriesByList[.sessions]?.values.first(where: { $0.activeSessionId == activeId })?.status
+            ?? entry.status
+        guard let currentLevel = (isAttached ? attachedStatus?.thinkingLevel : nil) ?? status?.thinkingLevel else {
+            return
+        }
+        let levels = await effortThinkingLevels(activeId: activeId, status: status, using: statusController)
+        guard agentEffort(for: entry) == .balanced,
+              let target = AgentEffort.balanced.mappedThinkingLevel(supportedLevels: levels),
+              target.rawValue != currentLevel else { return }
+        do {
+            try await statusController.setThinkingLevel(activeSessionId: activeId, level: target.rawValue)
+            await refreshNow()
+        } catch {
+            // Creating the session succeeded even if restoring its thinking level failed.
+            statusActionError = String(describing: error)
+        }
     }
 
     /// Outcome of `quickCreateSession`: what happened, so a double trigger
@@ -2773,6 +2879,10 @@ public final class FleetViewModel {
         var listState = state.listState(.sessions)
         listState.moveRecord(from: oldKey, to: newKey)
         state.updateList(.sessions, with: listState)
+        if let effort = state.agentEffortBySession.removeValue(forKey: oldKey),
+           state.agentEffortBySession[newKey] == nil {
+            state.agentEffortBySession[newKey] = effort
+        }
         if unreadByList[.sessions]?.remove(oldKey) != nil {
             unreadByList[.sessions]?.insert(newKey)
         }
@@ -3164,11 +3274,13 @@ public final class FleetViewModel {
                 // The thinking-level menu needs the session's supported levels
                 // (issue #38); absent in older snapshots.
                 self.reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
+                self.attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
                 self.connectionState = .attached
                 self.reconnectAttempts = 0
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
                 self.markEntrySeen(SidebarEntryID(target.list, target.key))
                 result.handle.startDeliveringEvents()
+                await self.syncEffortAfterAttach(activeId: target.activeSessionId)
                 // The context item follows the (possibly new) attached
                 // session (issue #42), including rebirths and reconnects;
                 // the ⏱ item's heartbeats follow the same refresh (issue
@@ -3191,6 +3303,7 @@ public final class FleetViewModel {
                         reason: String(describing: error)
                     )
                 } else {
+                    self.pendingEffortSync = nil
                     self.connectionState = .error(String(describing: error))
                 }
             }
@@ -3381,6 +3494,8 @@ public final class FleetViewModel {
         streamingRenderFlushTask = nil
         stopTracingAttachment()
         currentTarget = nil
+        pendingEffortSync = nil
+        attachedStatus = nil
         reconnectAttempts = 0
         let handle = activeHandle
         activeHandle = nil
@@ -3453,16 +3568,19 @@ public final class FleetViewModel {
                 captureChildTerminalNotice(message: message)
             }
             reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
+            attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
             connectionState = .attached
             reconcilePendingMessages(for: id)
             markEntrySeen(id)
             result.handle.startDeliveringEvents()
+            await syncEffortAfterAttach(activeId: activeSessionId)
             await loadContextStats(for: id, activeSessionId: activeSessionId)
             await loadHeartbeats()
         } catch {
             // Do not abort the send if pre-send attach failed; the post-wake roster
             // refresh or user retry will attach cleanly.
             if attachGeneration == generation, currentTarget == target {
+                pendingEffortSync = nil
                 connectionState = .error(String(describing: error))
             }
         }
@@ -3618,35 +3736,36 @@ public final class FleetViewModel {
 
     // MARK: - Pending message reconciliation
 
-    private func computePendingBaseline(for id: SidebarEntryID, text: String) -> Int {
+    private func computePendingBaseline(for id: SidebarEntryID, text: String, effort: AgentEffort?) -> Int {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let transcriptMatches = (loadedTarget == id)
-            ? matchingUserMessageCount(for: normalized)
+            ? matchingUserMessageCount(for: normalized, effort: effort)
             : 0
         let existingPendingMatches = (pendingMessagesByEntry[id] ?? []).filter {
-            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
+            $0.agentEffort == effort && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
         }.count
         return transcriptMatches + existingPendingMatches
     }
 
-    private func updatePendingBaseline(id: UUID, for entryID: SidebarEntryID, text: String) {
+    private func updatePendingBaseline(id: UUID, for entryID: SidebarEntryID) {
         guard var list = pendingMessagesByEntry[entryID],
             let idx = list.firstIndex(where: { $0.id == id })
         else { return }
-        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let old = list[idx]
+        let normalized = old.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let transcriptMatches = (loadedTarget == entryID)
-            ? matchingUserMessageCount(for: normalized)
+            ? matchingUserMessageCount(for: normalized, effort: old.agentEffort)
             : 0
         let earlierMatches = list[..<idx].filter {
-            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
+            $0.agentEffort == old.agentEffort && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
         }.count
-        let old = list[idx]
         list[idx] = PendingMessage(
             id: old.id,
             text: old.text,
             mode: old.mode,
             sentAt: old.sentAt,
-            baselineMatchingCount: transcriptMatches + earlierMatches
+            baselineMatchingCount: transcriptMatches + earlierMatches,
+            agentEffort: old.agentEffort
         )
         pendingMessagesByEntry[entryID] = list
     }
@@ -3697,7 +3816,8 @@ public final class FleetViewModel {
         else { return }
         let remaining = existing.filter { pending in
             let normalized = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return matchingUserMessageCount(for: normalized) <= pending.baselineMatchingCount
+            return matchingUserMessageCount(for: normalized, effort: pending.agentEffort)
+                <= pending.baselineMatchingCount
         }
         if remaining.isEmpty {
             pendingMessagesByEntry.removeValue(forKey: id)
@@ -3706,12 +3826,12 @@ public final class FleetViewModel {
         }
     }
 
-    private func matchingUserMessageCount(for normalizedText: String) -> Int {
+    private func matchingUserMessageCount(for normalizedText: String, effort: AgentEffort?) -> Int {
         conversation.items.reduce(0) { count, item in
             switch item {
             case let .startPrompt(user), let .user(user):
                 let trimmed = user.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed == normalizedText ? count + 1 : count
+                return user.agentEffort == effort && trimmed == normalizedText ? count + 1 : count
             default:
                 return count
             }

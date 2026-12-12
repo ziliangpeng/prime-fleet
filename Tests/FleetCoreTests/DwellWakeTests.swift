@@ -630,7 +630,7 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     await vm.sendMessage()
 
     #expect(sender.recordedOpens().count == 1)
-    #expect(sender.recordedSends() == ["Hello there"])
+    #expect(sender.recordedSends() == ["[agent-effort: balanced]\nHello there"])
     #expect(!vm.isDwellingWake("bot-gamma"))
 
     clock.date = clock.date.addingTimeInterval(60)
