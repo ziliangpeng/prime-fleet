@@ -75,13 +75,15 @@ its own and never reads or writes session files behind the daemon's back.
   path uses `set_thinking_level` before `prompt` on the confirmed live target and its current model.
   It rechecks session identity, model and pending intent after waits. A successful app model switch
   invalidates older catalog results; a retry cannot use the last good roster's previous model while
-  the app is still waiting for confirmation. Missing selectable levels leave
+  the app is still waiting for confirmation. Roster requests are ordered at start so a delayed
+  result or fallback cannot replace newer rows. Missing selectable levels leave
   the update pending; a refused write fails the send. The app clears the marker after a successful
   update or an explicit override. An explicit write waits for any already-issued conversion write
   to the same live session. There is no daemon-side atomic model-check-and-write operation.
   Because `set_thinking_level` also updates the daemon's global default, creating a plain session
   best-effort applies the mapped Interactive level if it detects an inherited mismatch and has
-  explicit supported levels (P9).
+  explicit supported levels (P9). It skips the automatic write if a model switch invalidates
+  those levels during initialization.
 - An offline bot is opened through the daemon the same way the terminal UI resumes a saved session.
 - `prime-agent send` is not used (it delivers an agent-to-agent message).
 - UI views use the shared view model. Daemon-backed `FleetCore` services use `DaemonClient`

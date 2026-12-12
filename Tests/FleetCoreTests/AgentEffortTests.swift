@@ -746,6 +746,78 @@ private enum LegacyAliasConversion: CaseIterable {
     ])
 }
 
+@Test @MainActor func delayedRosterCannotReplaceConfirmedModelBeforeConversionRetry() async throws {
+    let attachGate = AsyncStream<Void>.makeStream()
+    defer { attachGate.continuation.finish() }
+    let rosterGate = AsyncStream<Void>.makeStream()
+    defer { rosterGate.continuation.finish() }
+    let fixture = try EffortFixture(levels: ["off", "medium"], attachGate: attachGate.stream)
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    try fixture.convertSessionToBot()
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    vm.setDraft("Fake prompt", for: "bot-alpha")
+    let catalogGate = AsyncStream<Void>.makeStream()
+    defer { catalogGate.continuation.finish() }
+    await fixture.daemon.gateNextCatalogLookup(catalogGate.stream)
+    let sending = Task { await vm.sendMessage() }
+    try #require(await effortWaitUntil { await fixture.daemon.catalogRequests == 1 })
+    await fixture.daemon.gateNextRoster(rosterGate.stream)
+    let delayed = Task { await vm.refreshNow() }
+    try #require(await effortWaitUntil { await fixture.daemon.hasCapturedRoster })
+
+    await fixture.daemon.setCatalogLevels(["off", "low"])
+    await fixture.daemon.setExtraCatalogModels([
+        AvailableModel(provider: "fake-provider", id: "fake-model", availableThinkingLevels: ["off", "medium"]),
+    ])
+    await vm.switchModel(to: AvailableModel(provider: "fake-provider", id: "other-fake-model"))
+    #expect(vm.selectedEntry?.status?.modelId == "other-fake-model")
+    rosterGate.continuation.finish()
+    #expect(await delayed.value.rawSessions.first?.status?.modelId == "fake-model")
+    #expect(vm.selectedEntry?.status?.modelId == "other-fake-model")
+    catalogGate.continuation.finish()
+    await sending.value
+    #expect(await fixture.daemon.actions.isEmpty)
+    #expect(vm.draft(for: "bot-alpha") == "Fake prompt")
+
+    await fixture.daemon.setRosterFailure(true)
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.status?.modelId == "other-fake-model")
+    await fixture.daemon.setRosterFailure(false)
+    await vm.sendMessage()
+    #expect(await fixture.daemon.actions.suffix(2) == [
+        "thinking live-alpha low", "prompt live-alpha [agent-effort: balanced]\nFake prompt",
+    ])
+
+    // A genuinely newer list can report another model, even the original one.
+    _ = try await fixture.daemon.setModel(activeSessionId: "live-alpha", provider: "fake-provider", modelId: "fake-model")
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.status?.modelId == "fake-model")
+}
+
+@Test @MainActor func newSessionDoesNotWriteInteractiveFromBeforeModelSwitch() async throws {
+    let catalogGate = AsyncStream<Void>.makeStream()
+    defer { catalogGate.continuation.finish() }
+    let fixture = try EffortFixture(levels: ["off", "medium"], initialThinkingLevel: "medium")
+    defer { fixture.cleanUp() }
+    await fixture.daemon.setAttachLevels(nil)
+    await fixture.daemon.gateNextCatalogLookup(catalogGate.stream)
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    let creating = Task { await vm.createSession(cwd: "/tmp", modelSpec: nil) }
+    try #require(await effortWaitUntil { await fixture.daemon.catalogRequests == 1 })
+    await fixture.daemon.setCatalogLevels(["low", "medium"])
+    await vm.switchModel(to: AvailableModel(provider: "fake-provider", id: "other-fake-model"))
+    #expect(vm.selectedEntry?.status?.modelId == "other-fake-model")
+    catalogGate.continuation.finish()
+    #expect(await creating.value)
+    #expect(vm.selectedAgentEffort == .interactive)
+    #expect(await fixture.daemon.thinkingWrites.isEmpty)
+}
+
 @Test @MainActor func convertedBotWritesThinkingBeforePromptOnTheWire() async throws {
     let fixture = try EffortFixture(levels: ["off", "medium", "high"])
     defer { fixture.cleanUp() }
@@ -840,12 +912,15 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     private var refuseThinkingWrite: Bool
     private var writeGate: AsyncStream<Void>?
     private var catalogGate: AsyncStream<Void>?
+    private var rosterGate: AsyncStream<Void>?
+    private(set) var hasCapturedRoster = false
     private(set) var catalogRequests = 0
     private var currentModelID = "fake-model"
     private var durableID = "session-alpha"
     private var liveID = "live-alpha"
     private var online = true
     private var catalogLevels: [String]?
+    private var extraCatalogModels: [AvailableModel] = []
     private(set) var actions: [String] = []
     let modelReasoning: Bool?
     private let attachGate: AsyncStream<Void>?
@@ -879,9 +954,11 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     func showSessionInRoster() { rosterListsSession = true }
     func setOffline() { online = false }
     func setCatalogLevels(_ levels: [String]) { catalogLevels = levels }
+    func setExtraCatalogModels(_ models: [AvailableModel]) { extraCatalogModels = models }
     func allowThinkingWrite() { refuseThinkingWrite = false }
     func gateNextWrite(_ gate: AsyncStream<Void>) { writeGate = gate }
     func gateNextCatalogLookup(_ gate: AsyncStream<Void>) { catalogGate = gate }
+    func gateNextRoster(_ gate: AsyncStream<Void>) { rosterGate = gate }
     func setRosterFailure(_ fail: Bool) { rosterFailure = fail }
     func setExtraRosterRows(_ rows: [DaemonSessionInfo]) { extraRosterRows = rows }
     func replaceSession() {
@@ -896,8 +973,14 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
             ? SessionStatus(modelId: currentModelID, modelProvider: modelProvider,
                             modelReasoning: modelReasoning, thinkingLevel: level)
             : nil
-        return [DaemonSessionInfo(activeSessionId: liveID, sessionId: durableID,
-                                  hasLiveWorker: online, status: status)] + extraRosterRows
+        let rows = [DaemonSessionInfo(activeSessionId: liveID, sessionId: durableID,
+                                      hasLiveWorker: online, status: status)] + extraRosterRows
+        if let gate = rosterGate {
+            rosterGate = nil
+            hasCapturedRoster = true
+            for await _ in gate {}
+        }
+        return rows
     }
 
     func setAttachLevels(_ levels: [String]?) { attachLevels = levels }
@@ -926,6 +1009,8 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
         catalogRequests += 1
         let modelID = currentModelID
+        let levels = catalogLevels
+        let extraModels = extraCatalogModels
         if let gate = catalogGate {
             catalogGate = nil
             for await _ in gate {}
@@ -939,7 +1024,7 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
             ]
         }
         return [AvailableModel(provider: "fake-provider", id: modelID, reasoning: modelReasoning,
-                               availableThinkingLevels: catalogLevels)]
+                               availableThinkingLevels: levels)] + extraModels
     }
 
     func setThinkingLevel(activeSessionId: String, level: String) async throws {

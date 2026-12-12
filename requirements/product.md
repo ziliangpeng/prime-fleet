@@ -359,7 +359,8 @@ Developer ID signing.
 - The new plain session starts with **Interactive** Agent Effort, which the app saves as an
   automatic default. If the app detects an inherited thinking level that differs from the model's
   mapped Interactive level, it applies the mapped level when explicit supported levels are
-  available. A failed thinking-level update does not fail session creation.
+  available. If the model changes while determining that level, the app skips the automatic
+  write. Skipping or failing the thinking-level update does not fail session creation.
 - The new session is a normal non-bot session; it is not added to `fleet.json`.
 
 

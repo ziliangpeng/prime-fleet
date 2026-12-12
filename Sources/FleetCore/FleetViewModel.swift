@@ -3275,6 +3275,9 @@ public final class FleetViewModel {
             await attachTask?.value
         }
         let isAttached = currentTarget?.activeSessionId == activeId && connectionState == .attached
+        guard !switchingModels.contains(activeId),
+              modelSwitchEvidence[activeId]?.awaitingRosterConfirmation == nil else { return }
+        let modelRevision = modelSwitchEvidence[activeId]?.revision
         let status = entriesByList[.sessions]?.values.first(where: { $0.activeSessionId == activeId })?.status
             ?? entry.status
         guard let currentLevel = (isAttached ? attachedStatus?.thinkingLevel : nil) ?? status?.thinkingLevel else {
@@ -3287,7 +3290,9 @@ public final class FleetViewModel {
             try await writeAutomaticThinking(target, activeId: activeId, using: statusController) {
                 guard let row = self.entriesByList[.sessions]?.values.first(where: { $0.activeSessionId == activeId }),
                       self.state.agentEffortOrigins[self.effortKey(for: row)]?.isAutomatic == true,
-                      self.agentEffort(for: row) == effort, !self.switchingModels.contains(activeId)
+                      self.agentEffort(for: row) == effort, !self.switchingModels.contains(activeId),
+                      self.modelSwitchEvidence[activeId]?.revision == modelRevision,
+                      EffortModel(row.status) == EffortModel(status)
                 else { throw CancellationError() }
             }
             await refreshNow()
@@ -3520,9 +3525,20 @@ public final class FleetViewModel {
 
     // MARK: - Roster application
 
+    @ObservationIgnored private var appliedRosterOrder: UInt64 = 0
+    @ObservationIgnored private var appliedRosterRowOrder: UInt64 = 0
+
     func applyRosterSnapshot(_ snapshot: RosterSnapshot) {
+        if let order = snapshot.requestOrder {
+            guard order > appliedRosterOrder else { return }
+            appliedRosterOrder = order
+        }
         hasLoadedRoster = true
         rosterFailure = snapshot.failure
+        if let rowOrder = snapshot.rowOrder {
+            guard rowOrder >= appliedRosterRowOrder else { return }
+            appliedRosterRowOrder = rowOrder
+        }
         if snapshot.failure == nil, !modelSwitchEvidence.isEmpty {
             let liveRows = Dictionary(grouping: snapshot.rawSessions.filter(\.hasLiveWorker), by: \.activeSessionId)
             for (activeID, switchEvidence) in modelSwitchEvidence {

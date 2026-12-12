@@ -352,6 +352,10 @@ public struct RosterSnapshot: Equatable, Sendable {
     public let renames: [Rename]
     public let fetchedAt: Date
     public let failure: RosterFailure?
+    // Request order tracks refresh status; row order tracks the successful request
+    // that supplied the data, including when a failure reuses it. Both are nil in fixtures.
+    var requestOrder: UInt64?
+    var rowOrder: UInt64?
 
     public init(
         bots: [SidebarEntry],
@@ -408,6 +412,8 @@ public final class RosterService: @unchecked Sendable {
     public let offlineLastActivity: @Sendable (String) -> Date?
 
     private let lock = NSLock()
+    private var requestOrder: UInt64 = 0
+    private var lastGoodOrder: UInt64 = 0
     private var lastGoodBots: [SidebarEntry] = []
     private var lastGoodSessions: [SidebarEntry] = []
     private var lastGoodRawSessions: [DaemonSessionInfo] = []
@@ -425,11 +431,15 @@ public final class RosterService: @unchecked Sendable {
     }
 
     public func refresh() async -> RosterSnapshot {
+        let order = lock.withLock {
+            requestOrder += 1
+            return requestOrder
+        }
         let entries: [FleetEntry]
         do {
             entries = try fleetFile.load()
         } catch {
-            return keepLastGood(.fleetFileUnreadable(String(describing: error)))
+            return keepLastGood(.fleetFileUnreadable(String(describing: error)), order: order)
         }
         let sessions: [DaemonSessionInfo]
         do {
@@ -438,24 +448,26 @@ public final class RosterService: @unchecked Sendable {
             // A missing CLI is a setup problem with its own fix, not a daemon
             // hiccup; surface it as such so the sidebar can say what to do (#34).
             if case DaemonDiscovery.DiscoveryError.cliNotFound = error {
-                return keepLastGood(.cliNotFound(String(describing: error)))
+                return keepLastGood(.cliNotFound(String(describing: error)), order: order)
             }
-            return keepLastGood(.daemonUnreachable(String(describing: error)))
+            return keepLastGood(.daemonUnreachable(String(describing: error)), order: order)
         } catch {
-            return keepLastGood(.daemonUnreachable(String(describing: error)))
+            return keepLastGood(.daemonUnreachable(String(describing: error)), order: order)
         }
         let merged = mergeRoster(entries: entries, sessions: sessions, offlineLastActivity: offlineLastActivity)
         let botSessionIds = Set(entries.filter(\.isActive).map(\.sessionId))
         let sessionEntries = mergeSessions(sessions: sessions, excludingBotSessionIds: botSessionIds)
         let retiredBots = entries.filter(\.isRetired)
         lock.withLock {
+            guard order > lastGoodOrder else { return }
+            lastGoodOrder = order
             lastGoodBots = merged.bots
             lastGoodSessions = sessionEntries
             lastGoodRawSessions = sessions
             lastGoodRetiredBots = retiredBots
             lastGoodRenames = merged.renames
         }
-        return RosterSnapshot(
+        var snapshot = RosterSnapshot(
             bots: merged.bots,
             sessions: sessionEntries,
             rawSessions: sessions,
@@ -464,13 +476,16 @@ public final class RosterService: @unchecked Sendable {
             fetchedAt: Date(),
             rebornBotNames: Set(entries.lazy.filter { $0.isActive && !$0.previousSessionIds.isEmpty }.map(\.name))
         )
+        snapshot.requestOrder = order
+        snapshot.rowOrder = order
+        return snapshot
     }
 
-    private func keepLastGood(_ failure: RosterFailure) -> RosterSnapshot {
-        let (bots, sessions, rawSessions, retiredBots, renames) = lock.withLock {
-            (lastGoodBots, lastGoodSessions, lastGoodRawSessions, lastGoodRetiredBots, lastGoodRenames)
+    private func keepLastGood(_ failure: RosterFailure, order: UInt64) -> RosterSnapshot {
+        let (bots, sessions, rawSessions, retiredBots, renames, rowOrder) = lock.withLock {
+            (lastGoodBots, lastGoodSessions, lastGoodRawSessions, lastGoodRetiredBots, lastGoodRenames, lastGoodOrder)
         }
-        return RosterSnapshot(
+        var snapshot = RosterSnapshot(
             bots: bots,
             sessions: sessions,
             rawSessions: rawSessions,
@@ -479,6 +494,9 @@ public final class RosterService: @unchecked Sendable {
             fetchedAt: Date(),
             failure: failure
         )
+        snapshot.requestOrder = order
+        snapshot.rowOrder = rowOrder
+        return snapshot
     }
 }
 
