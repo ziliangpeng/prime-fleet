@@ -1053,7 +1053,8 @@ public final class FleetViewModel {
         mode: SendMode,
         list: SidebarListKind,
         key: String,
-        draftToRestoreOnFailure: String?
+        draftToRestoreOnFailure: String?,
+        publishSendError: Bool = true
     ) async -> DeliveryOutcome {
         let id = SidebarEntryID(list, key)
         guard let entry = entriesByList[list]?[key] else { return .targetMissing }
@@ -1063,7 +1064,9 @@ public final class FleetViewModel {
             TurnLatencyTracer.Turn(tracer: $0, wasOffline: !entry.isOnline || entry.activeSessionId == nil,
                                    wasBusy: isWorking(entry), mode: mode)
         }
-        sendErrorByEntry.removeValue(forKey: id)
+        if publishSendError {
+            sendErrorByEntry.removeValue(forKey: id)
+        }
         if draftToRestoreOnFailure != nil {
             draftsByEntry.removeValue(forKey: id)
         }
@@ -1152,7 +1155,9 @@ public final class FleetViewModel {
                 draftsByEntry[id] = originalDraft
             }
             let message = String(describing: error)
-            sendErrorByEntry[id] = message
+            if publishSendError, entriesByList[list]?[key]?.sessionId == entry.sessionId {
+                sendErrorByEntry[id] = message
+            }
             return .failed(message)
         }
         return .sent
@@ -1359,7 +1364,8 @@ public final class FleetViewModel {
                 mode: .steer,
                 list: target.kind,
                 key: target.key,
-                draftToRestoreOnFailure: nil
+                draftToRestoreOnFailure: nil,
+                publishSendError: false
             ) {
             case .sent:
                 updateVoiceClip(clipID: clip.id) {

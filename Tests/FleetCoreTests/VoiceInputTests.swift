@@ -226,13 +226,13 @@ private final class FakeVoiceSender: SessionSender, @unchecked Sendable {
     private var openedPaths: [String] = []
     private var sendError: VoiceInputError?
     private let wokenSessionID: String?
-    private let beforeSendReturns: (@Sendable () async -> Void)?
+    private let beforeSendReturns: (@Sendable () async throws -> Void)?
     private let onOpen: (@Sendable () async -> Void)?
 
     init(
         wokenSessionID: String? = nil,
         onOpen: (@Sendable () async -> Void)? = nil,
-        beforeSendReturns: (@Sendable () async -> Void)? = nil
+        beforeSendReturns: (@Sendable () async throws -> Void)? = nil
     ) {
         self.wokenSessionID = wokenSessionID
         self.beforeSendReturns = beforeSendReturns
@@ -256,7 +256,7 @@ private final class FakeVoiceSender: SessionSender, @unchecked Sendable {
             if let sendError { throw sendError }
             sendCalls.append(SendCall(activeSessionId: activeSessionId, message: message, mode: mode))
         }
-        await beforeSendReturns?()
+        try await beforeSendReturns?()
     }
 
     func openSavedSession(sessionPath: String) async throws -> String {
@@ -1360,6 +1360,46 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     await vm.awaitPendingVoiceTranscriptions()
     #expect(vm.voiceInputError == newError.errorDescription)
     #expect(clips.clips(forKey: key).first?.transcriptionError == failure.errorDescription)
+}
+
+@Test @MainActor func failedInFlightVoiceDeliveryDoesNotShowAnErrorOnTheRebornBot() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let oldID = "fake-session-alpha"
+    let newID = "fake-session-alpha-new"
+    let lister = FakeVoiceLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: oldID, hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "live-alpha-new", sessionId: newID, hasLiveWorker: true),
+    ])
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let sender = FakeVoiceSender(beforeSendReturns: {
+        for await _ in gate.stream {}
+        throw VoiceInputError.sendBusy
+    })
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .success("Fake voice transcript.")
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: FakeVoiceRecorder(), transcriber: transcriber, sender: sender,
+        withVoiceInput: true, attacher: RebirthTranscriptAttacher(), lister: lister
+    )
+    defer { vm.stop() }
+    vm.startVoiceRecording(for: try #require(vm.selectedEntry))
+    await vm.stopAndSendVoiceRecording()
+    #expect(await waitUntil { sender.recordedSends().first?.activeSessionId == "live-alpha" })
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha-new", "status": "active"}
+    """#)
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.sessionId == newID)
+    gate.continuation.finish()
+    await vm.awaitPendingVoiceTranscriptions()
+
+    #expect(vm.currentSendError == nil)
+    #expect(vm.voiceInputError == nil)
+    let oldClip = try #require(vm.voiceClipStore.clips(forKey: oldID, sessionId: oldID).first)
+    #expect(oldClip.transcriptionError?.hasPrefix("Could not deliver transcript:") == true)
 }
 
 @Test @MainActor func failedVoiceDeliveryStaysRetryableAndRetryWakesTheNowOfflineRow() async throws {
