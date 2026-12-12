@@ -405,6 +405,46 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(fixture.store.load().pendingBalancedSessionIDs.isEmpty)
 }
 
+@Test @MainActor func failureCanDeliverUnseenConversionRowsExactlyOnce() async throws {
+    let fixture = try EffortFixture(levels: ["off", "medium", "high"])
+    defer { fixture.cleanUp() }
+    let service = fixture.rosterService()
+    let vm = fixture.viewModel(rosterService: service)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    let stalePlain = await service.refresh()
+    try fixture.convertSessionToBot()
+    let success = await service.refresh()
+    try #require(success.failure == nil && success.bots.count == 1)
+
+    // Deliver the newer failure before the already-fetched success reaches the VM.
+    await fixture.daemon.setRosterFailure(true)
+    let failure = await vm.refreshNow()
+    try #require(failure.failure != nil && failure.bots == success.bots)
+    #expect(failure.rawSessions == success.rawSessions)
+    #expect(vm.rosterFailure == failure.failure)
+    #expect(vm.entryCount(for: .sessions) == 0)
+    #expect(fixture.store.load().pendingBalancedSessionIDs == ["session-alpha"])
+    vm.setVisibleList(.bots)
+    await vm.sendQuickReply("Fake first prompt")
+    #expect(fixture.store.load().pendingBalancedSessionIDs.isEmpty)
+
+    vm.applyRosterSnapshot(stalePlain)
+    vm.applyRosterSnapshot(success)
+    #expect(vm.rosterFailure == failure.failure)
+    let repeatedFailure = await vm.refreshNow()
+    #expect(vm.rosterFailure == repeatedFailure.failure)
+    #expect(vm.entryCount(for: .sessions) == 0)
+    #expect(vm.selectedKey == "bot-alpha")
+    #expect(fixture.store.load().pendingBalancedSessionIDs.isEmpty)
+    await vm.sendQuickReply("Fake second prompt")
+    #expect(await fixture.daemon.actions == [
+        "thinking live-alpha medium",
+        "prompt live-alpha [agent-effort: balanced]\nFake first prompt",
+        "prompt live-alpha [agent-effort: balanced]\nFake second prompt",
+    ])
+}
+
 @Test(arguments: [true, false])
 @MainActor func externallyCreatedSessionPromotesDefaultAcrossRestart(sent: Bool) async throws {
     let fixture = try EffortFixture(levels: ["off", "medium", "high"])
@@ -485,8 +525,14 @@ private enum LegacyAliasConversion: CaseIterable {
     default: break
     }
     try fixture.convertSessionToBot(wasReborn: scenario == .reborn)
-    let vm = fixture.viewModel()
+    let service = fixture.rosterService()
+    let vm = fixture.viewModel(rosterService: service)
     defer { vm.stop() }
+    if scenario == .reborn {
+        let success = await service.refresh()
+        try #require(success.rebornBotNames == ["bot-alpha"])
+        await fixture.daemon.setRosterFailure(true)
+    }
     await vm.refreshNow()
     vm.setVisibleList(.bots)
     vm.select("bot-alpha")
@@ -883,10 +929,14 @@ private struct EffortFixture {
                               duplicateCatalogModel: duplicateCatalogModel, modelProvider: modelProvider)
     }
 
-    @MainActor func viewModel() -> FleetViewModel {
+    func rosterService() -> RosterService {
+        RosterService(fleetFile: FleetFile(url: dir.appendingPathComponent("fleet.json")), lister: daemon)
+    }
+
+    @MainActor func viewModel(rosterService: RosterService? = nil) -> FleetViewModel {
         FleetViewModel(
             store: store,
-            rosterService: RosterService(fleetFile: FleetFile(url: dir.appendingPathComponent("fleet.json")), lister: daemon),
+            rosterService: rosterService ?? self.rosterService(),
             attacher: daemon, sender: daemon, creator: daemon, statusController: daemon
         )
     }

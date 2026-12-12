@@ -345,7 +345,7 @@ public struct RosterSnapshot: Equatable, Sendable {
     /// Active fleet entries with previous durable IDs in `fleet.json`.
     let rebornBotNames: Set<String>
     /// The daemon's raw `list` rows, subagents included: the source of the
-    /// subagent tree panel (issue #50). Empty on the failure fallbacks.
+    /// subagent tree panel (issue #50). Retained when a failure reuses known rows.
     public let rawSessions: [DaemonSessionInfo]
     /// Renames the current roster implies (A6); the caller migrates its
     /// state records with `AppState.applyRenames`.
@@ -413,12 +413,7 @@ public final class RosterService: @unchecked Sendable {
 
     private let lock = NSLock()
     private var requestOrder: UInt64 = 0
-    private var lastGoodOrder: UInt64 = 0
-    private var lastGoodBots: [SidebarEntry] = []
-    private var lastGoodSessions: [SidebarEntry] = []
-    private var lastGoodRawSessions: [DaemonSessionInfo] = []
-    private var lastGoodRetiredBots: [FleetEntry] = []
-    private var lastGoodRenames: [Rename] = []
+    private var lastGoodSnapshot: RosterSnapshot?
 
     public init(
         fleetFile: FleetFile,
@@ -458,15 +453,6 @@ public final class RosterService: @unchecked Sendable {
         let botSessionIds = Set(entries.filter(\.isActive).map(\.sessionId))
         let sessionEntries = mergeSessions(sessions: sessions, excludingBotSessionIds: botSessionIds)
         let retiredBots = entries.filter(\.isRetired)
-        lock.withLock {
-            guard order > lastGoodOrder else { return }
-            lastGoodOrder = order
-            lastGoodBots = merged.bots
-            lastGoodSessions = sessionEntries
-            lastGoodRawSessions = sessions
-            lastGoodRetiredBots = retiredBots
-            lastGoodRenames = merged.renames
-        }
         var snapshot = RosterSnapshot(
             bots: merged.bots,
             sessions: sessionEntries,
@@ -478,24 +464,28 @@ public final class RosterService: @unchecked Sendable {
         )
         snapshot.requestOrder = order
         snapshot.rowOrder = order
+        lock.withLock {
+            if order > (lastGoodSnapshot?.rowOrder ?? 0) {
+                lastGoodSnapshot = snapshot
+            }
+        }
         return snapshot
     }
 
     private func keepLastGood(_ failure: RosterFailure, order: UInt64) -> RosterSnapshot {
-        let (bots, sessions, rawSessions, retiredBots, renames, rowOrder) = lock.withLock {
-            (lastGoodBots, lastGoodSessions, lastGoodRawSessions, lastGoodRetiredBots, lastGoodRenames, lastGoodOrder)
-        }
+        let lastGood = lock.withLock { lastGoodSnapshot }
         var snapshot = RosterSnapshot(
-            bots: bots,
-            sessions: sessions,
-            rawSessions: rawSessions,
-            retiredBots: retiredBots,
-            renames: renames,
+            bots: lastGood?.bots ?? [],
+            sessions: lastGood?.sessions ?? [],
+            rawSessions: lastGood?.rawSessions ?? [],
+            retiredBots: lastGood?.retiredBots ?? [],
+            renames: lastGood?.renames ?? [],
             fetchedAt: Date(),
-            failure: failure
+            failure: failure,
+            rebornBotNames: lastGood?.rebornBotNames ?? []
         )
         snapshot.requestOrder = order
-        snapshot.rowOrder = rowOrder
+        snapshot.rowOrder = lastGood?.rowOrder
         return snapshot
     }
 }

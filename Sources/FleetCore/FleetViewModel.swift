@@ -3531,17 +3531,21 @@ public final class FleetViewModel {
     @ObservationIgnored private var appliedRosterRowOrder: UInt64 = 0
 
     func applyRosterSnapshot(_ snapshot: RosterSnapshot) {
-        if let order = snapshot.requestOrder {
-            guard order > appliedRosterOrder else { return }
-            appliedRosterOrder = order
-        }
         hasLoadedRoster = true
-        rosterFailure = snapshot.failure
-        if let rowOrder = snapshot.rowOrder {
-            guard rowOrder >= appliedRosterRowOrder else { return }
+        if let order = snapshot.requestOrder {
+            if order > appliedRosterOrder {
+                appliedRosterOrder = order
+                rosterFailure = snapshot.failure
+            }
+            // Failures can deliver an unseen successful row set. Apply it once,
+            // independently of which request last updated the error indicator.
+            guard let rowOrder = snapshot.rowOrder, rowOrder > appliedRosterRowOrder else { return }
             appliedRosterRowOrder = rowOrder
+        } else {
+            rosterFailure = snapshot.failure
         }
-        if snapshot.failure == nil, !modelSwitchEvidence.isEmpty {
+        let hasAuthoritativeRows = snapshot.rowOrder != nil || snapshot.failure == nil
+        if hasAuthoritativeRows, !modelSwitchEvidence.isEmpty {
             let liveRows = Dictionary(grouping: snapshot.rawSessions.filter(\.hasLiveWorker), by: \.activeSessionId)
             for (activeID, switchEvidence) in modelSwitchEvidence {
                 if let rows = liveRows[activeID] {
@@ -3640,7 +3644,7 @@ public final class FleetViewModel {
         if reconcileLiveOnlySessions(previous: previousSessions, next: nextSessions) {
             stateChanged = true
         }
-        if snapshot.failure == nil, projectEffortConversions(
+        if hasAuthoritativeRows, projectEffortConversions(
             snapshot, previousSessions: previousSessions, previousBots: previousBots
         ) {
             stateChanged = true
