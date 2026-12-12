@@ -262,8 +262,8 @@ struct EmberGraphiteStatusLine: View {
             info,
             failure: EmberGraphitePalette.red,
             running: EmberGraphitePalette.accent,
-            idle: EmberGraphitePalette.text,
-            empty: EmberGraphitePalette.dim
+            idle: EmberGraphitePalette.dim,
+            empty: EmberGraphitePalette.faint
         ))
         .font(.system(size: 11, weight: isOn ? .semibold : .regular))
         .help(SubagentLinePresentation.tooltip(info))

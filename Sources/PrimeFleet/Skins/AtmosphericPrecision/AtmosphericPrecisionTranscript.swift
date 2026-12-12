@@ -991,9 +991,7 @@ struct AtmosphericPrecisionOutcomePill: View {
     private var fill: Color {
         switch outcome {
         case .running: return skin.accent.opacity(0.11)
-        case .idle: return AtmosphericPrecisionPalette.surfaceSubtle
-        case .done: return AtmosphericPrecisionPalette.greenSoft
-        case .cancelled: return AtmosphericPrecisionPalette.surfaceSubtle
+        case .idle, .done, .cancelled: return AtmosphericPrecisionPalette.surfaceSubtle
         case .error: return AtmosphericPrecisionPalette.redSoft
         case nil: return .clear
         }
@@ -1002,9 +1000,7 @@ struct AtmosphericPrecisionOutcomePill: View {
     private var tint: Color {
         switch outcome {
         case .running: return skin.accent
-        case .idle: return AtmosphericPrecisionPalette.textSecondary
-        case .done: return AtmosphericPrecisionPalette.green
-        case .cancelled: return AtmosphericPrecisionPalette.textSecondary
+        case .idle, .done, .cancelled: return AtmosphericPrecisionPalette.textSecondary
         case .error: return skin.statusError
         case nil: return .clear
         }

@@ -12,23 +12,31 @@ enum SubagentLinePresentation {
         guard let info else { return empty }
         if info.hasUnopenedFailure { return failure }
         if info.runningCount > 0 { return running }
-        return info.liveCount > 0 ? idle : empty
+        return info.idleCount > 0 ? idle : empty
     }
 
-    static func tooltip(_ info: SubagentLineInfo?, shortcut: String = "Cmd+Option+I") -> String {
-        var lines: [String] = []
-        if let info {
-            if !info.runningNames.isEmpty {
-                lines.append("Running: " + info.runningNames.joined(separator: ", "))
-            }
-            if !info.idleNames.isEmpty {
-                lines.append("Active (idle): " + info.idleNames.joined(separator: ", "))
-            }
-            if info.hasUnopenedFailure {
-                lines.append("A subagent failed")
+    static func tooltip(_ info: SubagentLineInfo?) -> String {
+        StatusLineFormat.subagentTooltip(info)
+    }
+}
+
+struct SubagentPanelCounts: View {
+    let tree: SubagentNode
+    let running: Color
+    let idle: Color
+
+    var body: some View {
+        HStack(spacing: 0) {
+            let runningCount = tree.runningDescendants.count
+            let idleCount = tree.idleDescendants.count
+            Text("\(runningCount) running")
+                .foregroundStyle(runningCount > 0 ? running : idle)
+            if idleCount > 0 {
+                Text(" · \(idleCount) idle")
+                    .foregroundStyle(idle)
             }
         }
-        lines.append("Show the subagent tree (\(shortcut))")
-        return lines.joined(separator: "\n")
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityElement(children: .combine)
     }
 }

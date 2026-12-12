@@ -1,21 +1,16 @@
 import FleetCore
 import SwiftUI
 
-/// The Quiet Instrument subagent inspector (issue #149): the panel column —
-/// the 52 pt header with the ⑂ mark and the live count pill, the bespoke
-/// tree rows (status glyph, loaded dot, name, model chip, duration), the
-/// "+ N finished" folds, the filter field above 20 finished rows (issue
-/// #50), and the legend footer. Row selection drives the main pane's child
-/// view (issue #51); opening the panel clears the red failure dot (issue
-/// #61).
+/// The Quiet Instrument inspector with a shared tree layout, compact
+/// status glyphs, and an outcome legend.
 struct QuietInstrumentInspectorView: View {
     let context: SkinRootContext
 
     private var viewModel: FleetViewModel { context.viewModel }
 
-    /// Parent ids whose "+ N finished" fold is expanded.
+    /// Parent ids whose quiet fold is expanded.
     @State private var expandedFolds: Set<String> = []
-    /// Narrows the finished rows above the layout's threshold (issue #50).
+    /// Narrows the quiet rows above the layout's threshold (issue #50).
     @State private var filter = ""
 
     private var tree: SubagentNode? { viewModel.selectedSubagentTree }
@@ -62,7 +57,8 @@ struct QuietInstrumentInspectorView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(QuietInstrumentPalette.ink)
                 Spacer(minLength: 4)
-                QuietPill(text: countLabel(tree))
+                SubagentPanelCounts(tree: tree, running: QuietInstrumentPalette.ink, idle: QuietInstrumentPalette.ink2)
+                    .font(.system(size: 11))
                 QuietIconButton(
                     systemImage: "xmark",
                     action: { viewModel.toggleSubagentPanel() },
@@ -74,12 +70,12 @@ struct QuietInstrumentInspectorView: View {
             .frame(height: 52)
             .overlay(alignment: .bottom) { QuietHairline() }
 
-            if tree.finishedDescendants.count > SubagentTreeLayout.filterThreshold {
+            if SubagentTreeLayout.showsFilter(in: tree) {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease.circle")
                         .font(.system(size: 11))
                         .foregroundStyle(QuietInstrumentPalette.ink3)
-                    TextField("Filter finished", text: $filter)
+                    TextField("Filter idle or finished", text: $filter)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
                         .foregroundStyle(QuietInstrumentPalette.ink)
@@ -113,10 +109,12 @@ struct QuietInstrumentInspectorView: View {
 
             QuietHairline()
 
-            // The legend footer (issue #149): the two axes the tree's dots
-            // and glyphs encode.
+            // The same outcome vocabulary as the rows.
             HStack(spacing: 5) {
-                Text("● loaded  ○ unloaded · ◐ running ◌ idle ✓ done ✕ error")
+                Text("●").foregroundStyle(QuietInstrumentPalette.green)
+                Text("running  ○ idle  ✓ done  – cancelled")
+                Text("●").foregroundStyle(QuietInstrumentPalette.red)
+                Text("failed")
                     .font(.system(size: 11))
                     .foregroundStyle(QuietInstrumentPalette.ink3)
                     .lineLimit(1)
@@ -125,20 +123,6 @@ struct QuietInstrumentInspectorView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
         }
-    }
-
-    /// The header's count pill: the live readout — running first, failures
-    /// flagged, otherwise the finished total.
-    private func countLabel(_ tree: SubagentNode) -> String {
-        let running = tree.runningDescendants.count
-        let failed = tree.errorDescendants.count
-        if running > 0 || failed > 0 {
-            var parts = [String]()
-            if running > 0 { parts.append("\(running) running") }
-            if failed > 0 { parts.append("\(failed) failed") }
-            return parts.joined(separator: " · ")
-        }
-        return "\(tree.finishedDescendants.count)"
     }
 
     @ViewBuilder
@@ -151,26 +135,14 @@ struct QuietInstrumentInspectorView: View {
                 now: now,
                 onSelect: { viewModel.selectSubagentNode(node.id) }
             )
-        case let .finishedFold(parentID, count):
-            QuietFinishedFoldRow(
-                parentID: parentID,
-                count: count,
-                depth: foldDepth(row),
+        case let .quietFold(parentID, depth, _, _):
+            QuietFoldRow(
+                label: row.foldLabel ?? "",
+                depth: depth,
                 isExpanded: expandedFolds.contains(parentID),
                 onToggle: { toggleFold(parentID) }
             )
         }
-    }
-
-    private func foldDepth(_ row: SubagentTreeRow) -> Int {
-        // The fold sits one level under its parent; the layout's rows do not
-        // carry the fold's depth, so it is derived from the selected tree's
-        // shape via the parent's own depth.
-        guard case let .finishedFold(parentID, _) = row,
-            let tree,
-            let parent = tree.descendants.first(where: { $0.id == parentID })
-        else { return 0 }
-        return parent.depth + 1
     }
 
     private func toggleFold(_ parentID: String) {
@@ -182,10 +154,7 @@ struct QuietInstrumentInspectorView: View {
     }
 }
 
-/// One tree node row (issues #50, #149): the status glyph (◐ running in the
-/// accent, ◌ idle, ✓ done in green, ✕ error in red), the worker-loaded dot,
-/// the middle-truncated name, the model chip and the duration, on a 7 pt
-/// hover-washed row with the accent-soft selection wash.
+/// One tree node row with its outcome, name, model and duration.
 private struct QuietTreeNodeRow: View {
     let node: SubagentNode
     let isSelected: Bool
@@ -196,12 +165,7 @@ private struct QuietTreeNodeRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(Self.statusGlyph(node.outcome))
-                .font(.system(size: 10))
-                .frame(width: 14)
-                .foregroundStyle(Self.statusColor(node.outcome))
-
-            loadedDot
+            statusMark
 
             Text(node.name)
                 .font(.system(size: 12.5))
@@ -254,47 +218,29 @@ private struct QuietTreeNodeRow: View {
         return .clear
     }
 
-    /// The worker axis: a filled green dot while the row has a live worker,
-    /// a hollow ink-4 ring otherwise.
-    @ViewBuilder
-    private var loadedDot: some View {
-        if node.workerLoaded {
-            Circle()
-                .fill(QuietInstrumentPalette.green)
-                .frame(width: 6, height: 6)
-                .help("loaded")
-        } else {
-            Circle()
-                .stroke(QuietInstrumentPalette.ink4, lineWidth: 1.2)
-                .frame(width: 6, height: 6)
-                .help("unloaded")
+    private var statusMark: some View {
+        Group {
+            switch node.outcome {
+            case .running:
+                Circle().fill(QuietInstrumentPalette.green).frame(width: 7, height: 7)
+            case .idle:
+                Circle().strokeBorder(QuietInstrumentPalette.ink4, lineWidth: 1.5).frame(width: 7, height: 7)
+            case .done:
+                Text("✓").foregroundStyle(QuietInstrumentPalette.ink3)
+            case .cancelled:
+                Text("–").foregroundStyle(QuietInstrumentPalette.ink3)
+            case .error:
+                Circle().fill(QuietInstrumentPalette.red).frame(width: 7, height: 7)
+            }
         }
-    }
-
-    private static func statusGlyph(_ outcome: SubagentOutcome) -> String {
-        switch outcome {
-        case .running: return "◐"
-        case .idle: return "◌"
-        case .done: return "✓"
-        case .cancelled: return "–"
-        case .error: return "✕"
-        }
-    }
-
-    private static func statusColor(_ outcome: SubagentOutcome) -> Color {
-        switch outcome {
-        case .running: return QuietInstrumentPalette.accent
-        case .idle, .cancelled: return QuietInstrumentPalette.ink3
-        case .done: return QuietInstrumentPalette.green
-        case .error: return QuietInstrumentPalette.red
-        }
+        .font(.system(size: 10))
+        .frame(width: 14)
+        .accessibilityLabel(node.outcome.statusAccessibilityLabel)
     }
 }
 
-/// The "+ N finished" fold row (issues #50, #149).
-private struct QuietFinishedFoldRow: View {
-    let parentID: String
-    let count: Int
+private struct QuietFoldRow: View {
+    let label: String
     let depth: Int
     let isExpanded: Bool
     let onToggle: () -> Void
@@ -308,7 +254,7 @@ private struct QuietFinishedFoldRow: View {
                     .font(.system(size: 9))
                     .foregroundStyle(QuietInstrumentPalette.ink3)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                Text("+ \(count) finished")
+                Text(label)
                     .font(.system(size: 11.5))
                     .foregroundStyle(isHovered ? QuietInstrumentPalette.ink : QuietInstrumentPalette.ink3)
                 Spacer(minLength: 0)
@@ -320,6 +266,6 @@ private struct QuietFinishedFoldRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help("Show the finished subagents, newest first")
+        .help("Show or hide idle and finished subagents")
     }
 }

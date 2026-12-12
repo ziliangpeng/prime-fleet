@@ -343,3 +343,40 @@ private func row(_ fields: String) -> JSONValue {
     let gamma = sessions.first { $0.sessionName == "bot-gamma" }
     #expect(gamma?.status == nil)
 }
+
+@Test func statusLineCountLabelsDistinguishRunningIdleAndFinishedChildren() {
+    let examples: [([SubagentOutcome], String)] = [
+        ([.running, .running], "2"),
+        ([.idle, .idle], "2 idle"),
+        ([.running, .idle, .idle], "1"),
+        ([.done, .cancelled], "0"),
+        ([], "0"),
+    ]
+    for (outcomes, label) in examples {
+        let children = outcomes.enumerated().map { index, outcome in
+            SubagentNode(id: "child-\(index)", name: "worker-\(index)", depth: 1, outcome: outcome,
+                         workerLoaded: outcome == .running || outcome == .idle)
+        }
+        let tree = SubagentNode(id: "root", name: "bot-alpha", depth: 0, outcome: .idle,
+                                workerLoaded: true, childNodes: children)
+        let info = SubagentLineInfo(tree: tree, panelOpenedAt: nil)
+        #expect(info.countLabel == label)
+        #expect(StatusLineItem.subagents(info).text == "⑂ \(label)")
+    }
+}
+
+@Test func statusLineSubagentTooltipShowsCountsAndCapsEachListAtFiveNames() {
+    let info = SubagentLineInfo(
+        runningCount: 6, runningNames: (1...6).map { "runner-\($0)" },
+        idleNames: (1...29).map { "worker-\($0)" }, hasUnopenedFailure: true
+    )
+    #expect(StatusLineFormat.subagentTooltip(info) == """
+        Running (6): runner-1, runner-2, runner-3, runner-4, runner-5, +1 more
+        Idle (29): worker-1, worker-2, worker-3, worker-4, worker-5, +24 more
+        A subagent failed
+        Show the subagent tree (Cmd+Option+I)
+        """)
+    let idleOnly = SubagentLineInfo(runningCount: 0, runningNames: [], idleNames: ["worker-alpha"], hasUnopenedFailure: false)
+    #expect(StatusLineFormat.subagentTooltip(idleOnly) == "Idle (1): worker-alpha\nShow the subagent tree (Cmd+Option+I)")
+    #expect(StatusLineFormat.subagentTooltip(nil) == "Show the subagent tree (Cmd+Option+I)")
+}

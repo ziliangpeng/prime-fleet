@@ -409,7 +409,7 @@ struct AtmosphericPrecisionChildView: View {
                     Button {
                         viewModel.toggleSubagentPanel()
                     } label: {
-                        Text("⑂ \(info.displayCount)")
+                        Text("⑂ \(info.countLabel)")
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(SubagentLinePresentation.tint(

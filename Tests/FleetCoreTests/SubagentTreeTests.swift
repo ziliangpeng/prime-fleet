@@ -308,11 +308,11 @@ private func childRow(
     ]
     let tree = try #require(SubagentForest.build(rows: rows).trees["root-1"])
     let info = SubagentLineInfo(tree: tree, panelOpenedAt: nil)
-    #expect(info.liveCount == 2)
+    #expect(info.idleCount == 2)
     #expect(info.runningCount == 0)
     #expect(info.runningNames.isEmpty)
     #expect(info.idleNames == ["worker-alpha", "worker-beta"])
-    #expect(StatusLineItem.subagents(info).text == "⑂ 2")
+    #expect(info.countLabel == "2 idle")
 }
 
 @Test func countsReadTheWholeSubtree() {
@@ -338,8 +338,8 @@ private func childRow(
 
     // The status line readout (issue #50): counts, names, red tint.
     let unseen = SubagentLineInfo(tree: tree, panelOpenedAt: nil)
-    #expect(unseen.liveCount == 3)
-    #expect(unseen.displayCount == 3)
+    #expect(unseen.idleCount == 1)
+    #expect(unseen.countLabel == "2")
     #expect(unseen.runningCount == 2)
     #expect(unseen.runningNames == ["run-worker", "nested-worker"])
     #expect(unseen.idleNames == ["sub-idle"])
@@ -382,122 +382,98 @@ private func childRow(
 
 // MARK: - Layout (folding)
 
-private func layoutTree() -> SubagentNode {
+private func layoutNode(
+    _ id: String,
+    _ outcome: SubagentOutcome,
+    created: TimeInterval = 0,
+    depth: Int = 1,
+    children: [SubagentNode] = []
+) -> SubagentNode {
     SubagentNode(
-        id: "root-1", name: "bot-alpha", depth: 0,
-        outcome: .running, workerLoaded: true,
-        createdAt: date(0),
-        childNodes: [
-            SubagentNode(
-                id: "sub-err", name: "cleanup-worker", depth: 1,
-                outcome: .error, workerLoaded: false,
-                createdAt: date(10), lastActivityAt: date(110)
-            ),
-            SubagentNode(
-                id: "sub-idle", name: "notes-worker", depth: 1,
-                outcome: .idle, workerLoaded: true,
-                createdAt: date(20)
-            ),
-            SubagentNode(
-                id: "sub-run", name: "run-worker", depth: 1,
-                outcome: .running, workerLoaded: true,
-                createdAt: date(30)
-            ),
-            // Finished children: folded, newest first once expanded.
-            SubagentNode(
-                id: "sub-old", name: "old-worker", depth: 1,
-                outcome: .done, workerLoaded: false,
-                createdAt: date(40)
-            ),
-            SubagentNode(
-                id: "sub-new", name: "new-worker", depth: 1,
-                outcome: .cancelled, workerLoaded: false,
-                createdAt: date(50)
-            ),
-        ]
+        id: id, name: id, depth: depth, outcome: outcome,
+        workerLoaded: outcome == .running || outcome == .idle,
+        createdAt: date(created), childNodes: children
     )
 }
 
-@Test func layoutPutsRunningAndIdleFirstAndKeepsErrorsVisible() {
-    let rows = SubagentTreeLayout.rows(
-        tree: layoutTree(), expandedFolds: [], selectedNodeID: nil
-    )
-    let ids = rows.compactMap(\.node?.id)
-    // Root first, then idle and running (spawn order within the group),
-    // then the error row; the finished children are folded away.
-    #expect(ids == ["root-1", "sub-idle", "sub-run", "sub-err"])
-    // The fold row gathers the two finished children.
-    let fold = rows.last
-    if case let .finishedFold(parentID, count) = fold {
-        #expect(parentID == "root-1")
-        #expect(count == 2)
-    } else {
-        Issue.record("expected a finished fold row")
-    }
+private func layoutTree() -> SubagentNode {
+    layoutNode("root", .running, depth: 0, children: [
+        layoutNode("worker-error", .error),
+        layoutNode("idle-old", .idle, created: 20),
+        layoutNode("worker-running", .running, created: 30),
+        layoutNode("finished-old", .done, created: 40),
+        layoutNode("idle-new", .idle, created: 45),
+        layoutNode("finished-new", .cancelled, created: 50),
+    ])
 }
 
-@Test func layoutExpandsFinishedRowsNewestFirstAndNeverFoldsTheSelection() {
+@Test func layoutFoldsQuietChildrenWithCountsAndKeepsRunningAndFailedVisible() {
+    let rows = SubagentTreeLayout.rows(tree: layoutTree(), expandedFolds: [], selectedNodeID: nil)
+    #expect(rows.compactMap(\.node?.id) == ["root", "worker-running", "worker-error"])
+    #expect(rows.last == .quietFold(parentID: "root", depth: 1, idleCount: 2, finishedCount: 2))
+    #expect(rows.last?.foldLabel == "+ 2 idle · 2 finished")
+}
+
+@Test func layoutExpandsIdleBeforeFinishedAndNewestFirstWithinEachGroup() {
+    let expanded = SubagentTreeLayout.rows(tree: layoutTree(), expandedFolds: ["root"], selectedNodeID: nil)
+    #expect(expanded.compactMap(\.node?.id) == [
+        "root", "worker-running", "worker-error", "idle-new", "idle-old", "finished-new", "finished-old",
+    ])
+    #expect(expanded.last?.foldLabel == "+ 2 idle · 2 finished")
+}
+
+@Test func layoutNeverFoldsAwayTheSelectedIdleRow() {
+    let rows = SubagentTreeLayout.rows(tree: layoutTree(), expandedFolds: [], selectedNodeID: "idle-old", filter: "unmatched")
+    #expect(rows.compactMap(\.node?.id) == ["root", "worker-running", "worker-error", "idle-old"])
+    #expect(rows.allSatisfy { $0.node != nil })
+
+    let unfiltered = SubagentTreeLayout.rows(tree: layoutTree(), expandedFolds: [], selectedNodeID: "idle-old")
+    #expect(unfiltered.last?.foldLabel == "+ 1 idle · 2 finished")
+}
+
+@Test func layoutKeepsQuietAncestorsOfRunningFailedAndSelectedNodesVisible() {
+    let tree = layoutNode("root", .idle, depth: 0, children: [
+        layoutNode("parent-running", .idle, children: [layoutNode("child-running", .running, depth: 2)]),
+        layoutNode("parent-failed", .done, children: [layoutNode("child-failed", .error, depth: 2)]),
+        layoutNode("parent-selected", .cancelled, children: [layoutNode("child-selected", .idle, depth: 2)]),
+        layoutNode("parent-quiet", .idle),
+    ])
+    let rows = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: "child-selected")
+    #expect(rows.compactMap(\.node?.id) == [
+        "root", "parent-running", "child-running", "parent-failed", "child-failed", "parent-selected", "child-selected",
+    ])
+    #expect(rows.last?.foldLabel == "+ 1 idle")
+}
+
+@Test func layoutFilterMatchesIdleAndFinishedRowsWithoutShowingFoldControls() {
     let tree = layoutTree()
-    // Expanded fold: finished rows show, newest first, before the fold row.
-    let expanded = SubagentTreeLayout.rows(
-        tree: tree, expandedFolds: ["root-1"], selectedNodeID: nil
-    )
-    #expect(expanded.compactMap(\.node?.id) == ["root-1", "sub-idle", "sub-run", "sub-err", "sub-new", "sub-old"])
+    let filtered = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil, filter: " NEW ")
+    #expect(filtered.compactMap(\.node?.id) == ["root", "worker-running", "worker-error", "idle-new", "finished-new"])
+    #expect(filtered.allSatisfy { $0.node != nil })
 
-    // The selected finished node is never folded away, even with the fold
-    // closed (issue #50).
-    let selected = SubagentTreeLayout.rows(
-        tree: tree, expandedFolds: [], selectedNodeID: "sub-old"
-    )
-    #expect(selected.compactMap(\.node?.id).contains("sub-old") == true)
-    // Its sibling stays folded.
-    #expect(selected.compactMap(\.node?.id).contains("sub-new") == false)
+    let nested = layoutNode("root", .idle, depth: 0, children: [
+        layoutNode("parent", .done, children: [layoutNode("idle-match", .idle, depth: 2)]),
+    ])
+    let nestedRows = SubagentTreeLayout.rows(tree: nested, expandedFolds: [], selectedNodeID: nil, filter: "match")
+    #expect(nestedRows.compactMap(\.node?.id) == ["root", "parent", "idle-match"])
 }
 
-@Test func layoutFilterUnfoldsMatchingFinishedRows() {
-    let tree = layoutTree()
-    // A filter unfolds finished rows matching by name, case-insensitively;
-    // non-matching finished rows hide.
-    let filtered = SubagentTreeLayout.rows(
-        tree: tree, expandedFolds: [], selectedNodeID: nil, filter: "NEW"
-    )
-    #expect(filtered.compactMap(\.node?.id) == ["root-1", "sub-idle", "sub-run", "sub-err", "sub-new"])
-    // A filter that matches nothing leaves only the unfolded groups.
-    let none = SubagentTreeLayout.rows(
-        tree: tree, expandedFolds: [], selectedNodeID: nil, filter: "banana"
-    )
-    #expect(none.compactMap(\.node?.id) == ["root-1", "sub-idle", "sub-run", "sub-err"])
-    // The panel offers the filter field above this many finished rows.
-    #expect(SubagentTreeLayout.filterThreshold == 20)
+@Test func layoutFilterThresholdCountsIdleAndFinishedDescendants() {
+    let mixed = (0..<20).map { layoutNode("worker-\($0)", $0.isMultiple(of: 2) ? .idle : .done) }
+    let atThreshold = layoutNode("root", .idle, depth: 0, children: mixed + [layoutNode("active", .running)])
+    let aboveThreshold = layoutNode("root", .idle, depth: 0, children: mixed + [layoutNode("idle-extra", .idle)])
+    #expect(!SubagentTreeLayout.showsFilter(in: atThreshold))
+    #expect(SubagentTreeLayout.showsFilter(in: aboveThreshold))
 }
 
 @Test func layoutFoldsFinishedRowsUnderTheirOwnParent() {
-    // Finished grandchildren fold under their own parent, not the root.
-    let tree = SubagentNode(
-        id: "root-1", name: "bot-alpha", depth: 0,
-        outcome: .idle, workerLoaded: true,
-        childNodes: [
-            SubagentNode(
-                id: "sub-1", name: "run-worker", depth: 1,
-                outcome: .running, workerLoaded: true,
-                childNodes: [
-                    SubagentNode(
-                        id: "sub-1-done", name: "deep-worker", depth: 2,
-                        outcome: .done, workerLoaded: false
-                    ),
-                ]
-            ),
-        ]
-    )
+    let tree = layoutNode("root", .idle, depth: 0, children: [
+        layoutNode("parent", .running, children: [layoutNode("child-done", .done, depth: 2)]),
+    ])
     let rows = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil)
-    let ids = rows.compactMap(\.node?.id)
-    #expect(ids == ["root-1", "sub-1"])
-    if case let .finishedFold(parentID, count) = rows.last {
-        #expect(parentID == "sub-1")
-        #expect(count == 1)
-    } else {
-        Issue.record("expected a fold under sub-1")
-    }
+    #expect(rows.compactMap(\.node?.id) == ["root", "parent"])
+    #expect(rows.last == .quietFold(parentID: "parent", depth: 2, idleCount: 0, finishedCount: 1))
+    #expect(rows.last?.foldLabel == "+ 1 finished")
 }
 
 // MARK: - Row decoding
@@ -614,17 +590,17 @@ private func info(_ session: DemoSession) -> DaemonSessionInfo {
 
 @Test func statusLineSubagentsItemFollowsTheTreeReadout() {
     let status = SessionStatus(modelName: "opus-5.5", thinkingLevel: "off", hasRunningSubagents: true)
-    // With a tree readout: `⑂ N` (issue #50), even while offline.
+    // With a tree readout: the running count, even while offline.
     let info = SubagentLineInfo(
         runningCount: 1, runningNames: ["run-worker"], idleNames: ["notes-worker"], hasUnopenedFailure: false
     )
     #expect(
         StatusLineFormat.line(status, subagents: info, isOnline: true)
-            == "opus-5.5 · thinking off · ⑂ 2"
+            == "opus-5.5 · thinking off · ⑂ 1"
     )
     #expect(
         StatusLineFormat.line(status, subagents: info, isOnline: false)
-            == "opus-5.5 · ⑂ 2"
+            == "opus-5.5 · ⑂ 1"
     )
     // Zero live: the item stays, dim, when the root ever had children.
     let empty = SubagentLineInfo(runningCount: 0, runningNames: [], idleNames: [], hasUnopenedFailure: false)
@@ -774,23 +750,4 @@ private struct FakeOfflineAttacher: SessionAttacher {
     ) async throws -> AttachResult {
         throw DaemonClient.ClientError.daemonRefusal("attach", "offline in test")
     }
-}
-
-@Test func layoutHidesTheFinishedFoldWhileFiltering() {
-    let tree = layoutTree()
-
-    // Unfiltered: the fold row is present.
-    let plain = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil)
-    #expect(plain.contains { if case .finishedFold = $0 { return true }; return false })
-
-    // While a filter is active the finished rows show unfolded and no fold
-    // row renders — it would show the unfiltered total while toggling it
-    // does nothing (issue #61).
-    let filtered = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil, filter: "NEW")
-    #expect(!filtered.contains { if case .finishedFold = $0 { return true }; return false })
-    #expect(filtered.compactMap(\.node?.id) == ["root-1", "sub-idle", "sub-run", "sub-err", "sub-new"])
-
-    // A filter matching nothing: no fold rows either.
-    let none = SubagentTreeLayout.rows(tree: tree, expandedFolds: [], selectedNodeID: nil, filter: "banana")
-    #expect(!none.contains { if case .finishedFold = $0 { return true }; return false })
 }

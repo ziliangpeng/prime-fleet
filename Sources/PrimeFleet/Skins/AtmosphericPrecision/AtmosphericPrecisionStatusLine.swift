@@ -221,7 +221,7 @@ struct AtmosphericPrecisionStatusLine: View {
                 HStack(spacing: 5) {
                     Text("⑂")
                         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    Text("\(info.displayCount)")
+                    Text(info.countLabel)
                         .monospacedDigit()
                 }
                 .padding(.horizontal, 8)

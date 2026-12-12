@@ -888,7 +888,7 @@ struct QuietInstrumentStatusLine: View {
                                 : Color.clear
                     )
             )
-            .help(SubagentLinePresentation.tooltip(info, shortcut: "⌘⌥I"))
+            .help(SubagentLinePresentation.tooltip(info))
 
         case .cron:
             Button {

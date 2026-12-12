@@ -142,7 +142,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - The status line under the input bar shows what the selected bot or session is running:
   model (`model.name`, falling back to `model.id`), thinking level, current activity detail
   (compacting, quota parked, running bash, running tools, streaming — the most specific one),
-  live subagents (P10), registered cron, queued messages (plus steering / follow-up counts), and
+  subagents (P10), registered cron, queued messages (plus steering / follow-up counts), and
   the context size against the model's context window (`ctx 103k / 300k (34%)`). At >= 80% of the
   window the context item uses a warning color. Cumulative input/output tokens and cost are not
   shown inline. Hovering over `ctx` for about 250 ms shows the session totals in a custom,
@@ -151,7 +151,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   totals only when `ctx` is absent. Items that are false or empty are left out. An offline row
   can still show its known model and a read-only thinking readout. Even without `thinkingLevel`,
   known model metadata can yield a derived label or `unknown`. A root with children retains its
-  roster-driven `⑂` toggle (P10). Most items come from the daemon
+  roster-driven `⑂` toggle: `⑂ N` when N descendants are running, `⑂ M idle` when none
+  are running and M are idle, and dim `⑂ 0` when neither is present (P10). Most items come from the daemon
   `list` row already fetched during roster refresh (P2); the context item comes from a
   read-only session-scoped `get_session_stats` request, fetched when an entry is selected/attached
   and after each `turn_end` / `agent_end` / compaction event of the attached session — no polling
@@ -336,16 +337,20 @@ Developer ID signing.
   `parentSessionPath` matching the parent row's `sessionFile`, exactly one `rlmDepth` below it;
   `rlmChildId` rides along. It works while the root and the children are offline; no session files
   are read. Rows whose parent path matches nothing are orphans and stay out of the tree.
-- A node's status has two axes: outcome (running, idle, done, cancelled, error — from the row's
-  liveness and activity, `taskState`/`statusLabel` when the daemon reports them) and worker
-  (loaded = filled dot, unloaded = hollow dot). A live worker with `isBashRunning` is running
-  even when the row's activity is idle.
-- The panel shows the tree only: root, children indented, grandchildren further, in stable spawn
-  order (`created`). Running and idle nodes come first; error nodes always stay visible (red);
-  done/cancelled nodes fold into one `+ N finished` row (newest first once expanded, with a filter
-  field above 20 finished rows). The selected node is never folded away. A row shows status dot,
-  name (middle-truncated), short model and duration. A root without children shows
-  "No subagents".
+- A tree row's status is its outcome (running, idle, done, cancelled, or failed), derived
+  from the roster's liveness and activity, `taskState` and `statusLabel`. A live worker with
+  `isBashRunning` is running even when the row's activity is idle. Only running uses a solid
+  green/live dot. Idle uses a hollow neutral ring; done and cancelled use a dim hollow ring
+  or neutral glyph. Failed uses a solid red dot. Worker liveness does not independently style
+  the dot. A row shows status, name (middle-truncated), short model and duration.
+- The panel header shows `N running` and appends ` · M idle` in secondary text when M is
+  nonzero. Children are indented and grandchildren further. Running, failed and selected
+  nodes, and every ancestor needed to reach them, stay visible. The remaining idle, done and
+  cancelled children share one fold per parent: `+ N idle`, `+ M finished`, or
+  `+ N idle · M finished`. Expanded folds show idle before finished, newest first within
+  each group. Above 20 idle or finished descendants, a case-insensitive name filter reveals
+  matching quiet rows and their ancestors without hiding running, failed or selected nodes.
+  A root without children shows "No subagents".
 - Selection: the sidebar selection picks the root; the tree selection (a node in that root's tree,
   the root by default) lives in the panel. Switching the sidebar row resets the tree selection to
   the root. Arrows move the tree selection; Return selects. The main pane follows the tree
@@ -375,10 +380,11 @@ Developer ID signing.
   Atmospheric Precision and Ember & Graphite show it only when falling back to another child,
   not when falling back to the root.
   New children never move the selection. Opening a failed child clears the red dot.
-- The status line's `⑂` item shows while the root ever had children: `⑂ N` with N = live
-  descendants (running + idle). The count uses the accent color while any descendant is running,
-  normal text color when all live descendants are idle, and dim text when none are live. An unseen
-  failure takes precedence and tints it red. The tooltip lists running and live-idle names separately.
+- The status line's `⑂` item remains available with a tree readout even while the root is
+  offline. A bare nonzero count (`⑂ N`) means running and uses the accent; `⑂ M idle` uses
+  secondary text, and `⑂ 0` is dim. An unopened failure takes precedence and tints it red.
+  The tooltip lists running and idle totals with up to five names each, a `+M more` suffix
+  if needed, the unopened failure notice when applicable, and the panel shortcut.
 - The parent's conversation shows one clickable spawn line where a subagent was spawned:
   `⑂ name · status · Open ›` (issue #52). Live `rlm_child_update` session events add the line at
   the end of the conversation (the event never appears in the attach snapshot); for finished
@@ -452,6 +458,9 @@ session data is ever deleted.
   **Atmospheric Precision**, **Quiet Instrument**, **Ember & Graphite**, and **Classic**.
   Each lays out the sidebar, conversation, composer, status line and subagent panel in its
   own style while sharing the app's behavior and state.
+- In every skin's subagent UI, green and solid mean actively running, nothing else; the
+  only other solid status dot is red for failure. Idle workers do not give their parent
+  a running sidebar tint (P4, P10).
 - `View › Interface` lists every skin with a checkmark on the active one, and a
   top-level `Cycle Interface` item (`Cmd+Option+Shift+U`, right below the
   submenu) steps through them for rapid side-by-side comparison.

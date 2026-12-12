@@ -891,7 +891,7 @@ private struct QuietSpawnLineRow: View {
     private var statusPill: some View {
         switch status {
         case .running: QuietPill(text: "running", tone: .accent)
-        case .done: QuietPill(text: "done", tone: .green)
+        case .done: QuietPill(text: "done")
         case .error: QuietPill(text: "error", tone: .red)
         case .idle: QuietPill(text: "idle")
         case .cancelled: QuietPill(text: "cancelled")

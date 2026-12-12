@@ -26,6 +26,18 @@ public enum SubagentOutcome: Equatable, Sendable {
     /// The daemon reported a failure (`taskState` "error" or
     /// `statusLabel` "failed"): always visible, drawn red.
     case error
+
+    fileprivate var isQuiet: Bool { self != .running && self != .error }
+
+    public var statusAccessibilityLabel: String {
+        switch self {
+        case .running: return "Running"
+        case .idle: return "Idle (loaded, not working)"
+        case .done: return "Done"
+        case .cancelled: return "Cancelled"
+        case .error: return "Failed"
+        }
+    }
 }
 
 /// One node of a root session's subagent tree (issue #50): the root itself
@@ -46,9 +58,7 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
     public let depth: Int
     /// The outcome axis (see `SubagentOutcome`).
     public let outcome: SubagentOutcome
-    /// The worker axis: filled dot while the row has a live worker, hollow
-    /// otherwise (offline subagents are finished, offline roots are just
-    /// offline).
+    /// Whether the row has a live worker that can serve its transcript.
     public let workerLoaded: Bool
     /// The short model name from the row's status fields, if any.
     public let modelName: String?
@@ -138,8 +148,13 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
         descendants.filter { $0.outcome == .running }
     }
 
+    /// The idle descendants, excluding the node itself.
+    public var idleDescendants: [SubagentNode] {
+        descendants.filter { $0.outcome == .idle }
+    }
+
     /// The finished (done or cancelled) descendants, excluding the node
-    /// itself; what the panel folds into "+ N finished".
+    /// itself.
     public var finishedDescendants: [SubagentNode] {
         descendants.filter { $0.outcome == .done || $0.outcome == .cancelled }
     }
@@ -312,107 +327,107 @@ public struct SubagentForest: Sendable {
     }
 }
 
-/// The panel's visible rows (issue #50): a tree node, or the fold that
-/// gathers one parent's finished children.
+/// The panel's visible rows: a tree node or one parent's folded quiet children.
 public enum SubagentTreeRow: Equatable, Identifiable, Sendable {
-    /// A tree node row; the node's `depth` is the indent.
     case node(SubagentNode)
-    /// The "+ N finished" fold under the parent `parentID` (indent =
-    /// parent depth + 1), with `count` finished children behind it.
-    case finishedFold(parentID: String, count: Int)
+    case quietFold(parentID: String, depth: Int, idleCount: Int, finishedCount: Int)
 
     public var id: String {
         switch self {
         case let .node(node): return "node:\(node.id)"
-        case let .finishedFold(parentID, _): return "fold:\(parentID)"
+        case let .quietFold(parentID, _, _, _): return "fold:\(parentID)"
         }
     }
 
-    /// The tree node this row shows, if it is a node row.
+    public var depth: Int {
+        switch self {
+        case let .node(node): return node.depth
+        case let .quietFold(_, depth, _, _): return depth
+        }
+    }
+
     public var node: SubagentNode? {
         if case let .node(node) = self { return node }
         return nil
     }
+
+    public var foldLabel: String? {
+        guard case let .quietFold(_, _, idleCount, finishedCount) = self else { return nil }
+        if idleCount == 0 { return "+ \(finishedCount) finished" }
+        if finishedCount == 0 { return "+ \(idleCount) idle" }
+        return "+ \(idleCount) idle · \(finishedCount) finished"
+    }
 }
 
-/// The pure layout of the panel's rows (issue #50): running and idle nodes
-/// first, error nodes always visible, finished children folded into
-/// "+ N finished" (newest first once expanded). The selected node is never
-/// folded away, and a filter matches finished rows by name.
 public enum SubagentTreeLayout {
-    /// Above this many finished descendants the panel offers the filter
-    /// field (issue #50).
+    /// Above this many quiet descendants the panel offers a filter.
     public static let filterThreshold = 20
 
-    /// The rows to render for `tree` (issue #50).
-    ///
-    /// - `expandedFolds`: parent ids whose finished fold is expanded.
-    /// - `selectedNodeID`: the tree selection; its fold never stays closed.
-    /// - `filter`: when non-empty, finished rows show unfolded, filtered by
-    ///   name (case-insensitive).
+    public static func showsFilter(in tree: SubagentNode) -> Bool {
+        tree.descendants.lazy.filter { $0.outcome.isQuiet }.count > filterThreshold
+    }
+
+    /// Running, failed and selected nodes stay visible along with their
+    /// ancestors. A filter reveals matching quiet nodes and their ancestors.
     public static func rows(
         tree: SubagentNode,
         expandedFolds: Set<String>,
         selectedNodeID: String?,
         filter: String = ""
     ) -> [SubagentTreeRow] {
+        let needle = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        var required: Set<String> = []
+        var matches: Set<String> = []
+        func collectVisibility(_ node: SubagentNode) {
+            for child in node.childNodes { collectVisibility(child) }
+            if !node.outcome.isQuiet || node.id == selectedNodeID
+                || node.childNodes.contains(where: { required.contains($0.id) }) {
+                required.insert(node.id)
+            }
+            if !needle.isEmpty && (node.name.localizedCaseInsensitiveContains(needle)
+                || node.childNodes.contains(where: { matches.contains($0.id) })) {
+                matches.insert(node.id)
+            }
+        }
+        collectVisibility(tree)
+
         var rows: [SubagentTreeRow] = []
-        appendSubtree(of: tree, to: &rows, expandedFolds: expandedFolds, selectedNodeID: selectedNodeID, filter: filter)
+        func appendSubtree(_ node: SubagentNode) {
+            rows.append(.node(node))
+            let visible = node.childNodes.filter { required.contains($0.id) }
+            let quiet = node.childNodes.filter { !required.contains($0.id) }
+            for child in visible where child.outcome == .running { appendSubtree(child) }
+            for child in visible where child.outcome == .error { appendSubtree(child) }
+            for child in visible where child.outcome.isQuiet { appendSubtree(child) }
+
+            guard !quiet.isEmpty else { return }
+            if !needle.isEmpty || expandedFolds.contains(node.id) {
+                for child in quiet.sorted(by: quietOrder) where needle.isEmpty || matches.contains(child.id) {
+                    appendSubtree(child)
+                }
+            }
+            if needle.isEmpty {
+                let idleCount = quiet.filter { $0.outcome == .idle }.count
+                rows.append(.quietFold(
+                    parentID: node.id,
+                    depth: node.depth + 1,
+                    idleCount: idleCount,
+                    finishedCount: quiet.count - idleCount
+                ))
+            }
+        }
+        appendSubtree(tree)
         return rows
     }
 
-    private static func appendSubtree(
-        of node: SubagentNode,
-        to rows: inout [SubagentTreeRow],
-        expandedFolds: Set<String>,
-        selectedNodeID: String?,
-        filter: String
-    ) {
-        rows.append(.node(node))
-        let active = node.childNodes.filter { $0.outcome == .running || $0.outcome == .idle }
-        let failed = node.childNodes.filter { $0.outcome == .error }
-        // Finished children, newest first once unfolded (issue #50).
-        let finished = node.childNodes
-            .filter { $0.outcome == .done || $0.outcome == .cancelled }
-            .sorted { lhs, rhs in
-                switch (lhs.createdAt, rhs.createdAt) {
-                case let (x?, y?): return x > y
-                case (nil, _?): return false
-                case (_?, nil): return true
-                default: return lhs.id < rhs.id
-                }
-            }
-
-        for child in active + failed {
-            appendSubtree(of: child, to: &rows, expandedFolds: expandedFolds, selectedNodeID: selectedNodeID, filter: filter)
-        }
-
-        guard !finished.isEmpty else { return }
-        let needle = filter.trimmingCharacters(in: .whitespaces).lowercased()
-        let expanded = !needle.isEmpty || expandedFolds.contains(node.id)
-        if expanded {
-            for child in finished where needle.isEmpty || child.name.lowercased().contains(needle) {
-                appendSubtree(of: child, to: &rows, expandedFolds: expandedFolds, selectedNodeID: selectedNodeID, filter: filter)
-            }
-        } else {
-            // The fold stays closed, but the selected node is never folded
-            // away (issue #50): it shows alone, between its active siblings
-            // and the fold.
-            for child in finished where subtreeContains(child, selectedNodeID) {
-                appendSubtree(of: child, to: &rows, expandedFolds: expandedFolds, selectedNodeID: selectedNodeID, filter: filter)
-            }
-        }
-        // While a filter is active the finished rows are already unfolded
-        // and the fold would show the unfiltered total while toggling it
-        // does nothing — so it is hidden (issue #61).
-        if needle.isEmpty {
-            rows.append(.finishedFold(parentID: node.id, count: finished.count))
-        }
-    }
-
-    private static func subtreeContains(_ node: SubagentNode, _ id: String?) -> Bool {
-        guard let id else { return false }
-        return node.id == id || node.childNodes.contains { subtreeContains($0, id) }
+    /// Idle before finished, newest first within each group.
+    private static func quietOrder(_ lhs: SubagentNode, _ rhs: SubagentNode) -> Bool {
+        let lhsIdle = lhs.outcome == .idle
+        let rhsIdle = rhs.outcome == .idle
+        if lhsIdle != rhsIdle { return lhsIdle }
+        if let x = lhs.createdAt, let y = rhs.createdAt, x != y { return x > y }
+        if (lhs.createdAt == nil) != (rhs.createdAt == nil) { return lhs.createdAt != nil }
+        return lhs.id < rhs.id
     }
 }
 
@@ -441,8 +456,13 @@ public struct SubagentLineInfo: Equatable, Sendable {
     /// A failed descendant the user has not seen yet (red tint).
     public let hasUnopenedFailure: Bool
 
-    public var liveCount: Int { runningCount + idleNames.count }
-    public var displayCount: Int { liveCount }
+    public var idleCount: Int { idleNames.count }
+
+    public var countLabel: String {
+        if runningCount > 0 { return "\(runningCount)" }
+        if idleCount > 0 { return "\(idleCount) idle" }
+        return "0"
+    }
 
     public init(runningCount: Int, runningNames: [String], idleNames: [String], hasUnopenedFailure: Bool) {
         self.runningCount = runningCount
