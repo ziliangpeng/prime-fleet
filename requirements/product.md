@@ -170,9 +170,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   offline or has no daemon status. It offers `⚡ Interactive`, `⚖️ Balanced` (the default), and
   `🔬 Deep`, with a checkmark on the saved tier. Changing an online session's tier adjusts its
   thinking level when the current model supports selectable levels. A change made while an online
-  row has no status and is still attaching takes effect once supported levels are reported. It
-  never switches models. The existing thinking picker can override that level without changing
-  the saved tier.
+  row is still attaching without confirmed thinking levels takes effect once selectable levels
+  are reported. It never switches models. The existing thinking picker can override that level
+  without changing the saved tier.
 
 ## P6. Input — CONFIRMED
 

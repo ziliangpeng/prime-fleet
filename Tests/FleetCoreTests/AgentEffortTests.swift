@@ -150,11 +150,13 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(await fixture.daemon.thinkingWrites.isEmpty)
 }
 
-@Test(arguments: [true, false])
-@MainActor func agentEffortSyncsOnceWhenAttachingSessionReportsSupportedLevels(reportsLevels: Bool) async throws {
+@Test(arguments: [true, false], [true, false])
+@MainActor func agentEffortSyncsOnceWhenAttachingSessionReportsSupportedLevels(
+    reportsLevels: Bool, hasPartialStatus: Bool
+) async throws {
     let gate = AsyncStream<Void>.makeStream()
     defer { gate.continuation.finish() }
-    let fixture = try EffortFixture(attachGate: gate.stream)
+    let fixture = try EffortFixture(modelReasoning: hasPartialStatus ? true : nil, attachGate: gate.stream)
     defer { fixture.cleanUp() }
     await fixture.daemon.setAttachLevels(reportsLevels ? ["low", "high"] : nil)
     let vm = fixture.viewModel()
@@ -163,7 +165,11 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     vm.setVisibleList(.sessions)
     vm.select("session-alpha")
     #expect(vm.selectedEntry?.isOnline == true)
-    #expect(vm.selectedEntry?.status == nil)
+    if hasPartialStatus {
+        #expect(vm.selectedEntry?.status?.modelReasoning == true)
+    } else {
+        #expect(vm.selectedEntry?.status == nil)
+    }
     #expect(vm.connectionState == .attaching)
 
     await vm.setAgentEffort(.deep)

@@ -1719,13 +1719,13 @@ public final class FleetViewModel {
         pendingEffortSync = nil
         guard target.isOnline, let activeId = target.activeSessionId, let statusController else { return }
         statusActionError = nil
-        if currentTarget?.activeSessionId == activeId, connectionState == .attaching, target.status == nil {
+        let levels = await effortThinkingLevels(activeId: activeId, status: target.status, using: statusController)
+        guard state.agentEffortBySession[key] == effort else { return }
+        if levels.isEmpty, currentTarget?.activeSessionId == activeId, connectionState == .attaching {
             pendingEffortSync = (activeId, effort)
             return
         }
-        let levels = await effortThinkingLevels(activeId: activeId, status: target.status, using: statusController)
-        guard state.agentEffortBySession[key] == effort,
-              let level = effort.mappedThinkingLevel(supportedLevels: levels) else { return }
+        guard let level = effort.mappedThinkingLevel(supportedLevels: levels) else { return }
         await writeThinkingLevel(level, activeId: activeId, using: statusController)
     }
 
@@ -1765,6 +1765,10 @@ public final class FleetViewModel {
            let models = try? await controller.availableModels(activeSessionId: activeId),
            let model = models.first(where: { $0.id == modelId && (provider == nil || $0.provider == provider) }) {
             levels = ThinkingLevelMenu.levels(for: model)
+        }
+        // The attach may have finished while the model catalog was loading.
+        if currentTarget?.activeSessionId == activeId, connectionState == .attached, let reportedThinkingLevels {
+            levels = reportedThinkingLevels
         }
         guard let levels else { return [] }
         return ThinkingLevelMenu.supportedLevels(availableThinkingLevels: levels, modelReasoning: reasoning)
