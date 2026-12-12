@@ -32,7 +32,7 @@ private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
 
 private func waitUntil(
     timeout: TimeInterval = 5,
-    _ condition: @MainActor () -> Bool
+    _ condition: @MainActor () async -> Bool
 ) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
@@ -93,6 +93,10 @@ private final class FakeAttacher: SessionAttacher, @unchecked Sendable {
         lock.withLock { attachedIds }
     }
 
+    func setSnapshot(_ snapshot: DaemonSnapshot, for activeSessionId: String) {
+        lock.withLock { snapshots[activeSessionId] = snapshot }
+    }
+
     func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
@@ -116,6 +120,26 @@ private final class FakeSender: SessionSender, @unchecked Sendable {
     func openSavedSession(sessionPath: String) async throws -> String {
         "woken-fake"
     }
+}
+
+private actor HeldSender: SessionSender {
+    private let gate = AsyncStream<Void>.makeStream()
+    private(set) var destination: String?
+    let fails: Bool
+
+    init(fails: Bool) {
+        self.fails = fails
+    }
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        destination = activeSessionId
+        for await _ in gate.stream {}
+        if fails { throw DaemonClient.ClientError.daemonRefusal("prompt", "fake send error") }
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String { "woken-fake" }
+
+    nonisolated func release() { gate.continuation.finish() }
 }
 
 private final class FakeCreator: SessionCreator, @unchecked Sendable {
@@ -202,7 +226,8 @@ private func listRow(
     _ id: String,
     durableId: String? = nil,
     lifecycle: String = "live",
-    online: Bool = true
+    online: Bool = true,
+    lastActivityAt: Date = Date()
 ) -> DaemonSessionInfo {
     DaemonSessionInfo(
         activeSessionId: id,
@@ -210,7 +235,7 @@ private func listRow(
         activity: "idle",
         lifecycle: lifecycle,
         hasLiveWorker: online,
-        lastActivityAt: Date(),
+        lastActivityAt: lastActivityAt,
         rlmDepth: 0,
         sessionFile: "/tmp/pf-fake-sessions/\(durableId ?? id).jsonl"
     )
@@ -335,7 +360,8 @@ private func makeViewModel(
     dir: URL,
     lister: FakeLister,
     attacher: FakeAttacher,
-    creator: FakeCreator
+    creator: FakeCreator,
+    sender: any SessionSender = FakeSender()
 ) -> FleetViewModel {
     FleetViewModel(
         store: StateStore(url: dir.appendingPathComponent("state.json")),
@@ -346,7 +372,7 @@ private func makeViewModel(
             lister: lister
         ),
         attacher: attacher,
-        sender: FakeSender(),
+        sender: sender,
         creator: creator
     )
 }
@@ -858,6 +884,147 @@ private func makeViewModel(
     let again = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
     #expect(again)
     #expect(creator.recordedCalls().count == 2)
+}
+
+private enum FirstRosterListing: CaseIterable {
+    case durable
+    case liveOnlyAfterCreate
+    case liveOnlyAtCreate
+}
+
+@Test(arguments: [false, true], FirstRosterListing.allCases)
+@MainActor private func sendFinishesOnConfirmedSessionAfterProvisionalRekey(
+    fails: Bool, firstListing: FirstRosterListing
+) async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let liveID = "new-live-1"
+    let durableID = "fake-session-new-1"
+    let text = "Send to the new session."
+    let liveOnly = DaemonSessionInfo(
+        activeSessionId: liveID, sessionId: nil, name: "Live-only roster row", hasLiveWorker: true
+    )
+    let lister = FakeLister(sessions: firstListing == .liveOnlyAtCreate ? [liveOnly] : [])
+    let attacher = FakeAttacher(snapshots: [liveID: fakeSnapshot(sessionId: liveID)])
+    let creator = FakeCreator()
+    creator.setOmitSessionId(true)
+    let sender = HeldSender(fails: fails)
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator, sender: sender)
+    defer {
+        sender.release()
+        vm.stop()
+    }
+
+    try #require(await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil))
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.currentDraft = "  \(text)  "
+    let send = Task { await vm.sendMessage() }
+    try #require(await waitUntil { await sender.destination != nil })
+    #expect(vm.isSending(liveID))
+    let pending = try #require(vm.pendingMessages(for: liveID).first)
+
+    if firstListing != .durable {
+        // The daemon lists the online row without a durable ID before it
+        // publishes that ID. At create time this can bypass the overlay entirely.
+        lister.setSessions([liveOnly])
+        await vm.refreshNow()
+        #expect(vm.recentEntries.map(\.key) == [liveID])
+        #expect(vm.selectedEntry?.displayName == "Live-only roster row")
+        #expect(vm.selectedEntry?.durableSessionId == nil)
+        #expect(vm.isSending(liveID))
+        #expect(vm.pendingMessages(for: liveID).map(\.id) == [pending.id])
+    }
+
+    func showEcho(on key: String) async throws {
+        attacher.setSnapshot(fakeSnapshot(sessionId: liveID, messages: [
+            .object(["role": .string("user"), "content": .string("[agent-effort: interactive]\n\(text)")]),
+        ]), for: liveID)
+        vm.retryAttach()
+        try #require(await waitUntil { vm.pendingMessages(for: key).isEmpty })
+        #expect(vm.isSending(key))
+    }
+
+    // Exercise an echo both before and after migration. The in-flight
+    // guard cannot depend on the already-reconciled bubble.
+    let echoBeforeRekey = !fails && firstListing == .liveOnlyAtCreate
+    if echoBeforeRekey { try await showEcho(on: liveID) }
+
+    // Do not let newer roster activity reconcile the migrated bubble.
+    lister.setSessions([
+        listRow(liveID, durableId: durableID, lastActivityAt: pending.sentAt),
+    ])
+    await vm.refreshNow()
+    #expect(vm.recentEntries.map(\.key) == [durableID])
+    #expect(vm.selectedKey == durableID)
+    #expect(vm.selectedEntry?.durableSessionId == durableID)
+    #expect(!vm.isSending(liveID))
+    #expect(vm.isSending(durableID))
+    #expect(vm.pendingMessages(for: durableID).map(\.id) == (echoBeforeRekey ? [] : [pending.id]))
+
+    if !fails && !echoBeforeRekey { try await showEcho(on: durableID) }
+
+    sender.release()
+    await send.value
+    #expect(await sender.destination == liveID)
+    #expect(!vm.isSending(durableID))
+    #expect(vm.pendingMessages(for: liveID).isEmpty)
+    #expect(vm.pendingMessages(for: durableID).isEmpty)
+    #expect(vm.draft(for: liveID).isEmpty)
+    #expect(vm.sendError(for: liveID) == nil)
+    #expect(vm.state.sessionsList.lastSentAt[liveID] == nil)
+    if fails {
+        #expect(vm.currentDraft == "  \(text)  ")
+        #expect(vm.currentSendError?.contains("fake send error") == true)
+        #expect(vm.state.sessionsList.lastSentAt[durableID] == nil)
+    } else {
+        #expect(vm.currentDraft.isEmpty)
+        #expect(vm.currentSendError == nil)
+        #expect(vm.state.sessionsList.lastSentAt[durableID] != nil)
+    }
+}
+
+@Test(arguments: [false, true])
+@MainActor func inFlightSendDoesNotUpdateRebornBot(fails: Bool) async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let bot = "bot-alpha"
+    let oldID = "fake-session-alpha"
+    let newID = "fake-session-alpha-next"
+    let lister = FakeLister(sessions: [listRow(oldID)])
+    let attacher = FakeAttacher(snapshots: [
+        oldID: fakeSnapshot(sessionId: oldID),
+        newID: fakeSnapshot(sessionId: newID),
+    ])
+    let sender = HeldSender(fails: fails)
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: FakeCreator(), sender: sender)
+    defer {
+        sender.release()
+        vm.stop()
+    }
+
+    await vm.refreshNow()
+    try #require(vm.selectedKey == bot)
+    vm.currentDraft = "Send to the original bot."
+    let send = Task { await vm.sendMessage() }
+    try #require(await waitUntil { await sender.destination == oldID })
+    #expect(vm.currentPendingMessages.count == 1)
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha-next", "status": "active",
+         "previousSessionIds": ["fake-session-alpha"]}
+        """#)
+    lister.setSessions([listRow(newID)])
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.sessionId == newID)
+    #expect(vm.currentPendingMessages.isEmpty)
+
+    sender.release()
+    await send.value
+    #expect(!vm.isSending(bot))
+    #expect(vm.currentDraft.isEmpty)
+    #expect(vm.currentSendError == nil)
+    #expect(vm.currentPendingMessages.isEmpty)
+    #expect(vm.state.lastSentAt[bot] == nil)
 }
 
 /// An injectable clock for `FleetViewModel(now:)` in the #62 tests below.

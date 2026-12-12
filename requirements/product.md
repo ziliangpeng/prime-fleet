@@ -214,7 +214,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Each queued/pending user message shows a small tag `steer` or `follow-up` until the daemon delivers
   it into the transcript.
 - A sent message appears as a pending bubble until it shows up in the transcript.
-- On failure the text stays in the input and an error line is shown.
+- On failure the original typed draft is restored if no new draft was entered, and an error line
+  is shown on the sending row. Send results do not update a reborn replacement's draft or error.
 - Messages arrive at the target as genuine **user** messages (not agent-to-agent messages).
 - Typed prompts, voice transcripts, and quick replies carry the selected session's Agent Effort
   as a leading `[agent-effort: <tier>]` line on the wire. Slash commands and prompts that already
@@ -338,7 +339,9 @@ Developer ID signing.
 - Create sends the daemon `create` command without a sessionPath (docs/daemon-protocol.md); on
   success the new session appears in the Sessions list at once (immediate roster refresh; a
   provisional row stands in if the roster lags), is selected and attached, and the input bar is
-  focused. The first message is typed by the user as usual (P6).
+  focused. The first message is typed by the user as usual (P6). If the roster confirms the row
+  under a different durable ID during that send, the sending indicator, pending bubble, and send
+  result follow it to the confirmed row, even if an earlier listing showed only its live ID.
 - Errors (daemon unreachable, create rejected, malformed model) show inline in the sheet, which
   stays open; a create already in flight disables Create, so a double-click never creates two
   sessions; a second quick trigger while a create is in flight does nothing (no second create, no
