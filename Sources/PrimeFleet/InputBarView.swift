@@ -493,10 +493,9 @@ struct InputBarView: View {
 /// model and thinking level become switch menus (each behind a confirmation
 /// dialog — nothing is sent until the user confirms) and the subagents / cron
 /// items open read-only popovers. Issue #42 adds the read-only context item
-/// (`ctx 103k / 300k (34%)`, orange at >= 80%) and issue #135 adds the
-/// cumulative token counts (`257k in / 2.4k out`); the cost stays in their
-/// tooltips. Offline entries show only what is known (the model) and their
-/// menus are disabled.
+/// (`ctx 103k / 300k (34%)`, orange at >= 80%); its tooltip shows the
+/// session's cumulative token counts and cost. Offline entries show only
+/// what is known (the model) and their menus are disabled.
 struct StatusLineView: View {
     @Environment(\.fleetSkin) private var skin
     let viewModel: FleetViewModel
@@ -529,33 +528,6 @@ struct StatusLineView: View {
             fallback.append(.context(context))
         }
         return fallback
-    }
-
-    /// The context item's tooltip: the cumulative usage (issue #42). Built
-    /// only where the context item renders (issue #61).
-    private func contextTooltip() -> String {
-        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
-            return "Context usage · cumulative \(usage)"
-        }
-        return "Context usage against the model's context window"
-    }
-
-    /// The tokens item's tooltip (issue #135): the cumulative cost, or a
-    /// plain label when the entry reported no cost.
-    private func tokensTooltip() -> String {
-        if let status = entry.status {
-            return StatusLineFormat.tokensTooltip(status)
-        }
-        return "Cumulative input/output tokens"
-    }
-
-    /// Line-level fallback tooltip holding cumulative usage when hovering the
-    /// status line itself (including on older daemons without `contextUsage`).
-    var lineUsageTooltip: String {
-        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
-            return "Cumulative usage: \(usage)"
-        }
-        return ""
     }
 
     /// The context-window warning (issue #89): only this case still confirms
@@ -605,7 +577,7 @@ struct StatusLineView: View {
                     : .caption2
             )
             .foregroundStyle(.secondary)
-            .help(lineUsageTooltip)
+            .help(StatusLineFormat.lineUsageTooltip(entry.status))
             .task(id: statusLoadKey) {
                 if entry.isOnline {
                     await viewModel.loadAvailableModels()
@@ -702,14 +674,7 @@ struct StatusLineView: View {
         case let .context(stats):
             Text(item.text)
                 .foregroundStyle(stats.isWarning ? skin.statusWarning : Color.secondary)
-                .help(contextTooltip())
-
-        case .tokens:
-            // Issue #135: cumulative token counts with monospaced digits;
-            // the cost stays in the tooltip.
-            Text(item.text)
-                .monospacedDigit()
-                .help(tokensTooltip())
+                .help(StatusLineFormat.contextTooltip(entry.status))
 
         default:
             Text(item.text)

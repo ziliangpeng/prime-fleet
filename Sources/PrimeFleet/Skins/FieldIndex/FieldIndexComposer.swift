@@ -479,7 +479,7 @@ struct FieldIndexStatsLine: View {
         }
         .font(.system(size: 9, design: .monospaced))
         .foregroundStyle(FieldIndexPalette.mutedSage)
-        .help(lineUsageTooltip)
+        .help(StatusLineFormat.lineUsageTooltip(entry.status))
         .task(id: statusLoadKey) {
             if entry.isOnline {
                 await viewModel.loadAvailableModels()
@@ -561,12 +561,7 @@ struct FieldIndexStatsLine: View {
             Text(item.text)
                 .monospacedDigit()
                 .foregroundStyle(stats.isWarning ? skin.statusWarning : FieldIndexPalette.mutedSage)
-                .help(contextTooltip())
-
-        case .tokens:
-            Text(item.text)
-                .monospacedDigit()
-                .help(tokensTooltip())
+                .help(StatusLineFormat.contextTooltip(entry.status))
 
         default:
             Text(item.text)
@@ -670,27 +665,6 @@ struct FieldIndexStatsLine: View {
         let window = pending.targetContextWindow.map { "\($0) tokens" } ?? "its context window"
         return "Switch \(pending.entryName) from \(from) to \(pending.toModel.displayName)? "
             + "\(tokens) exceeds \(pending.toModel.displayName)'s context window (\(window))."
-    }
-
-    private func contextTooltip() -> String {
-        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
-            return "Context usage · cumulative \(usage)"
-        }
-        return "Context usage against the model's context window"
-    }
-
-    private func tokensTooltip() -> String {
-        if let status = entry.status {
-            return StatusLineFormat.tokensTooltip(status)
-        }
-        return "Cumulative input/output tokens"
-    }
-
-    private var lineUsageTooltip: String {
-        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
-            return "Cumulative usage: \(usage)"
-        }
-        return ""
     }
 }
 

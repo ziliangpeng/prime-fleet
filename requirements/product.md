@@ -137,12 +137,12 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - The status line under the input bar shows what the selected bot or session is running:
   model (`model.name`, falling back to `model.id`), thinking level, current activity detail
   (compacting, quota parked, running bash, running tools, streaming — the most specific one),
-  live subagents (P10), registered cron, queued messages (plus steering / follow-up counts), the
-  cumulative input/output token counts (`257k in / 2.4k out`, token counts in k/M, shown next to
-  the context item whenever at least one side is non-zero) and the context size against the
-  model's context window (`ctx 103k / 300k (34%)`). At >= 80% of the window the context item uses
-  a warning color. The cumulative cost (`$0.29`, two decimals) is not a line item; it shows in the
-  context and token items' tooltips. Items that are false or empty are left out. An offline row
+  live subagents (P10), registered cron, queued messages (plus steering / follow-up counts), and
+  the context size against the model's context window (`ctx 103k / 300k (34%)`). At >= 80% of the
+  window the context item uses a warning color. Cumulative input/output tokens and cost are not
+  shown inline. Hovering over `ctx` shows the session totals (`Session total: 257k in / 2.4k out · $0.29`,
+  with cost shown only when reported). When `ctx` is absent, hover over the status line for the
+  same totals. Items that are false or empty are left out. An offline row
   can still show its known model and a read-only thinking readout. Even without `thinkingLevel`,
   known model metadata can yield a derived label or `unknown`. A root with children retains its
   roster-driven `⑂` toggle (P10). Most items come from the daemon
@@ -454,7 +454,8 @@ session data is ever deleted.
   restart: the switch changes the routed root view without recreating the app shell. Selection,
   per-row drafts and active voice-clip playback survive. A switch resets the mic button's
   focus flag, so no stale mic focus ring lingers.
-- The status line in every skin includes the cumulative `in / out` token counts (P5).
+- Every skin shows cumulative `in / out` token counts in the context tooltip, with the status-line
+  tooltip as a fallback (P5).
 - **Classic** is the native macOS look — system sidebar vibrancy, system dividers,
   system accent — and stays visually unchanged in both light and dark mode.
 - **Field Index** is an archival paper & moss-green ledger palette: a warm sage
