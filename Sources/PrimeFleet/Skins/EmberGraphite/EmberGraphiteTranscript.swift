@@ -879,7 +879,9 @@ private struct EmberGraphiteSpawnLine: View {
                         Text(EmberGraphiteSpawnLine.statusLabel(status))
                             .font(EmberGraphitePalette.mono(10.5))
                             .foregroundStyle(
-                                status == .error ? EmberGraphitePalette.red : EmberGraphitePalette.green
+                                status == .running
+                                    ? EmberGraphitePalette.green
+                                    : (status == .error ? EmberGraphitePalette.red : EmberGraphitePalette.faint)
                             )
                     }
                     Spacer(minLength: 8)
