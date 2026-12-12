@@ -315,6 +315,7 @@ public func mergeSessions(
                 displayName: name ?? derived ?? key,
                 isDisplayNameDerived: name == nil && derived != nil,
                 sessionId: key,
+                hasDurableSessionId: session.sessionId != nil,
                 activeSessionId: session.hasLiveWorker ? session.activeSessionId : nil,
                 isOnline: session.hasLiveWorker,
                 isWorking: session.hasLiveWorker && session.activity == "working",

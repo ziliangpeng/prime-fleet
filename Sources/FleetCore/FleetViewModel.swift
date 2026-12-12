@@ -2882,6 +2882,7 @@ public final class FleetViewModel {
             kind: .sessions,
             key: key,
             sessionId: created.sessionId ?? key,
+            hasDurableSessionId: created.sessionId != nil,
             activeSessionId: created.activeSessionId,
             isOnline: true,
             lastActivityAt: now(),

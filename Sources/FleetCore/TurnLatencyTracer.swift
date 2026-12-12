@@ -75,8 +75,10 @@ public final class TurnLatencyTracer: Sendable {
         /// `provider/id` when both are known, else the bare id. A blank
         /// thinking level resolves to `nil`.
         static func from(entry: SidebarEntry) -> SendMetadata {
-            let durable = (entry.kind == .sessions || entry.sessionId != entry.key)
-                ? entry.sessionId : nil
+            let durable = entry.durableSessionId.flatMap { id -> String? in
+                let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
             let model: String?
             if let id = entry.status?.modelId, !id.isEmpty {
                 if let provider = entry.status?.modelProvider, !provider.isEmpty {

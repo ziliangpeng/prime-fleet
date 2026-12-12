@@ -156,9 +156,46 @@ import Testing
     let durable = SidebarEntry(kind: .bots, key: "bot-alpha", sessionId: "durable-session-id")
     #expect(TurnLatencyTracer.SendMetadata.from(entry: durable).sessionId == "durable-session-id")
 
-    // A session row is keyed by its durable session id, so it always passes.
+    // A session row with an explicit durable id passes it.
     let sessionRow = SidebarEntry(kind: .sessions, key: "session-id-1")
     #expect(TurnLatencyTracer.SendMetadata.from(entry: sessionRow).sessionId == "session-id-1")
+}
+
+@Test func sendMetadataOmitsLiveAliasWhenSessionsRowLacksDurableId() {
+    let aliasOnly = DaemonSessionInfo(
+        activeSessionId: "live-alias-only",
+        sessionId: nil,
+        name: nil,
+        lifecycle: "live",
+        rlmDepth: 0,
+        firstMessage: "Hello",
+        status: SessionStatus(modelId: "model-beta", modelProvider: "provider-alpha", thinkingLevel: "low")
+    )
+    let matchingDurable = DaemonSessionInfo(
+        activeSessionId: "same-id-durable",
+        sessionId: "same-id-durable",
+        name: nil,
+        lifecycle: "live",
+        rlmDepth: 0,
+        firstMessage: "Hello",
+        status: nil
+    )
+    let rows = mergeSessions(sessions: [aliasOnly, matchingDurable], excludingBotSessionIds: [])
+    let byKey = Dictionary(uniqueKeysWithValues: rows.map { ($0.key, $0) })
+
+    let aliasRow = byKey["live-alias-only"]!
+    #expect(aliasRow.durableSessionId == nil)
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: aliasRow).sessionId == nil)
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: aliasRow).model == "provider-alpha/model-beta")
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: aliasRow).thinkingLevel == "low")
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: aliasRow.withLiveState(
+        activeSessionId: "live-alias-only", isOnline: true, isWorking: false, lastActivityAt: nil
+    )).sessionId == nil)
+
+    // When the daemon explicitly reports a durable id that equals activeSessionId, keep it.
+    let durableRow = byKey["same-id-durable"]!
+    #expect(durableRow.durableSessionId == "same-id-durable")
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: durableRow).sessionId == "same-id-durable")
 }
 
 private func decodeTrace(_ data: Data) throws -> TurnLatencyTracer.Record {

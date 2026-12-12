@@ -832,6 +832,8 @@ private func makeViewModel(
     let ok = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil)
     #expect(ok)
     #expect(vm.selectedKey == "new-live-1")
+    #expect(vm.selectedEntry?.durableSessionId == nil)
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: try #require(vm.selectedEntry)).sessionId == nil)
     let attached = await waitUntil { vm.connectionState == .attached }
     #expect(attached)
     #expect(attacher.recordedAttachedIds() == ["new-live-1"])
@@ -845,6 +847,8 @@ private func makeViewModel(
     // migrated to it; the session re-attaches through the same live id.
     #expect(vm.recentEntries.map(\.key) == ["fake-session-new-1"])
     #expect(vm.selectedKey == "fake-session-new-1")
+    #expect(vm.selectedEntry?.durableSessionId == "fake-session-new-1")
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: try #require(vm.selectedEntry)).sessionId == "fake-session-new-1")
     let attachedAgain = await waitUntil { vm.connectionState == .attached }
     #expect(attachedAgain)
     #expect(attacher.recordedAttachedIds() == ["new-live-1", "new-live-1"])
