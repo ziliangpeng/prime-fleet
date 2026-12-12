@@ -40,6 +40,8 @@ struct FieldIndexComposerDock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             errorLines
+            SideQuestionInlineCard(viewModel: viewModel)
+            SideQuestionComposerContext(viewModel: viewModel)
             composeCard
             FieldIndexStatsLine(viewModel: viewModel, entry: entry)
                 .padding(.vertical, 6)
@@ -57,6 +59,14 @@ struct FieldIndexComposerDock: View {
         }
         .onDisappear {
             composerPopoverOpen.wrappedValue = false
+        }
+        .onChange(of: viewModel.isInlineSideQuestionComposerActive) { _, active in
+            refreshSlashSession()
+            refreshMentionSession()
+            syncPopoverOpenFlag()
+            if active, case .idle = viewModel.voiceInputState {
+                viewModel.requestInputFocus()
+            }
         }
         .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
             refreshSlashSession()
@@ -152,7 +162,7 @@ struct FieldIndexComposerDock: View {
                 text: draftBinding,
                 dynamicHeight: $editorHeight,
                 isComposing: $isComposing,
-                isDisabled: isWaking || isSending,
+                isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),
                 focusToken: viewModel.pendingInputFocusRequestID,
                 consumeFocusToken: viewModel.consumeInputFocusRequest,
                 fontSize: 13,
@@ -184,7 +194,8 @@ struct FieldIndexComposerDock: View {
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(
-                    isComposerFocused ? skin.accent : skin.composerBorder,
+                    viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent
+                         : (isComposerFocused ? skin.accent : skin.composerBorder),
                     lineWidth: isComposerFocused ? 1.25 : 1
                 )
         )
@@ -231,7 +242,7 @@ struct FieldIndexComposerDock: View {
         HStack(spacing: 8) {
             Spacer(minLength: 8)
             voiceControls
-            if case .idle = viewModel.voiceInputState {
+            if case .idle = viewModel.voiceInputState, !viewModel.isInlineSideQuestionComposerActive {
                 quickReplyButton
             }
             sendButton
@@ -269,11 +280,12 @@ struct FieldIndexComposerDock: View {
         } label: {
             Text(isWaking ? "Waking…" : "Send ↑")
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(skin.windowBackground)
+                .foregroundStyle(viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.onAccent : skin.windowBackground)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
-                    canSend ? skin.accent : skin.accent.opacity(0.4),
+                    (viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent : skin.accent)
+                        .opacity(canSend ? 1 : 0.4),
                     in: RoundedRectangle(cornerRadius: 5, style: .continuous)
                 )
         }
@@ -364,7 +376,15 @@ struct FieldIndexComposerDock: View {
         return "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
     }
 
+    private var isEditingSideQuestion: Bool {
+        viewModel.isInlineSideQuestionComposerActive || isSideQuestionCommand(viewModel.draft(for: entry.key))
+    }
+
     private func refreshSlashSession() {
+        guard !isEditingSideQuestion else {
+            slashSession = SlashCommandSession()
+            return
+        }
         slashSession.update(
             text: viewModel.draft(for: entry.key),
             catalog: SlashCommandCatalog(skills: viewModel.skillCommands),
@@ -375,6 +395,10 @@ struct FieldIndexComposerDock: View {
     }
 
     private func refreshMentionSession() {
+        guard !isEditingSideQuestion else {
+            mentionSession = BotMentionSession()
+            return
+        }
         let bots = viewModel.activeBots
             .filter { entry.kind != .bots || $0.key != entry.key }
             .map { BotMentionCandidate(name: $0.key, isOnline: $0.isOnline) }
@@ -412,6 +436,7 @@ struct FieldIndexComposerDock: View {
     }
 
     private var placeholderText: String {
+        if viewModel.isInlineSideQuestionComposerActive { return "Ask a side question…" }
         let noun = entry.kind.rowNoun.lowercased()
         if entry.isOnline {
             return "Message \(entry.displayName)…"
@@ -465,6 +490,7 @@ struct FieldIndexStatsLine: View {
 
     var body: some View {
         HStack(spacing: 6) {
+            SideQuestionToggle(viewModel: viewModel)
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 if !isTrailingItem(item) {
                     itemView(for: item)

@@ -137,6 +137,35 @@ public protocol SessionSender: Sendable {
     /// Open a saved (offline) session file through the daemon, returning its
     /// live `activeSessionId`.
     func openSavedSession(sessionPath: String) async throws -> String
+
+    func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
+                           previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error>
+    func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws
+}
+
+public extension SessionSender {
+    func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
+                           previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
+        throw SideQuestionTransportError.unsupported
+    }
+
+    func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws {
+        throw SideQuestionTransportError.unsupported
+    }
+}
+
+private enum SideQuestionTransportError: Error, CustomStringConvertible {
+    case unsupported
+    case previousTurnsUnsupported
+    case duplicateRun
+
+    var description: String {
+        switch self {
+        case .unsupported: return "This connection does not support side questions."
+        case .previousTurnsUnsupported: return "Update the Prime Agent daemon to continue a side question thread."
+        case .duplicateRun: return "This side question is already running."
+        }
+    }
 }
 
 /// Production `SessionSender`: discovers the daemon socket (unless an explicit
@@ -148,6 +177,7 @@ public struct DaemonSessionSender: SessionSender {
     public let socketPath: String?
     public let handshakeTimeout: TimeInterval
     public let requestTimeout: TimeInterval
+    private let sideQuestionRuns = SideQuestionConnections()
 
     public init(
         cliPath: String = DaemonDiscovery.cliPath,
@@ -183,7 +213,112 @@ public struct DaemonSessionSender: SessionSender {
         )
     }
 
-    private func connectClient() async throws -> DaemonClient {
+    public func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
+                                  previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
+        let (stream, continuation) = AsyncThrowingStream<SideQuestionTurn, Error>.makeStream()
+        let runs = sideQuestionRuns
+        let run = try runs.reserve(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+        let abortCommand = DaemonCommand.abortSideQuestion(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+        let timeout = requestTimeout
+        continuation.onTermination = { [weak runs, weak run] reason in
+            guard case .cancelled = reason, let runs, let run else { return }
+            Task {
+                if let client = runs.requestAbort(run) {
+                    _ = try? await client.request(abortCommand, timeout: timeout)
+                }
+                runs.finish(run)
+            }
+        }
+
+        var client: DaemonClient?
+        var startSent = false
+        do {
+            try Task.checkCancellation()
+            let pinned = try await connectClient(
+                onEvent: { [weak runs, weak run] frame in
+                    guard let runs, let run, frame.activeSessionId == activeSessionId else { return }
+                    if let turn = frame.sideQuestionTurn, turn.id == sideQuestionId {
+                        continuation.yield(turn)
+                        if turn.status != .running {
+                            continuation.finish()
+                            runs.finish(run)
+                        }
+                    } else if frame.type == "session_closed" || frame.type == "session_detached" {
+                        continuation.finish(throwing: DaemonClient.ClientError.connectionClosed)
+                        runs.finish(run)
+                    }
+                },
+                onDisconnect: { [weak runs, weak run] in
+                    continuation.finish(throwing: DaemonClient.ClientError.connectionClosed)
+                    if let run { runs?.finish(run) }
+                }
+            )
+            client = pinned
+            try Task.checkCancellation()
+            let capabilities = pinned.hello?["serverCapabilities"]?.arrayValue ?? []
+            if !previousTurns.isEmpty, !capabilities.contains(.string("side_question_transcript")) {
+                throw SideQuestionTransportError.previousTurnsUnsupported
+            }
+            // The supervisor publishes side events only to attached clients. This
+            // snapshot is not applied to the timeline or used as a resume cursor.
+            _ = try await pinned.attach(activeSessionId: activeSessionId, timeout: timeout)
+            try Task.checkCancellation()
+            if runs.wasAbortRequested(run) {
+                continuation.yield(SideQuestionTurn(id: sideQuestionId, question: question, status: .cancelled))
+                continuation.finish()
+                runs.finish(run)
+                pinned.disconnect()
+                return stream
+            }
+            let command = DaemonCommand.startSideQuestion(activeSessionId: activeSessionId,
+                                                          sideQuestionId: sideQuestionId, question: question,
+                                                          previousTurns: previousTurns)
+            startSent = true
+            let response = try await pinned.rawRequest(command, timeout: timeout)
+            defer {
+                if !runs.isLive(run) { pinned.disconnect() }
+            }
+            guard response.command == command.type else {
+                throw DaemonClient.ClientError.unexpectedResponse(response.command)
+            }
+            guard response.success else {
+                startSent = false
+                throw DaemonClient.ClientError.daemonRefusal(response.command, response.error)
+            }
+            try Task.checkCancellation()
+            if runs.acknowledge(run, client: pinned) {
+                try await abortSideQuestion(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+            }
+            return stream
+        } catch {
+            if let client, startSent {
+                // The request may have reached the daemon even if its reply did not.
+                _ = await Task { try? await client.request(abortCommand, timeout: timeout) }.value
+            }
+            continuation.finish(throwing: error)
+            runs.finish(run)
+            client?.disconnect()
+            throw error
+        }
+    }
+
+    public func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws {
+        let runs = sideQuestionRuns
+        guard let (run, client) = runs.requestAbort(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+        else { return }
+        do {
+            _ = try await client.request(.abortSideQuestion(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId),
+                                         timeout: requestTimeout)
+        } catch {
+            // A terminal frame can end the stream and close the socket before the abort reply.
+            if runs.isLive(run) { throw error }
+        }
+    }
+
+    private func connectClient(
+        onEvent: (@Sendable (DaemonEventFrame) -> Void)? = nil,
+        onDisconnect: (@Sendable () -> Void)? = nil
+    ) async throws -> DaemonClient {
         let cliPath = self.cliPath
         let explicitSocketPath = self.socketPath
         let handshakeTimeout = self.handshakeTimeout
@@ -197,7 +332,9 @@ public struct DaemonSessionSender: SessionSender {
                         cliPath: cliPath,
                         explicitSocketPath: explicitSocketPath,
                         clientId: "prime-fleet-send",
-                        timeout: handshakeTimeout
+                        timeout: handshakeTimeout,
+                        onEvent: onEvent,
+                        onDisconnect: onDisconnect
                     )
                     continuation.resume(returning: client)
                 } catch {
@@ -205,5 +342,81 @@ public struct DaemonSessionSender: SessionSender {
                 }
             }
         }
+    }
+}
+
+/// Serializes abort intent and start acknowledgement. Events stay on the
+/// client's reader thread, so the consumer sees the daemon's update order.
+private final class SideQuestionConnections: @unchecked Sendable {
+    final class Run: Sendable {
+        let activeSessionId: String
+        let id: String
+
+        init(activeSessionId: String, id: String) {
+            self.activeSessionId = activeSessionId
+            self.id = id
+        }
+    }
+
+    private struct Entry {
+        let run: Run
+        var client: DaemonClient?
+        var abortRequested = false
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+
+    deinit {
+        for entry in entries.values { entry.client?.disconnect() }
+    }
+
+    func reserve(activeSessionId: String, sideQuestionId: String) throws -> Run {
+        try lock.withLock {
+            guard entries[sideQuestionId] == nil else { throw SideQuestionTransportError.duplicateRun }
+            let run = Run(activeSessionId: activeSessionId, id: sideQuestionId)
+            entries[sideQuestionId] = Entry(run: run)
+            return run
+        }
+    }
+
+    func requestAbort(activeSessionId: String, sideQuestionId: String) -> (Run, DaemonClient)? {
+        lock.withLock {
+            guard let entry = entries[sideQuestionId], entry.run.activeSessionId == activeSessionId else { return nil }
+            entries[sideQuestionId]?.abortRequested = true
+            return entry.client.map { (entry.run, $0) }
+        }
+    }
+
+    func requestAbort(_ run: Run) -> DaemonClient? {
+        lock.withLock {
+            guard entries[run.id]?.run === run else { return nil }
+            entries[run.id]?.abortRequested = true
+            return entries[run.id]?.client
+        }
+    }
+
+    func wasAbortRequested(_ run: Run) -> Bool {
+        lock.withLock { entries[run.id]?.run === run && entries[run.id]?.abortRequested == true }
+    }
+
+    func isLive(_ run: Run) -> Bool {
+        lock.withLock { entries[run.id]?.run === run }
+    }
+
+    func acknowledge(_ run: Run, client: DaemonClient) -> Bool {
+        lock.withLock {
+            guard entries[run.id]?.run === run else { return false }
+            entries[run.id]?.client = client
+            return entries[run.id]?.abortRequested == true
+        }
+    }
+
+    func finish(_ run: Run) {
+        let client = lock.withLock {
+            guard entries[run.id]?.run === run else { return nil as DaemonClient? }
+            return entries.removeValue(forKey: run.id)?.client
+        }
+        client?.disconnect()
     }
 }

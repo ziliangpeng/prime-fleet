@@ -82,6 +82,7 @@ struct EmberGraphiteStatusLine: View {
                 .foregroundStyle(EmberGraphitePalette.red)
             }
             HStack(spacing: 10) {
+                SideQuestionToggle(viewModel: viewModel)
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     itemView(for: item)
                 }

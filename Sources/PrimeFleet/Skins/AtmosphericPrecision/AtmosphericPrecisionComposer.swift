@@ -44,6 +44,8 @@ struct AtmosphericPrecisionComposer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             errorLines
+            SideQuestionInlineCard(viewModel: viewModel)
+            SideQuestionComposerContext(viewModel: viewModel)
             composerCard
             if let slashError = slashSession.inlineError {
                 Text(slashError)
@@ -66,6 +68,14 @@ struct AtmosphericPrecisionComposer: View {
         }
         .onDisappear {
             context.focusState.isComposerPopoverOpen = false
+        }
+        .onChange(of: viewModel.isInlineSideQuestionComposerActive) { _, active in
+            refreshSlashSession()
+            refreshMentionSession()
+            syncPopoverOpenFlag()
+            if active, case .idle = viewModel.voiceInputState {
+                viewModel.requestInputFocus()
+            }
         }
         .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
             refreshSlashSession()
@@ -150,14 +160,18 @@ struct AtmosphericPrecisionComposer: View {
         .overlay(
             RoundedRectangle(cornerRadius: 13, style: .continuous)
                 .strokeBorder(
-                    isComposerFocused ? skin.accent : AtmosphericPrecisionPalette.hairlineStrong,
+                    viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent
+                        : (isComposerFocused ? skin.accent : AtmosphericPrecisionPalette.hairlineStrong),
                     lineWidth: 1
                 )
         )
         .overlay {
             if isComposerFocused {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .strokeBorder(skin.accent.opacity(0.30), lineWidth: 3)
+                    .strokeBorder(
+                        (viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent : skin.accent).opacity(0.30),
+                        lineWidth: 3
+                    )
             }
         }
         .overlay(alignment: .topLeading) {
@@ -213,7 +227,7 @@ struct AtmosphericPrecisionComposer: View {
                 text: draftBinding,
                 dynamicHeight: $editorHeight,
                 isComposing: $isComposing,
-                isDisabled: isWaking || isSending,
+                isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),
                 focusToken: viewModel.pendingInputFocusRequestID,
                 consumeFocusToken: viewModel.consumeInputFocusRequest,
                 fontSize: 13.5,
@@ -245,7 +259,9 @@ struct AtmosphericPrecisionComposer: View {
             Spacer(minLength: 8)
             switch viewModel.voiceInputState {
             case .idle:
-                quickReplyButton
+                if !viewModel.isInlineSideQuestionComposerActive {
+                    quickReplyButton
+                }
                 sendButton
                 micSlot
             case .recording:
@@ -289,8 +305,11 @@ struct AtmosphericPrecisionComposer: View {
             }
             .padding(.horizontal, 11)
             .frame(height: 28)
-            .background(skin.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .foregroundStyle(.white)
+            .background(
+                viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent : skin.accent,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .foregroundStyle(viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.onAccent : .white)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -413,7 +432,15 @@ struct AtmosphericPrecisionComposer: View {
         return "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
     }
 
+    private var isEditingSideQuestion: Bool {
+        viewModel.isInlineSideQuestionComposerActive || isSideQuestionCommand(viewModel.draft(for: entry.key))
+    }
+
     private func refreshSlashSession() {
+        guard !isEditingSideQuestion else {
+            slashSession = SlashCommandSession()
+            return
+        }
         slashSession.update(
             text: viewModel.draft(for: entry.key),
             catalog: SlashCommandCatalog(skills: viewModel.skillCommands),
@@ -424,6 +451,10 @@ struct AtmosphericPrecisionComposer: View {
     }
 
     private func refreshMentionSession() {
+        guard !isEditingSideQuestion else {
+            mentionSession = BotMentionSession()
+            return
+        }
         let bots = viewModel.activeBots
             .filter { entry.kind != .bots || $0.key != entry.key }
             .map { BotMentionCandidate(name: $0.key, isOnline: $0.isOnline) }
@@ -461,6 +492,7 @@ struct AtmosphericPrecisionComposer: View {
     }
 
     private var placeholderText: String {
+        if viewModel.isInlineSideQuestionComposerActive { return "Ask a side question…" }
         let noun = entry.kind.rowNoun.lowercased()
         if entry.isOnline {
             return "Message \(entry.displayName)… Type / for commands or @ to mention a bot"

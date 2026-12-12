@@ -197,6 +197,12 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   confirmed thinking levels takes effect once selectable levels are reported. It never switches
   models. The existing thinking picker can override that level without changing the saved tier.
 
+- Side questions (issue #235) use live session context without interrupting the main turn.
+  Inline answers stream in a dismissible card above the composer with Markdown and a teal left
+  rule, labeled `not saved to main context`. Dismissing the card hides it without deleting the
+  thread. Stop cancels the running question; Clear stops it if needed and erases the thread.
+  Side questions and answers never appear in the main transcript.
+
 ## P6. Input — CONFIRMED
 
 - Send latency is measured by a headless, content-free local diagnostic (A3); it adds no UI controls.
@@ -284,6 +290,18 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   to the sidebar when visible, so the arrow keys navigate the list again.
 - Tab cycles through the composer, voice button and sidebar; Shift+Tab reverses the order.
   Only present targets participate. Slash and mention popovers keep their own Tab behavior.
+
+- `Cmd+B`, the status line's `/btw` button, or a bare `/btw` toggles Side Question mode.
+  `/btw <question>` (case-insensitive) always routes the question to the side thread, not to
+  the main conversation. In inline mode the editor shows the side draft without overwriting the
+  main draft. In panel mode the main composer still sends main messages and the inspector has
+  its own input. Moving the side thread between layouts preserves its draft.
+  While a question is running the same thread cannot submit another one. Side questions send
+  without an Agent Effort prefix. Esc exits the mode after popover and recording handling.
+- `Cmd+B` can change the destination before or during a `Cmd+S` recording without interrupting
+  it. The recording strip shows when it is routed to BTW. The destination at Stop determines
+  where the finished transcription goes. A BTW recording uses temporary audio only; it never
+  creates a main voice clip or consumes the main draft.
 
 ## P7. Open in Terminal — REMOVED (#56)
 
@@ -403,6 +421,11 @@ Developer ID signing.
 - The parent's sidebar row carries a red dot while a failed descendant is unopened; opening the
   panel clears it (the last open time per root persists in `state.json`).
 
+- The right inspector can show the BTW thread in a second tab next to Subagents without adding
+  a column. The BTW tab includes the thread, Stop and Clear actions and a dedicated bottom input.
+  `Promote to panel` and `Move inline` switch layouts without losing turns. Inline is the default;
+  below 900 pt the BTW surface falls back to inline without changing the stored preference.
+
 ## P11. Waking — CONFIRMED (issue #83; supersedes the wake button of #48 and the double-click wake of #75)
 
 - Selecting an offline row in either list starts a 3 s dwell; staying on the row wakes it through
@@ -509,5 +532,8 @@ session data is ever deleted.
   panel over a warm gray canvas, a rich ember amber-copper accent, warm
   ember-tinted user and voice bubbles, and a graphite header bar with a warm
   ember status indicator and monospaced uppercase metadata.
+- Each skin offers the same `/btw` toggle, live voice destination, inline card and inspector tab.
+  BTW controls and answers use slate-teal (`#0D9488` light, `#2DD4BF` dark); the inactive toggle
+  stays muted and the normal composer keeps its skin accent.
 - All skins support light and dark appearance. Palettes are defined in code,
   without asset catalogs.

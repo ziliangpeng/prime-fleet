@@ -60,6 +60,35 @@ import Testing
     )
 }
 
+@Test func sideQuestionCommandsKeepSideTurnsSeparateFromPrompt() {
+    let start = DaemonCommand.startSideQuestion(activeSessionId: "bot-alpha", sideQuestionId: "run-1",
+                                                question: "Now what?", previousTurns: [
+            .init(question: "Before?", answer: "Previous answer.")
+        ])
+    #expect(start.json == .object([
+        "type": .string("start_side_question"), "activeSessionId": .string("bot-alpha"),
+        "sideQuestionId": .string("run-1"), "question": .string("Now what?"),
+        "previousTurns": .array([.object([
+            "question": .string("Before?"), "answer": .string("Previous answer.")
+        ])])
+    ]))
+    #expect(DaemonCommand.abortSideQuestion(activeSessionId: "bot-alpha", sideQuestionId: "run-1").json == .object([
+        "type": .string("abort_side_question"), "activeSessionId": .string("bot-alpha"),
+        "sideQuestionId": .string("run-1")
+    ]))
+}
+
+@Test func decodesTerminalSideQuestionFrameWithError() throws {
+    let line = #"{"type":"side_question_event","activeSessionId":"bot-alpha","event":{"id":"run-1","question":"How?","answer":"Partial","status":"error","errorMessage":"Provider error"}}"#
+    guard case let .event(frame) = DaemonLine.decode(line: line) else {
+        Issue.record("expected a side question frame")
+        return
+    }
+    #expect(frame.activeSessionId == "bot-alpha")
+    #expect(frame.sideQuestionTurn == SideQuestionTurn(id: "run-1", question: "How?", answer: "Partial",
+                                                      status: .error, errorMessage: "Provider error"))
+}
+
 @Test func attachCarriesCapabilitiesAndResumeCursor() throws {
     let command = DaemonCommand.attach(
         activeSessionId: "bot-alpha",

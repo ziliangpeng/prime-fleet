@@ -20,7 +20,7 @@ struct QuietInstrumentRootView: View {
 
     /// Below this window width the inspector stays hidden (Classic's rule,
     /// issue #50).
-    static let inspectorMinWindowWidth: CGFloat = 900
+    static let inspectorMinWindowWidth: CGFloat = SideQuestionLayoutMode.panelMinWindowWidth
 
     /// The inspector width while a resize drag is in progress; `nil` when no
     /// drag runs, so the panel shows the persisted width (issue #64).
@@ -76,8 +76,10 @@ struct QuietInstrumentRootView: View {
                             viewModel.setSubagentPanelWidth(width)
                         }
                     )
-                    QuietInstrumentInspectorView(context: context)
-                        .frame(width: inspectorWidth)
+                    SideQuestionInspector(viewModel: viewModel) {
+                        QuietInstrumentInspectorView(context: context)
+                    }
+                    .frame(width: inspectorWidth)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)

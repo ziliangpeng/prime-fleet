@@ -188,6 +188,7 @@ public struct AppState: Equatable, Sendable {
     /// the panel was resizable). The raw value is stored; readers clamp it
     /// into `SubagentPanelWidth`'s range.
     public var subagentPanelWidth: Double?
+    public var sideQuestionLayoutMode: SideQuestionLayoutMode
     /// Session keys the user archived from the Sessions list (issue #99),
     /// most recent first. They stay out of the active list (Pinned/Recent)
     /// and feed the Archived footer until restored.
@@ -216,6 +217,7 @@ public struct AppState: Equatable, Sendable {
         sidebarList: SidebarListKind = .bots,
         subagentPanelOpenedAt: [String: Date] = [:],
         subagentPanelWidth: Double? = nil,
+        sideQuestionLayoutMode: SideQuestionLayoutMode = .inline,
         archivedSessionKeys: [String] = [],
         voiceInput: VoiceInputConfig? = nil,
         voiceClipsDirectory: String? = nil,
@@ -232,6 +234,7 @@ public struct AppState: Equatable, Sendable {
         self.sidebarList = sidebarList
         self.subagentPanelOpenedAt = subagentPanelOpenedAt
         self.subagentPanelWidth = subagentPanelWidth
+        self.sideQuestionLayoutMode = sideQuestionLayoutMode
         self.archivedSessionKeys = archivedSessionKeys
         self.voiceInput = voiceInput
         self.voiceClipsDirectory = voiceClipsDirectory
@@ -252,6 +255,7 @@ extension AppState: Codable {
         case subagentPanelOpenedAt
         case version
         case subagentPanelWidth
+        case sideQuestionLayoutMode
         case archivedSessionKeys
         case voiceInput
         case voiceClipsDirectory
@@ -285,6 +289,7 @@ extension AppState: Codable {
         sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible)
         subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
         subagentPanelWidth = try c.decodeIfPresent(Double.self, forKey: .subagentPanelWidth)
+        sideQuestionLayoutMode = (try? c.decodeIfPresent(SideQuestionLayoutMode.self, forKey: .sideQuestionLayoutMode)) ?? .inline
         // A legacy `"timestampMode"` key (issue #76, removed by #124) is not
         // in `CodingKeys`, so `KeyedDecodingContainer` ignores it: old
         // `state.json` files load cleanly without it.
@@ -317,6 +322,7 @@ extension AppState: Codable {
         try c.encodeIfPresent(sidebarVisible, forKey: .sidebarVisible)
         try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
         try c.encodeIfPresent(subagentPanelWidth, forKey: .subagentPanelWidth)
+        try c.encode(sideQuestionLayoutMode, forKey: .sideQuestionLayoutMode)
         if !archivedSessionKeys.isEmpty {
             try c.encode(archivedSessionKeys, forKey: .archivedSessionKeys)
         }

@@ -35,7 +35,7 @@ private func isoDate(_ raw: String) -> Date {
 // MARK: - Fakes
 
 @MainActor
-private final class FakeVoiceRecorder: VoiceRecording {
+final class FakeVoiceRecorder: VoiceRecording {
     private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var cancelCount = 0
@@ -69,7 +69,7 @@ private final class FakeVoiceRecorder: VoiceRecording {
 }
 
 @MainActor
-private final class FakeVoiceTranscriber: VoiceTranscribing {
+final class FakeVoiceTranscriber: VoiceTranscribing {
     struct Call: Equatable, Sendable {
         let audioPath: String
         let model: String
@@ -110,7 +110,7 @@ private final class FakeClock: @unchecked Sendable {
     }
 }
 
-private final class FakeVoiceLister: SessionLister, @unchecked Sendable {
+final class FakeVoiceLister: SessionLister, @unchecked Sendable {
     private let lock = NSLock()
     private var sessions: [DaemonSessionInfo]
 
@@ -148,7 +148,7 @@ private final class UnusedAttacher: SessionAttacher, @unchecked Sendable {
 /// #157): every attach succeeds at once with a genuinely empty transcript,
 /// so the selected row settles into `.attached` and the merged projection is
 /// observable without racing the initial-load gate.
-private final class EmptyTranscriptAttacher: SessionAttacher, @unchecked Sendable {
+final class EmptyTranscriptAttacher: SessionAttacher, @unchecked Sendable {
     func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
@@ -282,11 +282,11 @@ private struct ProvisionalVoiceSessionCreator: SessionCreator {
 /// Builds a view model whose default roster has two online bots and, when
 /// `withVoiceInput` is true, a state file with a `voiceInput` config.
 @MainActor
-private func makeVoiceViewModel(
+func makeVoiceViewModel(
     dir: URL,
     recorder: FakeVoiceRecorder,
     transcriber: FakeVoiceTranscriber,
-    sender: FakeVoiceSender,
+    sender: any SessionSender,
     withVoiceInput: Bool,
     voiceClipStore: VoiceClipStore? = nil,
     now: (@Sendable () -> Date)? = nil,
@@ -1498,6 +1498,46 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(vm.voiceClipStore.clips(forKey: liveID).isEmpty)
     #expect(voiceClips(in: vm.conversationItems).first?.isTranscribing == false)
 }
+
+@Test @MainActor func provisionalSessionRekeyPreservesSideQuestionThreadAndVoiceDelivery() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let liveID = "fake-provisional-live"
+    let durableID = "fake-confirmed-session"
+    let lister = FakeVoiceLister()
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let sender = FakeVoiceSender()
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .success("Side question across rekey.")
+    transcriber.onCall = { for await _ in gate.stream {} }
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: FakeVoiceRecorder(), transcriber: transcriber, sender: sender,
+        withVoiceInput: true, attacher: EmptyTranscriptAttacher(), lister: lister,
+        creator: ProvisionalVoiceSessionCreator()
+    )
+    defer { vm.stop() }
+    #expect(await vm.createSession(cwd: dir.path, modelSpec: nil))
+    #expect(vm.selectedEntry?.sessionId == liveID)
+
+    vm.setSideQuestionPanelDraft("Keep draft across rekey")
+    vm.toggleSideQuestionMode()
+    vm.startVoiceRecording(for: try #require(vm.selectedEntry))
+    await vm.stopAndSendVoiceRecording()
+    #expect(await waitUntil { transcriber.calls.count == 1 })
+
+    lister.setSessions([DaemonSessionInfo(activeSessionId: liveID, sessionId: durableID, hasLiveWorker: true)])
+    await vm.refreshNow()
+    #expect(vm.selectedKey == durableID)
+    #expect(vm.sideQuestions.panelDraft == "Keep draft across rekey")
+
+    gate.continuation.finish()
+    await vm.awaitPendingVoiceTranscriptions()
+    #expect(vm.voiceInputError == nil)
+    #expect(sender.recordedSends().isEmpty)
+    #expect(vm.sideQuestions.turns.map(\.question) == ["Side question across rekey."])
+}
+
 
 @Test @MainActor func failedVoiceDeliveryStaysRetryableAndRetryWakesTheNowOfflineRow() async throws {
     let dir = makeTempDir("pf-voice-delivery")

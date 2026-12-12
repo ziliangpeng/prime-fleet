@@ -52,7 +52,8 @@ struct InputBarView: View {
     /// composer is focused on Field Index; the skin's resting border
     /// otherwise.
     private var composerBorderColor: AnyShapeStyle {
-        skin.id == .fieldIndex && isComposerFocused
+        if viewModel.isInlineSideQuestionComposerActive { return AnyShapeStyle(SideQuestionPalette.accent) }
+        return skin.id == .fieldIndex && isComposerFocused
             ? AnyShapeStyle(skin.accent)
             : AnyShapeStyle(skin.composerBorder)
     }
@@ -140,6 +141,8 @@ struct InputBarView: View {
                 .foregroundStyle(skin.statusError)
             }
 
+            SideQuestionInlineCard(viewModel: viewModel)
+            SideQuestionComposerContext(viewModel: viewModel)
             ZStack(alignment: .topLeading) {
                 if viewModel.draft(for: entry.key).isEmpty && !isComposing {
                     Text(placeholderText)
@@ -157,7 +160,7 @@ struct InputBarView: View {
                     text: draftBinding,
                     dynamicHeight: $editorHeight,
                     isComposing: $isComposing,
-                    isDisabled: isWaking || isSending,
+                    isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),
                     focusToken: viewModel.pendingInputFocusRequestID,
                     consumeFocusToken: viewModel.consumeInputFocusRequest,
                     fontSize: skin.composerFontSize,
@@ -239,7 +242,7 @@ struct InputBarView: View {
 
                 voiceControls
 
-                if case .idle = viewModel.voiceInputState {
+                if case .idle = viewModel.voiceInputState, !viewModel.isInlineSideQuestionComposerActive {
                     quickReplyButton
                 }
 
@@ -250,6 +253,7 @@ struct InputBarView: View {
                         .labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent : nil)
                 .controlSize(.small)
                 .disabled(!canSend)
                 .help(isWaking ? "Waking…" : "Send (↩)")
@@ -279,6 +283,14 @@ struct InputBarView: View {
         }
         .onDisappear {
             composerPopoverOpen.wrappedValue = false
+        }
+        .onChange(of: viewModel.isInlineSideQuestionComposerActive) { _, active in
+            refreshSlashSession()
+            refreshMentionSession()
+            syncPopoverOpenFlag()
+            if active, case .idle = viewModel.voiceInputState {
+                viewModel.requestInputFocus()
+            }
         }
         .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
             refreshSlashSession()
@@ -410,9 +422,17 @@ struct InputBarView: View {
         return "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
     }
 
+    private var isEditingSideQuestion: Bool {
+        viewModel.isInlineSideQuestionComposerActive || isSideQuestionCommand(viewModel.draft(for: entry.key))
+    }
+
     /// Recompute the slash popover's pure state from the current draft and
     /// sources (issue #94).
     private func refreshSlashSession() {
+        guard !isEditingSideQuestion else {
+            slashSession = SlashCommandSession()
+            return
+        }
         slashSession.update(
             text: viewModel.draft(for: entry.key),
             catalog: SlashCommandCatalog(skills: viewModel.skillCommands),
@@ -426,6 +446,10 @@ struct InputBarView: View {
     /// active bots minus the row itself when chatting with a bot (a bot
     /// never mentions itself), all of them in any other session.
     private func refreshMentionSession() {
+        guard !isEditingSideQuestion else {
+            mentionSession = BotMentionSession()
+            return
+        }
         let bots = viewModel.activeBots
             .filter { entry.kind != .bots || $0.key != entry.key }
             .map { BotMentionCandidate(name: $0.key, isOnline: $0.isOnline) }
@@ -472,6 +496,7 @@ struct InputBarView: View {
     }
 
     private var placeholderText: String {
+        if viewModel.isInlineSideQuestionComposerActive { return "Ask a side question…" }
         let noun = entry.kind.rowNoun.lowercased()
         if entry.isOnline {
             return "Message \(entry.displayName)…"
@@ -565,6 +590,7 @@ struct StatusLineView: View {
             }
 
             HStack(spacing: 8) {
+                SideQuestionToggle(viewModel: viewModel)
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     itemView(for: item)
                 }

@@ -111,6 +111,49 @@ public final class FleetViewModel {
     public private(set) var sendingEntries: Set<SidebarEntryID> = []
     public let isDemoMode: Bool
 
+    // MARK: - Side questions (issue #235)
+
+    public var rightInspectorTab: RightInspectorTab = .subagents
+    public private(set) var isSideQuestionModeActive = false
+    public var sideQuestionWindowWidth: CGFloat = .infinity {
+        didSet {
+            if oldValue < SideQuestionLayoutMode.panelMinWindowWidth,
+               effectiveSideQuestionLayout == .panel, isSideQuestionModeActive {
+                revealSideQuestions()
+            }
+        }
+    }
+    private var sideQuestionsBySession: [SideQuestionSessionKey: SideQuestionSessionState] = [:]
+    private var sideQuestionRunTargets: [String: String] = [:]
+
+    private struct SideQuestionSessionKey: Hashable {
+        let row: SidebarEntryID
+        let sessionId: String
+
+        init(_ entry: SidebarEntry) {
+            row = entry.listID
+            sessionId = entry.sessionId
+        }
+    }
+
+    public var sideQuestions: SideQuestionSessionState {
+        selectedEntry.map { sideQuestionsBySession[SideQuestionSessionKey($0), default: .init()] } ?? .init()
+    }
+
+    public var sideQuestionLayoutMode: SideQuestionLayoutMode { state.sideQuestionLayoutMode }
+    public var effectiveSideQuestionLayout: SideQuestionLayoutMode {
+        sideQuestionLayoutMode.effectiveLayout(windowWidth: sideQuestionWindowWidth)
+    }
+
+    public var isInlineSideQuestionComposerActive: Bool {
+        isSideQuestionModeActive && effectiveSideQuestionLayout == .inline
+    }
+
+    public var isRecordingSideQuestion: Bool {
+        if case .recording = voiceInputState { return isSideQuestionModeActive }
+        return false
+    }
+
     // MARK: - Voice input state (issues #115, #127)
 
     /// The voice input's state machine (issues #115, #127): idle →
@@ -894,10 +937,15 @@ public final class FleetViewModel {
     // MARK: - Input, sending, waking (P6)
 
     public func draft(for key: String) -> String {
-        draftsByEntry[SidebarEntryID(visibleList, key)] ?? ""
+        if key == selectedKey, isInlineSideQuestionComposerActive { return sideQuestions.panelDraft }
+        return draftsByEntry[SidebarEntryID(visibleList, key)] ?? ""
     }
 
     public func setDraft(_ text: String, for key: String) {
+        if key == selectedKey, isInlineSideQuestionComposerActive {
+            setSideQuestionPanelDraft(text)
+            return
+        }
         let id = SidebarEntryID(visibleList, key)
         if text.isEmpty {
             draftsByEntry.removeValue(forKey: id)
@@ -994,8 +1042,15 @@ public final class FleetViewModel {
     /// button and `canSendCurrentDraft` (#62).
     public func canSendDraft(for key: String) -> Bool {
         guard entriesByList[visibleList]?[key] != nil else { return false }
-        guard !isSending(key), !isWaking(key) else { return false }
-        return !draft(for: key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let text = draft(for: key).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        if key == selectedKey {
+            if text.lowercased() == "/btw" { return true }
+            if SideQuestionInput.extractCommand(from: text) != nil || isInlineSideQuestionComposerActive {
+                return !sideQuestions.isRunning
+            }
+        }
+        return !isSending(key) && !isWaking(key)
     }
 
     public var canSendCurrentDraft: Bool {
@@ -1025,6 +1080,21 @@ public final class FleetViewModel {
         let originalDraft = draft(for: key)
         let messageText = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !messageText.isEmpty else { return }
+        if key == selectedKey {
+            if messageText.lowercased() == "/btw" {
+                setDraft("", for: key)
+                toggleSideQuestionMode()
+                return
+            }
+            let explicitQuestion = SideQuestionInput.extractCommand(from: messageText)
+            if explicitQuestion != nil || isInlineSideQuestionComposerActive {
+                guard !sideQuestions.isRunning else { return }
+                setDraft("", for: key)
+                isSideQuestionModeActive = true
+                await submitSideQuestion(explicitQuestion ?? messageText)
+                return
+            }
+        }
         _ = await deliverMessage(
             messageText,
             mode: mode,
@@ -1194,6 +1264,158 @@ public final class FleetViewModel {
         return .sent
     }
 
+    // MARK: - Side question actions (issue #235)
+
+    public func toggleSideQuestionMode() {
+        if isSideQuestionModeActive {
+            exitSideQuestionMode()
+        } else {
+            guard selectedEntry != nil, !isViewingSubagentChild || voiceInputState.targetKey != nil else { return }
+            isSideQuestionModeActive = true
+            revealSideQuestions()
+        }
+    }
+
+    public func exitSideQuestionMode() {
+        isSideQuestionModeActive = false
+        if rightInspectorTab == .btw { rightInspectorTab = .subagents }
+    }
+
+    public func setSideQuestionLayoutMode(_ mode: SideQuestionLayoutMode) {
+        if sideQuestionLayoutMode != mode {
+            state.sideQuestionLayoutMode = mode
+            persistState()
+        }
+        if mode == .inline, rightInspectorTab == .btw {
+            rightInspectorTab = .subagents
+        }
+        revealSideQuestions()
+    }
+
+    private func revealSideQuestions() {
+        if effectiveSideQuestionLayout == .panel {
+            rightInspectorTab = .btw
+            setSubagentPanelVisible(true)
+        } else if let entry = selectedEntry {
+            let key = SideQuestionSessionKey(entry)
+            if sideQuestionsBySession[key]?.turns.isEmpty == false {
+                sideQuestionsBySession[key]?.isInlineCardVisible = true
+            }
+        }
+    }
+
+    public func dismissSideQuestionInlineCard() {
+        guard let entry = selectedEntry else { return }
+        sideQuestionsBySession[SideQuestionSessionKey(entry)]?.isInlineCardVisible = false
+        exitSideQuestionMode()
+    }
+
+    public func setSideQuestionPanelDraft(_ draft: String) {
+        guard let entry = selectedEntry else { return }
+        sideQuestionsBySession[SideQuestionSessionKey(entry), default: .init()].panelDraft = draft
+    }
+
+    public func submitSideQuestionPanelDraft() async {
+        guard let entry = selectedEntry, !isViewingSubagentChild, !sideQuestions.isRunning else { return }
+        let key = SideQuestionSessionKey(entry)
+        let draft = sideQuestions.panelDraft
+        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        sideQuestionsBySession[key]?.panelDraft = ""
+        await submitSideQuestion(draft, for: entry)
+    }
+
+    public func submitSideQuestion(_ question: String) async {
+        guard let entry = selectedEntry, !isViewingSubagentChild else { return }
+        await submitSideQuestion(question, for: entry)
+    }
+
+    private func submitSideQuestion(_ question: String, for entry: SidebarEntry) async {
+        let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = SideQuestionSessionKey(entry)
+        guard !text.isEmpty, sideQuestionsBySession[key]?.isRunning != true,
+              let current = entriesByList[entry.kind]?[entry.key], current.sessionId == entry.sessionId else { return }
+        let previous = sideQuestionsBySession[key]?.turns.compactMap { turn in
+            turn.status == .complete ? SideQuestionPreviousTurn(question: turn.question, answer: turn.answer) : nil
+        } ?? []
+        let runId = UUID().uuidString
+        sideQuestionsBySession[key, default: .init()].turns.append(SideQuestionTurn(id: runId, question: text))
+        sideQuestionsBySession[key]?.isInlineCardVisible = true
+        if selectedEntry.map(SideQuestionSessionKey.init) == key {
+            revealSideQuestions()
+        }
+        guard current.isOnline, let activeId = current.activeSessionId else {
+            failSideQuestion(key: key, runId: runId, message: "Connect to the session before asking a side question.")
+            return
+        }
+        sideQuestionRunTargets[runId] = activeId
+        do {
+            let events = try await sender.startSideQuestion(activeSessionId: activeId, sideQuestionId: runId,
+                                                            question: text, previousTurns: previous)
+            Task { [weak self] in
+                do {
+                    for try await event in events {
+                        guard event.id == runId else { continue }
+                        self?.applySideQuestionEvent(event, for: key)
+                    }
+                    self?.failSideQuestion(key: key, runId: runId, message: "Side question stream closed unexpectedly.")
+                } catch {
+                    self?.failSideQuestion(key: key, runId: runId, message: String(describing: error))
+                }
+            }
+        } catch {
+            failSideQuestion(key: key, runId: runId, message: String(describing: error))
+        }
+    }
+
+    public func clearSideQuestions() async {
+        guard let entry = selectedEntry else { return }
+        let key = SideQuestionSessionKey(entry)
+        let runId = sideQuestionsBySession[key]?.activeRunId
+        let activeId = runId.flatMap { sideQuestionRunTargets.removeValue(forKey: $0) }
+        sideQuestionsBySession[key]?.turns.removeAll()
+        sideQuestionsBySession[key]?.isInlineCardVisible = false
+        if let activeId, let runId {
+            try? await sender.abortSideQuestion(activeSessionId: activeId, sideQuestionId: runId)
+        }
+    }
+
+    public func abortSideQuestion() async {
+        guard let entry = selectedEntry else { return }
+        let key = SideQuestionSessionKey(entry)
+        guard let runId = sideQuestionsBySession[key]?.activeRunId,
+              let activeId = sideQuestionRunTargets[runId] else { return }
+        do {
+            try await sender.abortSideQuestion(activeSessionId: activeId, sideQuestionId: runId)
+        } catch {
+            failSideQuestion(key: key, runId: runId, message: String(describing: error))
+        }
+    }
+
+    private func sideQuestionSessionKey(forRunId runId: String, fallback: SideQuestionSessionKey) -> SideQuestionSessionKey {
+        if sideQuestionsBySession[fallback]?.activeRunId == runId {
+            return fallback
+        }
+        return sideQuestionsBySession.first { $0.value.activeRunId == runId }?.key ?? fallback
+    }
+
+    private func failSideQuestion(key: SideQuestionSessionKey, runId: String, message: String) {
+        let resolvedKey = sideQuestionSessionKey(forRunId: runId, fallback: key)
+        guard let turn = sideQuestionsBySession[resolvedKey]?.turns.last,
+              turn.id == runId, turn.status == .running else { return }
+        applySideQuestionEvent(SideQuestionTurn(id: runId, question: turn.question, answer: turn.answer,
+                                               status: .error, errorMessage: message), for: resolvedKey)
+    }
+
+    private func applySideQuestionEvent(_ event: SideQuestionTurn, for key: SideQuestionSessionKey) {
+        let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
+        guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
+              sideQuestionsBySession[resolvedKey]?.activeRunId == event.id else { return }
+        sideQuestionsBySession[resolvedKey]?.turns[index] = event
+        if event.status != .running {
+            sideQuestionRunTargets.removeValue(forKey: event.id)
+        }
+    }
+
     // MARK: - Voice input actions (issue #115)
 
     public var canToggleVoiceRecording: Bool {
@@ -1271,6 +1493,19 @@ public final class FleetViewModel {
             return
         }
         voiceAudioURL = audioURL
+
+        // The destination shown when the recording ends is the destination
+        // of that recording, even if mode or selection changes during STT.
+        if isSideQuestionModeActive {
+            voiceTarget = nil
+            voiceAudioURL = nil
+            voiceInputState = .idle
+            voiceTranscriptionTasks.append(Task { [weak self] in
+                defer { try? FileManager.default.removeItem(at: audioURL) }
+                await self?.transcribeSideQuestion(audioURL: audioURL, target: target)
+            })
+            return
+        }
 
         // Save the clip (issue #127): the WAV moves from the temporary
         // location into the store, where it survives restarts and eviction
@@ -1352,6 +1587,39 @@ public final class FleetViewModel {
         retry.transcriptionError = nil
         updateVoiceClip(clipID: clipID) { $0 = retry }
         launchVoiceTranscription(clip: retry, target: target)
+    }
+
+    private func resolveLiveSideQuestionTarget(for target: SidebarEntry) -> SidebarEntry? {
+        if let exact = entriesByList[target.kind]?[target.key], exact.sessionId == target.sessionId {
+            return exact
+        }
+        if target.kind == .sessions, let liveId = target.activeSessionId {
+            return entriesByList[.sessions]?.values.first { $0.activeSessionId == liveId }
+        }
+        return nil
+    }
+
+    private func transcribeSideQuestion(audioURL: URL, target: SidebarEntry) async {
+        do {
+            guard let config = state.voiceInput else { throw VoiceInputError.notConfigured }
+            let transcript = try await voiceTranscriber.transcribe(audioURL: audioURL, config: config)
+            let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { throw VoiceInputError.emptyTranscription }
+            if let wake = activeWakeTasks[target.listID] { await wake.task.value }
+            guard let resolvedTarget = resolveLiveSideQuestionTarget(for: target) else {
+                throw VoiceInputError.targetMissing
+            }
+            guard sideQuestionsBySession[SideQuestionSessionKey(resolvedTarget)]?.isRunning != true else {
+                throw VoiceInputError.sendBusy
+            }
+            await submitSideQuestion(text, for: resolvedTarget)
+        } catch {
+            let resolvedKey = resolveLiveSideQuestionTarget(for: target).map(SideQuestionSessionKey.init)
+                ?? SideQuestionSessionKey(target)
+            if selectedEntry.map(SideQuestionSessionKey.init) == resolvedKey {
+                setVoiceInputError(error)
+            }
+        }
     }
 
     private func launchVoiceTranscription(clip: VoiceClipItem, target: SidebarEntry) {
@@ -2175,6 +2443,13 @@ public final class FleetViewModel {
     /// Subagents; issue #50). Opening never moves focus — the caller only
     /// flips this flag.
     public func toggleSubagentPanel() {
+        if isSubagentPanelVisible, rightInspectorTab != .subagents {
+            rightInspectorTab = .subagents
+            return
+        }
+        if !isSubagentPanelVisible {
+            rightInspectorTab = .subagents
+        }
         setSubagentPanelVisible(!isSubagentPanelVisible)
     }
 
@@ -2954,6 +3229,13 @@ public final class FleetViewModel {
                     if provisional.sessionId == provisional.activeSessionId {
                         rekeyProvisionalVoiceClips(from: provisional, to: confirmed)
                     }
+                    let oldSideKey = SideQuestionSessionKey(provisional)
+                    let newSideKey = SideQuestionSessionKey(confirmed)
+                    if oldSideKey != newSideKey, let existingSide = sideQuestionsBySession.removeValue(forKey: oldSideKey) {
+                        if sideQuestionsBySession[newSideKey] == nil {
+                            sideQuestionsBySession[newSideKey] = existingSide
+                        }
+                    }
                     migrateSessionsRowState(from: provisionalKey, to: realKey)
                     stateChanged = true
                 }
@@ -3431,6 +3713,9 @@ public final class FleetViewModel {
         target: AttachTarget
     ) {
         guard attachGeneration == generation, currentTarget == target else { return }
+        // The daemon supervisor broadcasts side questions to attached clients.
+        // Their dedicated stream handles the update without touching this projection.
+        if frame.type == "side_question_event" { return }
 
         // A bare `heartbeats_changed` broadcast: refetch the selected entry's
         // heartbeats — the ⏱ popover's list while it is open (issue #38) and,

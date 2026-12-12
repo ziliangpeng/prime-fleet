@@ -208,6 +208,7 @@ private struct ViewCommands: Commands {
     var body: some Commands {
         CommandMenu("View") {
             SidebarVisibilityMenuItem(viewModel: viewModel)
+            SideQuestionMenuItem(viewModel: viewModel)
 
             Button("Show Subagents") {
                 viewModel?.toggleSubagentPanel()
@@ -264,6 +265,20 @@ private struct SidebarVisibilityMenuItem: View {
         }
         .keyboardShortcut("d", modifiers: .command)
         .disabled(viewModel == nil)
+    }
+}
+
+private struct SideQuestionMenuItem: View {
+    let viewModel: FleetViewModel?
+
+    var body: some View {
+        Button("Toggle Side Question (/btw)") {
+            viewModel?.toggleSideQuestionMode()
+        }
+        .keyboardShortcut("b", modifiers: .command)
+        .disabled(viewModel?.selectedEntry == nil || (
+            viewModel?.isViewingSubagentChild == true && viewModel?.voiceInputState.targetKey == nil
+        ))
     }
 }
 

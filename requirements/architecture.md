@@ -96,6 +96,15 @@ its own and never reads or writes session files behind the daemon's back.
   or keys, paths, or credentials. No abort control is implemented, so the
   optional abort-click and visual-stop fields are omitted.
 
+- Side questions (`start_side_question`, `abort_side_question`) are routed by `activeSessionId`
+  and client-generated `sideQuestionId`. Start sends raw `question` and only completed exchanges
+  as `previousTurns`. The daemon supervisor publishes cumulative `side_question_event` updates
+  to attached clients. A separate attachment stays open for start, events, and abort, independent
+  of sidebar selection. It filters both IDs and ignores the attach snapshot and main events.
+  `running`, `complete`, `cancelled` and `error` update only the side thread, never the transcript,
+  main working status, or main turn diagnostics. A lost stream fails without replaying the request.
+  The daemon runs side questions without tools.
+
 ## A4. Roster — CONFIRMED
 
 - Bots = active entries of `fleet.json` (FleetOS layer; the daemon does not know about bots).
@@ -112,6 +121,11 @@ its own and never reads or writes session files behind the daemon's back.
   active `fleet.json` entries and archived sessions; drafts and live/saved sessions are shown,
   subagents are never shown.
 - On daemon errors keep the last good roster and show `daemon unreachable`.
+
+- The view model holds side-question turns, panel drafts and card visibility in memory, keyed
+  by sidebar row and session identity so a reborn bot does not reuse another session's thread.
+  Main and side drafts are independent. Changing the view or panel layout neither
+  moves side questions into the main transcript nor loses streamed updates for that session.
 
 ## A5. Protocol baseline — CONFIRMED
 
@@ -152,6 +166,11 @@ Interactive; a successful send on a plain session stores its resolved tier if no
 When a provisional Sessions row is rekeyed to its durable id, its stored tier moves unless the
 new key already has one. A session converted into a bot with the same durable id keeps the stored
 tier; a bot rebirth does not migrate the tier to the new session id.
+
+`sideQuestionLayoutMode` stores `inline` (the default for older files) or `panel`. A window
+narrower than 900 pt uses the inline surface without rewriting this preference. Side-question
+turns, running state, drafts and voice clips are never written to `state.json` or to the main
+transcript/voice clip store. Temporary audio for a BTW transcription is removed after use.
 
 Records of retired bots are kept. If a roster entry lists `previousNames`, records under an old name move
 to the new name.

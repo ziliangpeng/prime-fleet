@@ -17,7 +17,7 @@ struct EmberGraphiteRootView: View {
     private var viewModel: FleetViewModel { context.viewModel }
 
     /// Below this window width the subagent panel stays hidden (issue #50).
-    static let subagentPanelMinWindowWidth: CGFloat = 900
+    static let subagentPanelMinWindowWidth: CGFloat = SideQuestionLayoutMode.panelMinWindowWidth
     /// The sidebar column's fixed width (the design's 236 pt rail).
     static let sidebarWidth: CGFloat = 236
     /// The panel resize handle's hit strip (matches the shared handle).
@@ -84,8 +84,10 @@ struct EmberGraphiteRootView: View {
                             viewModel.setSubagentPanelWidth(width)
                         }
                     )
-                    EmberGraphiteTreePanel(viewModel: viewModel)
-                        .frame(width: panelWidth)
+                    SideQuestionInspector(viewModel: viewModel) {
+                        EmberGraphiteTreePanel(viewModel: viewModel)
+                    }
+                    .frame(width: panelWidth)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)

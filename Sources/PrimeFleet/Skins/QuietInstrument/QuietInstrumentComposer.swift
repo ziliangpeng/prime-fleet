@@ -57,7 +57,7 @@ struct QuietInstrumentComposerView: View {
         context.composerFocus.wrappedValue == .composer
     }
 
-    var body: some View {
+    private var composerStack: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let error = viewModel.sendError(for: entry.key) {
                 errorRow(error) { viewModel.clearSendError(for: entry.key) }
@@ -84,68 +84,90 @@ struct QuietInstrumentComposerView: View {
                     .padding(.bottom, 4)
             }
 
+            SideQuestionInlineCard(viewModel: viewModel)
+            SideQuestionComposerContext(viewModel: viewModel)
             composerCard
 
             QuietInstrumentStatusLine(context: context, entry: entry)
                 .padding(.top, 6)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 6)
-        .padding(.bottom, 10)
-        .onAppear {
-            refreshSlashSession()
-            refreshMentionSession()
-            syncPopoverOpenFlag()
-        }
-        .onDisappear {
-            composerPopoverOpen.wrappedValue = false
-        }
-        .onChange(of: isRecording) { _, recording in
-            if recording {
-                // The editor is replaced by the recording view.
-                _ = slashSession.escape()
-                _ = mentionSession.escape()
-            } else {
+    }
+
+    private var composerWithLifecycle: some View {
+        composerStack
+            .padding(.horizontal, 18)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
+            .onAppear {
+                refreshSlashSession()
+                refreshMentionSession()
+                syncPopoverOpenFlag()
+            }
+            .onDisappear {
+                composerPopoverOpen.wrappedValue = false
+            }
+            .onChange(of: isRecording) { _, recording in
+                if recording {
+                    // The editor is replaced by the recording view.
+                    _ = slashSession.escape()
+                    _ = mentionSession.escape()
+                } else {
+                    refreshSlashSession()
+                    refreshMentionSession()
+                }
+                syncPopoverOpenFlag()
+            }
+            .onChange(of: viewModel.isInlineSideQuestionComposerActive) { _, active in
+                refreshSlashSession()
+                refreshMentionSession()
+                syncPopoverOpenFlag()
+                if active, case .idle = viewModel.voiceInputState {
+                    viewModel.requestInputFocus()
+                }
+            }
+    }
+
+    private var composerWithDraftObservers: some View {
+        composerWithLifecycle
+            .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
                 refreshSlashSession()
                 refreshMentionSession()
             }
-            syncPopoverOpenFlag()
-        }
-        .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
-            refreshSlashSession()
-            refreshMentionSession()
-        }
-        .onChange(of: entry) { _, _ in
-            refreshSlashSession()
-            refreshMentionSession()
-            syncPopoverOpenFlag()
-        }
-        .onChange(of: slashSession.isOpen) { _, _ in syncPopoverOpenFlag() }
-        .onChange(of: mentionSession.isOpen) { _, _ in syncPopoverOpenFlag() }
-        .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
-        .onChange(of: viewModel.supportedThinkingLevels) { _, _ in refreshSlashSession() }
-        .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
-        .onChange(of: cursorUTF16) { _, _ in refreshMentionSession() }
-        .onChange(of: viewModel.activeBots) { _, _ in refreshMentionSession() }
-        .onChange(of: slashSession.isOpen) { _, open in
-            if open {
-                Task { await viewModel.loadSkillCommands() }
+            .onChange(of: entry) { _, _ in
+                refreshSlashSession()
+                refreshMentionSession()
+                syncPopoverOpenFlag()
             }
-        }
-        // The live wave follows the recording (issue #115's timer, restyled):
-        // bars accumulate while the recording runs, then the strip resets.
-        .task(id: recordingStartedAt) {
-            guard recordingStartedAt != nil else {
+            .onChange(of: slashSession.isOpen) { _, open in
+                syncPopoverOpenFlag()
+                if open {
+                    Task { await viewModel.loadSkillCommands() }
+                }
+            }
+            .onChange(of: mentionSession.isOpen) { _, _ in syncPopoverOpenFlag() }
+    }
+
+    var body: some View {
+        composerWithDraftObservers
+            .onChange(of: viewModel.availableModels) { _, _ in refreshSlashSession() }
+            .onChange(of: viewModel.supportedThinkingLevels) { _, _ in refreshSlashSession() }
+            .onChange(of: viewModel.skillCommands) { _, _ in refreshSlashSession() }
+            .onChange(of: cursorUTF16) { _, _ in refreshMentionSession() }
+            .onChange(of: viewModel.activeBots) { _, _ in refreshMentionSession() }
+            // The live wave follows the recording (issue #115's timer, restyled):
+            // bars accumulate while the recording runs, then the strip resets.
+            .task(id: recordingStartedAt) {
+                guard recordingStartedAt != nil else {
+                    liveWave = []
+                    return
+                }
                 liveWave = []
-                return
+                while !Task.isCancelled {
+                    liveWave.append(4 + CGFloat.random(in: 0...18))
+                    if liveWave.count > 70 { liveWave.removeFirst() }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
             }
-            liveWave = []
-            while !Task.isCancelled {
-                liveWave.append(4 + CGFloat.random(in: 0...18))
-                if liveWave.count > 70 { liveWave.removeFirst() }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-        }
     }
 
     // MARK: - Composer card
@@ -170,7 +192,7 @@ struct QuietInstrumentComposerView: View {
                         text: draftBinding,
                         dynamicHeight: $editorHeight,
                         isComposing: $isComposing,
-                        isDisabled: isWaking || isSending,
+                        isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),
                         focusToken: viewModel.pendingInputFocusRequestID,
                         consumeFocusToken: viewModel.consumeInputFocusRequest,
                         fontSize: 13.5,
@@ -200,7 +222,9 @@ struct QuietInstrumentComposerView: View {
             micButton
 
             if !isRecording {
-                quickReplyButton
+                if !viewModel.isInlineSideQuestionComposerActive {
+                    quickReplyButton
+                }
                 sendButton
             }
         }
@@ -216,9 +240,8 @@ struct QuietInstrumentComposerView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(
-                    isComposerFocused
-                        ? QuietInstrumentPalette.accentLine
-                        : QuietInstrumentPalette.line,
+                    viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent
+                        : (isComposerFocused ? QuietInstrumentPalette.accentLine : QuietInstrumentPalette.line),
                     lineWidth: 1
                 )
         )
@@ -226,7 +249,10 @@ struct QuietInstrumentComposerView: View {
             Group {
                 if isComposerFocused {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(QuietInstrumentPalette.accentSoft, lineWidth: 4)
+                        .strokeBorder(
+                            viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent.opacity(0.12) : QuietInstrumentPalette.accentSoft,
+                            lineWidth: 4
+                        )
                         .padding(-3)
                 }
             }
@@ -351,14 +377,14 @@ struct QuietInstrumentComposerView: View {
         } label: {
             Image(systemName: "arrow.up")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.onAccent : .white)
                 .frame(width: 30, height: 30)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(QuietInstrumentPalette.accent)
+                .fill(viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent : QuietInstrumentPalette.accent)
         )
         .opacity(canSend ? 1 : 0.4)
         .disabled(!canSend)
@@ -481,7 +507,15 @@ struct QuietInstrumentComposerView: View {
         composerPopoverOpen.wrappedValue = slashSession.isOpen || mentionSession.isOpen
     }
 
+    private var isEditingSideQuestion: Bool {
+        viewModel.isInlineSideQuestionComposerActive || isSideQuestionCommand(viewModel.draft(for: entry.key))
+    }
+
     private func refreshSlashSession() {
+        guard !isEditingSideQuestion else {
+            slashSession = SlashCommandSession()
+            return
+        }
         guard !isRecording else { return }
         slashSession.update(
             text: viewModel.draft(for: entry.key),
@@ -493,6 +527,10 @@ struct QuietInstrumentComposerView: View {
     }
 
     private func refreshMentionSession() {
+        guard !isEditingSideQuestion else {
+            mentionSession = BotMentionSession()
+            return
+        }
         guard !isRecording else { return }
         let bots = viewModel.activeBots
             .filter { entry.kind != .bots || $0.key != entry.key }
@@ -531,6 +569,7 @@ struct QuietInstrumentComposerView: View {
     }
 
     private var placeholderText: String {
+        if viewModel.isInlineSideQuestionComposerActive { return "Ask a side question…" }
         let noun = entry.kind.rowNoun.lowercased()
         if entry.isOnline {
             return "Message \(entry.displayName)…"
@@ -778,6 +817,7 @@ struct QuietInstrumentStatusLine: View {
             }
 
             HStack(spacing: 4) {
+                SideQuestionToggle(viewModel: viewModel)
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     itemView(for: item)
                 }
