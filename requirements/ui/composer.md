@@ -1,0 +1,79 @@
+# Composer
+
+The multi-line message editor below the main transcript, with send controls, **OK** quick reply, Quote Selection, and per-row draft restoration.
+
+| | |
+|---|---|
+| Parent | [UI architecture](../ui.md) |
+| Subpages | [Popovers](composer/popovers.md) |
+| Code | `PrimeFleet`: `QuietInstrumentComposer`, `ComposerTextEditor`, `TranscriptSelectionQuoter`; `FleetCore`: `QuoteFormatter`, `SessionSender` |
+
+## 1. Purpose and boundaries
+
+- Owns: editor key bindings (Return, Option/Shift/Control/Command+Return, IME guard), absence of a steer/follow-up key hint, inline `waking…` and send-failure states, draft restore on failure, **OK** quick reply, and Quote Selection UI.
+- Does not own: slash-command and bot-mention popovers → [Popovers](composer/popovers.md).
+- Does not own: voice Mic / Stop & Send button and recording strip → [Voice](voice.md).
+- Does not own: Side Question mode and inline BTW card → [Side questions](side-questions.md).
+- Does not own: global shortcuts (`Cmd+K`, `Cmd+'`, `Esc`, Tab cycle) → [Keyboard](keyboard.md).
+- Does not own: pending bubble display and `steer` / `follow-up` tags → [Transcript](conversation/transcript.md).
+- Does not own: wire send pipeline, genuine user-message guarantee, Agent Effort wire prefix, and offline wake coordination → [Sending](../system/sending.md), [Agent Effort](../system/agent-effort.md), [Waking](../system/waking.md).
+
+## 2. Model
+
+```
++----------------------------------------------------------+
+| [Inline error line or "waking…" when active]             |
+| +------------------------------------------------------+ |
+| | Multi-line text editor (per-row in-memory draft)     | |
+| +------------------------------------------------------+ |
+| [OK]                              [Mic / Stop]  [Send]   |
++----------------------------------------------------------+
+```
+
+- **Editor**: multi-line input field keeping a per-row draft in memory while the app runs ([Identity](../system/identity.md)). Keeps the iris accent ([Visual design](visual-design.md)).
+- **OK quick reply**: one-click button that sends `OK` as steer without touching the unsent draft; hidden while recording ([Voice](voice.md)).
+- **Voice slot**: Mic button or Stop & Send control ([Voice](voice.md)).
+- **Send button**: submits the current draft as steer.
+- **No key hint**: the composer does not display a steer/follow-up key hint.
+- **Floating Quote button**: shown when transcript text is selected for Quote Selection.
+
+## 3. States and transitions
+
+| State | Entered when | Shows / does | Leaves when |
+|---|---|---|---|
+| Idle / editing | Selected root session is ready | Multi-line editor with row's draft, **OK**, Mic (when voice enabled), and **Send** | User sends, starts recording, enters inline BTW mode, or switches row |
+| Waking on send | User submits (or clicks **OK**) to an offline row | Shows `waking…` while the wake runs ([Waking](../system/waking.md)) | Wake finishes and send proceeds, or fails |
+| Send failed | Send or pre-dispatch update fails | Restores the original typed draft if no new draft was entered, and shows an error line on the sending row | User edits/retries or switches row |
+| Recording | Voice recording active | **OK** button is hidden; Mic slot becomes **Stop & Send** ([Voice](voice.md)) | Recording stops or is cancelled |
+| Inline BTW mode | Side Question mode active in inline layout | Editor shows the side-question draft without overwriting the main draft ([Side questions](side-questions.md)) | User exits BTW mode or promotes to panel |
+
+## 4. Interactions and contracts
+
+| Trigger | Condition | Result |
+|---|---|---|
+| `Return` / `Option+Return` / **Send** button | No active IME composition and no open popover intercepting `Enter` | Sends message as **steer** (delivered into the running turn) |
+| `Shift+Return` / `Shift+Option+Return` | Editor focused | Inserts a newline |
+| `Control+Return` | Editor focused | Inserts a line break (AppKit binding) |
+| `Command+Return` | Editor focused | Does nothing (AppKit binding) |
+| `Return` during IME composition | Input method (e.g. Chinese IME) has active marked text | Does not send; lets IME commit text |
+| Click **OK** | Root session selected, not recording | Sends `OK` as steer, automatically wakes an offline target if needed, and leaves the unsent draft untouched |
+| Edit › `Quote Selection` (`Cmd+'`) or floating `Quote` button | Transcript text is selected | Appends selection as a Markdown blockquote and moves focus to the end of the draft; repeatable to answer multiple quotes in one message |
+
+## 5. Edge cases and invariants
+
+- **Rebirth isolation on failure**: send results never update a reborn replacement session's draft or error line ([Identity](../system/identity.md)).
+- **Quote Selection safety**: Quote Selection never quotes text from editable fields and never leaves changed clipboard contents behind.
+- **Per-row drafts**: drafts stay per sidebar row in memory while the app runs and are not overwritten by **OK** quick replies or inline BTW drafts.
+
+## 6. Unshipped approved targets
+
+None.
+
+## 7. Related components
+
+- [Popovers](composer/popovers.md) — slash-command and bot-mention popovers.
+- [Voice](voice.md) — Mic / Stop & Send slot and voice clip bubbles.
+- [Side questions](side-questions.md) — inline BTW draft sharing and card above composer.
+- [Keyboard](keyboard.md) — `Cmd+K`, `Cmd+'`, `Esc`, and Tab cycle.
+- [Sending](../system/sending.md) — wire send pipeline and failure handling.
+- [Waking](../system/waking.md) — automatic wake when sending to an offline row.

@@ -1,0 +1,64 @@
+# Markdown and media
+
+Rendering rules for Markdown elements, responsive tables, inline SVG diagrams, and local images inside assistant responses.
+
+| | |
+|---|---|
+| Parent | [Conversation pane](../conversation.md) |
+| Subpages | None |
+| Code | `FleetCore`: `Markdown`, `InlineMedia`, `MarkdownTableLayout`; `PrimeFleet`: `MarkdownBlocksView`, `InlineMediaView`, `ResponsiveMarkdownTable` |
+
+## 1. Purpose and boundaries
+
+- Owns: supported Markdown element set, responsive table wrapping and horizontal-scroll threshold, inline `svg` fence rendering and lightbox, local standalone image resolution/validation/placeholders/actions, media sizing limits, and the passive-media security invariant.
+- Does not own: media canvas background colors (white in light mode, warm off-white in dark mode) → [Visual design](../visual-design.md).
+- Does not own: assistant bubble alignment and text selection → [Transcript](transcript.md).
+
+## 2. Model
+
+- **Supported Markdown elements**: paragraphs, bullet and numbered lists, headings, fenced code, tables, standalone images, bold, italic, inline code, and links.
+- **Inline SVG diagram block**:
+  - Header controls: `Diagram` / `Source` switch, copy source action, copy image action, and expandable lightbox trigger.
+  - Canvas: rendered diagram on the media canvas ([Visual design](../visual-design.md)).
+- **Local image block**:
+  - Rendered image (with alt text shown when present) on the media canvas, with actions to expand (lightbox), copy, open in the default app, or reveal in Finder.
+  - Placeholder card (non-error style) showing source and reason when an image cannot be displayed.
+- **Responsive table**: spans the full available conversation width even where prose has a narrower reading measure.
+
+## 3. States and transitions
+
+| State | Entered when | Shows / does | Leaves when |
+|---|---|---|---|
+| SVG diagram mode | Complete, decodable `svg` fence (default) | Renders diagram on media canvas with `Diagram`/`Source` switch, copy source, copy image, and lightbox | User switches to `Source` |
+| SVG source mode | User toggles `Source` on a valid `svg` fence | Shows raw SVG source code with switch back to `Diagram` | User switches to `Diagram` |
+| SVG plain code fallback | Incomplete (e.g. streaming) or invalid `svg` fence | Renders as plain fenced code block | Fence completes and decodes cleanly |
+| Local image loaded | Standalone Markdown image resolves to a readable local file of a supported type <= 20 MiB | Displays image without upscaling (max 420 pt high) with alt text when present and actions | — |
+| Local image placeholder | Image is remote, missing, unsupported type, > 20 MiB, or unreadable | Shows compact non-error placeholder with the source and reason | — |
+| Lightbox open | User expands a valid SVG diagram or loaded local image | Enlarged view; lightbox may enlarge SVGs, never rasters | User closes lightbox |
+
+## 4. Interactions and contracts
+
+| Trigger | Condition | Result |
+|---|---|---|
+| Toggle `Diagram` / `Source` | Valid `svg` fence | Switches between rendered SVG diagram and raw source |
+| Copy source / Copy image | Valid `svg` fence | Copies SVG source text or rendered image to clipboard |
+| Expand (lightbox) | Valid `svg` fence or loaded local image | Opens lightbox (enlarges SVG; does not upscale raster images) |
+| Copy / Open in default app / Reveal in Finder | Loaded local image | Performs the explicit user-requested clipboard, open, or Finder reveal action |
+| Resize conversation pane | Markdown table rendered | Uses full conversation width and wraps cells; enables horizontal scrolling only when the pane cannot fit all columns at the readable minimum of 60 pt per column, plus gaps and insets |
+
+## 5. Edge cases and invariants
+
+- **Local-only image paths**: standalone Markdown images load only from local files. Accepted path forms are absolute paths, home-relative paths (`~/...`), local `file://` URLs, and paths relative to the viewed session's working directory when known.
+- **Supported image types and size cap**: PNG, JPG/JPEG, GIF, WebP, TIF/TIFF, HEIC, and SVG, no larger than 20 MiB.
+- **Sizing bounds**: inline diagrams and local images fit the transcript without upscaling, up to 420 pt high; the lightbox may enlarge SVGs, not rasters.
+- **Passive-media invariant** (indexed in [Invariants](../../invariants.md)): media rendering is strictly passive. Inline and local SVG must not execute scripts, load external references, or make network requests. Rendering must not write files; opening or revealing a file requires an explicit user action.
+
+## 6. Unshipped approved targets
+
+None.
+
+## 7. Related components
+
+- [Transcript](transcript.md) — assistant message container and text selection.
+- [Visual design](../visual-design.md) — light/dark media canvas colors and no-recoloring rule.
+- [Invariants](../../invariants.md) — cross-cutting safety invariants index.

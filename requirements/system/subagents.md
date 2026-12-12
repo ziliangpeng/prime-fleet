@@ -1,0 +1,89 @@
+# Subagents
+
+Roster-derived subagent tree model, worker status and duration semantics, failed-descendant attention tracking, and read-only child attachment.
+
+| | |
+|---|---|
+| Parent | [System architecture](../system.md) |
+| Subpages | None |
+| Code | `FleetCore`: `SubagentTree`, `FleetViewModel` |
+
+## 1. Purpose and boundaries
+
+- Owns: building the parent-child tree from the daemon roster, status classification, duration computation, failed-descendant attention state, read-only child attachment, and missing-child fallback.
+- Does not own: tree panel layout, row rendering, quiet-children fold, filter, and tree keys → [Subagent tree](../ui/inspector/subagent-tree.md).
+- Does not own: child header breadcrumb, task card, read-only footer, and summary layout → [Subagent view](../ui/conversation/subagent-view.md).
+- Does not own: sidebar root-row red dot rendering → [Sidebar rows](../ui/sidebar/rows.md).
+- Does not own: status-line `⑂` toggle rendering → [Status line](../ui/status-line.md).
+- Does not own: `state.json` schema for per-root last-open times → [Persistence](persistence.md).
+
+## 2. Model
+
+### Tree construction
+
+- Built from the daemon roster only (`list --all`); no session files are read.
+- Works while the root and children are offline.
+- Linkage: a child row attaches to a parent when `parentSessionPath` matches the parent row's `sessionFile` and its `rlmDepth` is exactly one level deeper (`parent.rlmDepth + 1`); `rlmChildId` rides along on the node.
+- Orphans: rows whose `parentSessionPath` matches no parent stay out of the tree.
+
+### Status classification (shipped)
+
+| Status | Condition | Indicator semantics |
+|---|---|---|
+| Active | Loaded worker reporting active execution, including `isBashRunning` even when other activity fields report idle | Solid green dot |
+| Failed | `taskState == "error"` or `statusLabel == "failed"` | Solid red dot |
+| Idle / unloaded | Neither active nor failed | Hollow/dim neutral dot |
+
+### Duration semantics
+
+| Worker liveness | Duration formula | Update behavior | Label semantics |
+|---|---|---|---|
+| Loaded (running or idle, including a live root row) | `now - createdAt` (regardless of whether a task result is known) | Ticks once per second (`1 s`) without increasing roster polling; pauses/stops when panel is hidden or worker unloads | Elapsed time since session creation (not work time); compact subagent-specific tabular-digit format keeping seconds at every duration (for example `1h 05m 09s`) |
+| Unloaded (no live worker) | Frozen `lastActivityAt - createdAt` when both dates exist; omitted if either date is missing | Static | Approximate time from creation to last activity (not completion time or work duration) |
+
+Clock skew (negative difference) clamps at zero. Live ticks never attach live accessibility announcements, and matching semantics and native help/accessibility labels apply in both the tree and the child header.
+
+## 3. States and transitions
+
+| Viewing state | Entered when | Does | Leaves when |
+|---|---|---|---|
+| Root view | Sidebar row selected (tree selection resets to root), or user selects root in tree / clicks root breadcrumb | Displays root conversation | User selects a child node in the tree |
+| Live child view | User selects a child whose worker is loaded | Attaches to the child session read-only only while viewed; omits any valid leading Agent Effort tag from the task view | User navigates away (detaches child); child unloads (→ Summary view); child disappears from roster (→ Fallback) |
+| Unloaded child summary | User selects an offline/unloaded child | Shows full task card plus final answer preview (from the parent's child-terminal notice data or the roster row); never wakes or loads the child | User navigates away; child comes online |
+| Missing-child fallback | Viewed descendant disappears from the roster | Falls back to its parent if still listed, otherwise to the root; records a notice if the previous path identifies the missing child (notice shown only when falling back to the root) | Normal navigation |
+
+## 4. Interactions and contracts
+
+### Child attachment and read-only contract
+
+- A loaded child is attached via [Daemon client](daemon-client.md) only while it is actively viewed in the main pane, and detached immediately on leaving.
+- Nothing is ever sent to a child session.
+- Both live and summary task views omit a valid leading Agent Effort tag ([Agent effort](agent-effort.md), [Conversation model](conversation-model.md)).
+- New children appearing in the roster never move the current selection.
+
+### Failed-descendant attention
+
+- A root's sidebar row displays a failed-descendant red dot while an unopened failed descendant exists ([Sidebar rows](../ui/sidebar/rows.md)).
+- Opening the subagent panel clears the root's red dot; the per-root last-open timestamp persists in `state.json` ([Persistence](persistence.md)).
+- Opening a failed child clears that child's red dot.
+
+## 5. Edge cases and invariants
+
+- **No session file reads**: tree construction relies exclusively on `list --all` roster data.
+- **No wake or load on offline children**: selecting an offline child shows its summary page only; it never enters the dwell or immediate wake flow ([Waking](waking.md)).
+- **Read-only child sessions**: the app never sends prompts, steers, or follow-ups to a subagent child.
+- **Orphan exclusion**: rows without a matching parent `sessionFile` at `rlmDepth - 1` are omitted from the tree.
+- **Zero-clamped durations**: negative elapsed spans from clock skew clamp to `0`.
+
+## 6. Unshipped approved targets
+
+**Target T1 (not shipped).** Keep a reliably reported child task completion result separate from worker liveness and activity. Report completion only from a reliable explicit result signal — a worker can remain loaded and not executing even after its task completed. When no reliable result is available, show only known worker state and never infer completion or non-completion from idleness, unload, or absence of a worker. Also referenced in [Subagent tree](../ui/inspector/subagent-tree.md) and [Status line](../ui/status-line.md). Listed in [targets](../targets.md).
+
+## 7. Related components
+
+- [Subagent tree](../ui/inspector/subagent-tree.md) — renders tree rows, header counts, quiet-children fold, and keyboard navigation.
+- [Subagent view](../ui/conversation/subagent-view.md) — renders the child header, task card, read-only footer, and summary page.
+- [Sidebar rows](../ui/sidebar/rows.md) — displays the failed-descendant red dot on the root row.
+- [Roster](roster.md) — supplies `list --all` rows used to build the tree.
+- [Waking](waking.md) — confirms offline children never wake.
+- [Persistence](persistence.md) — persists per-root panel last-open times.
