@@ -107,13 +107,13 @@ public enum InlineSVGSanitizer {
     }
 
     private static func containsASCIICaseInsensitive(_ data: Data, needle: String) -> Bool {
-        if let utf8 = String(data: data, encoding: .utf8),
-           utf8.range(of: needle, options: .caseInsensitive) != nil {
-            return true
-        }
-        if let utf16 = String(data: data, encoding: .utf16),
-           utf16.range(of: needle, options: .caseInsensitive) != nil {
-            return true
+        // isoLatin1 decodes any byte sequence losslessly, catching UTF-8, ISO-8859-1,
+        // and all other ASCII-superset encodings; also check UTF-16 variants.
+        for encoding: String.Encoding in [.isoLatin1, .utf16, .utf16LittleEndian, .utf16BigEndian] {
+            if let decoded = String(data: data, encoding: encoding),
+               decoded.range(of: needle, options: .caseInsensitive) != nil {
+                return true
+            }
         }
         return false
     }

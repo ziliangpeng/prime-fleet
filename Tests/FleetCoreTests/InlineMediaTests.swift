@@ -163,3 +163,13 @@ import Testing
     let fromData = try #require(InlineSVGSanitizer.sanitizedSVGData(from: utf16Data))
     #expect(String(decoding: fromData, as: UTF8.self).contains("<rect"))
 }
+
+@Test func svgSanitizerRejectsDOCTYPEInNonUTFEncoding() throws {
+    let latin1SVG = """
+    <?xml version="1.0" encoding="ISO-8859-1"?>
+    <!DOCTYPE svg>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 80"><text>café</text></svg>
+    """
+    let data = try #require(latin1SVG.data(using: .isoLatin1))
+    #expect(InlineSVGSanitizer.sanitizedSVGData(from: data) == nil)
+}
