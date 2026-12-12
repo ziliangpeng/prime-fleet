@@ -201,11 +201,29 @@ private func clipItem(
     """#
     try Data(legacy.utf8).write(to: dir.appendingPathComponent("index.json"))
 
-    let clip = try #require(store.clips(forKey: "bot-alpha").first)
+    let clip = try #require(store.clips(forKey: "bot-alpha", sessionId: "fake-session-alpha").first)
     #expect(clip.id == "fake-clip")
+    #expect(clip.sessionId == nil)
     #expect(clip.transcriptionError == nil)
     #expect(!clip.isTranscribing)
     #expect(clip.canRetryTranscription)
+}
+
+@Test func storeMatchesSessionAcrossSidebarKeysAndDoesNotMixRebornBotClips() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(baseDirectory: dir)
+    let wav = makeWavData(samples: [1_000])
+    let first = try store.save(wavData: wav, targetKey: "bot-alpha", sessionId: "fake-old", timestamp: Date())
+    let second = try store.save(wavData: wav, targetKey: "bot-alpha", sessionId: "fake-new", timestamp: Date())
+
+    let reloaded = VoiceClipStore(baseDirectory: dir)
+    #expect(first.sessionId == "fake-old")
+    #expect(reloaded.clips(forKey: "fake-old", sessionId: "fake-old").map(\.id) == [first.id])
+    #expect(reloaded.clips(forKey: "bot-alpha", sessionId: "fake-new").map(\.id) == [second.id])
+    #expect(reloaded.clips(forKey: "bot-alpha").count == 2)
+    #expect(reloaded.clips(forKey: "bot-alpha", sessionId: "").count == 2)
+    #expect(FileManager.default.fileExists(atPath: first.audioURL.path))
 }
 
 @Test func storeEvictsOldestClipsPastTheCapAndDeletesTheirFiles() throws {
@@ -256,7 +274,7 @@ private func clipItem(
         .user(UserMessageItem(id: "u1", text: "no time", timestamp: nil)),
         .user(UserMessageItem(id: "u2", text: "timed", timestamp: isoDate("2026-02-01T10:05:00Z"))),
     ]
-    let clip = clipItem(id: "c1", timestamp: isoDate("2026-02-01T10:03:00Z"))
+    let clip = clipItem(id: "c1", timestamp: isoDate("2026-02-01T10:04:00Z"))
 
     #expect(VoiceClipMerge.items(clips: [clip], into: base).map(\.id) == ["u1", "c1", "u2"])
 
@@ -274,12 +292,29 @@ private func clipItem(
     // Handed over out of order; a clip recorded exactly at the item's
     // timestamp still precedes it (the item's timestamp is >= the clip's).
     let late = clipItem(id: "late", timestamp: isoDate("2026-02-01T10:06:00Z"))
-    let early = clipItem(id: "early", timestamp: isoDate("2026-02-01T10:01:00Z"))
+    let early = clipItem(id: "early", timestamp: isoDate("2026-02-01T10:04:30Z"))
     let boundary = clipItem(id: "boundary", timestamp: isoDate("2026-02-01T10:05:00Z"))
 
     let merged = VoiceClipMerge.items(clips: [late, early, boundary], into: base)
     #expect(merged.map(\.id) == ["early", "boundary", "u1", "late"])
     #expect(merged[1] == .voiceClip(boundary))
+}
+
+@Test func mergeFiltersOnlyLegacyClipsBeforeTheGracePeriod() {
+    let start = isoDate("2026-02-01T10:00:00Z")
+    let base: [ConversationItem] = [.startPrompt(UserMessageItem(id: "start", text: "Fake start", timestamp: start))]
+    let old = clipItem(id: "old", timestamp: start.addingTimeInterval(-61))
+    let edge = clipItem(id: "edge", timestamp: start.addingTimeInterval(-60))
+    let later = clipItem(id: "later", timestamp: start.addingTimeInterval(5))
+    let scoped = VoiceClipItem(
+        id: "scoped", audioURL: old.audioURL, duration: old.duration, waveform: old.waveform,
+        timestamp: start.addingTimeInterval(-100), sessionId: "fake-session-alpha"
+    )
+    var running = clipItem(id: "running", timestamp: start.addingTimeInterval(-90))
+    running.isTranscribing = true
+
+    let merged = VoiceClipMerge.items(clips: [old, edge, later, scoped, running], into: base)
+    #expect(merged.map(\.id) == ["scoped", "running", "edge", "start", "later"])
 }
 
 @Test func mergeWithoutClipsReturnsTheBaseItems() {

@@ -103,6 +103,13 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   at the latest messages; **Show earlier messages** expands the rendered history. New output
   follows the bottom until the user scrolls up to read history; **New messages** returns to the
   bottom without forcing the user away from what they are reading.
+- Interleave saved voice clips chronologically with their owning session's transcript (P6).
+  A reborn bot immediately switches to the new session's clips even when it stays selected;
+  the previous session still shows its tagged clips when opened from Sessions. For clips
+  from older indexes, match the sidebar key and hide clips more than 60 seconds before the
+  earliest timestamp in the loaded transcript. Keep clips within that grace period and
+  clips still transcribing for the selected session. Retrying a legacy clip does not bypass the
+  cutoff in a replacement session. With no timestamp, keep the legacy clips.
 - User messages: right-aligned bubbles, plain text.
 - Assistant text: left, full width, rendered Markdown (paragraphs, bullet and numbered lists, headings,
   fenced code, tables, bold/italic/inline code/links). Text is selectable.
@@ -240,15 +247,18 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   position and transcription time use the same compact format in every skin (`8.4s` or `1m 12s`;
   `3.0s / 8.4s` while playing). The clip shows `Transcribing…` during background transcription and
   delivery, then a caption such as `transcribed 1.4s` after delivery. The app sends the
-  transcript as steer to the original row without changing its draft; delivery waits for an
-  in-flight wake (P11).
-  An empty transcription or a transcription/delivery failure shows an inline error and leaves a
-  `Retry` action on the playable clip in every skin without requiring a new recording.
-- Saved clips interleave chronologically with the selected row's transcript. Hold them back
+  transcript as steer to the original session without changing its draft; delivery waits for an
+  in-flight wake (P11) and does not send to a reborn replacement.
+  An empty transcription or a transcription/delivery failure leaves a `Retry` action on the
+  playable clip in every skin without requiring a new recording. Show the inline composer error
+  only if the original row and session are still selected.
+- New clips belong to the durable session selected when recording began, not the bot name
+  (P5, A6). When the roster confirms a provisional Sessions row under its durable ID, keep
+  its saved clips and in-flight transcriptions with that same session. Hold saved clips back
   while an offline row has no loaded history or its initial attach is still loading an empty
-  transcript; show them with the transcript when the load resolves. Reconnecting with already
-  loaded history does not hide those clips. Clips and failure details persist across launches;
-  the newest 200 clips are kept by default across all rows. Configure the storage directory and
+  transcript; show them with the transcript when the load resolves. Reconnecting with already loaded history does not hide those clips. Clips and
+  failure details persist across launches. Rebirth does not delete any audio; the newest
+  200 clips are kept by default across all rows. Configure the storage directory and
   retention cap with `voiceClipsDirectory` and `voiceClipsMaxCount` in `state.json` (A6).
 - `Cmd+K` focuses the composer; with an empty draft it inserts `/` so the slash popover
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
@@ -387,6 +397,8 @@ Developer ID signing.
   the wake runs. A failed wake shows its error in the conversation area with a Retry button that
   wakes at once; the failure never auto-retries — a roster refresh must not restart the dwell —
   and reselecting the row later (another row, then back) starts a new dwell.
+- A wake already in progress when a bot is reborn cannot attach the old transcript or show a
+  wake error in the replacement session.
 - Subagent child views are unchanged: an offline child shows its summary page only, no wake.
 - There is no wake button, no "Wake" context-menu item and no double-click wake.
 
