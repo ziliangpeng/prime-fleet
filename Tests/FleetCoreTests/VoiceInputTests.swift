@@ -1490,7 +1490,7 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
 
     gate.continuation.finish()
     await vm.awaitPendingVoiceTranscriptions()
-    #expect(sender.recordedSends() == [.init(activeSessionId: liveID, message: "[agent-effort: balanced]\nFake voice transcript.", mode: .steer)])
+    #expect(sender.recordedSends() == [.init(activeSessionId: liveID, message: "[agent-effort: interactive]\nFake voice transcript.", mode: .steer)])
     let stored = try #require(vm.voiceClipStore.clips(forKey: durableID, sessionId: durableID).first)
     #expect(stored.id == clip.id)
     #expect(stored.transcriptionDuration != nil)

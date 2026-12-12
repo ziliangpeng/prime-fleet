@@ -1151,6 +1151,14 @@ public final class FleetViewModel {
             var listState = state.listState(list)
             listState.recordSent(key, at: sentAt)
             state.updateList(list, with: listState)
+            if entry.kind == .sessions {
+                // The roster may have confirmed a durable id while the send was in flight.
+                let currentEntry = entriesByList[.sessions]?.values.first { $0.activeSessionId == activeSessionId }
+                let effortKey = effortKey(for: currentEntry ?? entry)
+                if state.agentEffortBySession[effortKey] == nil {
+                    state.agentEffortBySession[effortKey] = effort
+                }
+            }
             markEntrySeen(id)
             persistState()
             recomputeSections(list)
@@ -1797,7 +1805,7 @@ public final class FleetViewModel {
     }
 
     public func agentEffort(for entry: SidebarEntry) -> AgentEffort {
-        state.agentEffortBySession[effortKey(for: entry)] ?? .balanced
+        state.agentEffortBySession[effortKey(for: entry)] ?? (entry.kind == .sessions ? .interactive : .balanced)
     }
 
     public var selectedAgentEffort: AgentEffort {
@@ -2793,8 +2801,8 @@ public final class FleetViewModel {
     }
 
     private func initializeNewSessionEffort(_ entry: SidebarEntry, activeId: String) async {
-        let key = effortKey(for: entry)
-        state.agentEffortBySession[key] = .balanced
+        let effort = AgentEffort.interactive
+        state.agentEffortBySession[effortKey(for: entry)] = effort
         persistState()
         guard let statusController else { return }
 
@@ -2810,8 +2818,9 @@ public final class FleetViewModel {
             return
         }
         let levels = await effortThinkingLevels(activeId: activeId, status: status, using: statusController)
-        guard agentEffort(for: entry) == .balanced,
-              let target = AgentEffort.balanced.mappedThinkingLevel(supportedLevels: levels),
+        let currentEntry = entriesByList[.sessions]?.values.first { $0.activeSessionId == activeId } ?? entry
+        guard agentEffort(for: currentEntry) == effort,
+              let target = effort.mappedThinkingLevel(supportedLevels: levels),
               target.rawValue != currentLevel else { return }
         do {
             try await statusController.setThinkingLevel(activeSessionId: activeId, level: target.rawValue)
@@ -2977,6 +2986,7 @@ public final class FleetViewModel {
         var listState = state.listState(.sessions)
         listState.moveRecord(from: oldKey, to: newKey)
         state.updateList(.sessions, with: listState)
+        // This is the same session gaining a durable id, not a bot rebirth.
         if let effort = state.agentEffortBySession.removeValue(forKey: oldKey),
            state.agentEffortBySession[newKey] == nil {
             state.agentEffortBySession[newKey] = effort

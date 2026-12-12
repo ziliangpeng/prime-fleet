@@ -63,8 +63,9 @@ its own and never reads or writes session files behind the daemon's back.
   thinking levels, defer the latest effort change until its snapshot arrives, unless the user switches
   away or sets a manual thinking level first.
   Sending a prompt does not change the thinking level or use `append_custom_message`.
-  Because `set_thinking_level` also updates the daemon's global default, creating a session
-  best-effort reapplies the mapped Balanced level if it detects an inherited mismatch (P9).
+  Because `set_thinking_level` also updates the daemon's global default, creating a plain session
+  best-effort applies the mapped Interactive level if it detects an inherited mismatch and has
+  explicit supported levels (P9).
 - An offline bot is opened through the daemon the same way the terminal UI resumes a saved session.
 - `prime-agent send` is not used (it delivers an agent-to-agent message).
 - UI views use the shared view model. Daemon-backed `FleetCore` services use `DaemonClient`
@@ -141,9 +142,13 @@ working. Version 1 files carried the Bots list in flat top-level
 `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields; they are still read (never losing data from
 an existing file) and the first save rewrites them in the unified object form.
 
-`agentEffortBySession` stores each selected tier under the durable session id, or the sidebar
-key if no id is available. A bot row and session row with the same durable id share the tier.
-Older files without this field load an empty map; a session without a stored tier uses Balanced.
+`agentEffortBySession` stores each chosen tier under the durable session id, or the sidebar key
+if no id is available. Older files without this field load an empty map. Without a stored tier,
+Sessions rows use Interactive and Bots rows use Balanced. Creating a plain session stores
+Interactive; a successful send on a plain session stores its resolved tier if none is stored.
+When a provisional Sessions row is rekeyed to its durable id, its stored tier moves unless the
+new key already has one. A session converted into a bot with the same durable id keeps the stored
+tier; a bot rebirth does not migrate the tier to the new session id.
 
 Records of retired bots are kept. If a roster entry lists `previousNames`, records under an old name move
 to the new name.
