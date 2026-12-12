@@ -645,7 +645,11 @@ struct FieldIndexSidebarRow: View {
         } else if let lastActivity = entry.lastActivityAt {
             Text(RelativeTime.format(lastActivity, relativeTo: now))
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(FieldIndexPalette.mutedSage)
+                .foregroundStyle(
+                    viewModel.rowStatusTint(for: entry) == .idle
+                        ? FieldIndexPalette.mutedSage
+                        : FieldIndexInk.ink
+                )
         }
     }
 
