@@ -464,6 +464,15 @@ private func layoutTree() -> SubagentNode {
     let aboveThreshold = layoutNode("root", .idle, depth: 0, children: mixed + [layoutNode("idle-extra", .idle)])
     #expect(!SubagentTreeLayout.showsFilter(in: atThreshold))
     #expect(SubagentTreeLayout.showsFilter(in: aboveThreshold))
+    #expect(SubagentTreeLayout.activeFilter("unmatched", in: atThreshold) == "")
+    #expect(SubagentTreeLayout.activeFilter("unmatched", in: aboveThreshold) == "unmatched")
+    let atThresholdRows = SubagentTreeLayout.rows(
+        tree: atThreshold,
+        expandedFolds: [],
+        selectedNodeID: nil,
+        filter: SubagentTreeLayout.activeFilter("unmatched", in: atThreshold)
+    )
+    #expect(atThresholdRows.last == .quietFold(parentID: "root", depth: 1, idleCount: 10, finishedCount: 10))
 }
 
 @Test func layoutFoldsFinishedRowsUnderTheirOwnParent() {

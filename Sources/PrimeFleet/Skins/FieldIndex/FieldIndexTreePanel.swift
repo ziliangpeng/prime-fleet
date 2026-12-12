@@ -18,7 +18,7 @@ struct FieldIndexTreePanel: View {
             tree: tree,
             expandedFolds: expandedFolds,
             selectedNodeID: viewModel.selectedSubagentNodeID,
-            filter: filter
+            filter: SubagentTreeLayout.activeFilter(filter, in: tree)
         )
     }
 

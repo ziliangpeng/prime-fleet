@@ -367,6 +367,12 @@ public enum SubagentTreeLayout {
         tree.descendants.lazy.filter { $0.outcome.isQuiet }.count > filterThreshold
     }
 
+    /// The filter query applied to `tree`: empty whenever the panel hides the
+    /// filter field so a stale query cannot hide quiet rows with no clear control.
+    public static func activeFilter(_ filter: String, in tree: SubagentNode) -> String {
+        showsFilter(in: tree) ? filter : ""
+    }
+
     /// Running, failed and selected nodes stay visible along with their
     /// ancestors. A filter reveals matching quiet nodes and their ancestors.
     public static func rows(
