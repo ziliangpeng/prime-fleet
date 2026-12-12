@@ -540,6 +540,10 @@ private struct EmberGraphiteSidebarRow: View {
     /// The Cmd badge replaces the tail and the dots while Command is held.
     private var showsCommandBadge: Bool { shortcutNumber != nil }
 
+    private func rowInk(_ idleInk: Color) -> Color {
+        statusTint == .idle ? idleInk : EmberGraphitePalette.text
+    }
+
     private var rowBackground: Color {
         if isSelected { return EmberGraphitePalette.selection }
         if isPinned { return isHovered ? EmberGraphitePalette.pinnedHoverWash : EmberGraphitePalette.pinnedWash }
@@ -554,7 +558,7 @@ private struct EmberGraphiteSidebarRow: View {
             Text(entry.displayName)
                 .font(.system(size: 12.5))
                 .foregroundStyle(
-                    entry.isDisplayNameDerived ? EmberGraphitePalette.dim : EmberGraphitePalette.text
+                    entry.isDisplayNameDerived ? rowInk(EmberGraphitePalette.dim) : EmberGraphitePalette.text
                 )
                 .italic(entry.isDisplayNameDerived)
                 .lineLimit(1)
@@ -571,7 +575,7 @@ private struct EmberGraphiteSidebarRow: View {
             if showsCommandBadge {
                 Text("⌘\(shortcutNumber!)")
                     .font(EmberGraphitePalette.mono(10))
-                    .foregroundStyle(EmberGraphitePalette.dim)
+                    .foregroundStyle(rowInk(EmberGraphitePalette.dim))
                     .padding(.horizontal, 4)
                     .padding(.vertical, 0.5)
                     .background(
@@ -591,7 +595,7 @@ private struct EmberGraphiteSidebarRow: View {
                 } else if let lastActivity = entry.lastActivityAt {
                     Text(RelativeTime.format(lastActivity, relativeTo: now))
                         .font(EmberGraphitePalette.mono(10.5))
-                        .foregroundStyle(EmberGraphitePalette.faint)
+                        .foregroundStyle(rowInk(EmberGraphitePalette.faint))
                         .fixedSize()
                         .layoutPriority(3)
                 }
@@ -615,7 +619,7 @@ private struct EmberGraphiteSidebarRow: View {
                 Button(action: onRetireOrArchive) {
                     Image(systemName: "archivebox")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(EmberGraphitePalette.faint)
+                        .foregroundStyle(rowInk(EmberGraphitePalette.faint))
                         .frame(width: 18, height: 18)
                         .background(
                             RoundedRectangle(cornerRadius: 5)

@@ -1478,3 +1478,57 @@ private struct NoopSessionSender: SessionSender {
     await vm.refreshNow()
     #expect(vm.rowStatusTint(for: try #require(vm.selectedEntry)) == .idle)
 }
+
+@Test(arguments: SidebarListKind.allCases)
+@MainActor func sidebarRowTintReturnsDirectlyToIdleWhenSelectedRootFinishes(list: SidebarListKind) async throws {
+    let dir = makeTempDir("pf-row-tint-finish")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, botsJSON: list == .bots
+        ? #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}"# : "")
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(sidebarList: list))
+    let workerID = "fake-worker-alpha"
+    let startedAt = isoDate("2026-01-01T00:00:00Z")
+    func root(activity: String, at date: Date) -> DaemonSessionInfo {
+        DaemonSessionInfo(
+            activeSessionId: workerID, sessionId: "fake-session-alpha",
+            activity: activity, hasLiveWorker: true, lastActivityAt: date
+        )
+    }
+    let lister = FakeSessionLister(sessions: [root(activity: "working", at: startedAt)])
+    let attacher = FakeSessionAttacher(snapshots: [workerID: fakeSnapshot(sessionId: workerID, working: true)])
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: NoopSessionSender(),
+        now: { startedAt }
+    )
+    defer { vm.stop() }
+
+    await vm.refreshNow()
+    #expect(await waitUntil { vm.connectionState == .attached })
+    let selected = try #require(vm.selectedEntry)
+    #expect(vm.rowStatusTint(for: selected) == .running)
+    #expect(!vm.isUnread(selected.key))
+
+    // The attached conversation learns about completion before the roster does.
+    let handle = try #require(attacher.latestHandle(for: workerID))
+    handle.sendEvent(DaemonEventFrame(type: "session_event", value: .object([
+        "activeSessionId": .string(workerID),
+        "event": .object(["type": .string("agent_end")]),
+        "meta": .object(["sequence": .int(2)]),
+    ])))
+    #expect(await waitUntil { !vm.isSelectedEntryWorking })
+    #expect(vm.selectedKey == selected.key)
+    #expect(vm.rowStatusTint(for: selected) == .idle)
+    #expect(!vm.isUnread(selected.key))
+
+    // The later roster update also must not mark the still-selected row unread.
+    lister.setSessions([root(activity: "idle", at: startedAt.addingTimeInterval(1))])
+    await vm.refreshNow()
+    let finished = try #require(vm.selectedEntry)
+    #expect(finished.key == selected.key)
+    #expect(vm.rowStatusTint(for: finished) == .idle)
+    #expect(!vm.isUnread(finished.key))
+}

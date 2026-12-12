@@ -88,7 +88,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
     rows have no tint and get a neutral wash on hover.
   - **Classic:** native list with rounded tint on pinned rows and no custom hover tint on idle rows.
     A status tint replaces the pinned tint on unselected rows, rather than layering over it.
-    Native selection replaces either tint; hover still reveals the P12 row action.
+    The native solid accent selection pill stays unchanged, even while running (P13); hover
+    still reveals the P12 row action.
 - Context menu: Pin / Unpin.
 - Shortcut: `Cmd+Shift+X` (and Sidebar → Pin / Unpin) toggles pin/unpin of the selected row.
 - Shortcuts: `Cmd+1`…`Cmd+9` (and Sidebar → Go to Bot/Session 1…9) select the N-th visible row in
