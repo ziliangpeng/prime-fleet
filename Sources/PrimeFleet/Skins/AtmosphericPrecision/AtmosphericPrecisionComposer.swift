@@ -99,6 +99,9 @@ struct AtmosphericPrecisionComposer: View {
         if let error = sendError {
             inlineError(error, dismiss: { viewModel.clearSendError(for: entry.key) })
         }
+        if let error = viewModel.statusActionError {
+            inlineError(error, dismiss: viewModel.clearStatusActionError)
+        }
         if let voiceError = viewModel.voiceInputError {
             inlineError(voiceError, dismiss: viewModel.clearVoiceInputError)
         }

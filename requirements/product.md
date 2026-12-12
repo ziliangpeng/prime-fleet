@@ -165,6 +165,11 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   `backend decides` for a routing alias. These are read-only, as is `unknown` while no levels
   are available. If multiple levels are selectable but `off` is not, the readout indicates
   `always on` without offering an off choice.
+- All five skins show a compact **Agent Effort** menu for the selected session, even when it is
+  offline or has no daemon status. It offers `⚡ Interactive`, `⚖️ Balanced` (the default), and
+  `🔬 Deep`, with a checkmark on the saved tier. Changing an online session's tier adjusts its
+  thinking level when the current model supports selectable levels. It never switches models.
+  The existing thinking picker can override that level without changing the saved tier.
 
 ## P6. Input — CONFIRMED
 
@@ -179,6 +184,10 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - A sent message appears as a pending bubble until it shows up in the transcript.
 - On failure the text stays in the input and an error line is shown.
 - Messages arrive at the target as genuine **user** messages (not agent-to-agent messages).
+- Typed prompts, voice transcripts, and quick replies carry the selected session's Agent Effort
+  as a leading `[agent-effort: <tier>]` line on the wire. Slash commands and prompts that already
+  carry a valid effort line are sent unchanged. Pending and transcript bubbles hide that one
+  leading line. Sending never reapplies a thinking level, so a manual override stays in place.
 - Sending to an offline row wakes it automatically and shows `waking…` meanwhile.
 - Per-row drafts are kept while the app runs.
 - Each of the five composers has a one-click **OK** quick reply. It sends `OK` as steer,
@@ -285,6 +294,9 @@ Developer ID signing.
   stays open; a create already in flight disables Create, so a double-click never creates two
   sessions; a second quick trigger while a create is in flight does nothing (no second create, no
   sheet). A failed quick create opens the sheet with the error.
+- The new session starts with **Balanced** Agent Effort. If it inherited a different thinking
+  level from the daemon's global default, the app best-effort restores the current model's mapped
+  Balanced level where supported. A failed thinking-level update does not fail session creation.
 - The new session is a normal non-bot session; it is not added to `fleet.json`.
 
 

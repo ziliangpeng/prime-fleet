@@ -505,6 +505,7 @@ struct StatusLineView: View {
     @State private var isHeartbeatPopoverShown = false
 
     private var items: [StatusLineItem] {
+        let effort = viewModel.agentEffort(for: entry)
         if let status = entry.status {
             return StatusLineFormat.items(
                 status,
@@ -512,6 +513,7 @@ struct StatusLineView: View {
                 subagents: viewModel.selectedSubagentLineInfo,
                 heartbeats: viewModel.heartbeatJobs,
                 thinkingDisplay: viewModel.thinkingDisplay,
+                agentEffort: effort,
                 isOnline: entry.isOnline
             )
         }
@@ -519,7 +521,7 @@ struct StatusLineView: View {
         // item, and the subagent tree readout is roster-driven, not
         // status-driven (issue #50). `entry.status` is nil here, so there is
         // no legacy `hasRunningSubagents` fallback either (issue #61).
-        var fallback: [StatusLineItem] = []
+        var fallback: [StatusLineItem] = [.effort(effort)]
         if let subagents = viewModel.selectedSubagentLineInfo {
             fallback.append(.subagents(subagents))
         }
@@ -645,6 +647,13 @@ struct StatusLineView: View {
                 modelMenu(currentName: name)
             } else {
                 Text(name)
+            }
+
+        case let .effort(effort):
+            AgentEffortMenu(current: effort, onSelect: { choice in
+                Task { await viewModel.setAgentEffort(choice, for: entry) }
+            }) {
+                Text(effort.compactLabel)
             }
 
         case .thinking:

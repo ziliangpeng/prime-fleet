@@ -77,6 +77,7 @@ public final class TurnLatencyTracer: Sendable {
         let wasOffline: Bool
         let wasBusy: Bool
         let sendMode: SendMode
+        let agentEffort: AgentEffort?
         var sendToPendingMs: Double?
         var sendToWakeMs: Double?
         var sendToAcceptedMs: Double?
@@ -94,6 +95,7 @@ public final class TurnLatencyTracer: Sendable {
         enum CodingKeys: String, CodingKey {
             case turnTraceId, wasOffline, wasBusy, sendMode, eventKind, toolCount, coalescerDropCount, outcome
             case sendClicked = "send_clicked"
+            case agentEffort = "agent_effort"
             case sendToPendingMs = "send_to_pending_ms"
             case sendToWakeMs = "send_to_wake_ms"
             case sendToAcceptedMs = "send_to_accepted_ms"
@@ -122,11 +124,12 @@ public final class TurnLatencyTracer: Sendable {
         var mode: SendMode { record.sendMode }
         var needsProjection: Bool { record.sendToFirstReasoningMs == nil || record.sendToFirstTextMs == nil }
 
-        init(tracer: TurnLatencyTracer, wasOffline: Bool, wasBusy: Bool, mode: SendMode) {
+        init(tracer: TurnLatencyTracer, wasOffline: Bool, wasBusy: Bool, mode: SendMode,
+             agentEffort: AgentEffort? = nil) {
             self.tracer = tracer
             started = .now
             record = Record(turnTraceId: UUID(), sendClicked: Date(), wasOffline: wasOffline,
-                            wasBusy: wasBusy, sendMode: mode)
+                            wasBusy: wasBusy, sendMode: mode, agentEffort: agentEffort)
         }
 
         func pendingShown() { record.sendToPendingMs = elapsed() }

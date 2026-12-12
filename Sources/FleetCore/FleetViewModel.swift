@@ -349,6 +349,7 @@ public final class FleetViewModel {
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
     private var attachTask: Task<Void, Never>?
+    @ObservationIgnored private var attachedStatus: SessionStatus?
     private var activeHandle: (any AttachedSessionHandle)?
     private var isStarted: Bool = false
 
@@ -1050,9 +1051,12 @@ public final class FleetViewModel {
         guard let entry = entriesByList[list]?[key] else { return .targetMissing }
         guard !sendingEntries.contains(id), !wakeCoordinator.isWaking(id) else { return .busy }
 
+        let effort = agentEffort(for: entry)
+        let wireMessage = AgentEffortTag.prepend(effort, to: messageText)
+        let displayText = AgentEffortTag.strip(from: wireMessage).text
         let trace = turnLatencyTracer.map {
             TurnLatencyTracer.Turn(tracer: $0, wasOffline: !entry.isOnline || entry.activeSessionId == nil,
-                                   wasBusy: isWorking(entry), mode: mode)
+                                   wasBusy: isWorking(entry), mode: mode, agentEffort: effort)
         }
         sendErrorByEntry.removeValue(forKey: id)
         if draftToRestoreOnFailure != nil {
@@ -1060,10 +1064,10 @@ public final class FleetViewModel {
         }
         sendingEntries.insert(id)
 
-        let baseline = computePendingBaseline(for: id, text: messageText)
+        let baseline = computePendingBaseline(for: id, text: displayText)
         let pending = PendingMessage(
             id: trace?.id ?? UUID(),
-            text: messageText,
+            text: displayText,
             mode: mode,
             sentAt: now(),
             baselineMatchingCount: baseline
@@ -1092,7 +1096,7 @@ public final class FleetViewModel {
                 updatePendingBaseline(
                     id: pending.id,
                     for: id,
-                    text: messageText
+                    text: displayText
                 )
                 activeSessionId = wokenId
             }
@@ -1101,7 +1105,8 @@ public final class FleetViewModel {
                 trace.dispatched()
                 if currentTarget?.activeSessionId == activeSessionId, connectionState == .attached {
                     waitingTurnTraces.append(WaitingTurnTrace(
-                        turn: trace, sentText: messageText,
+                        // traceUserEcho compares the trimmed wire text, before transcript projection.
+                        turn: trace, sentText: wireMessage.trimmingCharacters(in: .whitespacesAndNewlines),
                         awaitingPreviousAgentEnd: trace.wasBusy
                     ))
                 } else {
@@ -1110,7 +1115,7 @@ public final class FleetViewModel {
             }
             try await sender.send(
                 activeSessionId: activeSessionId,
-                message: messageText,
+                message: wireMessage,
                 mode: mode
             )
             trace?.accepted()
@@ -1692,6 +1697,54 @@ public final class FleetViewModel {
             availableThinkingLevels: reportedThinkingLevels,
             modelReasoning: selectedEntry?.status?.modelReasoning
         )
+    }
+
+    private func effortKey(for entry: SidebarEntry) -> String {
+        // SidebarEntry already falls back to its key when the durable id is missing.
+        entry.sessionId
+    }
+
+    public func agentEffort(for entry: SidebarEntry) -> AgentEffort {
+        state.agentEffortBySession[effortKey(for: entry)] ?? .balanced
+    }
+
+    public var selectedAgentEffort: AgentEffort {
+        selectedEntry.map { agentEffort(for: $0) } ?? .balanced
+    }
+
+    public func setAgentEffort(_ effort: AgentEffort, for entry: SidebarEntry? = nil) async {
+        guard let target = entry ?? selectedEntry else { return }
+        let key = effortKey(for: target)
+        state.agentEffortBySession[key] = effort
+        persistState()
+
+        guard target.isOnline, let activeId = target.activeSessionId, let statusController else { return }
+        statusActionError = nil
+        let levels = await effortThinkingLevels(activeId: activeId, status: target.status, using: statusController)
+        guard state.agentEffortBySession[key] == effort,
+              let level = effort.mappedThinkingLevel(supportedLevels: levels) else { return }
+        do {
+            try await statusController.setThinkingLevel(activeSessionId: activeId, level: level.rawValue)
+            await refreshNow()
+        } catch {
+            statusActionError = String(describing: error)
+        }
+    }
+
+    private func effortThinkingLevels(
+        activeId: String, status: SessionStatus?, using controller: SessionStatusController
+    ) async -> [ThinkingLevel] {
+        let isAttached = currentTarget?.activeSessionId == activeId && connectionState == .attached
+        let modelId = status?.modelId ?? (isAttached ? attachedStatus?.modelId : nil)
+        let provider = status?.modelProvider ?? (isAttached ? attachedStatus?.modelProvider : nil)
+        let reasoning = status?.modelReasoning ?? (isAttached ? attachedStatus?.modelReasoning : nil)
+        var levels = isAttached ? reportedThinkingLevels : nil
+        if levels == nil, reasoning != false, let modelId,
+           let models = try? await controller.availableModels(activeSessionId: activeId),
+           let model = models.first(where: { $0.id == modelId && (provider == nil || $0.provider == provider) }) {
+            levels = ThinkingLevelMenu.levels(for: model)
+        }
+        return ThinkingLevelMenu.supportedLevels(availableThinkingLevels: levels, modelReasoning: reasoning)
     }
 
     public var thinkingDisplay: ThinkingLevelDisplay {
@@ -2618,8 +2671,41 @@ public final class FleetViewModel {
 
         setVisibleList(.sessions)
         select(key)
+        if let entry = entriesByList[.sessions]?[key] {
+            await initializeNewSessionEffort(entry, activeId: created.activeSessionId)
+        }
         inputFocusRequestID &+= 1
         return true
+    }
+
+    private func initializeNewSessionEffort(_ entry: SidebarEntry, activeId: String) async {
+        let key = effortKey(for: entry)
+        state.agentEffortBySession[key] = .balanced
+        persistState()
+        guard let statusController else { return }
+
+        // A provisional row may have no roster status yet; the new attachment
+        // can supply both the inherited level and the model's supported levels.
+        if currentTarget?.activeSessionId == activeId, connectionState == .attaching {
+            await attachTask?.value
+        }
+        let isAttached = currentTarget?.activeSessionId == activeId && connectionState == .attached
+        let status = entriesByList[.sessions]?.values.first(where: { $0.activeSessionId == activeId })?.status
+            ?? entry.status
+        guard let currentLevel = (isAttached ? attachedStatus?.thinkingLevel : nil) ?? status?.thinkingLevel else {
+            return
+        }
+        let levels = await effortThinkingLevels(activeId: activeId, status: status, using: statusController)
+        guard agentEffort(for: entry) == .balanced,
+              let target = AgentEffort.balanced.mappedThinkingLevel(supportedLevels: levels),
+              target.rawValue != currentLevel else { return }
+        do {
+            try await statusController.setThinkingLevel(activeSessionId: activeId, level: target.rawValue)
+            await refreshNow()
+        } catch {
+            // Creating the session succeeded even if restoring its thinking level failed.
+            statusActionError = String(describing: error)
+        }
     }
 
     /// Outcome of `quickCreateSession`: what happened, so a double trigger
@@ -2773,6 +2859,10 @@ public final class FleetViewModel {
         var listState = state.listState(.sessions)
         listState.moveRecord(from: oldKey, to: newKey)
         state.updateList(.sessions, with: listState)
+        if let effort = state.agentEffortBySession.removeValue(forKey: oldKey),
+           state.agentEffortBySession[newKey] == nil {
+            state.agentEffortBySession[newKey] = effort
+        }
         if unreadByList[.sessions]?.remove(oldKey) != nil {
             unreadByList[.sessions]?.insert(newKey)
         }
@@ -3164,6 +3254,7 @@ public final class FleetViewModel {
                 // The thinking-level menu needs the session's supported levels
                 // (issue #38); absent in older snapshots.
                 self.reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
+                self.attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
                 self.connectionState = .attached
                 self.reconnectAttempts = 0
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
@@ -3381,6 +3472,7 @@ public final class FleetViewModel {
         streamingRenderFlushTask = nil
         stopTracingAttachment()
         currentTarget = nil
+        attachedStatus = nil
         reconnectAttempts = 0
         let handle = activeHandle
         activeHandle = nil
@@ -3453,6 +3545,7 @@ public final class FleetViewModel {
                 captureChildTerminalNotice(message: message)
             }
             reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
+            attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
             connectionState = .attached
             reconcilePendingMessages(for: id)
             markEntrySeen(id)
