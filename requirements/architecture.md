@@ -86,8 +86,13 @@ its own and never reads or writes session files behind the daemon's back.
   A send without an attachment or whose attachment is lost is also `unobserved`; missing spans are
   omitted. Projection spans measure the model publishing to the UI, not screen paint.
 - Trace records allow only generated trace IDs, timing, fixed event/mode/outcome labels, the
-  selected `agent_effort` tier, flags, and tool/coalescer counts. Never include any conversation
-  or reasoning content, tool arguments or output, session names or keys, paths, or credentials. No abort control is implemented, so the
+  selected `agent_effort` tier, flags, and tool/coalescer counts, plus three optional scalar
+  fields (issue #227), each omitted when unknown: `sessionId` (the durable session UUID, only
+  when the sidebar row has one distinct from its bot-name fallback — never a session or bot
+  display name), `model` (`provider/id` when both are known, else the bare id), and
+  `thinkingLevel` (the effective level at send time, e.g. `low`, `medium`, `high`, `off`).
+  Never include any conversation or reasoning content, tool arguments or output, session names
+  or keys, paths, or credentials. No abort control is implemented, so the
   optional abort-click and visual-stop fields are omitted.
 
 ## A4. Roster — CONFIRMED

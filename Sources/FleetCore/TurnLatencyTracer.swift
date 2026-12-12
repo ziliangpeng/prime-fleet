@@ -59,6 +59,44 @@ public final class TurnLatencyTracer: Sendable {
         try line.write(to: url, options: .atomic)
     }
 
+    /// Scalar metadata for one traced send (issue #227): the durable session
+    /// id, the active model, and the thinking level at send time. All fields
+    /// are optional and omitted when unknown; none is ever a display name or
+    /// a transcript payload.
+    struct SendMetadata: Equatable, Sendable {
+        let sessionId: String?
+        let model: String?
+        let thinkingLevel: String?
+
+        /// Resolves the scalars from a sidebar row. `sessionId` is kept only
+        /// when it is a durable id: session rows are keyed by theirs, while a
+        /// bot row whose `sessionId` equals its key only carries the bot-name
+        /// fallback (no durable id), which is never logged. `model` is
+        /// `provider/id` when both are known, else the bare id. A blank
+        /// thinking level resolves to `nil`.
+        static func from(entry: SidebarEntry) -> SendMetadata {
+            let durable = (entry.kind == .sessions || entry.sessionId != entry.key)
+                ? entry.sessionId : nil
+            let model: String?
+            if let id = entry.status?.modelId, !id.isEmpty {
+                if let provider = entry.status?.modelProvider, !provider.isEmpty {
+                    model = "\(provider)/\(id)"
+                } else {
+                    model = id
+                }
+            } else {
+                model = nil
+            }
+            let level = entry.status?.thinkingLevel?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return SendMetadata(
+                sessionId: durable.flatMap { $0.isEmpty ? nil : $0 },
+                model: model,
+                thinkingLevel: level.flatMap { $0.isEmpty ? nil : $0 }
+            )
+        }
+    }
+
     enum EventKind: String, Codable, Sendable {
         case agentStart = "agent_start", agentEnd = "agent_end"
         case turnStart = "turn_start", turnEnd = "turn_end"
@@ -78,6 +116,9 @@ public final class TurnLatencyTracer: Sendable {
         let wasBusy: Bool
         let sendMode: SendMode
         let agentEffort: AgentEffort?
+        let sessionId: String?
+        let model: String?
+        let thinkingLevel: String?
         var sendToPendingMs: Double?
         var sendToWakeMs: Double?
         var sendToAcceptedMs: Double?
@@ -94,6 +135,7 @@ public final class TurnLatencyTracer: Sendable {
 
         enum CodingKeys: String, CodingKey {
             case turnTraceId, wasOffline, wasBusy, sendMode, eventKind, toolCount, coalescerDropCount, outcome
+            case sessionId, model, thinkingLevel
             case sendClicked = "send_clicked"
             case agentEffort = "agent_effort"
             case sendToPendingMs = "send_to_pending_ms"
@@ -125,11 +167,13 @@ public final class TurnLatencyTracer: Sendable {
         var needsProjection: Bool { record.sendToFirstReasoningMs == nil || record.sendToFirstTextMs == nil }
 
         init(tracer: TurnLatencyTracer, wasOffline: Bool, wasBusy: Bool, mode: SendMode,
-             agentEffort: AgentEffort? = nil) {
+             agentEffort: AgentEffort? = nil,
+             sessionId: String? = nil, model: String? = nil, thinkingLevel: String? = nil) {
             self.tracer = tracer
             started = .now
             record = Record(turnTraceId: UUID(), sendClicked: Date(), wasOffline: wasOffline,
-                            wasBusy: wasBusy, sendMode: mode, agentEffort: agentEffort)
+                            wasBusy: wasBusy, sendMode: mode, agentEffort: agentEffort,
+                            sessionId: sessionId, model: model, thinkingLevel: thinkingLevel)
         }
 
         func pendingShown() { record.sendToPendingMs = elapsed() }

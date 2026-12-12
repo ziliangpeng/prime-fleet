@@ -1065,9 +1065,12 @@ public final class FleetViewModel {
         let effort = agentEffort(for: entry)
         let wireMessage = AgentEffortTag.prepend(effort, to: messageText)
         let tagged = AgentEffortTag.strip(from: wireMessage)
+        let sendMetadata = TurnLatencyTracer.SendMetadata.from(entry: entry)
         let trace = turnLatencyTracer.map {
             TurnLatencyTracer.Turn(tracer: $0, wasOffline: !entry.isOnline || entry.activeSessionId == nil,
-                                   wasBusy: isWorking(entry), mode: mode, agentEffort: effort)
+                                   wasBusy: isWorking(entry), mode: mode, agentEffort: effort,
+                                   sessionId: sendMetadata.sessionId, model: sendMetadata.model,
+                                   thinkingLevel: sendMetadata.thinkingLevel)
         }
         if publishSendError {
             sendErrorByEntry.removeValue(forKey: id)

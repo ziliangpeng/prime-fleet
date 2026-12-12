@@ -354,13 +354,17 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     let line = try String(contentsOf: log, encoding: .utf8)
     #expect(line.hasSuffix("\n"))
     #expect(line.split(separator: "\n").count == 1)
-    for secret in [sessionId, liveId, name, prompt, reply, reasoning, toolInput, toolResult, "/tmp/"] {
+    // The durable session id is now a traced scalar (issue #227); the bot
+    // name, the live session id and every payload stay out of the trace.
+    for secret in [liveId, name, prompt, reply, reasoning, toolInput, toolResult, "/tmp/"] {
         #expect(!line.contains(secret))
     }
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .iso8601
     let row = try decoder.decode(TurnLatencyTracer.Record.self, from: Data(line.utf8))
     #expect(row.turnTraceId == pending.id)
+    #expect(row.sessionId == sessionId)
+    #expect(row.model == nil && row.thinkingLevel == nil)
     #expect(row.wasOffline == offline)
     #expect(row.wasBusy == !offline)
     #expect(row.sendMode == mode)

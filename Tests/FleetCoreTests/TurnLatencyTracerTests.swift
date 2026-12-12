@@ -79,6 +79,88 @@ import Testing
     #expect(try Set(manager.contentsOfDirectory(atPath: dir.path)) == [log.lastPathComponent, previous.lastPathComponent])
 }
 
+@Test @MainActor func turnLatencySerializesSendMetadataWhenPresent() async throws {
+    let lines = TraceLines()
+    let tracer = TurnLatencyTracer(sink: lines.append)
+    let turn = TurnLatencyTracer.Turn(
+        tracer: tracer, wasOffline: false, wasBusy: false, mode: .steer,
+        sessionId: "11111111-2222-4333-8444-555555555555",
+        model: "provider-alpha/model-beta",
+        thinkingLevel: "medium"
+    )
+    turn.pendingShown()
+    turn.accepted()
+    turn.finished(at: .now)
+    await tracer.drain()
+    let line = try #require(lines.values.first)
+    let row = try decodeTrace(line)
+    #expect(row.sessionId == "11111111-2222-4333-8444-555555555555")
+    #expect(row.model == "provider-alpha/model-beta")
+    #expect(row.thinkingLevel == "medium")
+    let raw = String(decoding: line, as: UTF8.self)
+    #expect(raw.contains("\"sessionId\"") && raw.contains("\"model\"") && raw.contains("\"thinkingLevel\""))
+}
+
+@Test @MainActor func turnLatencyOmitsSendMetadataWhenNil() async throws {
+    let lines = TraceLines()
+    let tracer = TurnLatencyTracer(sink: lines.append)
+    let turn = TurnLatencyTracer.Turn(tracer: tracer, wasOffline: false, wasBusy: false, mode: .steer)
+    turn.pendingShown()
+    turn.accepted()
+    turn.finished(at: .now)
+    await tracer.drain()
+    let line = try #require(lines.values.first)
+    let row = try decodeTrace(line)
+    #expect(row.sessionId == nil && row.model == nil && row.thinkingLevel == nil)
+    let raw = String(decoding: line, as: UTF8.self)
+    #expect(!raw.contains("\"sessionId\"") && !raw.contains("\"model\"") && !raw.contains("\"thinkingLevel\""))
+}
+
+@Test func sendMetadataUsesDurableSessionIdAndFormatsModel() {
+    let session = SidebarEntry(
+        kind: .sessions, key: "11111111-2222-4333-8444-555555555555",
+        status: SessionStatus(modelId: "model-beta", modelProvider: "provider-alpha", thinkingLevel: "high")
+    )
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: session) ==
+        TurnLatencyTracer.SendMetadata(
+            sessionId: "11111111-2222-4333-8444-555555555555",
+            model: "provider-alpha/model-beta",
+            thinkingLevel: "high"
+        ))
+
+    let bareId = SidebarEntry(
+        kind: .sessions, key: "session-id-2",
+        status: SessionStatus(modelId: "model-beta", modelProvider: "")
+    )
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: bareId).model == "model-beta")
+
+    let unknown = SidebarEntry(kind: .sessions, key: "session-id-3")
+    let unknownMetadata = TurnLatencyTracer.SendMetadata.from(entry: unknown)
+    #expect(unknownMetadata.model == nil && unknownMetadata.thinkingLevel == nil)
+
+    let blankLevel = SidebarEntry(
+        kind: .sessions, key: "session-id-4",
+        status: SessionStatus(modelId: "model-beta", thinkingLevel: "  ")
+    )
+    let blankMetadata = TurnLatencyTracer.SendMetadata.from(entry: blankLevel)
+    #expect(blankMetadata.model == "model-beta" && blankMetadata.thinkingLevel == nil)
+}
+
+@Test func sendMetadataNeverLogsBotDisplayNameAsSessionId() {
+    // A bot row without a durable session id falls back to the bot name as
+    // its `sessionId`; that display name must never reach the trace.
+    let fallback = SidebarEntry(kind: .bots, key: "bot-alpha", displayName: "Bot Alpha")
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: fallback).sessionId == nil)
+
+    // A bot row with a durable id (distinct from its bot-name key) passes it.
+    let durable = SidebarEntry(kind: .bots, key: "bot-alpha", sessionId: "durable-session-id")
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: durable).sessionId == "durable-session-id")
+
+    // A session row is keyed by its durable session id, so it always passes.
+    let sessionRow = SidebarEntry(kind: .sessions, key: "session-id-1")
+    #expect(TurnLatencyTracer.SendMetadata.from(entry: sessionRow).sessionId == "session-id-1")
+}
+
 private func decodeTrace(_ data: Data) throws -> TurnLatencyTracer.Record {
     let decoder = JSONDecoder()
     decoder.dateDecodingStrategy = .iso8601
