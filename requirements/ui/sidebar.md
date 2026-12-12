@@ -10,7 +10,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 
 ## 1. Purpose and boundaries
 
-- Owns: sidebar header layout (list switcher, Sessions count, `+` placement, sidebar toggle placement), Pinned and Recent sections, pin/unpin ordering, drag-to-reorder within Pinned, one-time Pinned sort, and Recent sort order.
+- Owns: sidebar header layout (list switcher, Sessions count, `+` placement, sidebar toggle placement), Pinned and Recent sections, pin/unpin ordering, drag-to-reorder within Pinned, one-time Pinned sort, Recent sort order, and `daemon unreachable` display.
 - Does not own: individual row anatomy, tints, badges, and context menu → [Rows](sidebar/rows.md).
 - Does not own: new-session creation flow and options sheet → [New session](sidebar/new-session.md).
 - Does not own: retire, archive, Undo banner, and recovery footers → [Lifecycle actions](sidebar/lifecycle-actions.md).
@@ -46,9 +46,10 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Bots list | Segmented control selects Bots (or list shortcut) | Shows active FleetOS bots (`fleet.json` entries with `status` equal to `active`), keyed by bot name; preserves Bots' own selection, pins, manual pinned order, and send times | User switches to Sessions |
-| Sessions list | Segmented control selects Sessions (or list shortcut / new session creation) | Shows ordinary root Prime Agent sessions (`rlmDepth` 0) excluding active `fleet.json` entries and archived sessions (ordinary drafts and live/saved roots; never subagents), keyed by durable session ID; preserves Sessions' own selection, pins, manual pinned order, and send times | User switches to Bots |
+| Bots list | Segmented control selects Bots (or list shortcut) | Shows the active Bots list ([Roster](../system/roster.md), [Identity](../system/identity.md)); preserves Bots' own selection, pins, manual pinned order, and send times | User switches to Sessions |
+| Sessions list | Segmented control selects Sessions (or list shortcut / new session creation) | Shows the ordinary Sessions list ([Roster](../system/roster.md), [Identity](../system/identity.md)); preserves Sessions' own selection, pins, manual pinned order, and send times | User switches to Bots |
 | Pinned sort button visible | At least 2 visible pinned rows in the active list | Shows `arrow.clockwise` next to the Pinned header label | Fewer than 2 visible pinned rows |
+| Daemon unreachable | Daemon error during roster refresh ([Roster](../system/roster.md)) | Keeps the last good rows and displays `daemon unreachable` | Daemon responds on a later refresh |
 
 ## 4. Interactions and contracts
 
@@ -65,12 +66,12 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 - **Recent sort order**: unpinned rows sort by `lastActivityAt` descending (matching the relative time displayed on each row). Rows without activity timestamps sort last; ties sort by row key in ascending order.
 - **Non-sort keys**: neither selection nor the app's recorded send time is a sort key.
 - **List independence**: both Bots and Sessions follow the exact same Pinned/Recent ordering rules while keeping separate selection, pins, manual pinned order, and send times.
-- **No subagents**: subagent sessions (`rlmDepth` > 0) never appear in the sidebar.
+- **List membership**: Bots/Sessions membership and subagent exclusion are owned by [Roster](../system/roster.md).
 - **Persistence**: active list choice, pins, manual pinned order, and send times persist across launches ([Persistence](../system/persistence.md)).
 
 ## 6. Unshipped approved targets
 
-**Target T5(b) (not shipped).** Exclude retired and superseded bot roots from the ordinary Sessions list (classified by durable session ID, never display-name match; see [Roster](../system/roster.md)), and provide a separate visible bot-history entry (see [Lifecycle actions](sidebar/lifecycle-actions.md)). Listed in [targets](../targets.md).
+**Target T5b (not shipped).** Exclude retired and superseded bot roots from the ordinary Sessions list (see [Roster](../system/roster.md)), and provide a separate visible bot-history entry (see [Lifecycle actions](sidebar/lifecycle-actions.md)). Listed in [targets](../targets.md).
 
 ## 7. Related components
 

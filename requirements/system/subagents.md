@@ -28,20 +28,22 @@ Roster-derived subagent tree model, worker status and duration semantics, failed
 
 ### Status classification (shipped)
 
-| Status | Condition | Indicator semantics |
-|---|---|---|
-| Active | Loaded worker reporting active execution, including `isBashRunning` even when other activity fields report idle | Solid green dot |
-| Failed | `taskState == "error"` or `statusLabel == "failed"` | Solid red dot |
-| Idle / unloaded | Neither active nor failed | Hollow/dim neutral dot |
+| Status | Condition |
+|---|---|
+| Active | Loaded worker reporting active execution, including `isBashRunning` even when other activity fields report idle |
+| Failed | `taskState == "error"` or `statusLabel == "failed"` |
+| Idle / unloaded | Neither active nor failed |
+
+Visual indicators for each status live in [Subagent tree](../ui/inspector/subagent-tree.md).
 
 ### Duration semantics
 
-| Worker liveness | Duration formula | Update behavior | Label semantics |
+| Worker liveness | Duration formula | Update behavior | Meaning |
 |---|---|---|---|
-| Loaded (running or idle, including a live root row) | `now - createdAt` (regardless of whether a task result is known) | Ticks once per second (`1 s`) without increasing roster polling; pauses/stops when panel is hidden or worker unloads | Elapsed time since session creation (not work time); compact subagent-specific tabular-digit format keeping seconds at every duration (for example `1h 05m 09s`) |
+| Loaded (running or idle, including a live root row) | `now - createdAt` (regardless of whether a task result is known) | Ticks once per second (`1 s`) without increasing roster polling; pauses/stops when panel is hidden or worker unloads | Elapsed time since session creation (not work time) |
 | Unloaded (no live worker) | Frozen `lastActivityAt - createdAt` when both dates exist; omitted if either date is missing | Static | Approximate time from creation to last activity (not completion time or work duration) |
 
-Clock skew (negative difference) clamps at zero. Live ticks never attach live accessibility announcements, and matching semantics and native help/accessibility labels apply in both the tree and the child header.
+Clock skew (negative difference) clamps at zero. Duration formatting and accessibility rules live in [Subagent tree](../ui/inspector/subagent-tree.md).
 
 ## 3. States and transitions
 

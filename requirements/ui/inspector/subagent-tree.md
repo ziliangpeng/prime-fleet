@@ -33,10 +33,10 @@ The hierarchical tree view inside the inspector's Subagents tab showing the sele
 
 - **Header counts**: displays `N running`, appending ` · M idle` in secondary text when `M` is nonzero (counting all running and idle descendants, with scope explained in help).
 - **Row anatomy**:
-  - **Status dot**: solid green dot = active work (including `isBashRunning` even when activity is idle), solid red dot = reported failure (`taskState == "error"` or `statusLabel == "failed"`), hollow/dim neutral = idle or unloaded ([Visual design](../visual-design.md), [Subagents](../../system/subagents.md)).
+  - **Status dot**: solid green dot = Active, solid red dot = Failed, hollow/dim neutral = Idle / unloaded (classification in [Subagents](../../system/subagents.md); colors in [Visual design](../visual-design.md)).
   - **Name**: middle-truncated.
   - **Model**: short model label.
-  - **Duration**: compact subagent-specific tabular-digit format keeping seconds at every duration (for example `1h 05m 09s`); live `now - createdAt` for loaded workers, or frozen `lastActivityAt - createdAt` for unloaded rows when both dates exist (omitted if missing, clamped at zero on clock skew; see [Subagents](../../system/subagents.md)).
+  - **Duration**: compact subagent-specific tabular-digit format keeping seconds at every duration (for example `1h 05m 09s`), displaying the loaded or unloaded span computed by [Subagents](../../system/subagents.md).
 - **Quiet-children disclosure**: per-parent inline chevron header placed before its controlled rows, counting loaded idle and unloaded workers separately (no `+` prefix; same label and position when toggled), with native button label and expanded/collapsed accessibility value. Counts exclude any already-visible selected or required ancestor nodes.
 - **Name filter**: case-insensitive filter shown above 20 quiet descendants.
 - **Empty state**: a root without children shows `No subagents`.
@@ -49,7 +49,7 @@ The hierarchical tree view inside the inspector's Subagents tab showing the sele
 | Quiet children folded | Default for a parent's non-running, non-failed, non-selected direct children (not required as ancestors) | Stable chevron header counting loaded idle and unloaded separately before controlled rows | User activates disclosure or enters a filter query |
 | Quiet children expanded | User activates parent's quiet-children disclosure | Rotates chevron and reveals controlled rows directly below, one level deeper (loaded idle before unloaded, newest first within each group) | User collapses disclosure |
 | Filtered | > 20 quiet descendants and non-empty filter text | Case-insensitive name filter reveals matching quiet rows and their ancestors with no fold, without hiding running, failed, or selected nodes | Filter cleared |
-| Live ticking | Inspector panel visible and worker is loaded (running or idle, including live root) | Updates `now - createdAt` once per second without increasing roster polling; never emits live accessibility announcements | Panel hidden or worker unloads (ticks pause/stop) |
+| Live ticking | Inspector panel visible and worker is loaded ([Subagents](../../system/subagents.md)) | Refreshes displayed duration every second without emitting live accessibility announcements | Panel hidden or worker unloads (ticks pause/stop) |
 
 ## 4. Interactions and contracts
 

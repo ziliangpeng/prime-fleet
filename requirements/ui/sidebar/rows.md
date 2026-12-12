@@ -26,10 +26,8 @@ Visual anatomy, status indicators, background tints, shortcut badges, and contex
 ```
 
 - **Status dot**: filled green dot with a soft glow ring when online; hollow gray ring when offline. A parent row also carries a red dot while a failed descendant is unopened (cleared by opening the subagent panel; see [Subagents](../../system/subagents.md)).
-- **Display name**:
-  - In **Bots**: the bot's name from `fleet.json`.
-  - In **Sessions**: `sessionName`; an unnamed session shows the first characters of its first message (single line, truncated) in italics, omitting a valid leading Agent Effort tag.
-- **Label pills** (Bots only; session rows have none): read-only pills shown beside the bot name in the order of the bot's `labels` array in `fleet.json`. The optional top-level `labels` vocabulary maps IDs to `displayName`, `color`, and optional `description`. Supported colors are `blue`, `amber`, `green`, `purple`, `gray`, and `red`; a missing or unknown color uses `gray`, and a missing `displayName` uses the ID. `ViewThatFits` renders up to three pills and drops trailing pills as space shrinks; the full label list remains available via hover and accessibility.
+- **Display name**: single-line truncated label supplied by [Roster](../../system/roster.md); unnamed Sessions rows render their fallback text in italics.
+- **Label pills** (Bots only; session rows have none): read-only pills shown beside the bot name using the label order, display names, and color fallbacks from [Roster](../../system/roster.md). `ViewThatFits` renders up to three pills and drops trailing pills as space shrinks; the full label list remains available via hover and accessibility.
 - **Trailing activity indicator**: a spinner while the row is working, or the last activity as a relative time (`2m`, `1h`, `3d`) when idle and known. Hover or selection hides only the idle relative time; the spinner stays visible.
 - **Shortcut number badge**: while the Command key is held, each of the first 9 visible rows shows a small trailing number badge (`1`…`9`) alongside whatever activity indicator and row action are already visible.
 - **Trailing row action**: `archivebox` button shown on hover or selection ([Lifecycle actions](lifecycle-actions.md)).

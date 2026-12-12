@@ -10,9 +10,9 @@ Sidebar UI for zero-token session and bot lifecycle actions: the row action butt
 
 ## 1. Purpose and boundaries
 
-- Owns: trailing `archivebox` row action button and tooltips, Retire Bot confirmation dialog, Archive Session immediate action and 5-second Undo banner, and collapsed `Retired (N)` / `Archived (N)` recovery footers with Reinstate / Restore buttons.
+- Owns: trailing `archivebox` row action button and tooltips, Retire Bot confirmation dialog, Archive Session Undo banner presentation, and collapsed `Retired (N)` / `Archived (N)` recovery footers with Reinstate / Restore buttons.
 - Does not own: context menu entries (`Retire Bot…` / `Archive Session`) → [Rows](rows.md).
-- Does not own: daemon `kill`, atomic `fleet.json` edits, and `archivedSessionKeys` persistence → [Session lifecycle](../../system/session-lifecycle.md), [Persistence](../../system/persistence.md).
+- Does not own: daemon `kill`, atomic `fleet.json` edits, `archivedSessionKeys` persistence, Undo window duration, and zero-token / visibility-only / non-destructive lifecycle invariants → [Session lifecycle](../../system/session-lifecycle.md), [Persistence](../../system/persistence.md).
 - Does not own: voice clip retention rules → [Voice](../../system/voice.md).
 
 ## 2. Model
@@ -20,7 +20,7 @@ Sidebar UI for zero-token session and bot lifecycle actions: the row action butt
 ```
 Row (hovered/selected):  ...  [archivebox]
 
-Undo banner (5 s):       [ Session archived   [Undo] ]
+Undo banner:             [ Session archived   [Undo] ]
 
 Footer (Bots):           ▸ Retired (N)
                            bot-alpha          [Reinstate]
@@ -31,7 +31,7 @@ Footer (Sessions):       ▸ Archived (N)
 
 - **Row action button**: compact trailing icon button using SF Symbol `archivebox`, hidden at rest and shown while the row is hovered or selected on every row of both lists. Tooltip is `Retire bot` in Bots and `Archive session` in Sessions.
 - **Retire dialog** (Bots): confirmation dialog titled `Retire <name>?`, explaining that it stops any live worker, hides the bot from Bots, and keeps all files and history (0 tokens).
-- **Undo banner** (Sessions): 5-second banner shown after archiving a session, with an **Undo** button.
+- **Undo banner** (Sessions): banner with an **Undo** button shown for the archive Undo window ([Session lifecycle](../../system/session-lifecycle.md)).
 - **Recovery footers**:
   - Bottom of **Bots**: collapsed `Retired (N)` disclosure row (shown when at least one retired bot exists) that expands to list retired bots, each with a **Reinstate** button.
   - Bottom of **Sessions**: collapsed `Archived (N)` disclosure row (shown when at least one archived session exists) that expands to list archived sessions, each with a **Restore** button.
@@ -42,8 +42,8 @@ Footer (Sessions):       ▸ Archived (N)
 |---|---|---|---|
 | Row action hidden | Row neither hovered nor selected | `archivebox` hidden | Row hovered or selected |
 | Row action visible | Row hovered or selected | Shows `archivebox` with list-specific tooltip (`Retire bot` / `Archive session`) | Row unhovered and deselected |
-| Retire confirmation | `Retire bot` button or `Retire Bot…` context menu item clicked | Shows `Retire <name>?` confirmation dialog | Confirmed (stops worker best-effort, saves retirement, refreshes roster, moves selection to another active bot or none if selected) or cancelled |
-| Archived with Undo | `Archive session` button or `Archive Session` context menu item clicked on an idle session | Stops any live root worker (best-effort), hides row from active lists, shows 5-second **Undo** banner | 5 seconds elapse or **Undo** clicked (restores list visibility only) |
+| Retire confirmation | `Retire bot` button or `Retire Bot…` context menu item clicked | Shows `Retire <name>?` confirmation dialog | Confirmed (invokes retirement in [Session lifecycle](../../system/session-lifecycle.md); moves selection to another active bot or none if selected) or cancelled |
+| Archived with Undo | `Archive session` button or `Archive Session` context menu item clicked on any Sessions row | Invokes immediate archive ([Session lifecycle](../../system/session-lifecycle.md)) and shows the **Undo** banner | Undo window elapses or **Undo** clicked |
 | Recovery footer collapsed | At least one retired bot (Bots) or archived session (Sessions) exists | Shows `Retired (N)` or `Archived (N)` disclosure row at bottom of list | User expands footer or count drops to 0 |
 | Recovery footer expanded | User expands `Retired (N)` / `Archived (N)` | Lists retired bots with **Reinstate** or archived sessions with **Restore** | User collapses footer or last entry is reinstated/restored |
 
@@ -51,22 +51,21 @@ Footer (Sessions):       ▸ Archived (N)
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Confirm `Retire <name>?` | Bots list | Stops live worker (best-effort daemon `kill`), persists retirement ([Session lifecycle](../../system/session-lifecycle.md)), refreshes roster; if the retired bot was selected, moves selection to another active bot (or none) |
-| Click `Archive session` / `Archive Session` | Sessions list (idle session) | Archives immediately: stops any live root worker (best-effort daemon `kill`), records key in `archivedSessionKeys` ([Session lifecycle](../../system/session-lifecycle.md)), hides row, and shows a 5-second **Undo** banner |
-| Click **Undo** | Undo banner visible | Restores list visibility; does not restart stopped work or recover discarded pending UI state |
-| Click **Reinstate** | Inside expanded `Retired (N)` footer | Reinstates bot ([Session lifecycle](../../system/session-lifecycle.md)) and refreshes the roster |
-| Click **Restore** | Inside expanded `Archived (N)` footer | Removes key from `archivedSessionKeys` ([Session lifecycle](../../system/session-lifecycle.md)) and restores the session to the Sessions list |
+| Confirm `Retire <name>?` | Bots list | Invokes bot retirement ([Session lifecycle](../../system/session-lifecycle.md)); if the retired bot was selected, moves selection to another active bot (or none) |
+| Click `Archive session` / `Archive Session` | Sessions list | Archives immediately without confirmation ([Session lifecycle](../../system/session-lifecycle.md)) and shows the **Undo** banner |
+| Click **Undo** | Undo banner visible | Invokes Archive Undo ([Session lifecycle](../../system/session-lifecycle.md)) and dismisses the banner |
+| Click **Reinstate** | Inside expanded `Retired (N)` footer | Invokes bot reinstatement ([Session lifecycle](../../system/session-lifecycle.md)) |
+| Click **Restore** | Inside expanded `Archived (N)` footer | Invokes session restore ([Session lifecycle](../../system/session-lifecycle.md)) |
 
 ## 5. Edge cases and invariants
 
-- **Zero-token actions**: retire, reinstate, archive, undo, and restore never send prompts or spend model tokens.
-- **Visibility-only recovery**: Reinstate, Restore, and Archive Undo restore list visibility only; they never restart stopped work or recover discarded pending UI state.
-- **Non-destructive**: none of these actions delete session files, transcripts, or bot history. Voice clip retention is governed separately ([Voice](../../system/voice.md)).
+- **Selection fallback on retire**: if the retired bot was selected, selection moves to another active bot (or none).
+- **Lifecycle invariants**: Undo window duration, zero-token execution, visibility-only recovery, and non-destructive storage are owned by [Session lifecycle](../../system/session-lifecycle.md); voice clip retention is owned by [Voice](../../system/voice.md).
 
 ## 6. Unshipped approved targets
 
-- **Target T5(a) (not shipped).** Require confirmation before archiving a session when the root or a descendant is working, before stopping work or changing list state (see [Session lifecycle](../../system/session-lifecycle.md)). Listed in [targets](../../targets.md).
-- **Target T5(b) (not shipped).** Provide a visible history entry for retired and superseded bot roots, separate from ordinary Sessions rows. Inspecting one uses its own durable session identity and shows its own clips; it does not change or reopen the bot's current conversation (see [Roster](../../system/roster.md), [Voice](../../system/voice.md)). Listed in [targets](../../targets.md).
+- **Target T5a (not shipped).** Require confirmation before archiving a session when the root or a descendant is working, before stopping work or changing list state (see [Session lifecycle](../../system/session-lifecycle.md)). Listed in [targets](../../targets.md).
+- **Target T5b (not shipped).** Provide a visible history entry for retired and superseded bot roots, separate from ordinary Sessions rows. Inspecting one uses its own durable session identity and shows its own clips; it does not change or reopen the bot's current conversation (see [Roster](../../system/roster.md), [Voice](../../system/voice.md)). Listed in [targets](../../targets.md).
 
 ## 7. Related components
 

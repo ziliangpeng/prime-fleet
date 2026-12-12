@@ -45,16 +45,15 @@ Items that are false or empty are omitted.
 | Context hover bubble | Pointer hovers over `ctx` for ~250 ms | Custom, non-interactive bubble above the status line: `Session total: 257k in / 2.4k out · $0.29` (cost shown only when reported) | Pointer leaves `ctx` |
 | Native fallback tooltip | `ctx` is absent | Status line's native tooltip shows the same session totals | `ctx` becomes available |
 | Thinking read-only | Fixed thinking (`always on`), off-only (`none`), routing alias (`backend decides`), or no levels available (`unknown`) | Non-menu label; if multiple levels are selectable but `off` is not, indicates `always on` without offering an off choice | Model changes to one with selectable levels |
-| Model shrink confirmation | User picks a model whose known `contextWindow` is smaller than current `contextUsage.tokens` | Warning dialog naming both sizes before sending `set_model` | User confirms (sends `set_model`) or cancels |
-| Heartbeat popover open | User clicks the heartbeat item | Read-only popover listing active jobs; refreshes on open and on `heartbeats_changed` ([Session controls](../system/session-controls.md)) | Popover dismissed |
+| Model shrink confirmation | Model switch requires confirmation ([Session controls](../system/session-controls.md)) | Warning dialog naming both sizes before proceeding | User confirms or cancels |
+| Heartbeat popover open | User clicks the heartbeat item | Read-only popover listing active jobs ([Session controls](../system/session-controls.md)) | Popover dismissed |
 
 ## 4. Interactions and contracts
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Pick model in Model menu | Target `contextWindow` unknown, or `>= contextUsage.tokens`, or current context size unknown | Sends daemon `set_model` immediately with no dialog, refreshes roster and thinking levels; refusal shows as an error line ([Session controls](../system/session-controls.md)) |
-| Pick smaller-window model | Target `contextWindow` known and `< contextUsage.tokens` | Shows warning dialog naming both sizes; sends `set_model` only on confirm |
-| Pick thinking level | Model has selectable thinking levels | Sends `set_thinking_level` immediately (non-destructive, no dialog) and refreshes roster; refusal shows as an error line |
+| Pick model in Model menu | Model editable | Invokes model switch ([Session controls](../system/session-controls.md)); shows the warning dialog naming both sizes when required; displays refusal as an error line |
+| Pick thinking level | Model has selectable thinking levels | Invokes thinking-level switch with no dialog ([Session controls](../system/session-controls.md)); displays refusal as an error line |
 | Pick Agent Effort tier | Any selected session (online or offline) | Saves tier (`⚡ Interactive`, `⚖️ Balanced`, or `🔬 Deep`); adjusts thinking level when online with confirmed selectable levels, without switching models ([Agent Effort](../system/agent-effort.md)) |
 | Hover `⑂` item | Subagent toggle visible | Tooltip lists running and idle totals with up to five names each, a `+M more` suffix if needed, the unopened failure notice when applicable, and the panel shortcut (`Cmd+Option+I`) |
 | Click `⑂` item | Root session selected | Toggles the right-side [Inspector](inspector.md) without stealing composer focus |
@@ -64,8 +63,8 @@ Items that are false or empty are omitted.
 
 - **Offline resilience**: offline rows still show known model, read-only thinking readout, Agent Effort menu, and roster-driven `⑂` toggle.
 - **Older daemons**: optional stats fields degrade cleanly — missing context stats simply hide `ctx` and expose totals via the native fallback tooltip.
-- **Unknown sizes never block**: an unknown target `contextWindow` or unknown current context size never blocks a model switch.
-- **Thinking override independence**: using the thinking picker overrides the thinking level without changing the saved Agent Effort tier ([Agent Effort](../system/agent-effort.md)).
+- **Switch policy**: confirmation thresholds, unknown-size handling, non-destructive thinking switches, and post-switch refreshes are owned by [Session controls](../system/session-controls.md).
+- **Thinking override independence**: owned by [Agent Effort](../system/agent-effort.md).
 
 ## 6. Unshipped approved targets
 

@@ -10,13 +10,13 @@ UI for asking ephemeral side questions against live session context without inte
 
 ## 1. Purpose and boundaries
 
-- Owns: Side Question mode entry and exit, `/btw` direct routing, inline card presentation and actions (`Dismiss`, `Stop`, `Clear`), inspector BTW tab layout (`Promote to panel` / `Move inline`), inline/panel draft behavior, narrow-window fallback (< 900 pt), and single-running-question submit guard.
+- Owns: Side Question mode entry and exit, `/btw` direct routing, inline card presentation and actions (`Dismiss`, `Stop`, `Clear`), inspector BTW tab layout (`Promote to panel` / `Move inline`), inline/panel draft behavior, and narrow-window fallback (< 900 pt).
 - Does not own: `Cmd+B` global binding and Esc precedence order → [Keyboard](keyboard.md).
 - Does not own: slate-teal accent hex values (`#0D9488` / `#2DD4BF`) → [Visual design](visual-design.md).
 - Does not own: `/btw` status-line button placement → [Status line](status-line.md).
 - Does not own: `BTW` tab hosting inside the inspector column → [Inspector](inspector.md).
 - Does not own: `sideQuestionLayoutMode` persistence key → [Persistence](../system/persistence.md).
-- Does not own: wire protocol, thread state isolation, and omission of Agent Effort prefix → [Side questions system](../system/side-questions.md), [Agent Effort](../system/agent-effort.md).
+- Does not own: wire protocol, thread state isolation, single in-flight submit guard, and omission of Agent Effort prefix → [Side questions system](../system/side-questions.md), [Agent Effort](../system/agent-effort.md).
 
 ## 2. Model
 
@@ -53,7 +53,7 @@ Panel layout (inspector BTW tab, window >= 900 pt):
 | Inline card visible | A side-question turn exists in `inline` layout | Streams Markdown above composer with teal left rule and `not saved to main context`; `Dismiss` hides card without deleting the thread | `Dismiss`, `Clear`, or `Promote to panel` |
 | Panel layout | User clicks `Promote to panel` (and window width >= 900 pt) | BTW thread moves to inspector's `BTW` tab with dedicated input; main composer continues sending main messages; turns and draft preserved | User clicks `Move inline`, or window narrows below 900 pt |
 | Narrow-window fallback | `sideQuestionLayoutMode` is `panel` and window width < 900 pt | Uses the inline surface without rewriting `sideQuestionLayoutMode` | Window widens to >= 900 pt |
-| Running question | Side question submitted | Streams answer; `Stop` cancels it; the same thread cannot submit another question while running | Answer completes, `Stop`, or `Clear` |
+| Running question | Side question submitted | Streams answer; `Stop` cancels it (submission gated by [Side questions system](../system/side-questions.md)) | Answer completes, `Stop`, or `Clear` |
 
 ## 4. Interactions and contracts
 
@@ -69,10 +69,8 @@ Panel layout (inspector BTW tab, window >= 900 pt):
 
 ## 5. Edge cases and invariants
 
-- **Never in main transcript**: side questions and answers never appear in the main transcript ([Side questions system](../system/side-questions.md)).
 - **Draft preservation**: in inline mode, editing a side draft never overwrites the main draft; moving between inline and panel layouts preserves both turns and the side draft.
-- **Single in-flight question**: while a side question is running, the same thread cannot submit another one.
-- **No Agent Effort prefix**: side questions send without an Agent Effort prefix and do not run the Balanced conversion thinking-level update ([Agent Effort](../system/agent-effort.md)).
+- **Isolation, concurrency, and Effort rules**: main-transcript isolation, the single in-flight question guard, and omission of Agent Effort prefixing / conversion updates are owned by [Side questions system](../system/side-questions.md) and [Agent Effort](../system/agent-effort.md).
 - **Voice integration**: `Cmd+B` can re-route an active voice recording to or from BTW without interrupting it ([Voice](voice.md)).
 
 ## 6. Unshipped approved targets

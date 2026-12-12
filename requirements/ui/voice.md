@@ -10,7 +10,7 @@ The composer's Mic / Stop & Send control, recording strip, and right-aligned pla
 
 ## 1. Purpose and boundaries
 
-- Owns: Mic vs Stop & Send composer slot swap, focused button `Space`/`Return` activation, recording strip BTW-routing indicator, voice clip bubble anatomy (Play/Pause, 24-bar waveform, duration/playback/transcription formats, `Transcribing…`, `transcribed …` caption, `Retry` action), and inline composer error visibility rule.
+- Owns: Mic vs Stop & Send composer slot swap, focused button `Space`/`Return` activation, recording strip BTW-routing indicator, and voice clip bubble anatomy (Play/Pause, 24-bar waveform, duration/playback/transcription formats, `Transcribing…`, `transcribed …` caption, `Retry` action).
 - Does not own: `Cmd+S`, File menu items, and `Esc` cancel-and-discard shortcut → [Keyboard](keyboard.md).
 - Does not own: audio capture format, peak normalization, `voiceInput` config, clip store, durable-session ownership, legacy cutoff, BTW temporary audio, retention, and credentials → [Voice system](../system/voice.md).
 - Does not own: immediate offline wake on recording start and delivery waiting for wake → [Waking](../system/waking.md), [Voice system](../system/voice.md).
@@ -42,10 +42,10 @@ Voice clip bubble (right-aligned in transcript):
 |---|---|---|---|
 | Idle (voice enabled) | `voiceInput` configured and not recording | Mic button in composer slot; **OK** quick reply visible | User starts recording (`Cmd+S`, click Mic, File menu, or `Space`/`Return` on focused Mic) |
 | Recording (main) | Recording started while BTW destination not active | Composer slot swaps Mic for **Stop & Send**; **OK** button hidden; starts immediate wake if offline | User clicks **Stop & Send** / `Cmd+S` (saves clip bubble and returns composer to idle Mic immediately), presses `Cmd+B` (switches to BTW destination without interrupting), or presses `Esc` (cancels and discards) |
-| Recording (BTW) | `Cmd+B` active before or toggled during recording | Recording strip shows BTW routing; recording continues uninterrupted | Stop sends transcription to BTW thread (temporary audio only, no main clip bubble); `Cmd+B` toggles back to main; `Esc` cancels and discards |
+| Recording (BTW) | `Cmd+B` active before or toggled during recording | Recording strip shows BTW routing; recording continues uninterrupted | Stop sends transcription to BTW thread (no main clip bubble; see [Voice system](../system/voice.md)); `Cmd+B` toggles back to main; `Esc` cancels and discards |
 | Clip transcribing | Main recording stopped | Right-aligned playable clip bubble shows `Transcribing…`; composer immediately back to idle Mic | Transcription and delivery succeed or fail |
 | Clip delivered | Background transcription and steer delivery succeed | Playable clip bubble shows caption (e.g. `transcribed 1.4s`) | — |
-| Clip failed / empty | Empty transcription, transcription error, or delivery error | Playable clip bubble shows `Retry` action without requiring a new recording; inline composer error is shown only if the original row and session are still selected | User clicks `Retry` |
+| Clip failed / empty | Empty transcription, transcription error, or delivery error | Playable clip bubble shows `Retry` action without requiring a new recording; displays inline composer error when surfaced by [Voice system](../system/voice.md) | User clicks `Retry` |
 
 ## 4. Interactions and contracts
 
@@ -60,9 +60,8 @@ Voice clip bubble (right-aligned in transcript):
 ## 5. Edge cases and invariants
 
 - **Second click always stops, never discards**: clicking the voice slot a second time stops and sends; cancelling and discarding requires `Esc` ([Keyboard](keyboard.md)).
-- **Destination decided at Stop**: toggling `Cmd+B` before or during recording never interrupts capture; only the destination active at Stop decides whether the transcript goes to the main session (with a saved clip bubble) or to BTW (temporary audio only, never creating a main voice clip or consuming the main draft).
-- **Scoped inline error**: an inline composer error from a failed voice transcription or delivery appears only if the original row and session are still selected.
-- **Hidden while offline/empty load**: saved clips do not appear alone while an offline row has no loaded history or initial attach is still loading an empty transcript ([Conversation pane](conversation.md), [Voice system](../system/voice.md)).
+- **Destination decided at Stop**: toggling `Cmd+B` before or during recording never interrupts capture; the destination active at Stop determines whether a main clip bubble is shown or the transcript routes to BTW.
+- **Gating, isolation, and error scoping**: history-load clip gating, BTW temporary-audio/draft isolation, and row/session-scoped inline error eligibility are owned by [Voice system](../system/voice.md).
 
 ## 6. Unshipped approved targets
 

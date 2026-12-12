@@ -66,9 +66,8 @@ The main content pane displaying the selected root session's header, transcript 
 ## 5. Edge cases and invariants
 
 - **Pre-compaction history**: the transcript includes history before context compactions, accessible via **Show earlier messages**.
-- **No auto-retry on wake failure**: a failed wake never auto-retries; a roster refresh must not restart the dwell. Reselecting the row later (selecting another row, then returning) starts a new dwell ([Waking](../system/waking.md)).
-- **Saved voice clips while offline/loading**: while an offline row has no loaded history (or initial attach is still loading an empty transcript), the wake countdown takes the place of the transcript and saved voice clips do not appear alone before history loads ([Voice](../system/voice.md)).
-- **No wake button**: there is no wake button, no Wake context-menu item, and no double-click wake ([Waking](../system/waking.md)).
+- **Wake failure and manual-wake rules**: no auto-retry, dwell-restart rules, and the absence of manual wake controls are owned by [Waking](../system/waking.md).
+- **Voice clip visibility during load**: holding saved voice clips back until history loads is owned by [Voice](../system/voice.md); the wake countdown replaces the transcript body while offline with no loaded history.
 
 ## 6. Unshipped approved targets
 

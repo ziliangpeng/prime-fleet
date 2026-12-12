@@ -6,7 +6,7 @@ page and delete its row here in the same PR.
 
 | ID | Summary | Owning and referencing §6 pages |
 |---|---|---|
-| T1 | Distinguish a reliably reported child task result from worker liveness; never infer completion from idleness or unload. | [system/subagents.md](system/subagents.md), [ui/inspector/subagent-tree.md](ui/inspector/subagent-tree.md) |
+| T1 | Distinguish a reliably reported child task result from worker liveness; never infer completion from idleness or unload. | [system/subagents.md](system/subagents.md), [ui/inspector/subagent-tree.md](ui/inspector/subagent-tree.md), [ui/status-line.md](ui/status-line.md) |
 | T2 | Mark unread only for a completed assistant reply; mark seen only when displayed while the app is in the foreground. | [system/roster.md](system/roster.md), [ui/sidebar/rows.md](ui/sidebar/rows.md) |
 | T3 | Do not automatically prune saved main-conversation voice clips, even when an older state file has a count cap. | [system/voice.md](system/voice.md) |
 | T4 | Persist an explicit bot Agent Effort preference by bot identity and carry it across verified rebirth and rename, not automatic defaults or pending writes. | [system/agent-effort.md](system/agent-effort.md), [system/identity.md](system/identity.md), [system/sending.md](system/sending.md), [ui/status-line.md](ui/status-line.md) |

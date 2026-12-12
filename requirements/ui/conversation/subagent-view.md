@@ -10,11 +10,11 @@ Read-only child conversation or summary view that replaces the main pane when a 
 
 ## 1. Purpose and boundaries
 
-- Owns: child tinted header strip and clickable breadcrumb, collapsible task card, read-only live transcript footer, unloaded child summary page, effort-tag hiding in task views, and missing-child fallback notice display.
+- Owns: child tinted header strip and clickable breadcrumb, collapsible task card, read-only live transcript footer, unloaded child summary page, and missing-child fallback notice display.
 - Does not own: subagent tree panel, row disclosure, filter, and tree keyboard navigation → [Subagent tree](../inspector/subagent-tree.md).
 - Does not own: `Cmd+[` (`Go to Parent Subagent`) shortcut binding → [Keyboard](../keyboard.md).
 - Does not own: selection rule linking sidebar root and tree view target → [UI architecture](../../ui.md).
-- Does not own: child attach/detach lifecycle, tree construction, status axes, duration calculation, and failure dot clearing → [Subagents](../../system/subagents.md).
+- Does not own: child attach/detach lifecycle, read-only/effort-tag stripping rules, missing-child fallback algorithm, selection stability, tree construction, status axes, duration calculation, and failure dot clearing → [Subagents](../../system/subagents.md).
 
 ## 2. Model
 
@@ -35,17 +35,17 @@ Read-only child conversation or summary view that replaces the main pane when a 
 - **Tinted header strip**:
   - Clickable breadcrumb (`root › child › grandchild`): clicking the root breadcrumb returns directly to the root (there is no separate return-to-root button); clicking an intermediate ancestor navigates to that node.
   - Metadata: status (matching help and VoiceOver descriptions with the tree row; see [Subagent tree](../inspector/subagent-tree.md)), model, duration (live-ticking or frozen span with matching help/accessibility labels), `ctx`, and a `sidebar.right` tree-panel toggle.
-- **Collapsible task card**: shown above the live transcript when loaded, or shown in full on the summary page when unloaded. Both live and summary task views omit a valid leading Agent Effort tag.
+- **Collapsible task card**: shown above the live transcript when loaded, or shown in full on the summary page when unloaded (task text prepared by [Subagents](../../system/subagents.md)).
 - **Read-only footer** (loaded child): replaces the composer with `Read-only — talk to the parent` and the counted `⑂` button.
-- **Summary page** (unloaded child): full task card plus a final answer preview (from the parent's child-terminal notice data or the roster row); no wake and no load button.
+- **Summary page** (unloaded child): full task card plus the final answer preview from [Subagents](../../system/subagents.md); no wake and no load button.
 
 ## 3. States and transitions
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Loaded child view | Selected child has a live worker | Tinted header, collapsible task card, live read-only transcript (attached only while viewed; uses [Activity trace](activity-trace.md)), read-only footer (`Read-only — talk to the parent` + `⑂`) | User navigates away, child unloads, or sidebar row changes |
+| Loaded child view | Selected child has a live worker | Tinted header, collapsible task card, live read-only transcript (uses [Activity trace](activity-trace.md)), read-only footer (`Read-only — talk to the parent` + `⑂`) | User navigates away, child unloads, or sidebar row changes |
 | Unloaded child summary | Selected child has no live worker | Tinted header, full task card, final answer preview; no wake, no load button | User navigates away, child loads, or sidebar row changes |
-| Missing-child fallback | Viewed descendant disappears from the roster | Falls back to its parent if still listed, otherwise to the root; records a notice if the previous path identifies the missing child and displays that notice only when falling back to the root | User continues navigating |
+| Missing-child fallback | Viewed descendant disappears from the roster ([Subagents](../../system/subagents.md)) | Navigates to the fallback target and displays the missing-child notice when falling back to the root | User continues navigating |
 
 ## 4. Interactions and contracts
 
@@ -59,10 +59,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
 
 ## 5. Edge cases and invariants
 
-- **Strictly read-only**: nothing is ever sent to a child; there is no composer in child view.
-- **No wake on offline child**: an unloaded child shows its summary page only, with no dwell wake, no wake button, and no load button.
-- **Attach while viewed only**: a loaded child's transcript is attached only while it is viewed and detached on leaving ([Subagents](../../system/subagents.md)).
-- **Selection stability**: newly spawned children never move the current selection.
+- **No composer or wake controls**: child view never renders a composer, wake button, or load button; read-only child attachment, effort-tag stripping, missing-child fallback, and selection stability are owned by [Subagents](../../system/subagents.md).
 - **Sidebar switch resets target**: switching the sidebar row resets the tree selection to the new root ([UI architecture](../../ui.md)).
 
 ## 6. Unshipped approved targets
