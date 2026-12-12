@@ -16,6 +16,12 @@ enum FieldIndexInk {
     static let segmentTrack = FleetSkin.hexColor(light: "#DCE1D5", dark: "#121913")
     /// The sidebar live dot (`#529254` / `#92C780`).
     static let live = FleetSkin.hexColor(light: "#529254", dark: "#92C780")
+    static let rowRunningTint = SidebarRowTintColor(
+        light: "#2E8B62", lightAlpha: 0.17, dark: "#6CC79A", darkAlpha: 0.17
+    )
+    static let rowAttentionTint = SidebarRowTintColor(
+        light: "#C28A1E", lightAlpha: 0.20, dark: "#E4B568", darkAlpha: 0.17
+    )
     /// The subagent tree panel's blended ground: the study mixes the sage
     /// sidebar 55% into the paper canvas (`color-mix(in srgb, var(--side)
     /// 55%, var(--paper))`), precomputed here as the resulting hex pair.

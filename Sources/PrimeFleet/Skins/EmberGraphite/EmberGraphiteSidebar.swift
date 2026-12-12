@@ -262,6 +262,7 @@ struct EmberGraphiteSidebar: View {
             isSelected: viewModel.selectedKey == entry.key,
             isPinned: viewModel.isPinned(entry.key),
             isWorking: viewModel.isWorking(entry),
+            statusTint: viewModel.rowStatusTint(for: entry),
             isUnread: viewModel.isUnread(entry.key),
             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
             shortcutNumber: commandKeyMonitor.isCommandHeld
@@ -524,6 +525,7 @@ private struct EmberGraphiteSidebarRow: View {
     let isSelected: Bool
     let isPinned: Bool
     let isWorking: Bool
+    let statusTint: SidebarRowStatusTint
     let isUnread: Bool
     let hasSubagentFailure: Bool
     /// The Cmd+1…9 shortcut number while Command is held, else nil.
@@ -626,10 +628,19 @@ private struct EmberGraphiteSidebarRow: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 7)
-                .fill(rowBackground)
-        )
+        .background {
+            SidebarRowTintBackground(
+                cornerRadius: 7,
+                status: statusTint,
+                isSelected: isSelected,
+                isHovered: isHovered,
+                restingFill: rowBackground,
+                tintedGround: isPinned && !isSelected ? EmberGraphitePalette.pinnedWash : .clear,
+                runningTint: EmberGraphitePalette.rowRunningTint,
+                attentionTint: EmberGraphitePalette.rowAttentionTint,
+                selectionOutline: EmberGraphitePalette.accent.opacity(0.45)
+            )
+        }
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
         .contextMenu {

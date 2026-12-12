@@ -104,6 +104,7 @@ struct SidebarView: View {
                                         SidebarRowView(
                                             entry: entry,
                                             isSelected: viewModel.selectedKey == entry.key,
+                                            isPinned: true,
                                             isWorking: viewModel.isWorking(entry),
                                             isUnread: viewModel.isUnread(entry.key),
                                             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
@@ -113,10 +114,6 @@ struct SidebarView: View {
                                             viewModel: viewModel
                                         )
                                         .tag(entry.key)
-                                        .modifier(SidebarRowBackgroundModifier(
-                                            isSelected: viewModel.selectedKey == entry.key,
-                                            isPinned: true
-                                        ))
                                         .contextMenu {
                                             Button("Unpin") {
                                                 viewModel.unpin(entry.key)
@@ -143,6 +140,7 @@ struct SidebarView: View {
                                         SidebarRowView(
                                             entry: entry,
                                             isSelected: viewModel.selectedKey == entry.key,
+                                            isPinned: false,
                                             isWorking: viewModel.isWorking(entry),
                                             isUnread: viewModel.isUnread(entry.key),
                                             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
@@ -152,10 +150,6 @@ struct SidebarView: View {
                                             viewModel: viewModel
                                         )
                                         .tag(entry.key)
-                                        .modifier(SidebarRowBackgroundModifier(
-                                            isSelected: viewModel.selectedKey == entry.key,
-                                            isPinned: false
-                                        ))
                                         .contextMenu {
                                             Button("Pin") {
                                                 viewModel.pin(entry.key)
@@ -441,66 +435,71 @@ private struct SidebarSectionHeader: View {
     }
 }
 
-/// The sidebar row's background (issue #141). Classic and the studio skins
-/// keep the native row treatment — Classic's recent rows get no custom
-/// background at all, so the native selection pill stays — while Field
-/// Index paints its ledger row: the sage selection wash with a 2.5 pt left
-/// moss accent bar when selected (drawing its own highlight so the default
-/// blue pill never clashes; the list's keyboard ↑/↓ and click selection are
-/// untouched), or the subtle pinned wash at rest. The selection state
-/// arrives from the list's binding, so the custom highlight can never
-/// disagree with it.
+private enum ClassicSidebarPalette {
+    static let rowRunningTint = SidebarRowTintColor(
+        light: "#3A9B6B", lightAlpha: 0.16, dark: "#5FCB93", darkAlpha: 0.16
+    )
+    static let rowAttentionTint = SidebarRowTintColor(
+        light: "#D6A02A", lightAlpha: 0.20, dark: "#EDC25E", darkAlpha: 0.16
+    )
+}
+
 private struct SidebarRowBackgroundModifier: ViewModifier {
     @Environment(\.fleetSkin) private var skin
     let isSelected: Bool
     let isPinned: Bool
+    let isHovered: Bool
+    let status: SidebarRowStatusTint
 
-    /// The tint pill's horizontal inset, mirroring the native sidebar
-    /// selection pill so a row's tint aligns with where the selection
-    /// highlight sits. macOS exposes no API for that inset; this documents
-    /// the one magic number instead of hiding it in the modifier chain
-    /// (#62).
+    /// Matches the horizontal inset of the native selection pill (#62).
     private static let selectionPillInset: CGFloat = 10
 
     func body(content: Content) -> some View {
         switch skin.id {
         case .fieldIndex:
             content.listRowBackground(
-                FieldIndexSidebarRowBackground(isSelected: isSelected, isPinned: isPinned)
+                FieldIndexSidebarRowBackground(
+                    isSelected: isSelected, isPinned: isPinned, isHovered: isHovered, status: status
+                )
             )
         case .classic, .atmosphericPrecision, .quietInstrument, .emberGraphite:
-            if isPinned {
-                content.listRowBackground(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isSelected ? Color.clear : skin.pinnedRowTint)
-                        .padding(.horizontal, Self.selectionPillInset)
-                        .padding(.vertical, 1)
+            content.listRowBackground(
+                SidebarRowTintBackground(
+                    cornerRadius: 6,
+                    status: status,
+                    isSelected: isSelected,
+                    isHovered: isHovered,
+                    restingFill: isPinned && !isSelected ? skin.pinnedRowTint : .clear,
+                    runningTint: ClassicSidebarPalette.rowRunningTint,
+                    attentionTint: ClassicSidebarPalette.rowAttentionTint
                 )
-            } else {
-                content
-            }
+                .padding(.horizontal, Self.selectionPillInset)
+                .padding(.vertical, 1)
+            )
         }
     }
 }
 
-/// The Field Index sidebar row's ledger background (issue #141): the sage
-/// selection wash (`#DCE6CE` / `#35462F`) with a 2.5 pt left moss accent
-/// bar at a 5 pt corner radius when selected, the subtle pinned wash at
-/// rest, nothing on an unpinned unselected row.
 private struct FieldIndexSidebarRowBackground: View {
     @Environment(\.fleetSkin) private var skin
     let isSelected: Bool
     let isPinned: Bool
+    let isHovered: Bool
+    let status: SidebarRowStatusTint
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            if isSelected {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(FieldIndexPalette.sidebarSelectionWash)
-            } else if isPinned {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(skin.pinnedRowTint)
-            }
+        SidebarRowTintBackground(
+            cornerRadius: 5,
+            status: status,
+            isSelected: isSelected,
+            isHovered: isHovered,
+            restingFill: isSelected ? FieldIndexPalette.sidebarSelectionWash : pinnedFill,
+            tintedGround: isSelected ? skin.sidebarBackground : pinnedFill,
+            runningTint: FieldIndexInk.rowRunningTint,
+            attentionTint: FieldIndexInk.rowAttentionTint,
+            selectionOutline: skin.accent.opacity(0.45)
+        )
+        .overlay(alignment: .leading) {
             if isSelected {
                 RoundedRectangle(cornerRadius: 1.25, style: .continuous)
                     .fill(skin.accent)
@@ -511,6 +510,8 @@ private struct FieldIndexSidebarRowBackground: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 1)
     }
+
+    private var pinnedFill: Color { isPinned ? skin.pinnedRowTint : .clear }
 }
 
 private struct SidebarRowView: View {
@@ -519,6 +520,7 @@ private struct SidebarRowView: View {
     let entry: SidebarEntry
     /// The list's selected row keeps its archive action visible (issue #99).
     let isSelected: Bool
+    let isPinned: Bool
     let isWorking: Bool
     let isUnread: Bool
     /// A failed subagent descendant the user has not seen yet (issue #50).
@@ -610,6 +612,12 @@ private struct SidebarRowView: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .modifier(SidebarRowBackgroundModifier(
+            isSelected: isSelected,
+            isPinned: isPinned,
+            isHovered: isHovered,
+            status: viewModel.rowStatusTint(for: entry)
+        ))
     }
 
     /// The row's owner: the archive action routes back into the view model
@@ -619,6 +627,7 @@ private struct SidebarRowView: View {
     init(
         entry: SidebarEntry,
         isSelected: Bool,
+        isPinned: Bool,
         isWorking: Bool,
         isUnread: Bool,
         hasSubagentFailure: Bool,
@@ -628,6 +637,7 @@ private struct SidebarRowView: View {
     ) {
         self.entry = entry
         self.isSelected = isSelected
+        self.isPinned = isPinned
         self.isWorking = isWorking
         self.isUnread = isUnread
         self.hasSubagentFailure = hasSubagentFailure

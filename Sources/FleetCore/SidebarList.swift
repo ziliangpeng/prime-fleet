@@ -25,6 +25,13 @@ public enum SidebarListKind: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// The background tint for a row in either sidebar list (P4).
+public enum SidebarRowStatusTint: Equatable, Sendable {
+    case running
+    case needsAttention
+    case idle
+}
+
 /// Identity of one sidebar row: its list plus its key within that list
 /// (bot name for Bots, session id for Sessions). Bot names and session ids
 /// never mix, so per-row runtime state (drafts, pending messages, unread

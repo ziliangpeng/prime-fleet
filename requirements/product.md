@@ -75,16 +75,20 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   Field Index uses the spinner alone. On hover or selection, Atmospheric Precision replaces
   either the spinner or the time with the archive action. Quiet Instrument hides only the idle
   relative time on hover or selection; the spinner stays visible.
-- Unread dot when the bot has a new assistant reply the user has not viewed; cleared when the row is selected.
-- Sidebar selection takes precedence over a row's hover styling. Pinned and hover styling
-  differ by skin:
+- An unread dot marks an assistant reply the user has not viewed. In both lists, the row background
+  is green while the root or a subagent is running (even if unread), warm yellow/amber when no work
+  is running and output is unread, and unchanged when idle and read. Selecting an unread row marks
+  it seen and restores its default background if it is not running.
+- Sidebar selection takes precedence over a row's hover styling. When no status tint applies,
+  pinned and hover styling differ by skin:
   - **Field Index:** moss wash behind the Pinned section and a moss wash on hovered rows.
   - **Atmospheric Precision:** shared indigo card behind Pinned and a `rowHover` wash on hovered rows.
   - **Quiet Instrument:** shared subtle wash behind Pinned and a neutral wash on hovered rows.
   - **Ember & Graphite:** per-row ember wash for Pinned with a stronger hover wash; idle Recent
     rows have no tint and get a neutral wash on hover.
-  - **Classic:** native list with rounded tint on pinned rows and no custom hover tint. The
-    native selection highlight replaces the pinned tint; hover still reveals the P12 row action.
+  - **Classic:** native list with rounded tint on pinned rows and no custom hover tint on idle rows.
+    A status tint replaces the pinned tint on unselected rows, rather than layering over it.
+    Native selection replaces either tint; hover still reveals the P12 row action.
 - Context menu: Pin / Unpin.
 - Shortcut: `Cmd+Shift+X` (and Sidebar → Pin / Unpin) toggles pin/unpin of the selected row.
 - Shortcuts: `Cmd+1`…`Cmd+9` (and Sidebar → Go to Bot/Session 1…9) select the N-th visible row in
@@ -458,8 +462,12 @@ session data is ever deleted.
 - In every skin, hovering over `ctx` for about 250 ms shows the session's cumulative `in / out`
   token counts and reported cost in a custom, non-interactive bubble above the status line. The
   status line's native fallback tooltip is available only when `ctx` is absent (P5).
-- **Classic** is the native macOS look — system sidebar vibrancy, system dividers,
-  system accent — and stays visually unchanged in both light and dark mode.
+- Sidebar row background tints (P4) adapt to light and dark mode and crossfade over 0.25 s.
+  Hover strengthens the tint of an unselected row. In the four custom skins, status tints
+  overlay the resting pinned wash when unselected; a selected running row combines green
+  over the sidebar ground with a 1 pt inset accent outline and retains any existing selection bar.
+- **Classic** keeps the native macOS selection pill even while running; it does not layer a tint
+  over the selection. System sidebar vibrancy, dividers, and accent remain native in both modes.
 - **Field Index** is an archival paper & moss-green ledger palette: a warm sage
   sidebar and subagent panel over a parchment canvas, a moss accent, archival amber
   warnings and terracotta errors, a responsive sidebar and a timestamp gutter. The

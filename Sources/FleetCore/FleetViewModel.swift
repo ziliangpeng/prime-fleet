@@ -600,6 +600,17 @@ public final class FleetViewModel {
         return entry.isWorking
     }
 
+    /// Live work takes precedence over unread output in the sidebar (P4).
+    public func rowStatusTint(for entry: SidebarEntry) -> SidebarRowStatusTint {
+        if isWorking(entry) || (entry.isOnline && entry.status?.hasRunningSubagents == true) {
+            return .running
+        }
+        // Root activity (including the attached conversation) does not cover child turns.
+        let tree = subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry))
+        if let tree, !tree.runningDescendants.isEmpty { return .running }
+        return unreadByList[entry.kind]?.contains(entry.key) == true ? .needsAttention : .idle
+    }
+
     /// Whether `key` is pinned in the visible list (P3, P4).
     public func isPinned(_ key: String) -> Bool {
         state.listState(visibleList).pinned.contains(key)

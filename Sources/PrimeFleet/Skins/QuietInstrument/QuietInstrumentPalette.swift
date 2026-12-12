@@ -81,6 +81,12 @@ enum QuietInstrumentPalette {
     static let hover = rgba(lightHex: 0x000000, lightAlpha: 0.045, darkHex: 0xFFFFFF, darkAlpha: 0.05)
     /// The selected row's accent wash.
     static let selection = rgba(lightHex: 0x5B5BD6, lightAlpha: 0.14, darkHex: 0x8B8CF7, darkAlpha: 0.2)
+    static let rowRunningTint = SidebarRowTintColor(
+        light: "#30A46C", lightAlpha: 0.13, dark: "#3DD68C", darkAlpha: 0.13
+    )
+    static let rowAttentionTint = SidebarRowTintColor(
+        light: "#D48F0B", lightAlpha: 0.16, dark: "#F5B13D", darkAlpha: 0.13
+    )
     /// The pinned block's whisper-soft accent wash.
     static let pinWash = rgba(lightHex: 0x5B5BD6, lightAlpha: 0.055, darkHex: 0x8B8CF7, darkAlpha: 0.07)
     /// The user message bubble.
