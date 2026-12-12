@@ -56,8 +56,14 @@ private enum InlineMediaCache {
 
     static func diagram(_ code: String) -> NSImage? {
         // Incomplete streaming fragments change on every update; don't retain them.
-        guard code.range(of: "</svg>", options: .caseInsensitive) != nil else { return nil }
-        return cached(key: "svg:\(code)", cost: code.utf8.count) { decodeSVG(code) }
+        guard InlineSVGSanitizer.looksStructurallyComplete(code) else { return nil }
+        let key = "svg:\(code)" as NSString
+        if let existing = images.object(forKey: key) { return existing.image }
+        let image = decodeSVG(code)
+        if image != nil {
+            images.setObject(Entry(image), forKey: key, cost: code.utf8.count)
+        }
+        return image
     }
 
     static func file(_ url: URL, isSVG: Bool) -> NSImage? {

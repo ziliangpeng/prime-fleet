@@ -69,14 +69,21 @@ public enum LocalImageResolver {
 }
 
 public enum InlineSVGSanitizer {
+    /// Fast preflight so incomplete streaming fragments skip XML parsing and
+    /// caching without rejecting valid `</svg >`, `<svg .../>`, or `<svg:svg>`
+    /// forms. Disallow DTDs rather than leaving entity expansion to AppKit.
+    public static func looksStructurallyComplete(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.hasPrefix("<"), text.hasSuffix(">"),
+            text.range(of: "svg", options: .caseInsensitive) != nil,
+            text.range(of: "<!doctype", options: .caseInsensitive) == nil
+        else { return false }
+        return true
+    }
+
     public static func sanitizedSVGData(from raw: String) -> Data? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Skip the XML parser while an SVG is still streaming. Disallow DTDs
-        // rather than leaving entity expansion up to the platform decoder.
-        guard text.range(of: "<svg", options: .caseInsensitive) != nil,
-            text.range(of: "</svg>", options: .caseInsensitive) != nil,
-            text.range(of: "<!doctype", options: .caseInsensitive) == nil
-        else { return nil }
+        guard looksStructurallyComplete(text) else { return nil }
         let parser = XMLParser(data: Data(text.utf8))
         let writer = SVGWriter()
         parser.delegate = writer

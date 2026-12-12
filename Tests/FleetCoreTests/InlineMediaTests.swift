@@ -124,3 +124,29 @@ import Testing
         #expect(svg.contains("xlink:href=\"#arrow\""))
     }
 }
+
+@Test func svgSanitizerAcceptsClosingWhitespaceSelfClosingAndNamespacedRoots() throws {
+    let trailingSpace = """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 80"><rect width="40" height="30"/></svg >
+    """
+    let selfClosing = """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 80" width="100" height="80"/>
+    """
+    let namespaced = """
+    <svg:svg xmlns:svg="http://www.w3.org/2000/svg" viewBox="0 0 100 80"><svg:rect width="20" height="20"/></svg:svg>
+    """
+    let truncatedChild = """
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 80"><rect width="20" height="20"/>
+    """
+
+    let trailingData = try #require(InlineSVGSanitizer.sanitizedSVGData(from: trailingSpace))
+    #expect(String(decoding: trailingData, as: UTF8.self).contains("<rect"))
+
+    let selfClosingData = try #require(InlineSVGSanitizer.sanitizedSVGData(from: selfClosing))
+    #expect(String(decoding: selfClosingData, as: UTF8.self).contains("<svg"))
+
+    let namespacedData = try #require(InlineSVGSanitizer.sanitizedSVGData(from: namespaced))
+    #expect(String(decoding: namespacedData, as: UTF8.self).contains("<svg:rect"))
+
+    #expect(InlineSVGSanitizer.sanitizedSVGData(from: truncatedChild) == nil)
+}
