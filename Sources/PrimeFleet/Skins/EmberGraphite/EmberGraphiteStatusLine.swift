@@ -3,10 +3,9 @@ import SwiftUI
 
 /// The Ember & Graphite status line (issue #150): the design's monospaced
 /// footer bar — the model and thinking menus on the left, the live activity
-/// centered, the cumulative token readout, the context meter and the
-/// subagent tree toggle on the right. The menus and the tree toggle drive
-/// the same view-model actions as the Classic status line, including the
-/// context-window confirmation on a shrinking model switch.
+/// centered, and the context meter and subagent tree toggle on the right.
+/// The menus and the tree toggle drive the same view-model actions as Classic,
+/// including the context-window confirmation on a shrinking model switch.
 struct EmberGraphiteStatusLine: View {
     let viewModel: FleetViewModel
     let entry: SidebarEntry
@@ -43,22 +42,6 @@ struct EmberGraphiteStatusLine: View {
             }
         }
         return nil
-    }
-
-    /// The context item's tooltip: the cumulative usage.
-    private func contextTooltip() -> String {
-        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
-            return "Context usage · cumulative \(usage)"
-        }
-        return "Context usage against the model's context window"
-    }
-
-    /// The tokens item's tooltip: the cumulative cost.
-    private func tokensTooltip() -> String {
-        if let status = entry.status {
-            return StatusLineFormat.tokensTooltip(status)
-        }
-        return "Cumulative input/output tokens"
     }
 
     /// The context-window warning (issue #89): only this case still confirms
@@ -107,6 +90,7 @@ struct EmberGraphiteStatusLine: View {
             }
             .font(EmberGraphitePalette.mono(11))
             .foregroundStyle(EmberGraphitePalette.faint)
+            .help(StatusLineFormat.lineUsageTooltip(entry.status))
             .task(id: statusLoadKey) {
                 if entry.isOnline {
                     await viewModel.loadAvailableModels()
@@ -177,9 +161,6 @@ struct EmberGraphiteStatusLine: View {
         case .context:
             // Rendered on the trailing edge.
             EmptyView()
-        case .tokens:
-            // Rendered on the trailing edge.
-            EmptyView()
         case .activity:
             // Rendered as the centered live segment.
             EmptyView()
@@ -231,15 +212,11 @@ struct EmberGraphiteStatusLine: View {
         HStack(spacing: 10) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 switch item {
-                case let .tokens(input, output):
-                    Text(StatusLineFormat.tokensText(input: input, output: output))
-                        .monospacedDigit()
-                        .help(tokensTooltip())
                 case let .context(stats):
                     Text(item.text)
                         .monospacedDigit()
                         .foregroundStyle(stats.isWarning ? EmberGraphitePalette.red : EmberGraphitePalette.dim)
-                        .help(contextTooltip())
+                        .help(StatusLineFormat.contextTooltip(entry.status))
                 case let .subagents(info):
                     treeToggle(info: info)
                 default:

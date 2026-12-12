@@ -783,7 +783,7 @@ struct QuietInstrumentStatusLine: View {
             }
             .font(.system(size: 11.5))
             .foregroundStyle(QuietInstrumentPalette.ink3)
-            .help(lineUsageTooltip)
+            .help(StatusLineFormat.lineUsageTooltip(entry.status))
             .task(id: statusLoadKey) {
                 if entry.isOnline {
                     await viewModel.loadAvailableModels()
@@ -826,27 +826,6 @@ struct QuietInstrumentStatusLine: View {
         let window = pending.targetContextWindow.map { "\($0) tokens" } ?? "its context window"
         return "Switch \(pending.entryName) from \(from) to \(pending.toModel.displayName)? "
             + "\(tokens) exceeds \(pending.toModel.displayName)'s context window (\(window))."
-    }
-
-    private var lineUsageTooltip: String {
-        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
-            return "Cumulative usage: \(usage)"
-        }
-        return ""
-    }
-
-    private func contextTooltip() -> String {
-        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
-            return "Context usage · cumulative \(usage)"
-        }
-        return "Context usage against the model's context window"
-    }
-
-    private func tokensTooltip() -> String {
-        if let status = entry.status {
-            return StatusLineFormat.tokensTooltip(status)
-        }
-        return "Cumulative input/output tokens"
     }
 
     @ViewBuilder
@@ -940,14 +919,7 @@ struct QuietInstrumentStatusLine: View {
                 .foregroundStyle(
                     stats.isWarning ? QuietInstrumentPalette.amber : QuietInstrumentPalette.ink3
                 )
-                .help(contextTooltip())
-
-        case .tokens:
-            Text(item.text)
-                .monospacedDigit()
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .help(tokensTooltip())
+                .help(StatusLineFormat.contextTooltip(entry.status))
 
         case .activity, .queued, .steering, .followUps:
             segmentText(item.text)

@@ -60,6 +60,7 @@ struct AtmosphericPrecisionStatusLine: View {
         }
         .font(.system(size: 11.5))
         .foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
+        .help(StatusLineFormat.lineUsageTooltip(entry.status))
         .task(id: statusLoadKey) {
             if entry.isOnline {
                 await viewModel.loadAvailableModels()
@@ -172,11 +173,6 @@ struct AtmosphericPrecisionStatusLine: View {
             // `rightSide`); nothing flows here.
             EmptyView()
 
-        case .tokens:
-            Text(item.text)
-                .monospacedDigit()
-                .help(tokensTooltip())
-
         default:
             Text(item.text)
         }
@@ -213,7 +209,7 @@ struct AtmosphericPrecisionStatusLine: View {
                         : AtmosphericPrecisionPalette.textSecondary
                 )
                 .fontWeight(stats.isWarning ? .semibold : .regular)
-                .help(contextTooltip())
+                .help(StatusLineFormat.contextTooltip(entry.status))
         }
         if let info = viewModel.selectedSubagentLineInfo {
             Button {
@@ -327,20 +323,6 @@ struct AtmosphericPrecisionStatusLine: View {
         }
         .foregroundStyle(AtmosphericPrecisionPalette.textSecondary)
         .contentShape(Rectangle())
-    }
-
-    private func contextTooltip() -> String {
-        if let usage = entry.status.flatMap(StatusLineFormat.usageTooltip) {
-            return "Context usage · cumulative \(usage)"
-        }
-        return "Context usage against the model's context window"
-    }
-
-    private func tokensTooltip() -> String {
-        if let statusText = entry.status {
-            return StatusLineFormat.tokensTooltip(statusText)
-        }
-        return "Cumulative input/output tokens"
     }
 }
 
