@@ -1,6 +1,9 @@
 # Architecture requirements
 
-## A1. Platform and build — CONFIRMED
+See the [requirements index](README.md) for approved targets that have not shipped. An
+**Engineering invariant** defines a constraint without freezing its implementation.
+
+## A1. Platform and build
 
 - SwiftUI app, macOS 14+, Swift Package with two app targets: `FleetCore` (logic, unit-tested)
   and `PrimeFleet` (UI). The package also includes the `fleet-daemon-probe` CLI (A5).
@@ -14,13 +17,14 @@
   `PrimeFleet Local Dev` code-signing identity in Keychain, or ad-hoc (`-`). The optional
   stable local signature preserves the microphone permission across rebuilds; fresh checkouts
   and CI need no certificate.
-- `MainWindowView` is the window shell: it owns the key monitors, the New Session sheet and the
-  window focus state, and directly renders the single root view (`QuietInstrumentRootView`). The
-  root receives a `SkinRootContext` carrying the view model, the app-level voice player, the focus
-  state and bindings, and the new-session flow. There is no skin registry and no skin environment
-  value; views read colors from the shared palette.
+- The window shell owns application keyboard routing, window focus, and the New Session sheet.
+  It renders one root interface and supplies the shared view model, voice playback, and relevant
+  focus bindings. The UI uses a shared palette. No skin registry or per-skin behaviour is required.
+- **Engineering invariant:** routine build, launch, and chat do not require administrator rights
+  or system-wide Accessibility or Automation grants. Voice recording uses the OS microphone
+  permission. Optional signing setup is not a runtime prerequisite.
 
-## A2. Paths — CONFIRMED
+## A2. Paths
 
 - Agent dir = `$PRIME_AGENT_CODING_AGENT_DIR`, else `~/.prime/agent`. Override for tests and demos:
   `$PRIME_FLEET_ROOT`.
@@ -31,11 +35,13 @@
   `$PRIME_FLEET_STATE`.
 - No absolute or user-specific path is ever hard-coded.
 
-## A3. Thin daemon client — CONFIRMED
+## A3. Thin daemon client
 
 Prime Fleet is a thin client of the Prime Agent daemon, exactly like the terminal UI (`prime-agent attach`):
-same socket, same protocol, same commands — only the presentation differs. It adds no agent behaviour of
-its own and never reads or writes session files behind the daemon's back.
+same socket, protocol, and commands. The app owns presentation and the explicit client-side
+input rules below (including Agent Effort); the daemon owns execution and session history.
+The app never reads session-file contents or writes session files. File metadata lookup and
+passing a path to the daemon for wake do not read contents (A4).
 
 - Discover the daemon's public local socket through `prime-agent status --json`.
   All production app connections share `DaemonDiscovery`'s thread-safe, process-wide cache,
@@ -72,8 +78,11 @@ its own and never reads or writes session files behind the daemon's back.
   Empty and single-level sets cause no write. If an online row is still attaching without confirmed
   thinking levels, defer the latest effort change until its snapshot arrives, unless the user switches
   away or sets a manual thinking level first.
-  Sending never uses `append_custom_message`. It normally leaves thinking unchanged; the only
-  exception is the pending Balanced update from a same-session bot conversion. The shared main-send
+  Sending never uses `append_custom_message`. It normally leaves thinking unchanged, except to
+  apply a pending same-session bot conversion. **Approved target (not yet implemented):** apply
+  a bot's saved explicit Effort tier when the verified replacement session first reports its
+  supported levels. If that update is still pending at a main send, resolve it against that session
+  and its current model before dispatch, under the same supported-level and identity checks (A6). The shared main-send
   path uses `set_thinking_level` before `prompt` on the confirmed live target and its current model.
   It rechecks session identity, model and pending intent after waits. A successful app model switch
   invalidates older catalog results; a retry cannot use the last good roster's previous model while
@@ -88,8 +97,15 @@ its own and never reads or writes session files behind the daemon's back.
   those levels during initialization.
 - An offline bot is opened through the daemon the same way the terminal UI resumes a saved session.
 - `prime-agent send` is not used (it delivers an agent-to-agent message).
-- UI views use the shared view model. Daemon-backed `FleetCore` services use `DaemonClient`
-  for wire operations.
+- Dependencies point from the SwiftUI app and the protocol probe to `FleetCore`, never from
+  `FleetCore` back to the app. The app owns view composition and input affordances. Its views
+  use the shared view model for roster, selection, session state, and conversation projection.
+  Daemon-backed `FleetCore` services use `DaemonClient` for wire operations; views do not open
+  daemon connections or write session state directly (A7).
+- **Engineering invariant:** core services own daemon discovery, connection and event lifetime,
+  wake and send coordination, roster projection, and persistence. Views consume projected state.
+  Socket and disk work must not block UI interaction; long histories and streaming bursts must
+  leave scrolling, selection, and typing responsive. Do not prescribe an unmeasured latency target.
 - The headless `FleetCore` `TurnLatencyTracer` writes one JSONL record per production send to
   `~/Library/Logs/PrimeFleet/turn-latency.jsonl` (home resolved at runtime). Writes and rotation
   are serialized off the main actor and best-effort. The 5 MB cap keeps two files: the active log
@@ -125,7 +141,7 @@ its own and never reads or writes session files behind the daemon's back.
   main working status, or main turn diagnostics. A lost stream fails without replaying the request.
   The daemon runs side questions without tools.
 
-## A4. Roster — CONFIRMED
+## A4. Roster
 
 - Bots = active entries of `fleet.json` (FleetOS layer; the daemon does not know about bots).
 - Online / working / last activity come from the daemon's session list (same data as
@@ -137,9 +153,15 @@ its own and never reads or writes session files behind the daemon's back.
 - The same daemon list supplies optional `cwd` for relative Markdown image paths (P5). Resolve
   against the viewed root or subagent's own directory. If it is unknown, do not guess a base
   directory or read a session file to obtain one; no extra daemon request is needed.
-- The Sessions sidebar list (P4) = root sessions (`rlmDepth` 0) from that same list, excluding
-  active `fleet.json` entries and archived sessions; drafts and live/saved sessions are shown,
-  subagents are never shown.
+- **Approved target (not yet implemented):** derive worker liveness and activity independently
+  of reliable task results. A loaded worker reporting `isBashRunning` counts as active even
+  if its other activity fields report idle. Use a reliable explicit result for completion;
+  absence of a worker is not a result (P10).
+- **Approved target (not yet implemented):** project ordinary Sessions and bot history separately (P4, P12). Classify roots (`rlmDepth` 0)
+  by durable session ID using the roster's current and recorded previous session identities.
+  Exclude current bot roots, retired bot roots and superseded bot roots from ordinary Sessions.
+  Do not infer historical membership from a display-name match. Archive remains a separate
+  persistent state keyed by session ID (A6).
 - On daemon errors keep the last good roster and show `daemon unreachable`.
 
 - The view model holds side-question turns, panel drafts and card visibility in memory, keyed
@@ -147,20 +169,19 @@ its own and never reads or writes session files behind the daemon's back.
   Main and side drafts are independent. Changing the view or panel layout neither
   moves side questions into the main transcript nor loses streamed updates for that session.
 
-## A5. Protocol baseline — CONFIRMED
+## A5. Protocol baseline
 
 The issue #1 spike documented the daemon wire protocol in [Daemon protocol](../docs/daemon-protocol.md).
 The client must preserve these verified behaviors: messages arrive as `role: user` without an agent
 header; sends work when the session is idle, busy or resumed from disk; the session continues after the
 client disconnects; the app can attach alongside a terminal client. Event rendering follows P5.
 
-## A6. Persistence — CONFIRMED
+## A6. Persistence
 
 `state.json` (atomic writes; missing or corrupt file → empty state, no crash):
 
 ```json
 { "version": 2,
-  "wakePrompt": null,
   "bots": { "pinned": ["bot-alpha", "bot-beta"],
             "lastSentAt": { "bot-alpha": "2026-01-01T00:00:00Z" },
             "lastSeenAt": { "bot-beta": "2026-01-01T00:00:00Z" },
@@ -179,6 +200,24 @@ working. Version 1 files carried the Bots list in flat top-level
 `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields; they are still read (never losing data from
 an existing file) and the first save rewrites them in the unified object form.
 
+`archivedSessionKeys` stores archived roots by durable identity, newest first. Seen state is
+based, as an **approved target (not yet implemented)**, on an observed completed reply shown in the foreground (P4), not generic roster activity.
+
+### Identity and lifetime
+
+| State or work | Owner / identity | Lifetime |
+|---|---|---|
+| Bot pin, order and selected row | Fleet roster name | Persist across rebirth; follow a verified rename. |
+| Plain-session pin, order, selection and archive | Durable root session ID | Persist for the same session. |
+| Main composer draft | Sidebar row | In memory only; a row-keyed draft is not a guarantee of session-scoped delivery. |
+| Pending send and wake completion | Original session identity | Rekey only when the roster confirms the same session; never complete against a replacement. |
+| Session Agent Effort and provenance | Durable session ID, verified live alias where needed | Automatic defaults, legacy values with unknown provenance and pending writes stay with that session. |
+| Explicit bot Agent Effort preference | Fleet bot identity | Carry across verified rebirth and rename; apply using the replacement session's supported levels. |
+| Voice clips and transcription | Original durable session ID | Persist clips and follow proven provisional rekeys; no automatic move to a reborn session. |
+| Side thread and draft | Sidebar row plus session identity | Run-time only; no cross-rebirth reuse. |
+
+### Agent Effort and voice storage
+
 `agentEffortBySession` stores tiers under the durable session id, or a live alias before a durable id
 is known. Without a stored tier, Sessions rows use Interactive and Bots rows use Balanced.
 `agentEffortOrigins` records which Interactive tiers were saved automatically and which choices
@@ -191,6 +230,10 @@ this does not give it automatic provenance. An exact durable bot match promotes 
 default (or an unset plain row observed on the same session) and persists its id in
 `pendingBalancedSessionIDs` until the update is applied or overridden. Neither marker follows a bot
 name or a rebirth. Both provenance and pending fields are optional and default to empty in older files.
+**Approved target (not yet implemented):** an explicit Effort selection for a bot is a separate preference for that bot identity. Reapply
+that tier on a verified replacement session using its own model capabilities; do not carry an
+old model's thinking level, automatic default, or pending request to the replacement. If the
+bot has no explicit preference, use the new-bot default.
 
 `sideQuestionLayoutMode` stores `inline` (the default for older files) or `panel`. A window
 narrower than 900 pt uses the inline surface without rewriting this preference. Side-question
@@ -209,20 +252,29 @@ When the roster confirms a provisional Sessions row, rekey its clip metadata and
 transcriptions to the confirmed durable id without moving the WAV files. Rebirth does not
 modify or delete stored clips.
 Missing or blank uses `voice-clips/` next to `state.json`; expand a leading `~/` against the current
-user's home. `voiceClipsMaxCount` bounds the number of retained clips across all rows (default
-200, minimum 1); pruning evicts the oldest clips and their WAV files. Optional `voiceInput`
+user's home. **Approved target (not yet implemented):** do not prune clips automatically, including when reading an older state file
+with `voiceClipsMaxCount` set. A manual cleanup mechanism, if provided, must require explicit
+user action; this requirement does not introduce a cleanup UI. Optional `voiceInput`
 provides the transcription endpoint and model. Record mono Float32 PCM at 16 kHz, then apply
 capped peak gain (target −3 dBFS, cap +48 dB, no boost below −80 dBFS) before encoding the
 normalized clip as a mono 16-bit PCM WAV.
 
-## A7. Safety — CONFIRMED
+## A7. Safety
 
 - The app never writes session files; all session changes go through the daemon.
   The one roster write is the Retire / Reinstate action (issue #99): an atomic
   `fleet.json` edit (`.prev` backup + `.tmp` + rename, unknown keys preserved)
-  that touches only `status` and `retired` of the named bot. It never deletes
-  bot files or transcripts.
+  that touches only `status` and `retired` of the named bot. Retire sets
+  `status = "retired"` and `retired` to an ISO 8601 timestamp; Reinstate sets
+  `status = "active"` and removes `retired`. Neither deletes bot files or transcripts.
 - Send only in response to a user action (typed submission, quick reply, stopping and sending
   a voice recording, or retrying its transcription). Wake, attach and roster refresh do not send
   messages by themselves.
+- **Engineering invariant:** media rendering is passive. Inline and local SVG must not execute
+  scripts, load external references or make network requests. Rendering must not write files;
+  opening or revealing a file requires an explicit action (P5).
+- **Engineering invariant:** voice transcription sends recording data only as part of a user-initiated
+  transcription to the configured service. Resolve credentials from the configured environment
+  variable or token command; don't persist returned credentials or write them into diagnostics.
+  Neither transcript text nor media may supply that command.
 - Test fixtures and demo data are fake (see `AGENTS.md` section 0).

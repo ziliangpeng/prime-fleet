@@ -1,16 +1,18 @@
 # Product requirements
 
 Prime Fleet is a native macOS chat app for Prime Agent sessions, including sessions registered as
-FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
+FleetOS bots. This document defines visible design and behaviour; the architecture companion
+owns component, protocol, and persistence rules. See [Requirements](README.md) for approved
+requirements that are not yet implemented.
 
-## P1. Window layout — CONFIRMED
+## P1. Window layout
 
 - One window, two panes, like a desktop chat-bot app. The window renders the single Prime Fleet
   interface (P13).
 - Left: a hideable sidebar (P4) listing bots or other root sessions.
 - Right: the selected bot or session's conversation history and input box.
 
-## P2. Which bots are shown — CONFIRMED
+## P2. Which bots are shown
 
 - The Bots list shows exactly the entries of the fleet roster
   (`~/.prime/agent/fleet/fleet.json`) whose `status` is `active`.
@@ -20,7 +22,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - A bot's identity is its **name**. When a bot is reborn (same name, new `sessionId`) it keeps its row,
   pin and position; the chat pane switches to the new session.
 
-## P3. Sidebar ordering — CONFIRMED
+## P3. Sidebar ordering
 
 - Two sections: **Pinned** (top) and **Recent** (below).
 - The user pins and unpins a row from its context menu. A newly pinned row goes to the end of Pinned.
@@ -35,15 +37,16 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - Neither selection nor the app's recorded send time is a sort key.
 - Pins, manual pinned order and send times persist across app restarts.
 
-## P4. Sidebar — CONFIRMED (v1 scope)
+## P4. Sidebar
 
 - A compact segmented control at the top of the sidebar switches between two lists: **Bots**
-  (active FleetOS bots, keyed by bot name) and **Sessions** (all other root Prime Agent sessions,
+  (active FleetOS bots, keyed by bot name) and **Sessions** (ordinary non-bot root Prime Agent sessions,
   keyed by session id). The choice is persisted in `state.json`; switching keeps each list's own
   selection, pins, manual pinned order and send times (the P3 rules apply to both lists).
 - The Sessions list shows root sessions (`rlmDepth` 0) from the daemon session list that are not
-  active `fleet.json` entries and are not archived; drafts and live/saved sessions are shown,
-  subagents are never shown. A session's display name is its `sessionName`; an unnamed session
+  archived or associated with an active, retired, or previous bot session (A4). Ordinary drafts
+  and live/saved roots are shown; subagents are never shown. Historical bot roots remain
+  inspectable through the history entry in P12. A session's display name is its `sessionName`; an unnamed session
   shows the first characters of its first message (single line, truncated) in italics, omitting
   a valid leading Agent Effort tag.
 - Ctrl+Tab toggles between Bots and Sessions, also while the input bar has focus (the composer
@@ -74,10 +77,12 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 - The trailing activity indicator shows a spinner while the row is working or its last activity
   as a relative time (`2m`, `1h`, `3d`) when idle and known. Hover or selection hides only the
   idle relative time; the spinner stays visible.
-- An unread dot marks an assistant reply the user has not viewed. In both lists, the row background
-  is green while the root or a subagent is running (even if unread), warm yellow/amber when no work
-  is running and output is unread, and unchanged when idle and read. Selecting an unread row marks
-  it seen and restores its default background if it is not running.
+- **Approved target (not yet implemented).** An unread dot marks a completed turn with an assistant reply the user has not viewed. In
+  both lists, the row background is green while the root or a subagent is running (even if
+  unread), warm yellow/amber when no work is running and such a reply is unread, and unchanged
+  when idle and read. Tool, heartbeat, and general activity timestamps alone do not mark it
+  unread. Mark a reply seen only when that conversation is displayed and the app is in the
+  foreground; a row selected behind another app is not enough (A6).
 - Sidebar selection takes precedence over a row's hover styling. When no status tint applies,
   Pinned has a shared subtle wash behind the section and hovered rows have a neutral wash.
 - Context menu: Pin / Unpin.
@@ -88,7 +93,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   (a small trailing badge); releasing Command or the app losing focus hides the badge. It appears
   alongside whatever activity indicator and row action are already visible.
 
-## P5. Conversation pane — CONFIRMED
+## P5. Conversation pane
 
 - Shows the current session's transcript, including history before context compactions. It opens
   at the latest messages; **Show earlier messages** expands the rendered history. New output
@@ -96,7 +101,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   bottom without forcing the user away from what they are reading.
 - Interleave saved voice clips chronologically with their owning session's transcript (P6).
   A reborn bot immediately switches to the new session's clips even when it stays selected;
-  the previous session still shows its tagged clips when opened from Sessions. For clips
+  the previous session still shows its tagged clips when opened from bot history (P12). For clips
   from older indexes, match the sidebar key and hide clips more than 60 seconds before the
   earliest timestamp in the loaded transcript. Keep clips within that grace period and
   clips still transcribing for the selected session. Retrying a legacy clip does not bypass the
@@ -192,8 +197,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   a checkmark on the current tier. Without a saved tier, plain Sessions rows use Interactive and
   Bots rows use Balanced. A plain session converted into a bot with the same durable id promotes
   an untouched Interactive default to Balanced. An explicitly selected tier (including Interactive)
-  or a legacy saved tier with no record of its origin stays unchanged. Rebirth does not copy effort
-  from the previous session. Changing an online session's tier adjusts its thinking level when the
+  or a legacy saved tier with no record of its origin stays unchanged on conversion. When a
+  bot is reborn, keep its last explicit Effort selection (**approved target, not yet implemented**); an automatic default or a legacy tier
+  with unknown provenance does not carry forward (A6). Changing an online session's tier adjusts its thinking level when the
   current model supports selectable levels. A change made while an online row is still attaching
   without confirmed levels takes effect once selectable levels are reported; the same deferral
   applies when the roster row's bare model id matches several providers and no provider is
@@ -206,7 +212,7 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   thread. Stop cancels the running question; Clear stops it if needed and erases the thread.
   Side questions and answers never appear in the main transcript.
 
-## P6. Input — CONFIRMED
+## P6. Input
 
 - Send latency is measured by a headless, content-free local diagnostic (A3); it adds no UI controls.
 - Multi-line input. **Return**, **Option+Return**, and the **Send** button always send as **steer**
@@ -269,8 +275,9 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   mention is plain text — no special wire protocol or routing.
 - Voice input requires a configured transcription endpoint (`voiceInput` in `state.json`). The
   mic records for the selected row at 16 kHz in mono 32-bit float PCM and uses capped peak
-  normalization on stop before saving a 16-bit PCM WAV. The composer shows a visible Stop
-  control while recording. Starting a recording wakes an offline target immediately (P11).
+  normalization on stop before saving a 16-bit PCM WAV. While recording, the same composer
+  slot replaces Mic with a visible Stop & Send control; a second click in that slot stops the
+  recording rather than discarding it. Starting a recording wakes an offline target immediately (P11).
 - `Cmd+S` toggles recording from anywhere in the main window when enabled. The File menu replaces
   Save with **Start Voice Recording** / **Stop & Send Voice Recording**. Space/Return on the
   focused mic or Stop button performs the same action. Plain `Esc` cancels and discards an active
@@ -291,9 +298,8 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   its saved clips and in-flight transcriptions with that same session. Hold saved clips back
   while an offline row has no loaded history or its initial attach is still loading an empty
   transcript; show them with the transcript when the load resolves. Reconnecting with already loaded history does not hide those clips. Clips and
-  failure details persist across launches. Rebirth does not delete any audio; the newest
-  200 clips are kept by default across all rows. Configure the storage directory and
-  retention cap with `voiceClipsDirectory` and `voiceClipsMaxCount` in `state.json` (A6).
+  failure details persist across launches. **Approved target (not yet implemented):** recordings are not automatically deleted by age,
+  count, archiving, retirement, or rebirth (A6).
 - `Cmd+K` focuses the composer; with an empty draft it inserts `/` so the slash popover
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
   (keeping the text); with the popover closed it unfocuses the composer and returns focus
@@ -318,24 +324,26 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
 
 ## P7. Open in Terminal — REMOVED (#56)
 
-Removed: unused by the owner, and its AppleScript Terminal.app launcher asks for macOS Automation
-permission, which is hard to grant on a managed machine. No replacement; the app still coexists with
+Removed: the AppleScript Terminal.app launcher requires macOS Automation permission. No replacement; the app still coexists with
 terminal clients attached to the same session (A3).
 
-## P8. Out of scope for v1 — CONFIRMED
+## P8. Out of scope for v1
 
 Aborting a turn; showing bot state files or question counts; notifications or Dock badges;
 bot lifecycle actions (create, rebirth, rename —
 retire and reinstate are P12); archived sessions beyond the P12 archive/restore
 (the Sessions list shows drafts and live/saved sessions only); history of
-previous sessions of a reborn bot; images and attachments;
+previous sessions of a reborn bot inside its current Bots conversation (standalone access is governed by P12);
+remote Markdown images, attachment uploads and attachment management
+(local images and inline SVG are covered by P5);
 search; settings UI (settings are edited in the state file); menu bar icon; login item;
 Developer ID signing.
 
-## P9. New session — CONFIRMED (issues #27, #49, #103)
+## P9. New session (issues #27, #49, #103)
 
 - A small "+" button in the sidebar header, next to the Bots | Sessions control, always shown on
-  both the Bots and Sessions lists (issue #103); also Sidebar menu items "New Session" with `Cmd+N` and
+  both the Bots and Sessions lists, without shifting the segmented control when switching lists
+  (issue #103); also Sidebar menu items "New Session" with `Cmd+N` and
   "New Session with Options…" with `Cmd+Shift+N`. All of them also work from the Bots list and
   switch to Sessions (as the conversation pane follows the new row). The two keyboard shortcuts
   are matched exactly (a local key monitor owns every N+Command key event ahead of menu matching,
@@ -366,7 +374,7 @@ Developer ID signing.
 - The new session is a normal non-bot session; it is not added to `fleet.json`.
 
 
-## P10. Subagent tree — CONFIRMED (issue #50)
+## P10. Subagent tree (issue #50)
 
 - A right-side panel shows the subagent tree of the current top-level session (the sidebar's
   selected row). It opens from the status line's `⑂` item or `Cmd+Option+I` (View › Show Subagents)
@@ -379,34 +387,32 @@ Developer ID signing.
   `parentSessionPath` matching the parent row's `sessionFile`, exactly one `rlmDepth` below it;
   `rlmChildId` rides along. It works while the root and the children are offline; no session files
   are read. Rows whose parent path matches nothing are orphans and stay out of the tree.
-- A tree row's status is its outcome (running, idle, done, cancelled, or failed), derived
-  from the roster's liveness and activity, `taskState` and `statusLabel`. A live worker with
-  `isBashRunning` is running even when the row's activity is idle. Only running uses a solid
-  green/live dot. Idle uses a hollow neutral ring; done and cancelled use a dim hollow ring
-  or neutral glyph. Failed uses a solid red dot. Worker liveness does not independently style
-  the dot. Row, legend and child-header help and VoiceOver explain each status — in particular
-  that idle means loaded and currently not working (not finished), and done means the worker is
-  gone with no failure or cancellation reported (not proof of task success). A row shows status,
-  name (middle-truncated), short model and duration.
-- Live non-terminal rows (running or idle, including a live root row) show `now - createdAt`
+- **Approved target (not yet implemented).** Keep task result separate from worker state. Report completion only from a reliable result
+  signal. A worker can be loaded and not executing even after its task completed. When no
+  reliable result is available, show only known worker state; no inference of success or
+  non-completion from idleness or unload. Only active work uses a solid green dot, and only a
+  reported failure uses a solid red dot. The list and child header use matching help and
+  VoiceOver descriptions. A row also shows name (middle-truncated), short model and duration.
+- Loaded workers (running or idle, including a live root row) show `now - createdAt` regardless
+  of whether a task result is known
   (elapsed since session creation, not work time) updating once per second without increasing
   roster polling, using a compact subagent-specific tabular-digit format that keeps seconds at
-  every duration (for example `1h 05m 09s`). Terminal rows (done, cancelled or failed) show a
+  every duration (for example `1h 05m 09s`). Rows without a live worker show a
   frozen `lastActivityAt - createdAt` span only when both dates exist, labeled as approximate
   time from creation to last activity (not completion time or work duration); missing dates
   omit the number, and clock skew clamps at zero. Live ticks pause/stop when the panel is hidden
-  or on terminal rows, never attach live accessibility announcements, and apply matching
+  or the worker unloads, never attach live accessibility announcements, and apply matching
   semantics and native help/accessibility labels in both the tree and the child header.
 - The panel header shows `N running` and appends ` · M idle` in secondary text when M is
   nonzero (counting all running/idle descendants, with scope explained in help). Children are
   indented and grandchildren further. Running, failed and selected nodes, and every ancestor
-  needed to reach them, stay visible. The remaining direct idle, done and cancelled children
-  share one inline disclosure per parent: a stable chevron header (`N idle`, `M finished`, or
-  `N idle · M finished`, with no `+` prefix and unchanged label/position on expand/collapse)
+  needed to reach them, stay visible. The remaining direct quiet children
+  share one inline disclosure per parent: a stable chevron header that counts loaded idle and
+  unloaded workers separately (no `+` prefix; same label and position when toggled)
   placed before its controlled rows, with native button label and expanded/collapsed
   accessibility value. Expanding rotates the chevron and reveals those rows directly below,
-  one level deeper (idle before finished, newest first within each group); counts exclude any
-  already visible selected or required ancestors. Above 20 idle or finished descendants, a
+  one level deeper (loaded idle before unloaded, newest first within each group); counts exclude any
+  already visible selected or required ancestors. Above 20 quiet descendants, a
   case-insensitive name filter reveals matching quiet rows and their ancestors with no fold
   and without hiding running, failed or selected nodes. A root without children shows
   "No subagents".
@@ -424,7 +430,7 @@ Developer ID signing.
   child whose worker is loaded shows its live transcript read-only — attached only while it is
   viewed, detached on leaving; the input box is replaced by "Read-only — talk to the parent",
   with the counted `⑂` button in the read-only child footer. Nothing is ever sent to a child. An
-  unloaded or finished child shows a summary page only: full task card plus a final answer
+  unloaded child shows a summary page only: full task card plus a final answer
   preview (from the parent's child-terminal notice data or the roster row); no wake, no load
   button. Both the live and summary task views omit a valid leading Agent Effort tag. When a
   viewed descendant disappears, the view model falls back to its parent if still listed, otherwise
@@ -451,7 +457,7 @@ Developer ID signing.
   `Promote to panel` and `Move inline` switch layouts without losing turns. Inline is the default;
   below 900 pt the BTW surface falls back to inline without changing the stored preference.
 
-## P11. Waking — CONFIRMED (issue #83; supersedes the wake button of #48 and the double-click wake of #75)
+## P11. Waking (issue #83; supersedes the wake button of #48 and the double-click wake of #75)
 
 - Selecting an offline row in either list starts a 3 s dwell; staying on the row wakes it through
   the daemon (the same wake the send path uses: `openSavedSession` for bots, `create` with the list
@@ -468,17 +474,20 @@ Developer ID signing.
   ("Waking in 3 s…" → "Waking in 2 s…" → "Waking in 1 s…"), then "Waking…" while
   the wake runs. A failed wake shows its error in the conversation area with a Retry button that
   wakes at once; the failure never auto-retries — a roster refresh must not restart the dwell —
-  and reselecting the row later (another row, then back) starts a new dwell.
+  and reselecting the row later (another row, then back) starts a new dwell. While offline
+  with no loaded history, the countdown takes the place of the transcript; saved clips do not
+  appear alone before history loads (P6).
 - A wake already in progress when a bot is reborn cannot attach the old transcript or show a
   wake error in the replacement session.
 - Subagent child views are unchanged: an offline child shows its summary page only, no wake.
 - There is no wake button, no "Wake" context-menu item and no double-click wake.
 
 
-## P12. Retire and Archive — CONFIRMED (issue #99)
+## P12. Retire and Archive (issue #99)
 
-Zero-token lifecycle actions in the sidebar, all of them reversible; no bot or
-session data is ever deleted.
+Zero-token lifecycle actions in the sidebar. Reinstate, Restore, and Archive Undo restore list
+visibility; they do not restart stopped work or recover discarded pending UI state. These actions
+do not delete session files or bot history. Voice retention is separate (P6, A6).
 
 - **Row action button**: a compact trailing icon button (SF Symbol
   `archivebox`), hidden at rest and shown while the row is hovered or
@@ -488,26 +497,28 @@ session data is ever deleted.
 - **Retire Bot** (Bots list): opens a confirmation dialog (`Retire <name>?` —
   it stops any live worker, hides the bot from Bots, and keeps all files and
   history; 0 tokens). On confirm the live worker is stopped with the daemon
-  `kill` (best-effort: an already-stopped worker is not an error), `fleet.json`
-  is updated atomically (`status = "retired"`, `retired = <ISO 8601
-  timestamp>`, `.prev` backup + `.tmp` + rename, unknown keys preserved), and
-  the roster refreshes; a retired selected row moves the selection to another
+  `kill` (best-effort: an already-stopped worker is not an error), the
+  retirement is saved (A7), and the roster refreshes; a retired selected row
+  moves the selection to another
   active bot (or none). Retiring never deletes bot files or transcripts.
-- **Archive Session** (Sessions list): archives immediately, no confirmation,
-  and shows a 5-second **Undo** banner at the bottom of the sidebar. The live
-  worker is stopped with the daemon `kill` (best-effort), the session's key is
-  recorded in `state.json` (`archivedSessionKeys`, most recent first) so it is
-  hidden from the active list (Pinned/Recent), and Undo (within the window)
-  removes the key again.
+- **Approved target (not yet implemented).** **Archive Session** (Sessions list): an idle session archives immediately. If the root or a
+  descendant is working, require confirmation before stopping work or changing list state.
+  On archive, stop any live root worker with the daemon `kill` (best-effort), save the archive
+  state (A6), and show a 5-second **Undo** banner. Undo restores list visibility, not stopped work.
 - **Recovery footers**: at the bottom of the Bots list a collapsed
   `Retired (N)` disclosure row (shown when at least one retired bot exists)
   that expands to list retired bots, each with a **Reinstate** button
-  (`status = "active"`, `retired` removed, atomic write, refresh). At the
+  (A7), after which the roster refreshes. At the
   bottom of the Sessions list a collapsed `Archived (N)` row that expands to
   list archived sessions, each with a **Restore** button (the key leaves
   `archivedSessionKeys`).
+- **Approved target (not yet implemented).** Provide a visible history entry for retired and superseded bot roots, separate from ordinary
+  Sessions rows. Inspecting one uses its own durable session identity and shows its own clips;
+  it does not change or reopen the bot's current conversation (P5, A4).
 
-## P13. Prime Fleet interface — CONFIRMED
+## P13. Prime Fleet interface
+
+- The app icon uses the compute-grid design (issue #29).
 
 - The app has one default interface — the Prime Fleet interface. There are no alternative skins,
   no interface switcher, no `View › Interface` menu, no `Cycle Interface` shortcut, and no
@@ -523,9 +534,6 @@ session data is ever deleted.
 - In the subagent UI, green and solid mean actively running, nothing else; the only other solid
   status dot is red for failure. Idle workers do not give their parent a running sidebar tint
   (P4, P10).
-- Hovering over `ctx` for about 250 ms shows the session's cumulative `in / out` token counts and
-  reported cost in a custom, non-interactive bubble above the status line. The status line's
-  native fallback tooltip is available only when `ctx` is absent (P5).
 - Sidebar row background tints (P4) adapt to light and dark mode and crossfade over 0.25 s. Hover
   strengthens the tint of an unselected row. Status tints overlay the resting pinned wash when
   unselected; a selected running row combines green over the sidebar ground with a 1 pt inset

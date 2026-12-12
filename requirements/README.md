@@ -1,14 +1,21 @@
 # Requirements
 
-`requirements/` is the single source of truth for what Prime Fleet does. Issues and PRs reference these
-files by section; they do not restate or change them. Each requirement has a status:
+`requirements/` is the single source of truth for Prime Fleet requirements. Issues and PRs
+reference the affected sections and update this directory when the requirements change.
 
-- `CONFIRMED` — agreed by the owner; implement as written.
-- `PROPOSED` — the designer's choice; implement as written unless an Issue changes it.
-- `OPEN` — not decided; do not implement behaviour that depends on it.
+- [Product](product.md) defines the interface and user-visible behaviour.
+- [Architecture](architecture.md) defines component boundaries, protocol, and persistence.
+- [Milestones](milestones.md) records the original delivery plan. It is historical and does
+  not override the product or architecture requirements.
 
-Files:
+## Approved requirements not yet implemented
 
-- `product.md` — what the user sees and does.
-- `architecture.md` — data sources, components, build and test.
-- `milestones.md` — milestone map and the M1 issue breakdown.
+The following clauses specify target behaviour, not claims about the current release:
+
+| Requirement | Sections |
+|---|---|
+| Distinguish a reliably reported child task result from worker liveness; never infer completion from idleness or unload. | P10, A4 |
+| Mark unread only for a completed assistant reply; mark it seen only when shown in the foreground. | P4, A6 |
+| Do not automatically prune saved main-conversation voice clips, even when older configuration includes a count cap. | P6, A6 |
+| Preserve an explicit bot Effort preference across rebirth, not a computed default or pending write. | P5, A6 |
+| Confirm archive while the root or a descendant is working, and provide a separate entry for previous and retired bot roots. | P4, P12, A4, A6 |
