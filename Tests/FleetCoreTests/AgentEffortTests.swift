@@ -86,10 +86,12 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     let session = SidebarEntry(kind: .sessions, key: "session-alpha")
     let unrelated = SidebarEntry(kind: .sessions, key: "session-beta")
     #expect(vm.selectedAgentEffort == .balanced)
+    #expect(vm.agentEffort(for: bot) == .balanced)
+    #expect(vm.agentEffort(for: session) == .interactive)
     await vm.setAgentEffort(.deep, for: bot)
     #expect(await fixture.daemon.thinkingWrites.isEmpty)
     #expect(vm.agentEffort(for: session) == .deep)
-    #expect(vm.agentEffort(for: unrelated) == .balanced)
+    #expect(vm.agentEffort(for: unrelated) == .interactive)
     #expect(fixture.viewModel().agentEffort(for: bot) == .deep)
     #expect(fixture.store.load().agentEffortBySession == ["session-alpha": .deep])
 }
@@ -104,6 +106,7 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     vm.select("session-alpha")
     await vm.setAgentEffort(.balanced)
     #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "low")])
+    #expect(fixture.store.load().agentEffortBySession == ["session-alpha": .balanced])
     await vm.setThinkingLevel(to: .high)
 
     vm.setDraft("Fake typed prompt", for: "session-alpha")
@@ -217,7 +220,7 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     let followUp = try #require(vm.currentPendingMessages.first)
     await vm.setAgentEffort(.deep)
     await vm.sendQuickReply("Same", mode: .steer)
-    #expect(vm.currentPendingMessages.map(\.agentEffort) == [.balanced, .deep])
+    #expect(vm.currentPendingMessages.map(\.agentEffort) == [.interactive, .deep])
 
     await fixture.daemon.echoPrompt(at: 1, sequence: 1)
     try #require(await effortWaitUntil { vm.conversation.lastEventSequence == 1 })
@@ -243,26 +246,87 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
 }
 
 @Test(arguments: [true, false])
-@MainActor func newSessionRestoresBalancedEvenIfRosterLags(rosterListsSession: Bool) async throws {
-    let fixture = try EffortFixture(levels: ["off", "low", "medium", "high"], rosterListsSession: rosterListsSession)
+@MainActor func newSessionStartsInteractiveEvenIfRosterLags(rosterListsSession: Bool) async throws {
+    let fixture = try EffortFixture(levels: ["off", "low", "medium", "high"], rosterListsSession: rosterListsSession,
+                                    initialThinkingLevel: "medium")
     defer { fixture.cleanUp() }
     try fixture.store.save(AppState(agentEffortBySession: ["session-alpha": .deep]))
     let vm = fixture.viewModel()
     defer { vm.stop() }
     #expect(await vm.createSession(cwd: "/tmp", modelSpec: nil))
-    #expect(vm.selectedAgentEffort == .balanced)
-    #expect(fixture.store.load().agentEffortBySession["session-alpha"] == .balanced)
-    #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "medium")])
+    #expect(vm.selectedAgentEffort == .interactive)
+    #expect(fixture.store.load().agentEffortBySession == ["session-alpha": .interactive])
+    #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "off")])
     #expect(await fixture.daemon.modelWrites == 0)
 }
 
-@Test @MainActor func newSessionSucceedsWhenBalancedSyncIsRefused() async throws {
-    let fixture = try EffortFixture(levels: ["off", "medium"], refuseThinkingWrite: true)
+@Test(arguments: [false, true])
+@MainActor func provisionalSessionMovesItsEffortToTheDurableID(pickDeep: Bool) async throws {
+    let fixture = try EffortFixture(levels: ["off", "medium", "high"], rosterListsSession: false,
+                                    createReportsDurableID: false, initialThinkingLevel: "medium")
     defer { fixture.cleanUp() }
     let vm = fixture.viewModel()
     defer { vm.stop() }
     #expect(await vm.createSession(cwd: "/tmp", modelSpec: nil))
-    #expect(vm.selectedAgentEffort == .balanced)
+    #expect(vm.selectedKey == "live-alpha")
+    #expect(fixture.store.load().agentEffortBySession == ["live-alpha": .interactive])
+    #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "off")])
+    if pickDeep { await vm.setAgentEffort(.deep) }
+
+    await fixture.daemon.showSessionInRoster()
+    await vm.refreshNow()
+    let expected: AgentEffort = pickDeep ? .deep : .interactive
+    #expect(vm.selectedKey == "session-alpha")
+    #expect(vm.selectedAgentEffort == expected)
+    #expect(fixture.store.load().agentEffortBySession == ["session-alpha": expected])
+}
+
+@Test(arguments: [false, true])
+@MainActor func fleetCreatedSessionKeepsItsEffortOnConversion(pickDeep: Bool) async throws {
+    let fixture = try EffortFixture()
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    #expect(await vm.createSession(cwd: "/tmp", modelSpec: nil))
+    if pickDeep { await vm.setAgentEffort(.deep) }
+
+    try fixture.convertSessionToBot()
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    vm.select("bot-alpha")
+    #expect(vm.selectedEntry?.sessionId == "session-alpha")
+    #expect(vm.selectedAgentEffort == (pickDeep ? .deep : .interactive))
+}
+
+@Test @MainActor func externallyCreatedSessionKeepsItsEffortOnConversionAfterSend() async throws {
+    let fixture = try EffortFixture()
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("session-alpha")
+    #expect(fixture.store.load().agentEffortBySession.isEmpty)
+    await vm.sendQuickReply("Fake prompt")
+    #expect(await fixture.daemon.prompts == ["[agent-effort: interactive]\nFake prompt"])
+    #expect(fixture.store.load().agentEffortBySession == ["session-alpha": .interactive])
+
+    try fixture.convertSessionToBot()
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    vm.select("bot-alpha")
+    #expect(vm.selectedEntry?.sessionId == "session-alpha")
+    #expect(vm.selectedAgentEffort == .interactive)
+}
+
+@Test @MainActor func newSessionSucceedsWhenInteractiveSyncIsRefused() async throws {
+    let fixture = try EffortFixture(levels: ["off", "medium"], refuseThinkingWrite: true,
+                                    initialThinkingLevel: "medium")
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    #expect(await vm.createSession(cwd: "/tmp", modelSpec: nil))
+    #expect(vm.selectedAgentEffort == .interactive)
     #expect(vm.createSessionError == nil)
     #expect(vm.statusActionError?.contains("Fake refusal") == true)
 }
@@ -273,12 +337,15 @@ private struct EffortFixture {
     let daemon: EffortDaemon
 
     init(levels: [String]? = nil, rosterListsSession: Bool = true, refuseThinkingWrite: Bool = false,
-         modelReasoning: Bool? = nil, attachGate: AsyncStream<Void>? = nil) throws {
+         modelReasoning: Bool? = nil, attachGate: AsyncStream<Void>? = nil,
+         createReportsDurableID: Bool = true, initialThinkingLevel: String = "off") throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("fake-effort-\(UUID())")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         store = StateStore(url: dir.appendingPathComponent("state.json"))
         daemon = EffortDaemon(levels: levels, rosterListsSession: rosterListsSession,
-                              refuseThinkingWrite: refuseThinkingWrite, modelReasoning: modelReasoning, attachGate: attachGate)
+                              refuseThinkingWrite: refuseThinkingWrite, modelReasoning: modelReasoning,
+                              attachGate: attachGate, createReportsDurableID: createReportsDurableID,
+                              initialThinkingLevel: initialThinkingLevel)
     }
 
     @MainActor func viewModel() -> FleetViewModel {
@@ -287,6 +354,11 @@ private struct EffortFixture {
             rosterService: RosterService(fleetFile: FleetFile(url: dir.appendingPathComponent("fleet.json")), lister: daemon),
             attacher: daemon, sender: daemon, creator: daemon, statusController: daemon
         )
+    }
+
+    func convertSessionToBot() throws {
+        let fleetJSON = #"{"version":1,"bots":[{"name":"bot-alpha","sessionId":"session-alpha","status":"active"}]}"#
+        try Data(fleetJSON.utf8).write(to: dir.appendingPathComponent("fleet.json"))
     }
 
     func cleanUp() { try? FileManager.default.removeItem(at: dir) }
@@ -299,7 +371,8 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     }
 
     let levels: [String]?
-    let rosterListsSession: Bool
+    private var rosterListsSession: Bool
+    private let createReportsDurableID: Bool
     let refuseThinkingWrite: Bool
     let modelReasoning: Bool?
     private let attachGate: AsyncStream<Void>?
@@ -307,18 +380,22 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     private(set) var thinkingWrites: [ThinkingWrite] = []
     private(set) var modelWrites = 0
     private(set) var prompts: [String] = []
-    private var level = "off"
+    private var level: String
     private var onEvent: (@Sendable (DaemonEventFrame) -> Void)?
 
     init(levels: [String]?, rosterListsSession: Bool, refuseThinkingWrite: Bool, modelReasoning: Bool?,
-         attachGate: AsyncStream<Void>?) {
+         attachGate: AsyncStream<Void>?, createReportsDurableID: Bool, initialThinkingLevel: String) {
         self.levels = levels
         self.attachLevels = levels
         self.attachGate = attachGate
         self.rosterListsSession = rosterListsSession
         self.refuseThinkingWrite = refuseThinkingWrite
         self.modelReasoning = modelReasoning
+        self.createReportsDurableID = createReportsDurableID
+        self.level = initialThinkingLevel
     }
+
+    func showSessionInRoster() { rosterListsSession = true }
 
     func listSessions() async throws -> [DaemonSessionInfo] {
         guard rosterListsSession else { return [] }
@@ -346,7 +423,7 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     }
 
     func createSession(config: NewSessionConfig) async throws -> CreatedSession {
-        CreatedSession(activeSessionId: "live-alpha", sessionId: "session-alpha")
+        CreatedSession(activeSessionId: "live-alpha", sessionId: createReportsDurableID ? "session-alpha" : nil)
     }
 
     func availableModels(activeSessionId: String) async throws -> [AvailableModel] {

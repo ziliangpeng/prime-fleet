@@ -449,7 +449,7 @@ private func makeViewModel(
     let sent = sender.recordedSends()
     #expect(sent.count == 1)
     #expect(sent[0].activeSessionId == "live-research")
-    #expect(sent[0].message == "[agent-effort: balanced]\nHello session")
+    #expect(sent[0].message == "[agent-effort: interactive]\nHello session")
     #expect(sent[0].mode == .followUp)
     #expect(sender.recordedOpenedPaths().isEmpty)
 
@@ -486,7 +486,7 @@ private func makeViewModel(
     let sent = sender.recordedSends()
     #expect(sent.count == 1)
     #expect(sent[0].activeSessionId == "woken-fake-draft-plan")
-    #expect(sent[0].message == "[agent-effort: balanced]\nWake the draft")
+    #expect(sent[0].message == "[agent-effort: interactive]\nWake the draft")
     #expect(attacher.recordedAttachedIds().last == "woken-fake-draft-plan")
     vm.stop()
 }
