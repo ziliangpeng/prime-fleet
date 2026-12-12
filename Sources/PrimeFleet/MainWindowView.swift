@@ -92,6 +92,9 @@ struct MainWindowView: View {
         skinRoot
             .frame(minWidth: 740, minHeight: 480)
             .overlay { TranscriptQuoteOverlay(viewModel: viewModel) }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+                viewModel.sideQuestionWindowWidth = $0
+            }
         // Issue #136: the skin is injected once at the window's root, so
         // every pane below reads `@Environment(\.fleetSkin)`. Switching
         // skins swaps the routed root view (issue #144); the shell —
@@ -192,6 +195,11 @@ struct MainWindowView: View {
             cancelVoiceRecordingIfActive: {
                 guard case .recording = viewModel.voiceInputState else { return false }
                 viewModel.cancelVoiceRecording()
+                return true
+            },
+            exitSideQuestionIfActive: {
+                guard viewModel.isSideQuestionModeActive else { return false }
+                viewModel.exitSideQuestionMode()
                 return true
             }
         )

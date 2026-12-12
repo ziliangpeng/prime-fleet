@@ -101,6 +101,9 @@ public enum DaemonCommand: Equatable, Sendable {
     case getRlmChildren(activeSessionId: String)
     case getSessionStats(activeSessionId: String)
     case getCommands(activeSessionId: String)
+    case startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
+                           previousTurns: [SideQuestionPreviousTurn])
+    case abortSideQuestion(activeSessionId: String, sideQuestionId: String)
 
     /// The daemon's `type` tag for this command.
     public var type: String {
@@ -122,6 +125,8 @@ public enum DaemonCommand: Equatable, Sendable {
         case .getRlmChildren: return "get_rlm_children"
         case .getSessionStats: return "get_session_stats"
         case .getCommands: return "get_commands"
+        case .startSideQuestion: return "start_side_question"
+        case .abortSideQuestion: return "abort_side_question"
         }
     }
 
@@ -177,6 +182,18 @@ public enum DaemonCommand: Equatable, Sendable {
             fields["activeSessionId"] = .string(activeSessionId)
         case let .getCommands(activeSessionId):
             fields["activeSessionId"] = .string(activeSessionId)
+        case let .startSideQuestion(activeSessionId, sideQuestionId, question, previousTurns):
+            fields["activeSessionId"] = .string(activeSessionId)
+            fields["sideQuestionId"] = .string(sideQuestionId)
+            fields["question"] = .string(question)
+            if !previousTurns.isEmpty {
+                fields["previousTurns"] = .array(previousTurns.map {
+                    .object(["question": .string($0.question), "answer": .string($0.answer)])
+                })
+            }
+        case let .abortSideQuestion(activeSessionId, sideQuestionId):
+            fields["activeSessionId"] = .string(activeSessionId)
+            fields["sideQuestionId"] = .string(sideQuestionId)
         }
         return .object(fields)
     }
@@ -320,6 +337,17 @@ public struct DaemonEventFrame: Equatable, Sendable {
     public var sessionEventType: String? { value["event"]?["type"]?.stringValue }
 
     public var snapshotId: String? { value["snapshotId"]?.stringValue }
+
+    public var sideQuestionTurn: SideQuestionTurn? {
+        guard type == "side_question_event", let event = value["event"],
+              let id = event["id"]?.stringValue,
+              let question = event["question"]?.stringValue,
+              let answer = event["answer"]?.stringValue,
+              let status = event["status"]?.stringValue.flatMap(SideQuestionStatus.init(rawValue:))
+        else { return nil }
+        return SideQuestionTurn(id: id, question: question, answer: answer, status: status,
+                                errorMessage: event["errorMessage"]?.stringValue)
+    }
 }
 
 /// Decode one JSONL line from the daemon into a response, an event frame, or

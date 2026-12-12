@@ -84,6 +84,8 @@ struct QuietInstrumentComposerView: View {
                     .padding(.bottom, 4)
             }
 
+            SideQuestionInlineCard(viewModel: viewModel)
+            SideQuestionComposerContext(viewModel: viewModel)
             composerCard
 
             QuietInstrumentStatusLine(context: context, entry: entry)
@@ -110,6 +112,14 @@ struct QuietInstrumentComposerView: View {
                 refreshMentionSession()
             }
             syncPopoverOpenFlag()
+        }
+        .onChange(of: viewModel.isInlineSideQuestionComposerActive) { _, active in
+            refreshSlashSession()
+            refreshMentionSession()
+            syncPopoverOpenFlag()
+            if active, case .idle = viewModel.voiceInputState {
+                viewModel.requestInputFocus()
+            }
         }
         .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
             refreshSlashSession()
@@ -170,7 +180,7 @@ struct QuietInstrumentComposerView: View {
                         text: draftBinding,
                         dynamicHeight: $editorHeight,
                         isComposing: $isComposing,
-                        isDisabled: isWaking || isSending,
+                        isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),
                         focusToken: viewModel.pendingInputFocusRequestID,
                         consumeFocusToken: viewModel.consumeInputFocusRequest,
                         fontSize: 13.5,
@@ -200,7 +210,9 @@ struct QuietInstrumentComposerView: View {
             micButton
 
             if !isRecording {
-                quickReplyButton
+                if !viewModel.isInlineSideQuestionComposerActive {
+                    quickReplyButton
+                }
                 sendButton
             }
         }
@@ -216,9 +228,8 @@ struct QuietInstrumentComposerView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(
-                    isComposerFocused
-                        ? QuietInstrumentPalette.accentLine
-                        : QuietInstrumentPalette.line,
+                    viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent
+                        : (isComposerFocused ? QuietInstrumentPalette.accentLine : QuietInstrumentPalette.line),
                     lineWidth: 1
                 )
         )
@@ -226,7 +237,10 @@ struct QuietInstrumentComposerView: View {
             Group {
                 if isComposerFocused {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(QuietInstrumentPalette.accentSoft, lineWidth: 4)
+                        .strokeBorder(
+                            viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent.opacity(0.12) : QuietInstrumentPalette.accentSoft,
+                            lineWidth: 4
+                        )
                         .padding(-3)
                 }
             }
@@ -351,14 +365,14 @@ struct QuietInstrumentComposerView: View {
         } label: {
             Image(systemName: "arrow.up")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.onAccent : .white)
                 .frame(width: 30, height: 30)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(QuietInstrumentPalette.accent)
+                .fill(viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent : QuietInstrumentPalette.accent)
         )
         .opacity(canSend ? 1 : 0.4)
         .disabled(!canSend)
@@ -481,7 +495,15 @@ struct QuietInstrumentComposerView: View {
         composerPopoverOpen.wrappedValue = slashSession.isOpen || mentionSession.isOpen
     }
 
+    private var isEditingSideQuestion: Bool {
+        viewModel.isInlineSideQuestionComposerActive || isSideQuestionCommand(viewModel.draft(for: entry.key))
+    }
+
     private func refreshSlashSession() {
+        guard !isEditingSideQuestion else {
+            slashSession = SlashCommandSession()
+            return
+        }
         guard !isRecording else { return }
         slashSession.update(
             text: viewModel.draft(for: entry.key),
@@ -493,6 +515,10 @@ struct QuietInstrumentComposerView: View {
     }
 
     private func refreshMentionSession() {
+        guard !isEditingSideQuestion else {
+            mentionSession = BotMentionSession()
+            return
+        }
         guard !isRecording else { return }
         let bots = viewModel.activeBots
             .filter { entry.kind != .bots || $0.key != entry.key }
@@ -531,6 +557,7 @@ struct QuietInstrumentComposerView: View {
     }
 
     private var placeholderText: String {
+        if viewModel.isInlineSideQuestionComposerActive { return "Ask a side question…" }
         let noun = entry.kind.rowNoun.lowercased()
         if entry.isOnline {
             return "Message \(entry.displayName)…"
@@ -778,6 +805,7 @@ struct QuietInstrumentStatusLine: View {
             }
 
             HStack(spacing: 4) {
+                SideQuestionToggle(viewModel: viewModel)
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     itemView(for: item)
                 }

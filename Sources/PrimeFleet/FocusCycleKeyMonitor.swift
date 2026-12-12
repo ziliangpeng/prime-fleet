@@ -44,7 +44,8 @@ final class FocusCycleKeyMonitor {
         hasSidebar: () -> Bool,
         activateVoiceButton: () -> Void,
         voiceInputState: () -> VoiceInputState,
-        cancelVoiceRecordingIfActive: () -> Bool
+        cancelVoiceRecordingIfActive: () -> Bool,
+        exitSideQuestionIfActive: () -> Bool = { false }
     ) -> Bool {
         // Only while the app's main window itself is key and free of any
         // sheet or modal session (the New Session sheet, alerts, the retire
@@ -105,32 +106,34 @@ final class FocusCycleKeyMonitor {
             return true
         }
 
-        // Escape cancels a recording without moving focus. While idle, only
-        // the mic button needs its own focus handling; AppKit gets the rest.
+        // The active editor's marked text and composer popovers take priority,
+        // then recording cancellation, then leaving BTW without moving focus.
         if keyCode == 53 {
+            let hasMarkedText = (window.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+            let hasActivePopover = FocusCycleEscape.hasActiveComposerPopover(
+                isComposerFirstResponder: composerTextView != nil,
+                isComposerPopoverOpen: focusState.isComposerPopoverOpen
+            )
+            guard flags.isEmpty, !hasMarkedText, !hasActivePopover else { return false }
             switch FocusCycleEscape.action(
                 keyCode: keyCode,
                 hasModifiers: !flags.isEmpty,
-                hasMarkedText: composerTextView?.hasMarkedText() ?? false,
-                // Some skins replace the editor during recording. A stale
-                // popover flag must not claim Escape without that editor.
-                hasActiveComposerPopover: FocusCycleEscape.hasActiveComposerPopover(
-                    isComposerFirstResponder: composerTextView != nil,
-                    isComposerPopoverOpen: focusState.isComposerPopoverOpen
-                ),
+                hasMarkedText: hasMarkedText,
+                hasActiveComposerPopover: hasActivePopover,
                 voiceInputState: voiceInputState(),
                 current: current
             ) {
             case .cancelRecording:
                 return cancelVoiceRecordingIfActive()
             case .leaveVoiceButton:
+                if exitSideQuestionIfActive() { return true }
                 moveFocus(
                     to: hasSidebar() ? .sidebar : .composer,
                     in: window, focusState: focusState, setAppFocus: setAppFocus
                 )
                 return true
             case nil:
-                return false
+                return exitSideQuestionIfActive()
             }
         }
 
@@ -176,7 +179,8 @@ final class FocusCycleKeyMonitor {
         hasSidebar: @escaping () -> Bool,
         activateVoiceButton: @escaping () -> Void,
         voiceInputState: @escaping () -> VoiceInputState,
-        cancelVoiceRecordingIfActive: @escaping () -> Bool
+        cancelVoiceRecordingIfActive: @escaping () -> Bool,
+        exitSideQuestionIfActive: @escaping () -> Bool = { false }
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             // `NSEvent` is not Sendable: pull the plain values out here and
@@ -196,7 +200,8 @@ final class FocusCycleKeyMonitor {
                     hasSidebar: hasSidebar,
                     activateVoiceButton: activateVoiceButton,
                     voiceInputState: voiceInputState,
-                    cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive
+                    cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive,
+                    exitSideQuestionIfActive: exitSideQuestionIfActive
                 )
             }
             return swallow ? nil : event

@@ -50,6 +50,7 @@ struct AtmosphericPrecisionStatusLine: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            SideQuestionToggle(viewModel: viewModel)
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 itemView(for: item)
                 if item != items.last {

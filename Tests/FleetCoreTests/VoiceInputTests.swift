@@ -35,7 +35,7 @@ private func isoDate(_ raw: String) -> Date {
 // MARK: - Fakes
 
 @MainActor
-private final class FakeVoiceRecorder: VoiceRecording {
+final class FakeVoiceRecorder: VoiceRecording {
     private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var cancelCount = 0
@@ -69,7 +69,7 @@ private final class FakeVoiceRecorder: VoiceRecording {
 }
 
 @MainActor
-private final class FakeVoiceTranscriber: VoiceTranscribing {
+final class FakeVoiceTranscriber: VoiceTranscribing {
     struct Call: Equatable, Sendable {
         let audioPath: String
         let model: String
@@ -110,7 +110,7 @@ private final class FakeClock: @unchecked Sendable {
     }
 }
 
-private final class FakeVoiceLister: SessionLister, @unchecked Sendable {
+final class FakeVoiceLister: SessionLister, @unchecked Sendable {
     private let lock = NSLock()
     private var sessions: [DaemonSessionInfo]
 
@@ -148,7 +148,7 @@ private final class UnusedAttacher: SessionAttacher, @unchecked Sendable {
 /// #157): every attach succeeds at once with a genuinely empty transcript,
 /// so the selected row settles into `.attached` and the merged projection is
 /// observable without racing the initial-load gate.
-private final class EmptyTranscriptAttacher: SessionAttacher, @unchecked Sendable {
+final class EmptyTranscriptAttacher: SessionAttacher, @unchecked Sendable {
     func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
@@ -282,11 +282,11 @@ private struct ProvisionalVoiceSessionCreator: SessionCreator {
 /// Builds a view model whose default roster has two online bots and, when
 /// `withVoiceInput` is true, a state file with a `voiceInput` config.
 @MainActor
-private func makeVoiceViewModel(
+func makeVoiceViewModel(
     dir: URL,
     recorder: FakeVoiceRecorder,
     transcriber: FakeVoiceTranscriber,
-    sender: FakeVoiceSender,
+    sender: any SessionSender,
     withVoiceInput: Bool,
     voiceClipStore: VoiceClipStore? = nil,
     now: (@Sendable () -> Date)? = nil,

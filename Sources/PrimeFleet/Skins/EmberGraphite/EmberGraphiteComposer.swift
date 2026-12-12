@@ -58,6 +58,8 @@ struct EmberGraphiteComposer: View {
         VStack(alignment: .leading, spacing: 5) {
             errorLines
 
+            SideQuestionInlineCard(viewModel: viewModel)
+            SideQuestionComposerContext(viewModel: viewModel)
             if isRecording {
                 recordingBar
             } else {
@@ -91,6 +93,14 @@ struct EmberGraphiteComposer: View {
                 refreshMentionSession()
             }
             syncPopoverOpenFlag()
+        }
+        .onChange(of: viewModel.isInlineSideQuestionComposerActive) { _, active in
+            refreshSlashSession()
+            refreshMentionSession()
+            syncPopoverOpenFlag()
+            if active, case .idle = viewModel.voiceInputState {
+                viewModel.requestInputFocus()
+            }
         }
         .onChange(of: viewModel.draft(for: entry.key)) { _, _ in
             refreshSlashSession()
@@ -165,7 +175,9 @@ struct EmberGraphiteComposer: View {
         HStack(alignment: .bottom, spacing: 8) {
             editorBox
             micButton
-            quickReplyButton
+            if !viewModel.isInlineSideQuestionComposerActive {
+                quickReplyButton
+            }
             sendButton
         }
     }
@@ -187,7 +199,7 @@ struct EmberGraphiteComposer: View {
                 text: draftBinding,
                 dynamicHeight: $editorHeight,
                 isComposing: $isComposing,
-                isDisabled: isWaking || isSending,
+                isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),
                 focusToken: viewModel.pendingInputFocusRequestID,
                 consumeFocusToken: viewModel.consumeInputFocusRequest,
                 fontSize: skin.composerFontSize,
@@ -216,12 +228,15 @@ struct EmberGraphiteComposer: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(
-                    isEditorFocused ? EmberGraphitePalette.accent : EmberGraphitePalette.hairlineStrong,
+                    viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent
+                        : (isEditorFocused ? EmberGraphitePalette.accent : EmberGraphitePalette.hairlineStrong),
                     lineWidth: 1
                 )
         )
         .shadow(
-            color: isEditorFocused ? EmberGraphitePalette.focusGlow : .clear,
+            color: isEditorFocused
+                ? (viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent.opacity(0.20) : EmberGraphitePalette.focusGlow)
+                : .clear,
             radius: 4
         )
         .overlay(alignment: .topLeading) {
@@ -261,6 +276,7 @@ struct EmberGraphiteComposer: View {
     }
 
     private var placeholderText: String {
+        if viewModel.isInlineSideQuestionComposerActive { return "Ask a side question…" }
         let noun = entry.kind.rowNoun.lowercased()
         if entry.isOnline {
             return "Message \(entry.displayName)…  ( / commands · @ mentions )"
@@ -327,11 +343,13 @@ struct EmberGraphiteComposer: View {
         } label: {
             Image(systemName: "arrow.up")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(EmberGraphitePalette.accentInk)
+                .foregroundStyle(viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.onAccent : EmberGraphitePalette.accentInk)
                 .frame(width: 34, height: 34)
                 .background(
                     RoundedRectangle(cornerRadius: 9)
-                        .fill(canSend ? EmberGraphitePalette.accent : EmberGraphitePalette.hairline)
+                        .fill(viewModel.isInlineSideQuestionComposerActive
+                              ? SideQuestionPalette.accent.opacity(canSend ? 1 : 0.42)
+                              : (canSend ? EmberGraphitePalette.accent : EmberGraphitePalette.hairline))
                 )
         }
         .buttonStyle(.plain)
@@ -418,7 +436,15 @@ struct EmberGraphiteComposer: View {
 
     /// Recompute the slash popover's pure state from the current draft and
     /// sources (issue #94).
+    private var isEditingSideQuestion: Bool {
+        viewModel.isInlineSideQuestionComposerActive || isSideQuestionCommand(viewModel.draft(for: entry.key))
+    }
+
     private func refreshSlashSession() {
+        guard !isEditingSideQuestion else {
+            slashSession = SlashCommandSession()
+            return
+        }
         guard !isRecording else { return }
         slashSession.update(
             text: viewModel.draft(for: entry.key),
@@ -432,6 +458,10 @@ struct EmberGraphiteComposer: View {
     /// Recompute the mention popover's pure state (issue #107): the roster's
     /// active bots minus the row itself when chatting with a bot.
     private func refreshMentionSession() {
+        guard !isEditingSideQuestion else {
+            mentionSession = BotMentionSession()
+            return
+        }
         guard !isRecording else { return }
         let bots = viewModel.activeBots
             .filter { entry.kind != .bots || $0.key != entry.key }

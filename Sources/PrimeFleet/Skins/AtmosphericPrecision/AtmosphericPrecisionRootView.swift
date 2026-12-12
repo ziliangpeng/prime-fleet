@@ -18,7 +18,7 @@ struct AtmosphericPrecisionRootView: View {
     private var viewModel: FleetViewModel { context.viewModel }
 
     /// Below this window width the subagent panel stays hidden (issue #50).
-    static let subagentPanelMinWindowWidth: CGFloat = 900
+    static let subagentPanelMinWindowWidth: CGFloat = SideQuestionLayoutMode.panelMinWindowWidth
 
     /// The sidebar column's fixed width (the design's 252 pt rail).
     static let sidebarWidth: CGFloat = 252
@@ -70,8 +70,10 @@ struct AtmosphericPrecisionRootView: View {
                             viewModel.setSubagentPanelWidth(width)
                         }
                     )
-                    AtmosphericPrecisionInspector(context: context)
-                        .frame(width: panelWidth)
+                    SideQuestionInspector(viewModel: viewModel) {
+                        AtmosphericPrecisionInspector(context: context)
+                    }
+                    .frame(width: panelWidth)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)

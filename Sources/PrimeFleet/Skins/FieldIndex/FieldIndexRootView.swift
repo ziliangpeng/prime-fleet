@@ -15,7 +15,7 @@ struct FieldIndexRootView: View {
     private var viewModel: FleetViewModel { context.viewModel }
 
     /// Below this window width the subagent panel stays hidden (issue #50).
-    static let subagentPanelMinWindowWidth: CGFloat = 900
+    static let subagentPanelMinWindowWidth: CGFloat = SideQuestionLayoutMode.panelMinWindowWidth
 
     /// The panel width while a resize drag is in progress (issue #64); nil
     /// when no drag runs, so the panel shows the persisted width.
@@ -75,8 +75,10 @@ struct FieldIndexRootView: View {
                             viewModel.setSubagentPanelWidth(width)
                         }
                     )
-                    FieldIndexTreePanel(viewModel: viewModel)
-                        .frame(width: panelWidth)
+                    SideQuestionInspector(viewModel: viewModel) {
+                        FieldIndexTreePanel(viewModel: viewModel)
+                    }
+                    .frame(width: panelWidth)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
