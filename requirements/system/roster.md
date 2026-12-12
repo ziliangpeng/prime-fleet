@@ -1,0 +1,101 @@
+# Roster
+
+Projects the Bots and Sessions lists from `fleet.json` and the daemon session list, including row
+liveness, working state, activity timestamps, labels, and unread state.
+
+| | |
+|---|---|
+| Parent | [system](../system.md) |
+| Subpages | None |
+| Code | `FleetCore`: `Roster`, `FleetFile` |
+
+## 1. Purpose and boundaries
+
+- Owns: Bots vs. Sessions membership rules, `fleet.json` label vocabulary and bot label fields,
+  online/working/last-activity projection, `cwd` propagation, session display-name fallback data,
+  unread/seen state rules, refresh cadence, and daemon-error fallback.
+- Does not own: sidebar ordering, header layout, and `daemon unreachable` placement →
+  [ui/sidebar.md](../ui/sidebar.md); row visual rendering, tints, and pills →
+  [ui/sidebar/rows.md](../ui/sidebar/rows.md); identity keys, rebirth, and rename →
+  [identity](identity.md); archive persistence → [persistence](persistence.md).
+
+## 2. Model
+
+Inputs:
+- Fleet roster file `<agent dir>/fleet/fleet.json` ([platform](platform.md)). The daemon does not
+  know about bots; bots exist only in the FleetOS roster layer.
+- Daemon session list (same data as `prime-agent list --all --json`, including saved and draft
+  sessions).
+
+Projected row fields:
+
+| Field | Source | Notes |
+|---|---|---|
+| Membership | `fleet.json` + daemon list | Bots = `status == "active"` in `fleet.json`; Sessions = non-archived root sessions (`rlmDepth` 0) excluding active `fleet.json` entries. Subagents are never shown. |
+| Online | Daemon list `workerState` | Online when the daemon reports a live worker (`workerState` present). |
+| Working | Daemon list + subagent tree | True while the root or any subagent is running. |
+| Last activity (offline bot) | Daemon list → file `stat` | Use `lastActivityAt` first, then `modified` if `lastActivityAt` is missing or invalid; only if neither is usable, `stat` the session file for `mtime`. Never read session-file contents. |
+| `cwd` | Daemon list (optional) | Used to resolve relative Markdown image paths against the viewed root or subagent's own directory ([ui/conversation/markdown-and-media.md](../ui/conversation/markdown-and-media.md)). Never guessed; never read from a session file; no extra daemon request. |
+| Session display name | Daemon `sessionName` | Unnamed sessions fall back to the first characters of their first message (single line, truncated), omitting a valid leading Agent Effort tag. |
+| Bot labels | `fleet.json` | Ordered by the bot's `labels` array. Optional top-level `labels` vocabulary maps IDs to `displayName`, `color`, and optional `description`. Allowed colors: `blue`, `amber`, `green`, `purple`, `gray`, `red`; missing or unknown color uses `gray`; missing `displayName` uses the ID. Read-only; session rows have none. |
+
+## 3. States and transitions
+
+| Row activity state | Entered when | Leaves when |
+|---|---|---|
+| Offline | Daemon reports no live worker (`workerState` absent) | Daemon reports a live worker |
+| Online idle | Live worker reported and neither root nor any subagent is running | Work starts or worker stops |
+| Working | Root or any subagent is running | All work stops |
+
+Unread state (shipped):
+- A row tracks whether it has unread activity; selecting the row clears unread.
+- Working takes precedence over unread in row presentation ([ui/sidebar/rows.md](../ui/sidebar/rows.md)).
+- Target unread and seen semantics are defined in Section 6 (Target T2).
+
+## 4. Interactions and contracts
+
+### Classification
+
+- **Bots list:** shows exactly the entries of `~/.prime/agent/fleet/fleet.json` whose `status` is
+  `active`. Ordinary sessions and retired bots are not shown.
+- **Sessions list (shipped):** shows root sessions (`rlmDepth` 0) from the daemon session list
+  excluding active `fleet.json` entries and archived sessions (`archivedSessionKeys` in
+  [persistence](persistence.md)). Ordinary drafts and live/saved roots are shown; subagents are
+  never shown.
+
+### Refresh cadence
+
+- Re-read the roster every `3 s` while the app is active and every `15 s` otherwise.
+- New bots appear and retired bots disappear without restarting the app.
+
+## 5. Edge cases and invariants
+
+- **Request ordering:** roster requests are ordered at start so a delayed result or fallback cannot
+  replace newer rows.
+- **Daemon failure:** on daemon errors, keep the last good roster and report `daemon unreachable`
+  (displayed in [ui/sidebar.md](../ui/sidebar.md)).
+- **No session-file content reads:** fallback `mtime` lookup uses `stat` only; unknown `cwd` never
+  triggers a session-file read or guess ([invariants](../invariants.md)).
+
+## 6. Unshipped approved targets
+
+- **Target T2 (not shipped).** Mark a row unread only for a completed turn with an assistant reply
+  the user has not viewed; tool, heartbeat, and general activity timestamps alone must not mark it
+  unread. Mark a reply seen only when that conversation is displayed while the app is in the
+  foreground — a row selected behind another app is not enough. Listed in
+  [targets](../targets.md).
+- **Target T5b (not shipped).** Project ordinary Sessions and bot history separately. Classify
+  roots (`rlmDepth` 0) by durable session ID using the roster's current and recorded previous
+  session identities, excluding current bot roots, retired bot roots, and superseded bot roots from
+  ordinary Sessions. Never infer historical membership from a display-name match. Archive remains a
+  separate persistent state keyed by session ID. Standalone bot-history UI lives in
+  [ui/sidebar/lifecycle-actions.md](../ui/sidebar/lifecycle-actions.md). Listed in
+  [targets](../targets.md).
+
+## 7. Related components
+
+- [ui/sidebar.md](../ui/sidebar.md) — renders the Bots and Sessions lists, ordering, and `daemon unreachable`.
+- [ui/sidebar/rows.md](../ui/sidebar/rows.md) — renders row status indicators, tints, unread dot, and label pills.
+- [identity](identity.md) — owns list keys, rebirth, and rename.
+- [persistence](persistence.md) — persists `archivedSessionKeys` and `lastSeenAt`.
+- [ui/conversation/markdown-and-media.md](../ui/conversation/markdown-and-media.md) — consumes `cwd` for relative image paths.

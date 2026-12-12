@@ -45,13 +45,19 @@ Never commit with a work or company email address. Check with `git log --format=
 3. One Issue = one PR, on branch `issue-<N>-<short-scope>`, PR body contains exactly one `Refs #N`.
    No direct pushes to `main` (except the initial bootstrap commit).
 4. **Golden requirements gate (HARD).** Every PR that adds a feature or changes user-visible
-   behavior MUST update `requirements/product.md` in the same PR. Every PR that changes the
-   architecture or protocol MUST update `requirements/architecture.md` in the same PR.
+   behaviour, architecture, protocol or persistence MUST update `requirements/` in the same PR,
+   in the page that owns the rule (`requirements/README.md` shows how to find it). A rule has one
+   home: change it there and link to it from other pages; do not restate it. Put new text into the
+   matching section of the page template; never append a dated or issue-tagged bullet. When a
+   component outgrows its page, give the part its own page and link it from its parent and from
+   the index.
 5. Each PR gets one independent, fresh-context reviewer. The reviewer MUST verify against
    `requirements/` that the PR accurately updates every affected golden requirement and does not
    regress any existing golden requirement. If either check fails, **BLOCK**. Other demonstrated
    problems also block a merge (unmet acceptance criterion, reproducible bug, missing tests,
    hygiene leak). Style preferences are non-blocking; record follow-ups as new Issues.
+   The reviewer also checks that each change is in the owning page, follows the page template,
+   and is not restated in a second page.
 6. Every PR must have green CI (`.github/workflows/ci.yml`: hygiene, commit identity, macOS build + tests).
    The orchestrator merges only after review passes and CI is green, then closes the Issue.
 7. No drive-by changes outside the Issue scope.

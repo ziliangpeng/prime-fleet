@@ -1,0 +1,82 @@
+# Session lifecycle
+
+Zero-token lifecycle operations for creating plain sessions, retiring and reinstating bots, and archiving and restoring sessions.
+
+| | |
+|---|---|
+| Parent | [System architecture](../system.md) |
+| Subpages | None |
+| Code | `FleetCore`: `SessionCreator`, `SessionKiller`, `FleetStore`, `FleetViewModel` |
+
+## 1. Purpose and boundaries
+
+- Owns: new plain session creation, bot retirement and reinstatement (including the one roster write to `fleet.json`), session archiving and restoration, and lifecycle safety invariants.
+- Does not own: the "+" button, quick-create triggers, and new-session sheet UI → [New session](../ui/sidebar/new-session.md).
+- Does not own: sidebar row action buttons, confirmation dialogs, Undo banner UI, and recovery footers → [Lifecycle actions](../ui/sidebar/lifecycle-actions.md).
+- Does not own: provisional-to-durable row rekeying rules → [Identity](identity.md).
+- Does not own: `archivedSessionKeys` schema → [Persistence](persistence.md).
+- Does not own: new-session Agent Effort initialization → [Agent effort](agent-effort.md).
+- Does not own: voice clip retention → [Voice](voice.md).
+
+## 2. Model
+
+Lifecycle operations act on two stores and the daemon without consuming LLM tokens:
+
+| Store / actor | Role in lifecycle |
+|---|---|
+| Daemon (`create`, `kill`) | Creates new plain sessions and stops live workers on retire or archive. |
+| `fleet.json` (via `FleetStore`) | Stores bot `status` (`"active"` / `"retired"`) and `retired` ISO 8601 timestamp. The only roster write the app performs. |
+| `state.json` (`archivedSessionKeys`) | Records archived plain-session keys (newest first) to hide them from active lists ([Persistence](persistence.md)). |
+
+## 3. States and transitions
+
+| Operation | Precondition | Effect | Reversible by |
+|---|---|---|---|
+| Create session | Daemon reachable; no other create in flight | Sends daemon `create` without `sessionPath`; triggers immediate roster refresh (inserts a provisional row if the roster lags); selects and attaches the new row and focuses the composer | Archive session |
+| Retire bot | User confirms retirement | Sends best-effort daemon `kill` for any live worker; atomically writes `status = "retired"` and ISO 8601 `retired` timestamp to `fleet.json`; refreshes roster | Reinstate bot |
+| Reinstate bot | Bot is in retired list | Atomically writes `status = "active"` and removes `retired` in `fleet.json`; refreshes roster | Retire bot |
+| Archive session | Session is in Sessions list | Sends best-effort daemon `kill` for any live root worker; records the session key in `archivedSessionKeys` (newest first); hides row from active lists; starts a 5-second Undo window | Restore session or Undo banner |
+| Restore / Archive Undo | Session key is in `archivedSessionKeys` | Removes the key from `archivedSessionKeys`, restoring list visibility | Archive session |
+
+## 4. Interactions and contracts
+
+### Creating a plain session
+
+- Sends the daemon `create` command without a `sessionPath` (see [daemon protocol](../../docs/daemon-protocol.md)).
+- On success, refreshes the roster immediately; if the roster lags, a provisional row stands in until confirmed ([Identity](identity.md)).
+- Selects and attaches the new session and focuses the composer; the user types the first message as usual ([Sending](sending.md)).
+- Initializes the new session with `Interactive` Agent Effort as an automatic default ([Agent effort](agent-effort.md)).
+
+### Retiring and reinstating a bot
+
+- Retire stops any live worker with daemon `kill` (best-effort: an already-stopped worker is not an error).
+- The app never writes session files; all session changes go through the daemon ([Invariants](../invariants.md)). The one roster write is Retire / Reinstate: an atomic `fleet.json` edit (`.prev` backup + `.tmp` + rename, preserving all unknown keys) that touches only `status` and `retired` of the named bot:
+  - Retire sets `status = "retired"` and `retired` to an ISO 8601 timestamp.
+  - Reinstate sets `status = "active"` and removes `retired`.
+- Both actions refresh the roster on completion.
+
+### Archiving and restoring a session
+
+- Archive stops any live root worker with daemon `kill` (best-effort: an already-stopped worker is not an error), appends/records the session key in `archivedSessionKeys` (newest first), hides the row from active lists, and exposes a 5-second Undo window ([Lifecycle actions](../ui/sidebar/lifecycle-actions.md)).
+- Restore and Undo remove the key from `archivedSessionKeys`.
+
+## 5. Edge cases and invariants
+
+- **Zero-token operations**: create, retire, reinstate, archive, restore, and undo never send a prompt or consume model tokens.
+- **No deletion**: retiring a bot or archiving a session never deletes session files, bot files, or transcripts. Voice clip retention is managed separately ([Voice](voice.md)).
+- **Visibility-only recovery**: Reinstate, Restore, and Archive Undo restore list visibility only; they do not restart stopped workers or recover discarded pending UI state.
+- **Plain session boundary**: a newly created session is a normal non-bot session and is never added to `fleet.json`.
+- **Best-effort `kill`**: an already-stopped worker during retire or archive is never treated as an error.
+
+## 6. Unshipped approved targets
+
+**Target T5a (not shipped).** When archiving a session whose root or any descendant is currently working, require user confirmation before stopping work or changing list state. An idle session continues to archive immediately. Dialog wording lives in [Lifecycle actions](../ui/sidebar/lifecycle-actions.md). Listed in [targets](../targets.md).
+
+## 7. Related components
+
+- [New session](../ui/sidebar/new-session.md) — UI triggers, options sheet, in-flight guard, and inline error display.
+- [Lifecycle actions](../ui/sidebar/lifecycle-actions.md) — row action buttons, retire dialog, Undo banner, and recovery footers.
+- [Identity](identity.md) — provisional-to-durable rekeying for newly created sessions.
+- [Persistence](persistence.md) — `archivedSessionKeys` storage in `state.json`.
+- [Agent effort](agent-effort.md) — automatic `Interactive` default on new plain sessions.
+- [Invariants](../invariants.md) — session-file non-mutation invariant.

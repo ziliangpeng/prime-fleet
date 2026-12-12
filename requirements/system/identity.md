@@ -1,0 +1,75 @@
+# Identity and lifetime
+
+Defines the identity keys for Bots and Sessions, how state behaves across rebirth, rename, and
+provisional rekey, and the lifetime of every piece of per-row or per-session state.
+
+| | |
+|---|---|
+| Parent | [system](../system.md) |
+| Subpages | None |
+| Code | `FleetCore`: `Ordering`, `Roster`, `FleetViewModel` |
+
+## 1. Purpose and boundaries
+
+- Owns: list identity keys, bot rebirth and rename semantics, and the cross-feature state identity
+  and lifetime table.
+- Does not own: `state.json` serialization → [persistence](persistence.md); send-completion
+  tracking and provisional-to-durable send rekey mechanics → [sending](sending.md); Agent Effort
+  provenance and conversion mechanics → [agent-effort](agent-effort.md); voice clip rekey →
+  [voice](voice.md).
+
+## 2. Model
+
+### List keys
+
+- **Bots list:** keyed by **bot name** (the FleetOS roster entry name).
+- **Sessions list:** keyed by **durable root session ID**.
+
+### Identity and lifetime table
+
+| State or work | Owner / identity | Lifetime |
+|---|---|---|
+| Bot pin, order, and selected row | Fleet roster name | Persist across rebirth; follow a verified rename. |
+| Plain-session pin, order, selection, and archive | Durable root session ID | Persist for the same session. |
+| Main composer draft | Sidebar row | In memory only while the app runs; a row-keyed draft is not a guarantee of session-scoped delivery. |
+| Pending send and wake completion | Original session identity | Rekey only when the roster confirms the same session; never complete against a replacement. |
+| Session Agent Effort and provenance | Durable session ID (verified live alias where needed) | Automatic defaults, legacy values with unknown provenance, and pending writes stay with that session; rebirth starts with the new-bot default (Balanced). |
+| Voice clips and transcription | Original durable session ID | Persist clips and follow proven provisional rekeys; no automatic move to a reborn session. |
+| Side thread and draft | Sidebar row plus session identity | Run-time only; no cross-rebirth reuse. |
+
+## 3. States and transitions
+
+| Event | Trigger | Effect |
+|---|---|---|
+| Bot rebirth | Roster keeps the same bot name with a new `sessionId` | Bot keeps its sidebar row, pin, and position; the conversation pane switches to the new session; session-scoped work (pending sends, wake completion, side thread, voice clips, session Effort) does not carry over to the replacement. |
+| Bot rename | Roster entry lists `previousNames` | Persisted records under an old name move to the new name. |
+| Bot retirement | Roster marks bot retired | Persisted records of retired bots are kept (not deleted). |
+| Provisional rekey | Roster confirms a newly created Sessions row under its durable session ID (or replaces a live-only row with a single durable row for the same live worker) | In-flight sends ([sending](sending.md)), Effort provenance ([agent-effort](agent-effort.md)), and voice clip metadata ([voice](voice.md)) move to the confirmed durable ID. |
+
+## 4. Interactions and contracts
+
+- Bot identity is its name; switching sidebar lists preserves each list's own selection, pins,
+  manual pinned order, and send times ([persistence](persistence.md)).
+- Main composer per-row drafts are kept in memory while the app runs ([ui/composer.md](../ui/composer.md)).
+
+## 5. Edge cases and invariants
+
+- Records of retired bots are kept so reinstatement or history preserves prior metadata.
+- Completion of session-scoped operations (sends, wakes) is never applied to a reborn replacement
+  that happens to reuse the same bot row key.
+
+## 6. Unshipped approved targets
+
+- **Target T4 (not shipped).** Persist an explicit bot Agent Effort preference under the Fleet bot
+  identity, carry it across verified rebirth and rename, and apply it using the replacement
+  session's supported levels (never carrying automatic defaults, legacy unprovenanced tiers, or old
+  thinking levels). Full rule in [agent-effort](agent-effort.md); listed in
+  [targets](../targets.md).
+
+## 7. Related components
+
+- [persistence](persistence.md) — persists bot-keyed and session-keyed records in `state.json`.
+- [sending](sending.md) — enforces session-identity guards on pending sends and provisional rekeys.
+- [agent-effort](agent-effort.md) — owns session Effort provenance, conversion, and Target T4.
+- [voice](voice.md) — owns durable-session-ID clip storage and provisional rekey.
+- [side-questions](side-questions.md) — enforces run-time-only, no-cross-rebirth thread lifetime.
