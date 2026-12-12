@@ -42,6 +42,12 @@ enum AtmosphericPrecisionPalette {
     static let accentRing = rgba(79, 110, 247, 0.36, 110, 139, 255, 0.42)
     static let rowHover = rgba(15, 23, 42, 0.045, 255, 255, 255, 0.055)
     static let rowSelected = rgba(79, 110, 247, 0.12, 110, 139, 255, 0.18)
+    static let rowRunningTint = SidebarRowTintColor(
+        light: "#2F9E73", lightAlpha: 0.13, dark: "#4FD1A1", darkAlpha: 0.14
+    )
+    static let rowAttentionTint = SidebarRowTintColor(
+        light: "#D99A1F", lightAlpha: 0.16, dark: "#F2C14E", darkAlpha: 0.14
+    )
     static let pinnedCardFill = rgba(79, 110, 247, 0.052, 110, 139, 255, 0.075)
     static let pinnedCardBorder = rgba(79, 110, 247, 0.13, 110, 139, 255, 0.18)
     static let childBannerFill = rgba(79, 110, 247, 0.065, 110, 139, 255, 0.10)

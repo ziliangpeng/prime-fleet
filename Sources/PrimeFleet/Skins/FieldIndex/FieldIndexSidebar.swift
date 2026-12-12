@@ -645,24 +645,31 @@ struct FieldIndexSidebarRow: View {
         } else if let lastActivity = entry.lastActivityAt {
             Text(RelativeTime.format(lastActivity, relativeTo: now))
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(FieldIndexPalette.mutedSage)
+                .foregroundStyle(
+                    viewModel.rowStatusTint(for: entry) == .idle
+                        ? FieldIndexPalette.mutedSage
+                        : FieldIndexInk.ink
+                )
         }
     }
 
-    /// The study's selection treatment: the sage wash with a 2 pt inset moss
-    /// bar on the left; the plain moss wash on hover at rest.
-    @ViewBuilder
     private var rowBackground: some View {
-        ZStack(alignment: .leading) {
+        SidebarRowTintBackground(
+            cornerRadius: 5,
+            status: viewModel.rowStatusTint(for: entry),
+            isSelected: isSelected,
+            isHovered: isHovered,
+            restingFill: isSelected ? FieldIndexPalette.sidebarSelectionWash : (isHovered ? skin.pinnedRowTint : .clear),
+            tintedGround: isSelected ? skin.sidebarBackground : .clear,
+            runningTint: FieldIndexInk.rowRunningTint,
+            attentionTint: FieldIndexInk.rowAttentionTint,
+            selectionOutline: skin.accent.opacity(0.45)
+        )
+        .overlay(alignment: .leading) {
             if isSelected {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(FieldIndexPalette.sidebarSelectionWash)
                 RoundedRectangle(cornerRadius: 1, style: .continuous)
                     .fill(skin.accent)
                     .frame(width: 2)
-            } else if isHovered {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(skin.pinnedRowTint)
             }
         }
     }

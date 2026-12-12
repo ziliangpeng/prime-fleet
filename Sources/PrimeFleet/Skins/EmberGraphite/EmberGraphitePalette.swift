@@ -54,6 +54,12 @@ enum EmberGraphitePalette {
     static let pinnedWash = ember(0.07, dark: 0.07)
     /// The pinned row's hover wash: `--accent-soft`.
     static let pinnedHoverWash = ember(0.12, dark: 0.15)
+    static let rowRunningTint = SidebarRowTintColor(
+        light: "#3F9463", lightAlpha: 0.15, dark: "#5FD08E", darkAlpha: 0.13
+    )
+    static let rowAttentionTint = SidebarRowTintColor(
+        light: "#CFA51A", lightAlpha: 0.24, dark: "#F2D25C", darkAlpha: 0.16
+    )
     /// The user / voice bubble fill: `--userbub`.
     static let userBubble = ember(0.13, dark: 0.16)
     /// The user / voice bubble border: `--userbub-br`.

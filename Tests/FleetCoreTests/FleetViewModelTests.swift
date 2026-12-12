@@ -1359,3 +1359,176 @@ private struct NoopSessionSender: SessionSender {
 
     vm.stop()
 }
+
+// MARK: - Sidebar row status tints (issue #223)
+
+@Test(arguments: SidebarListKind.allCases)
+@MainActor func sidebarRowTintsFollowWorkUnreadAndSelection(list: SidebarListKind) async throws {
+    let dir = makeTempDir("pf-row-tint")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, botsJSON: list == .bots ? #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"},
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+        """# : "")
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let alphaKey = list == .bots ? "bot-alpha" : "fake-session-alpha"
+    let betaKey = list == .bots ? "bot-beta" : "fake-session-beta"
+    let gammaKey = list == .bots ? "bot-gamma" : "fake-session-gamma"
+    try store.save(AppState(
+        selected: alphaKey,
+        sessionsList: SidebarListState(selected: alphaKey),
+        sidebarList: list
+    ))
+    let baseline = isoDate("2026-01-01T00:00:00Z")
+    let updated = baseline.addingTimeInterval(1)
+    func rows(activity: String, betaActivityAt: Date, gammaActivityAt: Date) -> [DaemonSessionInfo] {
+        [
+            DaemonSessionInfo(activeSessionId: "fake-worker-alpha", sessionId: "fake-session-alpha"),
+            DaemonSessionInfo(
+                activeSessionId: "fake-worker-beta", sessionId: "fake-session-beta",
+                activity: activity, hasLiveWorker: true, lastActivityAt: betaActivityAt
+            ),
+            DaemonSessionInfo(
+                activeSessionId: "fake-worker-gamma", sessionId: "fake-session-gamma",
+                lastActivityAt: gammaActivityAt
+            ),
+        ]
+    }
+    let lister = FakeSessionLister(sessions: rows(activity: "working", betaActivityAt: baseline, gammaActivityAt: baseline))
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeSessionAttacher(snapshots: ["fake-worker-beta": fakeSnapshot(sessionId: "fake-worker-beta")]),
+        sender: NoopSessionSender(),
+        now: { baseline }
+    )
+    defer { vm.stop() }
+    func entry(_ key: String) throws -> SidebarEntry {
+        try #require(vm.visibleEntries.first { $0.key == key })
+    }
+
+    await vm.refreshNow()
+    #expect(vm.visibleList == list)
+    #expect(vm.selectedKey == alphaKey)
+    let offlineRead = try entry(gammaKey)
+    #expect(!offlineRead.isOnline)
+    #expect(vm.rowStatusTint(for: offlineRead) == .idle)
+    #expect(!vm.isUnread(betaKey))
+    #expect(vm.rowStatusTint(for: try entry(betaKey)) == .running)
+
+    lister.setSessions(rows(activity: "working", betaActivityAt: updated, gammaActivityAt: updated))
+    await vm.refreshNow()
+    #expect(vm.isUnread(betaKey))
+    #expect(vm.rowStatusTint(for: try entry(betaKey)) == .running)
+    let offlineUnread = try entry(gammaKey)
+    #expect(!offlineUnread.isOnline)
+    #expect(vm.rowStatusTint(for: offlineUnread) == .needsAttention)
+
+    lister.setSessions(rows(activity: "idle", betaActivityAt: updated, gammaActivityAt: updated))
+    await vm.refreshNow()
+    let idleUnread = try entry(betaKey)
+    #expect(idleUnread.isOnline)
+    #expect(vm.rowStatusTint(for: idleUnread) == .needsAttention)
+    vm.select(betaKey)
+    #expect(!vm.isUnread(betaKey))
+    #expect(vm.rowStatusTint(for: idleUnread) == .idle)
+    vm.select(alphaKey)
+    #expect(vm.rowStatusTint(for: try entry(betaKey)) == .idle)
+}
+
+@Test(arguments: SidebarListKind.allCases)
+@MainActor func sidebarRowTintTracksRunningDescendantsWhileAttached(list: SidebarListKind) async throws {
+    let dir = makeTempDir("pf-row-tint-child")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, botsJSON: list == .bots
+        ? #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}"# : "")
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(sidebarList: list))
+    let rootPath = dir.appendingPathComponent("fake-root.jsonl").path
+    let childPath = dir.appendingPathComponent("fake-child.jsonl").path
+    let root = DaemonSessionInfo(
+        activeSessionId: "fake-worker-alpha", sessionId: "fake-session-alpha",
+        activity: "idle", hasLiveWorker: true, sessionFile: rootPath
+    )
+    let idleChild = DaemonSessionInfo(
+        activeSessionId: "fake-worker-child", activity: "idle", hasLiveWorker: true,
+        rlmDepth: 1, sessionFile: childPath, parentSessionPath: rootPath
+    )
+    let runningGrandchild = DaemonSessionInfo(
+        activeSessionId: "fake-worker-grandchild", activity: "working", hasLiveWorker: true,
+        rlmDepth: 2, parentSessionPath: childPath
+    )
+    let lister = FakeSessionLister(sessions: [root, idleChild, runningGrandchild])
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeSessionAttacher(snapshots: ["fake-worker-alpha": fakeSnapshot(sessionId: "fake-worker-alpha")]),
+        sender: NoopSessionSender()
+    )
+    defer { vm.stop() }
+
+    await vm.refreshNow()
+    #expect(await waitUntil { vm.connectionState == .attached })
+    let selected = try #require(vm.selectedEntry)
+    #expect(!vm.isWorking(selected))
+    #expect(vm.rowStatusTint(for: selected) == .running)
+
+    lister.setSessions([root, idleChild])
+    await vm.refreshNow()
+    #expect(vm.rowStatusTint(for: try #require(vm.selectedEntry)) == .idle)
+}
+
+@Test(arguments: SidebarListKind.allCases)
+@MainActor func sidebarRowTintReturnsDirectlyToIdleWhenSelectedRootFinishes(list: SidebarListKind) async throws {
+    let dir = makeTempDir("pf-row-tint-finish")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, botsJSON: list == .bots
+        ? #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}"# : "")
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(sidebarList: list))
+    let workerID = "fake-worker-alpha"
+    let startedAt = isoDate("2026-01-01T00:00:00Z")
+    func root(activity: String, at date: Date) -> DaemonSessionInfo {
+        DaemonSessionInfo(
+            activeSessionId: workerID, sessionId: "fake-session-alpha",
+            activity: activity, hasLiveWorker: true, lastActivityAt: date
+        )
+    }
+    let lister = FakeSessionLister(sessions: [root(activity: "working", at: startedAt)])
+    let attacher = FakeSessionAttacher(snapshots: [workerID: fakeSnapshot(sessionId: workerID, working: true)])
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: NoopSessionSender(),
+        now: { startedAt }
+    )
+    defer { vm.stop() }
+
+    await vm.refreshNow()
+    #expect(await waitUntil { vm.connectionState == .attached })
+    let selected = try #require(vm.selectedEntry)
+    #expect(vm.rowStatusTint(for: selected) == .running)
+    #expect(!vm.isUnread(selected.key))
+
+    // The attached conversation learns about completion before the roster does.
+    let handle = try #require(attacher.latestHandle(for: workerID))
+    handle.sendEvent(DaemonEventFrame(type: "session_event", value: .object([
+        "activeSessionId": .string(workerID),
+        "event": .object(["type": .string("agent_end")]),
+        "meta": .object(["sequence": .int(2)]),
+    ])))
+    #expect(await waitUntil { !vm.isSelectedEntryWorking })
+    #expect(vm.selectedKey == selected.key)
+    #expect(vm.rowStatusTint(for: selected) == .idle)
+    #expect(!vm.isUnread(selected.key))
+
+    // The later roster update also must not mark the still-selected row unread.
+    lister.setSessions([root(activity: "idle", at: startedAt.addingTimeInterval(1))])
+    await vm.refreshNow()
+    let finished = try #require(vm.selectedEntry)
+    #expect(finished.key == selected.key)
+    #expect(vm.rowStatusTint(for: finished) == .idle)
+    #expect(!vm.isUnread(finished.key))
+}

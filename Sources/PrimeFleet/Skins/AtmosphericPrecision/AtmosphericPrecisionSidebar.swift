@@ -329,6 +329,7 @@ struct AtmosphericPrecisionSidebar: View {
             entry: entry,
             isSelected: viewModel.selectedKey == entry.key,
             isWorking: viewModel.isWorking(entry),
+            statusTint: viewModel.rowStatusTint(for: entry),
             isUnread: viewModel.isUnread(entry.key),
             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
             shortcutNumber: context.commandKeyMonitor.isCommandHeld
@@ -484,6 +485,7 @@ private struct AtmosphericPrecisionSidebarRow: View {
     let entry: SidebarEntry
     let isSelected: Bool
     let isWorking: Bool
+    let statusTint: SidebarRowStatusTint
     let isUnread: Bool
     let hasSubagentFailure: Bool
     let shortcutNumber: Int?
@@ -536,10 +538,19 @@ private struct AtmosphericPrecisionSidebarRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(rowFill)
-        )
+        .background {
+            SidebarRowTintBackground(
+                cornerRadius: 8,
+                status: statusTint,
+                isSelected: isSelected,
+                isHovered: isHovered,
+                restingFill: rowFill,
+                tintedGround: isSelected ? AtmosphericPrecisionPalette.sidebarBackground : .clear,
+                runningTint: AtmosphericPrecisionPalette.rowRunningTint,
+                attentionTint: AtmosphericPrecisionPalette.rowAttentionTint,
+                selectionOutline: AtmosphericPrecisionPalette.accentRing
+            )
+        }
         .overlay(alignment: .top) {
             if isDragOver {
                 Rectangle()
@@ -597,7 +608,7 @@ private struct AtmosphericPrecisionSidebarRow: View {
             Text(lastActivityText)
                 .font(.system(size: 11))
                 .monospacedDigit()
-                .foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
+                .foregroundStyle(statusTint == .idle ? AtmosphericPrecisionPalette.textTertiary : AtmosphericPrecisionPalette.textPrimary)
         }
     }
 }

@@ -262,6 +262,7 @@ struct EmberGraphiteSidebar: View {
             isSelected: viewModel.selectedKey == entry.key,
             isPinned: viewModel.isPinned(entry.key),
             isWorking: viewModel.isWorking(entry),
+            statusTint: viewModel.rowStatusTint(for: entry),
             isUnread: viewModel.isUnread(entry.key),
             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
             shortcutNumber: commandKeyMonitor.isCommandHeld
@@ -524,6 +525,7 @@ private struct EmberGraphiteSidebarRow: View {
     let isSelected: Bool
     let isPinned: Bool
     let isWorking: Bool
+    let statusTint: SidebarRowStatusTint
     let isUnread: Bool
     let hasSubagentFailure: Bool
     /// The Cmd+1…9 shortcut number while Command is held, else nil.
@@ -537,6 +539,10 @@ private struct EmberGraphiteSidebarRow: View {
 
     /// The Cmd badge replaces the tail and the dots while Command is held.
     private var showsCommandBadge: Bool { shortcutNumber != nil }
+
+    private func rowInk(_ idleInk: Color) -> Color {
+        statusTint == .idle ? idleInk : EmberGraphitePalette.text
+    }
 
     private var rowBackground: Color {
         if isSelected { return EmberGraphitePalette.selection }
@@ -552,7 +558,7 @@ private struct EmberGraphiteSidebarRow: View {
             Text(entry.displayName)
                 .font(.system(size: 12.5))
                 .foregroundStyle(
-                    entry.isDisplayNameDerived ? EmberGraphitePalette.dim : EmberGraphitePalette.text
+                    entry.isDisplayNameDerived ? rowInk(EmberGraphitePalette.dim) : EmberGraphitePalette.text
                 )
                 .italic(entry.isDisplayNameDerived)
                 .lineLimit(1)
@@ -569,7 +575,7 @@ private struct EmberGraphiteSidebarRow: View {
             if showsCommandBadge {
                 Text("⌘\(shortcutNumber!)")
                     .font(EmberGraphitePalette.mono(10))
-                    .foregroundStyle(EmberGraphitePalette.dim)
+                    .foregroundStyle(rowInk(EmberGraphitePalette.dim))
                     .padding(.horizontal, 4)
                     .padding(.vertical, 0.5)
                     .background(
@@ -589,7 +595,7 @@ private struct EmberGraphiteSidebarRow: View {
                 } else if let lastActivity = entry.lastActivityAt {
                     Text(RelativeTime.format(lastActivity, relativeTo: now))
                         .font(EmberGraphitePalette.mono(10.5))
-                        .foregroundStyle(EmberGraphitePalette.faint)
+                        .foregroundStyle(rowInk(EmberGraphitePalette.faint))
                         .fixedSize()
                         .layoutPriority(3)
                 }
@@ -613,7 +619,7 @@ private struct EmberGraphiteSidebarRow: View {
                 Button(action: onRetireOrArchive) {
                     Image(systemName: "archivebox")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(EmberGraphitePalette.faint)
+                        .foregroundStyle(rowInk(EmberGraphitePalette.faint))
                         .frame(width: 18, height: 18)
                         .background(
                             RoundedRectangle(cornerRadius: 5)
@@ -626,10 +632,19 @@ private struct EmberGraphiteSidebarRow: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 7)
-                .fill(rowBackground)
-        )
+        .background {
+            SidebarRowTintBackground(
+                cornerRadius: 7,
+                status: statusTint,
+                isSelected: isSelected,
+                isHovered: isHovered,
+                restingFill: rowBackground,
+                tintedGround: isPinned && !isSelected ? EmberGraphitePalette.pinnedWash : .clear,
+                runningTint: EmberGraphitePalette.rowRunningTint,
+                attentionTint: EmberGraphitePalette.rowAttentionTint,
+                selectionOutline: EmberGraphitePalette.accent.opacity(0.45)
+            )
+        }
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
         .contextMenu {

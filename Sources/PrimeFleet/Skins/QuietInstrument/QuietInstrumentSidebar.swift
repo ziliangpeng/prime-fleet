@@ -237,6 +237,7 @@ struct QuietInstrumentSidebarView: View {
             entry: entry,
             isSelected: viewModel.selectedKey == entry.key,
             isWorking: viewModel.isWorking(entry),
+            statusTint: viewModel.rowStatusTint(for: entry),
             isUnread: viewModel.isUnread(entry.key),
             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
             isPinned: viewModel.isPinned(entry.key),
@@ -608,6 +609,7 @@ struct QuietSidebarRow: View {
     let entry: SidebarEntry
     let isSelected: Bool
     let isWorking: Bool
+    let statusTint: SidebarRowStatusTint
     let isUnread: Bool
     let hasSubagentFailure: Bool
     let isPinned: Bool
@@ -662,7 +664,7 @@ struct QuietSidebarRow: View {
                 Text(lastActivityText)
                     .font(.system(size: 11))
                     .monospacedDigit()
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
+                    .foregroundStyle(statusTint == .idle ? QuietInstrumentPalette.ink3 : QuietInstrumentPalette.ink)
                     .fixedSize()
                     .layoutPriority(3)
             }
@@ -697,10 +699,19 @@ struct QuietSidebarRow: View {
         .frame(height: 30)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(rowBackground)
-        )
+        .background {
+            SidebarRowTintBackground(
+                cornerRadius: 7,
+                status: statusTint,
+                isSelected: isSelectedRow,
+                isHovered: isHovered,
+                restingFill: rowBackground,
+                tintedGround: isSelectedRow ? QuietInstrumentPalette.sidebar : .clear,
+                runningTint: QuietInstrumentPalette.rowRunningTint,
+                attentionTint: QuietInstrumentPalette.rowAttentionTint,
+                selectionOutline: QuietInstrumentPalette.accentLine
+            )
+        }
         .onTapGesture { onSelect() }
         .onHover { isHovered = $0 }
         .contextMenu {
