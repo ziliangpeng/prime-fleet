@@ -1,5 +1,5 @@
 /// Sending user messages and waking saved sessions through `DaemonClient`
-/// (requirements/product.md P6; requirements/architecture.md A3, A7).
+/// (requirements/system/sending.md; requirements/system/waking.md).
 import Foundation
 
 /// A user message that has been submitted from the input bar and has not yet
@@ -34,7 +34,7 @@ public struct PendingMessage: Equatable, Sendable, Identifiable {
 }
 
 /// Pure decision logic for the composer's Return keys, driven by the AppKit
-/// `doCommandBy:` selector they resolve to (requirements/product.md P6, #43).
+/// `doCommandBy:` selector they resolve to (requirements/ui/composer.md, #43).
 public enum ComposerReturnAction: Equatable, Sendable {
     /// Submit the current draft in the given mode.
     case send(SendMode)
@@ -129,7 +129,7 @@ public extension SendMode {
 
 /// Abstraction over sending user messages and waking offline sessions so
 /// `FleetViewModel` can be unit-tested with fakes while production speaks the
-/// daemon protocol (A3, A7).
+/// daemon protocol (requirements/system/sending.md).
 public protocol SessionSender: Sendable {
     /// Deliver a genuine user message to an online session.
     func send(activeSessionId: String, message: String, mode: SendMode) async throws

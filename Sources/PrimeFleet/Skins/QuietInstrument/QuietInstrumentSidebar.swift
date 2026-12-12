@@ -295,7 +295,7 @@ struct QuietInstrumentSidebarView: View {
     // MARK: - Banners
 
     /// The archive undo banner and the inline error lines above the footer
-    /// (issues #99, P2–P4), in the design's quiet caption treatment.
+    /// (issues #99, requirements/ui/sidebar/lifecycle-actions.md, requirements/ui/sidebar.md), in the design's quiet caption treatment.
     @ViewBuilder
     private var banners: some View {
         if let banner = viewModel.undoBanner {

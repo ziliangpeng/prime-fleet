@@ -4,7 +4,7 @@
 /// `PrimeFleet` (`InputBarView`) and `FleetViewModel`; everything here is
 /// plain data plus decisions, so the behaviour is testable without a GUI.
 ///
-/// The two levels (requirements/product.md P6):
+/// The two levels (requirements/ui/composer/popovers.md):
 /// - Level 1, while the user types the command word (`/mod…`): the command
 ///   list, filtered live (case-insensitive substring).
 /// - Level 2, after `/model ` or `/thinking `: the entry's available models

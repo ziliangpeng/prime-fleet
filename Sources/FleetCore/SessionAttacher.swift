@@ -1,5 +1,5 @@
 /// Abstraction over attaching to one live daemon session so `FleetViewModel`
-/// can be unit-tested with fakes while production uses `DaemonClient` (A3, A7).
+/// can be unit-tested with fakes while production uses `DaemonClient` (requirements/system/daemon-client.md).
 import Foundation
 
 /// Active attachment to one session. Calling `startDeliveringEvents()` flushes

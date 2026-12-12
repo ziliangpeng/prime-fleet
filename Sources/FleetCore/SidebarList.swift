@@ -2,7 +2,7 @@
 /// and the shared row model both lists use.
 import Foundation
 
-/// Which list the sidebar shows (product.md P4). Persisted in `state.json`.
+/// Which list the sidebar shows (requirements/ui/sidebar.md). Persisted in `state.json`.
 public enum SidebarListKind: String, Codable, Sendable, CaseIterable {
     /// Active FleetOS bots from `fleet.json`, keyed by bot name.
     case bots
@@ -25,7 +25,7 @@ public enum SidebarListKind: String, Codable, Sendable, CaseIterable {
     }
 }
 
-/// The background tint for a row in either sidebar list (P4).
+/// The background tint for a row in either sidebar list (requirements/ui/sidebar/rows.md).
 public enum SidebarRowStatusTint: Equatable, Sendable {
     case running
     case needsAttention
@@ -52,12 +52,12 @@ public struct SidebarEntryID: Hashable, Sendable {
 /// name differ.
 public struct SidebarEntry: Equatable, Identifiable, Sendable {
     public let kind: SidebarListKind
-    /// Identity within the list: the bot's name, or the session's id (P2, #24).
+    /// Identity within the list: the bot's name, or the session's id (requirements/system/identity.md, #24).
     public let key: String
     /// What the row shows: bot/session name, or the first characters of the
-    /// session's first message when it has no name (rendered in italics, P4).
+    /// session's first message when it has no name (rendered in italics, requirements/ui/sidebar/rows.md).
     public let displayName: String
-    /// True when `displayName` was derived from the first message (P4).
+    /// True when `displayName` was derived from the first message (requirements/ui/sidebar/rows.md).
     public let isDisplayNameDerived: Bool
     /// The session routing id (durable session id when known, else the bot
     /// name or live `activeSessionId` alias); changes on bot rebirth.
@@ -151,7 +151,7 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
 }
 
 /// Display name for an unnamed session (issue #24): the first characters of
-/// its first message, as a single line, truncated (product.md P4).
+/// its first message, as a single line, truncated (requirements/ui/sidebar/rows.md).
 public enum SessionDisplayName {
     public static let maxLength = 48
 
@@ -166,7 +166,7 @@ public enum SessionDisplayName {
     }
 }
 
-/// Pure decision logic for the Ctrl+Tab sidebar-list toggle (issue #24, P4):
+/// Pure decision logic for the Ctrl+Tab sidebar-list toggle (issue #24, requirements/ui/keyboard.md):
 /// plain Control-Tab switches Bots ⇄ Sessions; any other modifier
 /// combination is left to AppKit's normal behavior.
 public enum SidebarToggleKeyLogic {

@@ -1,5 +1,5 @@
-/// Sidebar ordering (requirements/product.md P3), the per-list app state it
-/// reads, and the persisted `AppState` (architecture.md A6). Both sidebar
+/// Sidebar ordering (requirements/ui/sidebar.md), the per-list app state it
+/// reads, and the persisted `AppState` (requirements/system/persistence.md). Both sidebar
 /// lists — Bots (keyed by bot name) and Sessions (keyed by session id) —
 /// share these rules (issue #24).
 import Foundation
@@ -17,7 +17,7 @@ public struct SidebarSections: Equatable, Sendable {
     public static let empty = SidebarSections(pinned: [], recent: [])
 }
 
-/// A rename taken from a roster entry's `previousNames` (architecture.md A6).
+/// A rename taken from a roster entry's `previousNames` (requirements/system/identity.md).
 public struct Rename: Equatable, Sendable {
     public let from: String
     public let to: String
@@ -54,18 +54,18 @@ public struct SidebarListState: Equatable, Sendable {
         self.selected = selected
     }
 
-    /// Pins a row; a newly pinned row goes to the end of Pinned (P3).
+    /// Pins a row; a newly pinned row goes to the end of Pinned (requirements/ui/sidebar.md).
     public mutating func pin(_ key: String) {
         guard !pinned.contains(key) else { return }
         pinned.append(key)
     }
 
-    /// Unpins a row; it then falls into Recent by the automatic rules (P3).
+    /// Unpins a row; it then falls into Recent by the automatic rules (requirements/ui/sidebar.md).
     public mutating func unpin(_ key: String) {
         pinned.removeAll { $0 == key }
     }
 
-    /// Moves a pinned row to a new position within Pinned; clamped, no-op for unpinned keys (P3).
+    /// Moves a pinned row to a new position within Pinned; clamped, no-op for unpinned keys (requirements/ui/sidebar.md).
     public mutating func move(_ key: String, toIndex index: Int) {
         guard let current = pinned.firstIndex(of: key) else { return }
         pinned.remove(at: current)
@@ -77,7 +77,7 @@ public struct SidebarListState: Equatable, Sendable {
         lastSentAt[key] = date
     }
 
-    /// Records that the user has viewed the row (clears the unread state; P4).
+    /// Records that the user has viewed the row (clears the unread state; requirements/system/roster.md).
     public mutating func recordSeen(_ key: String, at date: Date) {
         lastSeenAt[key] = date
     }
@@ -154,7 +154,7 @@ public struct VoiceInputConfig: Codable, Equatable, Sendable {
     }
 }
 
-/// Persisted app state (architecture.md A6). Both sidebar lists are stored
+/// Persisted app state (requirements/system/persistence.md). Both sidebar lists are stored
 /// as `SidebarListState` objects (`bots` and `sessions`); the flat
 /// `pinned`/`lastSentAt`/`lastSeenAt`/`selected` fields of version 1 files
 /// are still read (as the Bots list) but no longer written — the first save
@@ -424,21 +424,21 @@ public extension AppState {
         }
     }
 
-    /// Pins a bot; a newly pinned bot goes to the end of Pinned (P3).
+    /// Pins a bot; a newly pinned bot goes to the end of Pinned (requirements/ui/sidebar.md).
     mutating func pin(_ name: String) {
         var list = listState(.bots)
         list.pin(name)
         updateList(.bots, with: list)
     }
 
-    /// Unpins a bot; it then falls into Recent by the automatic rules (P3).
+    /// Unpins a bot; it then falls into Recent by the automatic rules (requirements/ui/sidebar.md).
     mutating func unpin(_ name: String) {
         var list = listState(.bots)
         list.unpin(name)
         updateList(.bots, with: list)
     }
 
-    /// Moves a pinned bot to a new position within Pinned; clamped, no-op for unpinned names (P3).
+    /// Moves a pinned bot to a new position within Pinned; clamped, no-op for unpinned names (requirements/ui/sidebar.md).
     mutating func move(_ name: String, toIndex index: Int) {
         var list = listState(.bots)
         list.move(name, toIndex: index)
@@ -452,14 +452,14 @@ public extension AppState {
         updateList(.bots, with: list)
     }
 
-    /// Records that the user has viewed the bot (clears the unread state; P4).
+    /// Records that the user has viewed the bot (clears the unread state; requirements/system/roster.md).
     mutating func recordSeen(_ name: String, at date: Date) {
         var list = listState(.bots)
         list.recordSeen(name, at: date)
         updateList(.bots, with: list)
     }
 
-    /// Moves records from old names to new names after roster renames (A6).
+    /// Moves records from old names to new names after roster renames (requirements/system/identity.md).
     mutating func applyRenames(_ renames: [Rename]) {
         for rename in renames {
             if lastSentAt[rename.from] != nil && lastSentAt[rename.to] == nil {
@@ -491,7 +491,7 @@ func pinnedKeysByLastActivity(_ keys: [String], in entries: [SidebarEntry]) -> [
     return visible.sorted(by: hasNewerActivity).map(\.key) + keys.filter { byKey[$0] == nil }
 }
 
-/// Pure ordering function (P3), shared by both lists (#24): Pinned in user
+/// Pure ordering function (requirements/ui/sidebar.md), shared by both lists (#24): Pinned in user
 /// order, then Recent by the last activity shown on each row.
 public func orderSidebar(_ entries: [SidebarEntry], state: SidebarListState) -> SidebarSections {
     let byKey = sidebarEntriesByKey(entries)

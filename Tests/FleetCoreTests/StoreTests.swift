@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// state.json persistence rules from requirements/architecture.md A6.
+// state.json persistence rules from requirements/system/persistence.md.
 
 private func temporaryStateURL() -> URL {
     FileManager.default.temporaryDirectory

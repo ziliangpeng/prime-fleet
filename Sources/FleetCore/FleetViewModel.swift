@@ -1,6 +1,6 @@
 /// Observable view model wiring RosterService/RosterRefresher, sidebar ordering +
 /// StateStore persistence, and live DaemonClient attach + ConversationModel
-/// (requirements/product.md P1–P5; architecture.md A2–A7).
+/// (requirements/system.md).
 ///
 /// Issue #24 generalizes the sidebar to two lists — Bots (keyed by bot name)
 /// and Sessions (keyed by session id) — that share ordering, pins, unread,
@@ -24,7 +24,7 @@
 /// `set_model` / `set_thinking_level`, so both refresh the roster on success.
 ///
 /// Issue #48 factors the offline wake out of the send path into one
-/// `wake(entry:)` used by both: sending to an offline row (P6) and waking a
+/// `wake(entry:)` used by both: sending to an offline row (requirements/system/sending.md) and waking a
 /// row without sending anything.
 ///
 /// Issue #82 moves that wake state and logic into `WakeCoordinator`
@@ -270,10 +270,10 @@ public final class FleetViewModel {
     /// second submit is ignored, so a double-click never creates two sessions.
     public private(set) var isCreatingSession: Bool = false
     /// Error of the last failed create attempt; shown inline in the sheet,
-    /// which stays open so the user can retry (P9).
+    /// which stays open so the user can retry (requirements/system/session-lifecycle.md).
     public private(set) var createSessionError: String?
     /// Incremented after a successful create so the input bar focuses itself
-    /// for the new session's first message (P9).
+    /// for the new session's first message (requirements/system/session-lifecycle.md).
     public private(set) var inputFocusRequestID: UInt64 = 0
     // The composer editor can be removed and recreated during voice recording.
     @ObservationIgnored private var lastConsumedInputFocusRequestID: UInt64 = 0
@@ -534,17 +534,17 @@ public final class FleetViewModel {
 
     // MARK: - Computed helpers
 
-    /// Pinned rows of the visible list in top-to-bottom order (P3, P4).
+    /// Pinned rows of the visible list in top-to-bottom order (requirements/ui/sidebar.md).
     public var pinnedEntries: [SidebarEntry] {
         sectionsByList[visibleList]?.pinned ?? []
     }
 
-    /// Recent rows of the visible list (P3, P4).
+    /// Recent rows of the visible list (requirements/ui/sidebar.md).
     public var recentEntries: [SidebarEntry] {
         sectionsByList[visibleList]?.recent ?? []
     }
 
-    /// All visible sidebar rows in top-to-bottom order: Pinned first, then Recent (P3, P4).
+    /// All visible sidebar rows in top-to-bottom order: Pinned first, then Recent (requirements/ui/sidebar.md).
     public var visibleEntries: [SidebarEntry] {
         pinnedEntries + recentEntries
     }
@@ -563,12 +563,12 @@ public final class FleetViewModel {
         (sectionsByList[list]?.pinned.count ?? 0) + (sectionsByList[list]?.recent.count ?? 0)
     }
 
-    /// The visible list's selected row key (P3, P4).
+    /// The visible list's selected row key (requirements/ui/sidebar.md).
     public var selectedKey: String? {
         selectedKeys[visibleList]
     }
 
-    /// The visible list's selected row (P1, P4).
+    /// The visible list's selected row (requirements/ui/sidebar.md).
     public var selectedEntry: SidebarEntry? {
         guard let key = selectedKey else { return nil }
         return entriesByList[visibleList]?[key]
@@ -630,7 +630,7 @@ public final class FleetViewModel {
     }
 
     /// Returns the visible row at the 0-based top-to-bottom sidebar index (Pinned
-    /// first, then Recent), or `nil` when `index` is out of range (P3, P4).
+    /// first, then Recent), or `nil` when `index` is out of range (requirements/ui/sidebar.md).
     public func entry(atSidebarIndex index: Int) -> SidebarEntry? {
         guard index >= 0 else { return nil }
         if index < pinnedEntries.count {
@@ -658,7 +658,7 @@ public final class FleetViewModel {
         return entry.isWorking
     }
 
-    /// Live work takes precedence over unread output in the sidebar (P4).
+    /// Live work takes precedence over unread output in the sidebar (requirements/ui/sidebar/rows.md).
     public func rowStatusTint(for entry: SidebarEntry) -> SidebarRowStatusTint {
         if isWorking(entry) || (entry.isOnline && entry.status?.hasRunningSubagents == true) {
             return .running
@@ -669,14 +669,14 @@ public final class FleetViewModel {
         return unreadByList[entry.kind]?.contains(entry.key) == true ? .needsAttention : .idle
     }
 
-    /// Whether `key` is pinned in the visible list (P3, P4).
+    /// Whether `key` is pinned in the visible list (requirements/ui/sidebar.md).
     public func isPinned(_ key: String) -> Bool {
         state.listState(visibleList).pinned.contains(key)
     }
 
     /// The Cmd+N shortcut number for `entry` in the visible list's order (Pinned
     /// first, then Recent): 1…9 for the first nine visible rows, `nil` beyond 9
-    /// or when the row is not visible (P4). Acts only on the visible list (#24).
+    /// or when the row is not visible (requirements/ui/keyboard.md). Acts only on the visible list (#24).
     public func shortcutNumber(for entry: SidebarEntry) -> Int? {
         guard entry.kind == visibleList,
             let index = visibleEntries.firstIndex(where: { $0.key == entry.key }),
@@ -697,13 +697,13 @@ public final class FleetViewModel {
         return "Go to \(noun) \(position) — \(entry.displayName)"
     }
 
-    /// Whether the visible list's selected row is pinned (P3, P4).
+    /// Whether the visible list's selected row is pinned (requirements/ui/sidebar.md).
     public var isSelectedEntryPinned: Bool {
         guard let entry = selectedEntry else { return false }
         return isPinned(entry.key)
     }
 
-    /// Whether the visible-list row `key` has unread output (P4).
+    /// Whether the visible-list row `key` has unread output (requirements/system/roster.md).
     public func isUnread(_ key: String) -> Bool {
         unreadByList[visibleList]?.contains(key) ?? false
     }
@@ -766,7 +766,7 @@ public final class FleetViewModel {
         return snapshot
     }
 
-    /// Update foreground/background status so the refresh cadence switches between 3 s and 15 s (P2).
+    /// Update foreground/background status so the refresh cadence switches between 3 s and 15 s (requirements/system/roster.md).
     public func setAppActive(_ isActive: Bool) {
         let wasActive = activityFlag.set(isActive)
         if isActive && !wasActive && isStarted {
@@ -801,7 +801,7 @@ public final class FleetViewModel {
             persistState()
         }
         // The conversation pane now shows the newly visible list's selection,
-        // so that row counts as viewed (P4): clear its unread state.
+        // so that row counts as viewed (requirements/system/roster.md): clear its unread state.
         if let key = selectedKeys[list] {
             markEntrySeen(SidebarEntryID(list, key))
         }
@@ -814,13 +814,13 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: false)
     }
 
-    /// Ctrl+Tab: switch the sidebar between Bots and Sessions (#24, P4).
+    /// Ctrl+Tab: switch the sidebar between Bots and Sessions (#24, requirements/ui/sidebar.md).
     public func toggleVisibleList() {
         setVisibleList(visibleList == .bots ? .sessions : .bots)
     }
 
     /// Select a row in the visible list. Clears unread state without changing
-    /// Recent order (P3, P4).
+    /// Recent order (requirements/ui/sidebar.md).
     public func select(_ key: String?) {
         let list = visibleList
         guard key != selectedKeys[list] else { return }
@@ -849,23 +849,23 @@ public final class FleetViewModel {
     /// Select the visible row at the 0-based top-to-bottom sidebar index (Pinned
     /// first, then Recent). Out-of-range indices are a no-op. Delegates to
     /// `select(_:)` so attaching, clearing unread, persisting selection, and
-    /// preserving Recent order match clicking the row (P3, P4).
+    /// preserving Recent order match clicking the row (requirements/ui/sidebar.md).
     public func select(atSidebarIndex index: Int) {
         guard let entry = entry(atSidebarIndex: index) else { return }
         select(entry.key)
     }
 
-    /// Pin a row of the visible list (appends to the end of Pinned and persists; P3).
+    /// Pin a row of the visible list (appends to the end of Pinned and persists; requirements/ui/sidebar.md).
     public func pin(_ key: String) {
         mutateVisibleListState { $0.pin(key) }
     }
 
-    /// Unpin a row of the visible list (moves back to Recent by automatic order and persists; P3).
+    /// Unpin a row of the visible list (moves back to Recent by automatic order and persists; requirements/ui/sidebar.md).
     public func unpin(_ key: String) {
         mutateVisibleListState { $0.unpin(key) }
     }
 
-    /// Toggle pin/unpin for `key` in the visible list (P3, P4).
+    /// Toggle pin/unpin for `key` in the visible list (requirements/ui/sidebar.md).
     public func togglePin(_ key: String) {
         if isPinned(key) {
             unpin(key)
@@ -874,14 +874,14 @@ public final class FleetViewModel {
         }
     }
 
-    /// Toggle pin/unpin for the visible list's selected row; no-op when nothing is selected (P3, P4).
+    /// Toggle pin/unpin for the visible list's selected row; no-op when nothing is selected (requirements/ui/sidebar.md).
     public func togglePinSelected() {
         guard let entry = selectedEntry else { return }
         togglePin(entry.key)
     }
 
     /// Drag-reorder within the visible Pinned section, preserving any retired
-    /// keys in the list's pinned records (P3, A6).
+    /// keys in the list's pinned records (requirements/ui/sidebar.md; requirements/system/persistence.md).
     public func movePinned(fromOffsets source: IndexSet, toOffset destination: Int) {
         let list = visibleList
         var visible = pinnedEntries.map(\.key)
@@ -921,7 +921,7 @@ public final class FleetViewModel {
     }
 
     /// Replaces the visible list's manual pinned order with a snapshot of
-    /// its current activity order (P3). Later activity leaves the order alone.
+    /// its current activity order (requirements/ui/sidebar.md). Later activity leaves the order alone.
     public func sortPinnedByLastActivity() {
         let entries = pinnedEntries
         mutateVisibleListState { $0.pinned = pinnedKeysByLastActivity($0.pinned, in: entries) }
@@ -943,7 +943,7 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: true)
     }
 
-    // MARK: - Input, sending, waking (P6)
+    // MARK: - Input, sending, waking (requirements/system/sending.md)
 
     public func draft(for key: String) -> String {
         if key == selectedKey, isInlineSideQuestionComposerActive { return sideQuestions.panelDraft }
@@ -1076,7 +1076,7 @@ public final class FleetViewModel {
         await sendMessage(for: key, mode: mode)
     }
 
-    /// Submit a row's draft as a genuine user message (P6, A3).
+    /// Submit a row's draft as a genuine user message (requirements/system/sending.md).
     /// Wakes an offline row automatically (`openSavedSession` — the
     /// daemon list row's `sessionFile` for sessions, the transcript path for
     /// bots), attaches so live events arrive immediately, records `lastSentAt`,
@@ -1837,7 +1837,7 @@ public final class FleetViewModel {
         (error as? VoiceInputError)?.errorDescription ?? String(describing: error)
     }
 
-    /// The one wake implementation, shared by send-on-offline (P6), the
+    /// The one wake implementation, shared by send-on-offline (requirements/system/waking.md), the
     /// selection dwell and its Retry (#83): open the entry's saved session
     /// through the daemon (`create` with the session file — the daemon list
     /// row's `sessionFile` for sessions, the transcript path for bots), record the
@@ -3185,7 +3185,7 @@ public final class FleetViewModel {
         else { return }
 
         // Where the child used to sit: its parent from the previous forest's
-        // path (root first), named in the notice (P10: the fallback is never
+        // path (root first), named in the notice (requirements/system/subagents.md: the fallback is never
         // silent when the child is known). Without a previous path the child
         // cannot be named and the root takes over silently.
         var fallbackID: String? = tree.id
@@ -3204,7 +3204,7 @@ public final class FleetViewModel {
         syncChildAttachment()
     }
 
-    // MARK: - Creating a new session (issue #27, P9; #36)
+    // MARK: - Creating a new session (issue #27, requirements/system/session-lifecycle.md; #36)
 
     /// How many roster refreshes `createSession` tries before giving up on
     /// finding the just-created row in the Sessions list.
@@ -3213,7 +3213,7 @@ public final class FleetViewModel {
     private static let newSessionListRetryDelay: UInt64 = 250_000_000
 
     /// Create a new root Prime Agent session through the daemon ("+" in the
-    /// Sessions sidebar, P9). On success the new session is selected and
+    /// Sessions sidebar, requirements/system/session-lifecycle.md). On success the new session is selected and
     /// attached right away using the ids the create response returned — even
     /// when the roster has not listed it yet (#36): a provisional Sessions row
     /// stands in until the next refresh merges the real row, so the sheet
@@ -3322,7 +3322,7 @@ public final class FleetViewModel {
     /// the sheet. Same flow as a sheet create (refresh, provisional row,
     /// select, attach, focus). The outcome distinguishes a refusal (the error
     /// lands in `createSessionError`; the UI opens the sheet, which shows it
-    /// inline, P9) from a create already in flight (nothing happened, nothing
+    /// inline, requirements/system/session-lifecycle.md) from a create already in flight (nothing happened, nothing
     /// changed — a raced double trigger must not be mistaken for a failure
     /// and pop the sheet).
     @discardableResult
@@ -3663,7 +3663,7 @@ public final class FleetViewModel {
 
         // Resolve each list's selection: restore the saved selection on initial
         // load, or fall back to the first ordered row when the selected row is
-        // gone (P2, #24). Each list keeps its own selection.
+        // gone (requirements/system/identity.md, #24). Each list keeps its own selection.
         for list in SidebarListKind.allCases {
             if resolveSelection(list) {
                 stateChanged = true
@@ -3749,7 +3749,7 @@ public final class FleetViewModel {
     }
 
     /// Applies a fresh roster snapshot's rows to one list: pending bubbles
-    /// die with the session they were sent to (rebirth, P2), and a just-woken
+    /// die with the session they were sent to (rebirth, requirements/system/identity.md), and a just-woken
     /// row's live state overlays until the refresh confirms it (#62).
     private func applyingRosterRows(
         list: SidebarListKind,

@@ -1,5 +1,5 @@
 /// In-process fake Unix-socket daemon and demo workspace for `--fixtures` /
-/// `PRIME_FLEET_DEMO=1` and end-to-end integration tests (architecture.md A7).
+/// `PRIME_FLEET_DEMO=1` and end-to-end integration tests (requirements/invariants.md).
 /// Uses strictly fake data — never touches real bots or real session files.
 import Foundation
 
@@ -9,7 +9,7 @@ import Darwin
 import Glibc
 #endif
 
-/// One fake session served by `DemoDaemonServer` (A7: strictly fake data).
+/// One fake session served by `DemoDaemonServer` (requirements/invariants.md: strictly fake data).
 /// Mirrors the fields of a daemon `list` row the app reads: root sessions and
 /// subagents, live/saved/draft lifecycles, named and unnamed sessions (#24).
 public struct DemoSession: Sendable {
@@ -1255,7 +1255,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
         ])
     }
 
-    /// The fake model catalogue `get_available_models` serves (A7: fake data).
+    /// The fake model catalogue `get_available_models` serves (requirements/invariants.md: fake data).
     /// `contextWindow` is optional on the wire: most entries omit it (the
     /// older-daemon shape), `demo-flash-2` reports a small window so the
     /// context-exceeds-window warning can be exercised in demo mode (#89).

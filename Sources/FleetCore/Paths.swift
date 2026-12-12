@@ -1,4 +1,4 @@
-/// Runtime path resolution (requirements/architecture.md A2).
+/// Runtime path resolution (requirements/system/platform.md).
 ///
 /// No absolute or user-specific path is ever hard-coded: the agent directory
 /// comes from the environment or the user's home directory.
@@ -20,7 +20,7 @@ public enum AgentPaths {
     }
 
     /// A session's transcript file, `<agent dir>/sessions/<sessionId>.jsonl`.
-    /// Only ever read, never written (A7: all changes go through the daemon).
+    /// Only ever read, never written (requirements/invariants.md: all changes go through the daemon).
     public static func transcriptURL(sessionId: String, agentDirectory: URL = AgentPaths.agentDirectory()) -> URL {
         agentDirectory
             .appendingPathComponent("sessions", isDirectory: true)

@@ -135,7 +135,7 @@ final class AppRuntime {
 
     /// Issue #49: the menu/monitor entry point for New Session — create right
     /// away in the home directory with the daemon default model; on failure
-    /// the options sheet opens with the error inline (P9).
+    /// the options sheet opens with the error inline (requirements/ui/sidebar/new-session.md).
     func quickCreateNewSession() {
         guard let viewModel else { return }
         newSessionFlow.quickCreate(viewModel: viewModel)
@@ -171,7 +171,7 @@ struct PrimeFleetApp: App {
         .commands {
             // Issue #49: the default File > New Window item also claims Cmd+N,
             // and the first menu match wins — Cmd+N would open a duplicate
-            // window instead of quick-creating. The app is one window (P1),
+            // window instead of quick-creating. The app is one window (requirements/ui.md),
             // so the item is removed and Cmd+N stays with Sidebar > New
             // Session.
             CommandGroup(replacing: .newItem) {}

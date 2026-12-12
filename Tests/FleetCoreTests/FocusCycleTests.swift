@@ -165,7 +165,7 @@ func escapeWhileIdleOnlyHandlesLeavingTheVoiceButton(current: AppFocusTarget?) {
     ) == .cancelRecording)
 }
 
-// MARK: - Subagent tree stop in Tab cycle and Escape (P10)
+// MARK: - Subagent tree stop in Tab cycle and Escape (requirements/ui/keyboard.md)
 
 @Test func subagentTreeParticipatesInTabCycleWhenVisible() {
     let stops: [AppFocusTarget] = [.composer, .voiceButton, .subagentTree, .sidebar]

@@ -2,9 +2,9 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// The subagent tree panel's FleetCore model (issue #50, requirements/product.md
-// P10): tree building from roster rows (parent-path linkage, depth 2, offline
-// roots and children, orphans, spawn order), the two-axis outcome mapping, the
+// The subagent tree panel's FleetCore model (issue #50,
+// requirements/system/subagents.md): tree building from roster rows (parent-path linkage, depth 2,
+// offline roots and children, orphans, spawn order), the two-axis outcome mapping, the
 // folded row layout, counts, the red-dot rule and the view-model glue. All rows
 // are fake; no real daemon or session file is ever touched.
 
@@ -875,7 +875,7 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
     vm.stop()
 }
 
-// MARK: - Keyboard cursor navigation (P10)
+// MARK: - Keyboard cursor navigation (requirements/ui/inspector/subagent-tree.md)
 
 @Test func subagentTreeNavigationMovesCursorAndActivatesNodesAndFolds() {
     let root = SubagentNode(

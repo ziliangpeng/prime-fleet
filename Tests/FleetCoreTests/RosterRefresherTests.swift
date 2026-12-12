@@ -6,7 +6,7 @@ import Testing
 import Darwin
 #endif
 
-// The periodic refresh driver (P2) and the production session lister.
+// The periodic refresh driver (requirements/system/roster.md) and the production session lister.
 // All daemon interaction goes through fakes; no real daemon is contacted.
 
 private final class UpdateRecorder: @unchecked Sendable {

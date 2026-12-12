@@ -317,7 +317,7 @@ private func waitBriefly(
     let entry = offlineEntry()
     _ = try await coordinator.wake(entry: entry)
 
-    // A rebirth (same key, new session id) drops the woken state (P2).
+    // A rebirth (same key, new session id) drops the woken state (requirements/system/identity.md).
     let reborn = offlineEntry(sessionId: "fake-session-gamma-2")
     let rows = coordinator.applyingOverlay(list: .bots, previous: [entry.key: entry], next: [entry.key: reborn])
     #expect(rows[entry.key]?.isOnline == false)

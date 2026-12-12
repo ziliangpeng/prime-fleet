@@ -2,7 +2,7 @@ import AppKit
 import FleetCore
 
 /// Intercepts plain Control-Tab anywhere in the app and toggles the sidebar
-/// between Bots and Sessions (product.md P4, issue #24).
+/// between Bots and Sessions (requirements/ui/keyboard.md, issue #24).
 ///
 /// A local `NSEvent` monitor for `.keyDown` sees each key event before
 /// `sendEvent` dispatches it, so this works even while the composer

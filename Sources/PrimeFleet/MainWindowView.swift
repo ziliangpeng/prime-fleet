@@ -2,7 +2,7 @@ import AppKit
 import FleetCore
 import SwiftUI
 
-/// The main window shell (P1): hosts the New Session sheet (issue #27),
+/// The main window shell (requirements/ui.md): hosts the New Session sheet (issue #27),
 /// the window-level key monitors, and the single window root view
 /// (`QuietInstrumentRootView`, issue #241). The shell owns `AppRuntime`-level
 /// state, `VoiceClipPlayer`, `WindowFocusState`, `FocusCycleKeyMonitor`,

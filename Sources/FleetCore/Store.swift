@@ -1,4 +1,4 @@
-/// state.json persistence (requirements/architecture.md A6).
+/// state.json persistence (requirements/system/persistence.md).
 import Foundation
 
 /// Reads and writes the app state file. Missing or corrupt file → empty state, never a crash.

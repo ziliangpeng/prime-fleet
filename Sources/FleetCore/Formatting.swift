@@ -1,5 +1,7 @@
 /// Pure display formatting helpers for sidebar timestamps, activity durations,
-/// and compaction token counts (requirements/product.md P4, P5).
+/// and compaction token counts (requirements/ui/sidebar/rows.md,
+/// requirements/ui/conversation/activity-trace.md,
+/// requirements/ui/conversation/transcript.md).
 import Foundation
 
 /// Short relative timestamp for sidebar rows (`now`, `2m`, `1h`, `3d`, `1y`).
@@ -50,7 +52,7 @@ public enum DurationFormat {
 
 /// Compact subagent elapsed/span formatting that retains seconds at every
 /// duration (`0s`, `42s`, `1m 05s`, `1h 05m 09s`) for tabular-digit ticking
-/// in the subagent tree and child header (issue #244, P10).
+/// in the subagent tree and child header (issue #244, requirements/ui/inspector/subagent-tree.md).
 /// Kept separate from `DurationFormat` so activity-trace durations stay unchanged.
 public enum SubagentDurationFormat {
     public static func format(_ seconds: TimeInterval) -> String {

@@ -1,7 +1,7 @@
 /// Runtime status decoded from a daemon `list` row (issue #32) and the
 /// one-line format shown under the input bar: model, thinking level, current
 /// activity detail, running subagents, cron, queued messages and usage
-/// (requirements/product.md P5; docs/daemon-protocol.md).
+/// (requirements/ui/status-line.md; docs/daemon-protocol.md).
 ///
 /// Every field is optional so older daemons whose `list` rows lack them keep
 /// working: a row with none of these fields decodes to `nil` and the status

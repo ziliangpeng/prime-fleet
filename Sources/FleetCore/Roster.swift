@@ -1,10 +1,10 @@
 /// The roster (issue #3, extended by #24): active `fleet.json` entries and
 /// non-bot root sessions, both merged from the daemon's session list, plus
-/// the periodic refresh driver (requirements P2, P4; A2, A4).
+/// the periodic refresh driver (requirements/system/roster.md).
 import Foundation
 
 /// One session of the daemon's `list` roster, same data as
-/// `prime-agent list --all --json` (A4, #24). Only the fields the roster
+/// `prime-agent list --all --json` (requirements/system/roster.md, #24). Only the fields the roster
 /// merges need.
 public struct DaemonSessionInfo: Equatable, Sendable {
     public let activeSessionId: String
@@ -171,7 +171,7 @@ private final class ISO8601Formatters: @unchecked Sendable {
 }
 
 /// Anything that can produce the daemon's live session list, so tests inject
-/// fakes and never talk to a real daemon (A7).
+/// fakes and never talk to a real daemon (requirements/invariants.md).
 public protocol SessionLister: Sendable {
     func listSessions() async throws -> [DaemonSessionInfo]
 }
@@ -236,7 +236,7 @@ public struct DaemonSessionLister: SessionLister {
     }
 }
 
-/// Pure merge (A4): active fleet entries × daemon session list → bot rows.
+/// Pure merge (requirements/system/roster.md): active fleet entries × daemon session list → bot rows.
 /// A bot is online when the daemon reports a live worker for its session (the
 /// list includes saved sessions too). `offlineLastActivity` supplies the
 /// last-activity time for offline bots (their transcript file's modification
@@ -347,7 +347,7 @@ public struct RosterSnapshot: Equatable, Sendable {
     /// The daemon's raw `list` rows, subagents included: the source of the
     /// subagent tree panel (issue #50). Retained when a failure reuses known rows.
     public let rawSessions: [DaemonSessionInfo]
-    /// Renames the current roster implies (A6); the caller migrates its
+    /// Renames the current roster implies (requirements/system/identity.md); the caller migrates its
     /// state records with `AppState.applyRenames`.
     public let renames: [Rename]
     public let fetchedAt: Date
@@ -402,7 +402,7 @@ public enum RosterFailure: Equatable, Sendable, CustomStringConvertible {
 
 /// Merges `fleet.json` with the daemon session list on demand, producing both
 /// sidebar lists (bots and non-bot sessions, #24). On any error the last good
-/// rows and renames are kept and the failure is reported (A4), so the sidebar
+/// rows and renames are kept and the failure is reported (requirements/system/roster.md), so the sidebar
 /// never goes blank because the daemon hiccuped.
 public final class RosterService: @unchecked Sendable {
     public let fleetFile: FleetFile
@@ -490,7 +490,7 @@ public final class RosterService: @unchecked Sendable {
     }
 }
 
-/// The periodic roster refresh driver (P2): refresh, deliver, wait, repeat.
+/// The periodic roster refresh driver (requirements/system/roster.md): refresh, deliver, wait, repeat.
 /// The wait comes from an interval provider so the UI can slow the cycle down
 /// (3 s while frontmost, 15 s otherwise) without FleetCore knowing why.
 public final class RosterRefresher: @unchecked Sendable {

@@ -3,7 +3,7 @@ import Testing
 @testable import FleetCore
 
 // View-model unit tests and end-to-end fake-daemon integration tests for issue #6
-// (requirements/product.md P1–P5; architecture.md A2–A7).
+// (requirements/system.md).
 // All daemon interactions go through fakes; no real daemon is ever contacted.
 
 private func makeTempDir(_ prefix: String = "pf-vm") -> URL {
@@ -840,7 +840,7 @@ private struct NoopSessionSender: SessionSender {
     #expect(!vm.isUnread("bot-alpha"))
     #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
 
-    // Selecting bot-beta clears its unread dot and does NOT reorder Recent (P3, P4).
+    // Selecting bot-beta clears its unread dot and does NOT reorder Recent (requirements/ui/sidebar.md, requirements/system/roster.md).
     vm.select("bot-beta")
     #expect(!vm.isUnread("bot-beta"))
     #expect(vm.recentEntries.map(\.key) == ["bot-beta", "bot-alpha"])
@@ -948,7 +948,7 @@ private struct NoopSessionSender: SessionSender {
         Issue.record("expected daemonUnreachable rosterFailure")
     }
 
-    // App foreground/background cadence switches between 3s and 15s (P2).
+    // App foreground/background cadence switches between 3s and 15s (requirements/system/roster.md).
     vm.setAppActive(false)
     #expect(vm.currentRefreshInterval == RosterRefresher.backgroundInterval)
     vm.setAppActive(true)
@@ -1206,7 +1206,7 @@ private struct NoopSessionSender: SessionSender {
     vm.stop()
 }
 
-// MARK: - Cmd+1…9 shortcut numbers shown while Command is held (issue #22, P4)
+// MARK: - Cmd+1…9 shortcut numbers shown while Command is held (issue #22, requirements/ui/keyboard.md)
 
 @Test @MainActor func shortcutNumbersMatchCmdPlusNTargets() async throws {
     let dir = makeTempDir("pf-shortcut")
