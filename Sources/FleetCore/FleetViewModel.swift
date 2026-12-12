@@ -341,10 +341,14 @@ public final class FleetViewModel {
     /// The temporary WAV of the current voice recording (issue #115),
     /// deleted on every exit path (sent, cancelled, failed).
     private var voiceAudioURL: URL?
-    /// The row key whose clips are currently loaded from the store (issue
-    /// #127); the selection-sync only reloads when this changes, so roster
-    /// refreshes never re-read the clip index.
-    private var loadedVoiceClipsKey: String?
+    private struct VoiceClipSelection: Equatable {
+        let row: SidebarEntryID
+        let sessionId: String
+    }
+
+    private var loadedVoiceClipSelection: VoiceClipSelection?
+    // Transcriptions follow the clip across sidebar aliases and reloads.
+    private var transcribingVoiceClips: [String: VoiceClipItem] = [:]
     private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
@@ -1236,6 +1240,7 @@ public final class FleetViewModel {
             clip = try voiceClipStore.save(
                 wavData: try Data(contentsOf: audioURL),
                 targetKey: target.key,
+                sessionId: target.sessionId,
                 timestamp: now()
             )
         } catch {
@@ -1255,9 +1260,17 @@ public final class FleetViewModel {
         voiceAudioURL = nil
         voiceInputState = .idle
         clip.isTranscribing = true
-        voiceClipsByKey[target.key, default: []].append(clip)
-        voiceClipsRevision &+= 1
         launchVoiceTranscription(clip: clip, target: target)
+        if entriesByList[target.kind]?[target.key]?.sessionId == target.sessionId {
+            voiceClipsByKey[target.key, default: []].append(clip)
+            voiceClipsRevision &+= 1
+        }
+        // If the recorded session is now open under another sidebar key,
+        // reload that projection so it gets the newly saved clip as well.
+        if let entry = selectedEntry, entry.sessionId == target.sessionId, entry.listID != target.listID {
+            loadedVoiceClipSelection = nil
+            syncVoiceClipsForSelection()
+        }
     }
 
     /// Awaits every pending voice transcription task (issue #127), oldest
@@ -1282,25 +1295,26 @@ public final class FleetViewModel {
         else { return }
 
         guard FileManager.default.fileExists(atPath: clip.audioURL.path) else {
-            recordVoiceClipFailure("Audio file is no longer available", clipID: clipID, targetKey: key)
+            recordVoiceClipFailure("Audio file is no longer available", clipID: clipID)
             return
         }
         let target = entriesByList[visibleList]?[key]
             ?? SidebarListKind.allCases.lazy.compactMap { self.entriesByList[$0]?[key] }.first
-        guard let target else {
-            recordVoiceClipFailure(voiceInputErrorMessage(VoiceInputError.targetMissing), clipID: clipID, targetKey: key)
+        guard let target, clip.sessionId == nil || clip.sessionId == target.sessionId else {
+            recordVoiceClipFailure(voiceInputErrorMessage(VoiceInputError.targetMissing), clipID: clipID)
             return
         }
 
         voiceInputError = nil
-        updateVoiceClip(clipID: clipID, targetKey: key) {
-            $0.isTranscribing = true
-            $0.transcriptionError = nil
-        }
-        launchVoiceTranscription(clip: clip, target: target)
+        var retry = clip
+        retry.isTranscribing = true
+        retry.transcriptionError = nil
+        updateVoiceClip(clipID: clipID) { $0 = retry }
+        launchVoiceTranscription(clip: retry, target: target)
     }
 
     private func launchVoiceTranscription(clip: VoiceClipItem, target: SidebarEntry) {
+        transcribingVoiceClips[clip.id] = clip
         voiceTranscriptionTasks.append(
             Task { [weak self] in
                 await self?.transcribeAndDeliver(clip: clip, target: target)
@@ -1310,7 +1324,8 @@ public final class FleetViewModel {
 
     private func transcribeAndDeliver(clip: VoiceClipItem, target: SidebarEntry) async {
         defer {
-            updateVoiceClip(clipID: clip.id, targetKey: target.key) { $0.isTranscribing = false }
+            updateVoiceClip(clipID: clip.id) { $0.isTranscribing = false }
+            transcribingVoiceClips.removeValue(forKey: clip.id)
         }
         let startedAt = now()
         var elapsed: TimeInterval?
@@ -1328,6 +1343,11 @@ public final class FleetViewModel {
             if let wake = activeWakeTasks[target.listID] {
                 await wake.task.value
             }
+            // A reborn bot can reuse the row key, but must not receive a
+            // transcript recorded for the previous session.
+            guard entriesByList[target.kind]?[target.key]?.sessionId == target.sessionId else {
+                throw VoiceInputError.targetMissing
+            }
             // Use the typed send pipeline without touching the unsent draft.
             switch await deliverMessage(
                 text,
@@ -1337,7 +1357,7 @@ public final class FleetViewModel {
                 draftToRestoreOnFailure: nil
             ) {
             case .sent:
-                updateVoiceClip(clipID: clip.id, targetKey: target.key) {
+                updateVoiceClip(clipID: clip.id) {
                     $0.transcriptionDuration = duration
                     $0.transcriptionError = nil
                 }
@@ -1349,19 +1369,19 @@ public final class FleetViewModel {
             case .failed(let error):
                 recordVoiceClipFailure(
                     "Could not deliver transcript: \(error)",
-                    clipID: clip.id, targetKey: target.key, duration: elapsed
+                    clipID: clip.id, duration: elapsed
                 )
             }
         } catch {
-            recordVoiceClipFailure(voiceInputErrorMessage(error), clipID: clip.id, targetKey: target.key, duration: elapsed)
+            recordVoiceClipFailure(voiceInputErrorMessage(error), clipID: clip.id, duration: elapsed)
         }
     }
 
     private func recordVoiceClipFailure(
-        _ error: String, clipID: String, targetKey: String, duration: TimeInterval? = nil
+        _ error: String, clipID: String, duration: TimeInterval? = nil
     ) {
         voiceInputError = error
-        updateVoiceClip(clipID: clipID, targetKey: targetKey) {
+        updateVoiceClip(clipID: clipID) {
             $0.transcriptionError = error
             if let duration { $0.transcriptionDuration = duration }
         }
@@ -1370,29 +1390,31 @@ public final class FleetViewModel {
 
     /// Updates one in-memory clip (issue #127) and bumps the revision so
     /// the merged transcript re-renders.
-    private func updateVoiceClip(clipID: String, targetKey: String, mutate: (inout VoiceClipItem) -> Void) {
-        guard var clips = voiceClipsByKey[targetKey],
-            let position = clips.firstIndex(where: { $0.id == clipID })
-        else { return }
-        mutate(&clips[position])
-        voiceClipsByKey[targetKey] = clips
-        voiceClipsRevision &+= 1
+    private func updateVoiceClip(clipID: String, mutate: (inout VoiceClipItem) -> Void) {
+        if var active = transcribingVoiceClips[clipID] {
+            mutate(&active)
+            transcribingVoiceClips[clipID] = active
+        }
+        for key in Array(voiceClipsByKey.keys) {
+            guard var clips = voiceClipsByKey[key],
+                let position = clips.firstIndex(where: { $0.id == clipID })
+            else { continue }
+            mutate(&clips[position])
+            voiceClipsByKey[key] = clips
+            voiceClipsRevision &+= 1
+        }
     }
 
-    /// Loads the selected row's clips from the store (issue #127). Guarded
-    /// by the loaded key, so it is cheap to call from every selection
-    /// change and roster refresh; a clip recorded mid-session for the
-    /// selected row is appended directly and never reloaded away.
+    /// Loads the selected row's clips when its row or durable session changes.
     private func syncVoiceClipsForSelection() {
-        let key = selectedKeys[visibleList]
-        guard key != loadedVoiceClipsKey else { return }
-        loadedVoiceClipsKey = key
-        guard let key else { return }
-        // The store has no in-flight state. Keep active attempts when the
-        // user switches away and back while a task is suspended.
-        let active = Dictionary(uniqueKeysWithValues: (voiceClipsByKey[key] ?? [])
-            .filter(\.isTranscribing).map { ($0.id, $0) })
-        voiceClipsByKey[key] = voiceClipStore.clips(forKey: key).map { active[$0.id] ?? $0 }
+        let entry = selectedEntry
+        let selection = entry.map { VoiceClipSelection(row: $0.listID, sessionId: $0.sessionId) }
+        guard selection != loadedVoiceClipSelection else { return }
+        loadedVoiceClipSelection = selection
+        guard let entry else { return }
+        voiceClipsByKey[entry.key] = voiceClipStore.clips(forKey: entry.key, sessionId: entry.sessionId)
+            .map { transcribingVoiceClips[$0.id] ?? $0 }
+        voiceClipsRevision &+= 1
     }
 
     /// Clears the inline voice input error (issue #115).
@@ -2910,8 +2932,7 @@ public final class FleetViewModel {
                 stateChanged = true
             }
         }
-        // The selected row's voice clips load once per selection change
-        // (issue #127): the guard inside skips the unchanged refreshes.
+        // Also reload when a selected bot keeps its key but changes session.
         syncVoiceClipsForSelection()
 
         // Update unread indicators across both lists.

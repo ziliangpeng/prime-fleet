@@ -50,6 +50,8 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
     /// Normalized 0…1 peak bars extracted from the recorded 16-bit PCM WAV.
     public let waveform: [Float]
     public let timestamp: Date
+    /// Durable session that owns this clip; absent in older indexes.
+    public let sessionId: String?
     /// Elapsed transcription wall time, `nil` until transcription succeeds.
     public var transcriptionDuration: TimeInterval?
     public var transcriptionError: String?
@@ -66,6 +68,7 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
         duration: TimeInterval,
         waveform: [Float],
         timestamp: Date,
+        sessionId: String? = nil,
         transcriptionDuration: TimeInterval? = nil,
         transcriptionError: String? = nil,
         isTranscribing: Bool = false
@@ -75,6 +78,7 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
         self.duration = duration
         self.waveform = waveform
         self.timestamp = timestamp
+        self.sessionId = sessionId
         self.transcriptionDuration = transcriptionDuration
         self.transcriptionError = transcriptionError
         self.isTranscribing = isTranscribing

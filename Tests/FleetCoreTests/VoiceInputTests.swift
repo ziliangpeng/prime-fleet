@@ -166,6 +166,33 @@ private final class EmptyTranscriptAttacher: SessionAttacher, @unchecked Sendabl
     }
 }
 
+private struct RebirthTranscriptAttacher: SessionAttacher {
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let start = activeSessionId == "live-alpha-new" ? "2026-03-01T10:00:00Z" : "2026-03-01T09:00:00Z"
+        return AttachResult(
+            snapshot: DaemonSnapshot(
+                activeSessionId: activeSessionId,
+                sessionFile: "/tmp/\(activeSessionId).jsonl",
+                snapshot: .object([:]),
+                messages: [.object([
+                    "role": .string("user"),
+                    "content": .string("Fake start prompt"),
+                    "timestamp": .string(start),
+                ])],
+                lastEventSequence: 1,
+                lastEventGeneration: "g1",
+                chunkCount: 1
+            ),
+            handle: NoopVoiceHandle()
+        )
+    }
+}
+
 private struct NoopVoiceHandle: AttachedSessionHandle {
     func startDeliveringEvents() {}
     func detach() async {}
@@ -1213,6 +1240,76 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(store.clips(forKey: key).first?.transcriptionError == missing.transcriptionError)
     #expect(vm.voiceTranscriptionTasks.isEmpty)
     #expect(transcriber.calls.isEmpty)
+}
+
+@Test @MainActor func rebirthRescopesTheSelectedBotsClipsAndTheirDelivery() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let key = "bot-alpha"
+    let oldID = "fake-session-alpha"
+    let newID = "fake-session-alpha-new"
+    let lister = FakeVoiceLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: oldID, hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "live-alpha-new", sessionId: newID, hasLiveWorker: true),
+    ])
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .success("Fake voice transcript.")
+    transcriber.onCall = { for await _ in gate.stream {} }
+    let sender = FakeVoiceSender()
+    let clock = FakeClock(isoDate("2026-03-01T09:10:00Z"))
+    let clips = VoiceClipStore(baseDirectory: dir)
+    let legacy = try clips.save(
+        wavData: makeWavData(samples: [1_000]), targetKey: key, timestamp: clock.now()
+    )
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: FakeVoiceRecorder(), transcriber: transcriber, sender: sender,
+        withVoiceInput: true, voiceClipStore: clips, now: { clock.now() },
+        attacher: RebirthTranscriptAttacher(), lister: lister
+    )
+    defer { vm.stop() }
+    vm.select(key)
+    #expect(await waitUntil { vm.connectionState == .attached })
+    #expect(vm.conversationItems.contains { $0.id == legacy.id })
+    vm.startVoiceRecording(for: try #require(vm.selectedEntry))
+    await vm.stopAndSendVoiceRecording()
+    let old = try #require(clips.clips(forKey: oldID, sessionId: oldID).first)
+    #expect(await waitUntil { transcriber.calls.count == 1 })
+    #expect(voiceClips(in: vm.conversationItems).first { $0.id == old.id }?.isTranscribing == true)
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha-new", "status": "active"}
+    """#)
+    await vm.refreshNow()
+    #expect(vm.selectedKey == key)
+    #expect(vm.selectedEntry?.sessionId == newID)
+    #expect(!vm.conversationItems.contains { $0.id == old.id })
+    #expect(await waitUntil { vm.connectionState == .attached })
+    #expect(voiceClips(in: vm.conversationItems).isEmpty)
+
+    // Completing the old in-flight transcription cannot send to the reborn bot.
+    gate.continuation.finish()
+    await vm.awaitPendingVoiceTranscriptions()
+    #expect(sender.recordedSends().isEmpty)
+    #expect(FileManager.default.fileExists(atPath: old.audioURL.path))
+    #expect(FileManager.default.fileExists(atPath: legacy.audioURL.path))
+
+    clock.advance(3_600)
+    vm.startVoiceRecording(for: try #require(vm.selectedEntry))
+    await vm.stopAndSendVoiceRecording()
+    await vm.awaitPendingVoiceTranscriptions()
+    let current = try #require(clips.clips(forKey: newID, sessionId: newID).first)
+    #expect(current.sessionId == newID)
+    #expect(voiceClips(in: vm.conversationItems).map(\.id) == [current.id])
+    #expect(sender.recordedSends() == [
+        .init(activeSessionId: "live-alpha-new", message: "Fake voice transcript.", mode: .steer)
+    ])
+
+    vm.setVisibleList(.sessions)
+    vm.select(oldID)
+    #expect(await waitUntil { vm.connectionState == .attached })
+    #expect(voiceClips(in: vm.conversationItems).map(\.id) == [old.id])
 }
 
 @Test @MainActor func failedVoiceDeliveryStaysRetryableAndRetryWakesTheNowOfflineRow() async throws {

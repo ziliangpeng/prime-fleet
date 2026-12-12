@@ -124,6 +124,11 @@ Records of retired bots are kept. If a roster entry lists `previousNames`, recor
 to the new name.
 
 The voice clip store keeps WAV files and an `index.json` in the configured `voiceClipsDirectory`.
+New index entries record the durable `sessionId` alongside `targetKey`. Look up tagged clips
+by durable session id across sidebar lists. Older entries without `sessionId` remain readable
+and match `targetKey`; the conversation projection applies the legacy timestamp cutoff (P5).
+A roster refresh reloads the selected row's clips when its durable session id changes.
+Rebirth does not modify or delete stored clips.
 Missing or blank uses `voice-clips/` next to `state.json`; expand a leading `~/` against the current
 user's home. `voiceClipsMaxCount` bounds the number of retained clips across all rows (default
 200, minimum 1); pruning evicts the oldest clips and their WAV files. Optional `voiceInput`

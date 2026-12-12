@@ -130,10 +130,18 @@ public enum WAVAudio {
 /// transcript's own user message (delivered after the clip was recorded)
 /// therefore follows its clip.
 public enum VoiceClipMerge {
+    private static let legacyClipGrace: TimeInterval = 60
+
     public static func items(clips: [VoiceClipItem], into base: [ConversationItem]) -> [ConversationItem] {
         guard !clips.isEmpty else { return base }
+        // Older indexes lack a session id. Keep first-message recordings
+        // just before the transcript starts, but hide earlier legacy clips.
+        let cutoff = base.lazy.compactMap(\.timestamp).min()?.addingTimeInterval(-legacyClipGrace)
+        let eligible = cutoff.map { cutoff in
+            clips.filter { $0.sessionId != nil || $0.isTranscribing || $0.timestamp >= cutoff }
+        } ?? clips
         // Stable sort: clips recorded in one batch keep their order.
-        var pending = clips.sorted { $0.timestamp < $1.timestamp }
+        var pending = eligible.sorted { $0.timestamp < $1.timestamp }
         var merged: [ConversationItem] = []
         merged.reserveCapacity(base.count + pending.count)
         for item in base {
@@ -253,6 +261,7 @@ public struct VoiceClipStore: Sendable {
     struct StoredClip: Codable, Equatable, Sendable {
         let id: String
         let targetKey: String
+        let sessionId: String?
         let timestamp: Date
         let duration: TimeInterval
         let waveform: [Float]
@@ -267,12 +276,17 @@ public struct VoiceClipStore: Sendable {
 
     // MARK: - Reading
 
-    /// The clips recorded for `targetKey`, oldest first (issue #127). A
-    /// missing or corrupt index reads as no clips.
-    public func clips(forKey targetKey: String) -> [VoiceClipItem] {
+    /// The clips for this session, oldest first. Legacy clips (or queries
+    /// without a session id) match on the original sidebar key.
+    public func clips(forKey targetKey: String, sessionId: String? = nil) -> [VoiceClipItem] {
         loadIndex()
             .clips
-            .filter { $0.targetKey == targetKey }
+            .filter { clip in
+                if let sessionId, !sessionId.isEmpty, let owner = clip.sessionId, !owner.isEmpty {
+                    return owner == sessionId
+                }
+                return clip.targetKey == targetKey
+            }
             .sorted { $0.timestamp < $1.timestamp }
             .map(item)
     }
@@ -287,6 +301,7 @@ public struct VoiceClipStore: Sendable {
             duration: stored.duration,
             waveform: stored.waveform,
             timestamp: stored.timestamp,
+            sessionId: stored.sessionId.flatMap { $0.isEmpty ? nil : $0 },
             transcriptionDuration: stored.transcriptionDuration,
             transcriptionError: stored.transcriptionError
         )
@@ -304,7 +319,9 @@ public struct VoiceClipStore: Sendable {
     /// audio bytes are saved verbatim — an unparseable file still yields a
     /// clip with a zero duration and flat bars rather than an error.
     @discardableResult
-    public func save(wavData: Data, targetKey: String, timestamp: Date) throws -> VoiceClipItem {
+    public func save(
+        wavData: Data, targetKey: String, sessionId: String? = nil, timestamp: Date
+    ) throws -> VoiceClipItem {
         let id = UUID().uuidString
         try FileManager.default.createDirectory(at: clipsDirectory, withIntermediateDirectories: true)
         let fileURL = clipsFileURL(id: id)
@@ -312,25 +329,19 @@ public struct VoiceClipStore: Sendable {
 
         let analysis = WAVAudio.analyze(wavData, barCount: VoiceClipStore.waveformBarCount)
         var index = loadIndex()
-        index.clips.append(
-            StoredClip(
-                id: id,
-                targetKey: targetKey,
-                timestamp: timestamp,
-                duration: analysis.duration,
-                waveform: analysis.waveform,
-                transcriptionDuration: nil
-            )
-        )
-        prune(&index)
-        try saveIndex(index)
-        return VoiceClipItem(
+        let stored = StoredClip(
             id: id,
-            audioURL: fileURL,
+            targetKey: targetKey,
+            sessionId: sessionId.flatMap { $0.isEmpty ? nil : $0 },
+            timestamp: timestamp,
             duration: analysis.duration,
             waveform: analysis.waveform,
-            timestamp: timestamp
+            transcriptionDuration: nil
         )
+        index.clips.append(stored)
+        prune(&index)
+        try saveIndex(index)
+        return item(stored)
     }
 
     /// Records a clip's elapsed transcription time (issue #127) in the
