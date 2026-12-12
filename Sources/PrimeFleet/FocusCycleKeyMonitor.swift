@@ -29,6 +29,8 @@ final class FocusCycleKeyMonitor {
 
     private final class MonitorTokens: @unchecked Sendable {
         var eventMonitor: Any?
+        var mouseMonitor: Any?
+        var resignKeyObserver: (any NSObjectProtocol)?
     }
 
     /// Handles one key-down event: true means swallow it, false lets AppKit
@@ -66,15 +68,37 @@ final class FocusCycleKeyMonitor {
         // field editors inside `TextField`s (the subagent panel's filter
         // field) and wrongly apply composer Tab behavior there.
         let composerTextView = window.firstResponder as? ComposerTextView
+        let textViewResponder = window.firstResponder as? NSTextView
+        let isOtherActiveTextResponder = composerTextView == nil
+            && textViewResponder.map { $0.isEditable || $0.selectedRange().length > 0 } == true
         let current: AppFocusTarget?
         if composerTextView != nil {
             current = .composer
             // The user clicked back into the text box with the mouse: the
-            // mic-button focus flag dies immediately (issue #123).
-            focusState.isVoiceButtonFocused = false
+            // mic-button and trace focus flags die immediately (issues #123, #242).
+            focusState.clearVoiceButtonFocus()
+            focusState.clearActivityTraceFocus()
+        } else if isOtherActiveTextResponder {
+            // Another editable field (subagent filter, BTW draft, etc.) or an
+            // active transcript text selection owns focus: clear stale
+            // transient mic and trace focus atomically so Space/Return/Esc
+            // behave natively and never activate mic or trace.
+            focusState.clearVoiceButtonFocus()
+            focusState.clearActivityTraceFocus()
+            current = focusState.appFocus
         } else if focusState.isVoiceButtonFocused {
             current = .voiceButton
+        } else if focusState.focusedActivityTraceControl != nil {
+            current = .activityTrace
         } else {
+            // If `appFocus` still holds a transient stop without its active
+            // owner, clear it atomically so later keys never see a stale stop.
+            if focusState.appFocus == .activityTrace {
+                focusState.clearActivityTraceFocus()
+            }
+            if focusState.appFocus == .voiceButton {
+                focusState.clearVoiceButtonFocus()
+            }
             current = focusState.appFocus
         }
 
@@ -102,20 +126,50 @@ final class FocusCycleKeyMonitor {
             let composer = hasComposer()
             let sidebar = hasSidebar()
             let subagentTree = hasSubagentTree()
-            let target = tab == .plain
+            let activityTrace = !focusState.activityTraceControls.isEmpty
+            let isForward = tab == .plain
+
+            // While focus is inside the transcript's activity trace, Tab /
+            // Shift+Tab step through its visible controls and exit cleanly at
+            // the boundary into the adjacent app focus stop (issue #242).
+            if current == .activityTrace, activityTrace,
+               let nextControl = ActivityTraceDisclosureState.stepFocus(
+                   from: focusState.focusedActivityTraceControl,
+                   in: focusState.activityTraceControls,
+                   forward: isForward
+               )
+            {
+                focusState.focusActivityTrace(nextControl)
+                return true
+            }
+
+            let target = isForward
                 ? AppFocusCycle.next(
                     from: current,
                     hasComposer: composer,
                     hasSidebar: sidebar,
-                    hasSubagentTree: subagentTree
+                    hasSubagentTree: subagentTree,
+                    hasActivityTrace: activityTrace
                 )
                 : AppFocusCycle.previous(
                     from: current,
                     hasComposer: composer,
                     hasSidebar: sidebar,
-                    hasSubagentTree: subagentTree
+                    hasSubagentTree: subagentTree,
+                    hasActivityTrace: activityTrace
                 )
             guard let target else { return false }
+            if target == .activityTrace,
+               let entryControl = ActivityTraceDisclosureState.stepFocus(
+                   from: nil,
+                   in: focusState.activityTraceControls,
+                   forward: isForward
+               )
+            {
+                focusState.focusActivityTrace(entryControl)
+            } else {
+                focusState.clearActivityTraceFocus()
+            }
             moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
             // Swallow the event so AppKit neither inserts a tab nor runs
             // its key-view focus move.
@@ -147,12 +201,23 @@ final class FocusCycleKeyMonitor {
                     in: window, focusState: focusState, setAppFocus: setAppFocus
                 )
                 return true
+            case .leaveActivityTrace:
+                if exitSideQuestionIfActive() { return true }
+                focusState.clearActivityTraceFocus()
+                if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() ? .composer : nil) {
+                    moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
+                } else {
+                    focusState.clearVoiceButtonFocus()
+                    window.makeFirstResponder(nil)
+                    setAppFocus(nil)
+                }
+                return true
             case .leaveSubagentTree:
                 if exitSideQuestionIfActive() { return true }
                 if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() ? .composer : nil) {
                     moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
                 } else {
-                    focusState.isVoiceButtonFocused = false
+                    focusState.clearVoiceButtonFocus()
                     window.makeFirstResponder(nil)
                     setAppFocus(nil)
                 }
@@ -162,14 +227,22 @@ final class FocusCycleKeyMonitor {
             }
         }
 
-        guard current == .voiceButton, flags.isEmpty else { return false }
-        // Space (49) or Return (36): start a recording, or stop the running
-        // one, transcribe, and auto-send. Swallowed so AppKit never scrolls
-        // or activates the button a second time. `isVoiceButtonFocused`
-        // stays true while recording, so the second Space/Return stops and
-        // sends (issue #123).
-        if keyCode == 49 || keyCode == 36 {
+        guard flags.isEmpty else { return false }
+        // Space (49) or Return (36) on the mic button: start a recording, or
+        // stop the running one, transcribe, and auto-send. Swallowed so AppKit
+        // never scrolls or activates the button a second time (issue #123).
+        if current == .voiceButton, keyCode == 49 || keyCode == 36 {
             activateVoiceButton()
+            return true
+        }
+        // Space (49) or Return (36) on a focused activity trace button: toggle
+        // that group or row reliably even with Full Keyboard Access off
+        // (issue #242).
+        if current == .activityTrace,
+           let control = focusState.focusedActivityTraceControl,
+           keyCode == 49 || keyCode == 36
+        {
+            focusState.activateActivityTraceControl?(control)
             return true
         }
         return false
@@ -191,10 +264,17 @@ final class FocusCycleKeyMonitor {
         setAppFocus: (AppFocusTarget?) -> Void
     ) {
         focusState.isVoiceButtonFocused = target == .voiceButton
-        if target == .voiceButton {
+        if target != .activityTrace {
+            focusState.clearActivityTraceFocus()
+            focusState.appFocus = target
+        }
+        if target == .voiceButton || target == .activityTrace {
             window.makeFirstResponder(nil)
         }
-        setAppFocus(target)
+        // Activity trace controls live inside the transcript with
+        // WindowFocusState as the single live owner; clear any other
+        // @FocusState target instead of writing an unbound .activityTrace.
+        setAppFocus(target == .activityTrace ? nil : target)
     }
 
     init(
@@ -234,12 +314,53 @@ final class FocusCycleKeyMonitor {
             return swallow ? nil : event
         }
         tokens.eventMonitor = monitor
+
+        // Any pointer click in the main window (text selection, clicking the
+        // background, or clicking another control) clears keyboard trace focus
+        // without swallowing the click, so Space/Return are never hijacked
+        // after genuine focus loss (issue #242).
+        tokens.mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
+            MainActor.assumeIsolated {
+                if event.window === NSApp.mainWindow {
+                    if focusState.activeTraceFocus != nil {
+                        focusState.clearActivityTraceFocus()
+                    }
+                    if focusState.isVoiceButtonFocused || focusState.appFocus == .voiceButton {
+                        focusState.clearVoiceButtonFocus()
+                    }
+                }
+            }
+            return event
+        }
+
+        // Resigning key window (app backgrounded or another window focused)
+        // clears keyboard trace focus cleanly (issue #242).
+        tokens.resignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            let resignedWindow = notification.object as? NSWindow
+            MainActor.assumeIsolated {
+                if resignedWindow === NSApp.mainWindow || resignedWindow == nil {
+                    focusState.clearActivityTraceFocus()
+                }
+            }
+        }
     }
 
     func stop() {
         if let eventMonitor = tokens.eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
             tokens.eventMonitor = nil
+        }
+        if let mouseMonitor = tokens.mouseMonitor {
+            NSEvent.removeMonitor(mouseMonitor)
+            tokens.mouseMonitor = nil
+        }
+        if let observer = tokens.resignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+            tokens.resignKeyObserver = nil
         }
     }
 
@@ -248,6 +369,12 @@ final class FocusCycleKeyMonitor {
         // the CommandKeyMonitor pattern.
         if let eventMonitor = tokens.eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
+        }
+        if let mouseMonitor = tokens.mouseMonitor {
+            NSEvent.removeMonitor(mouseMonitor)
+        }
+        if let observer = tokens.resignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 }

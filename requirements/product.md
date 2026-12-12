@@ -117,9 +117,21 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   when the pane cannot fit all columns at the readable minimum of 60 pt per column, plus gaps and insets.
 - Everything between two visible messages that is not user or assistant text (tool calls, tool results,
   subagent replies, heartbeats, messages from other agents, thinking) collapses into one line
-  `▸ ran N tools` that expands to one line per event and, on a second click, the full content
-  (truncated to a sane length). The collapsed summary shows thinking time separately from tool
-  time when those durations are known.
+  `▸ ran N tools` with two independent disclosure levels in both root and read-only child transcripts:
+  the group header toggles only the compact single-line event list (closed by default; first open shows
+  compact rows with no auto-opening for errors or newly arrived rows and no bulk expand-all), and each
+  eligible row independently toggles its own selectable detail card (truncated to a sane length) rendered
+  outside the row button so selecting text never toggles the row. Multiple rows may be open at once.
+  Closing and reopening a group in the same session restores its opened rows; switching sessions clears
+  disclosure state, and nothing persists to disk. A running row may open before detail arrives (showing a
+  running placeholder) and updates in place while streaming; a finished row with empty detail is not
+  interactive. Rows keep single-line titles, leading `⌘` tool and `✦` thinking glyphs, unchanged other
+  glyphs, timing, and error indicators, and a fixed-width trailing chevron slot so durations stay aligned.
+  Group and row buttons are keyboard-operable (Tab / Shift+Tab entry, traversal, and clean exit, Space /
+  Return activation, Escape to leave trace focus, without trapping Tab or altering composer/voice/subagent
+  tree/sidebar shortcuts) and expose kind, title, duration, and expanded/collapsed state to assistive
+  technology. The collapsed summary shows thinking time separately from tool time when those durations
+  are known.
 - The first user message of a session (the bot's start prompt) is collapsed into `▸ session start prompt`.
 - A compaction shows as a thin divider `context compacted`.
 - Failed or aborted assistant turns show a short red line with the error.
@@ -286,9 +298,11 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   opens right away (an existing draft is never overwritten). `Esc` closes an open popover
   (keeping the text); with the popover closed it unfocuses the composer and returns focus
   to the sidebar when visible, so the arrow keys navigate the list again.
-- Tab cycles through the composer, voice button, subagent tree (when visible with subagents),
-  and sidebar; Shift+Tab reverses the order. Only present targets participate. Slash and mention
-  popovers keep their own Tab behavior.
+- Tab cycles through the composer, voice button, visible activity trace controls (when the
+  transcript has activity groups; stepping through each group header and open group's expandable
+  rows before exiting), subagent tree (when visible with subagents), and sidebar; Shift+Tab
+  reverses the order. Only present targets participate. Slash and mention popovers keep their
+  own Tab behavior.
 
 - `Cmd+B`, the status line's `/btw` button, or a bare `/btw` toggles Side Question mode.
   `/btw <question>` (case-insensitive) always routes the question to the side thread, not to
@@ -518,5 +532,10 @@ session data is ever deleted.
   accent outline.
 - BTW controls and answers (P6) use slate-teal (`#0D9488` light, `#2DD4BF` dark); the inactive
   toggle stays muted and the normal composer keeps the iris accent.
+- Activity traces (P5) use two independent disclosure levels with no expand-all: a full-width group
+  header toggles the compact single-line rows, and each expandable row toggles its own selectable detail
+  card via a quiet trailing chevron in a fixed-width slot. Leading `⌘` (tool) and `✦` (thinking) glyphs,
+  other event glyphs, timing, and status indicators stay unchanged; hover and keyboard focus use the
+  interface's existing palette tokens.
 - Light and dark appearance are both supported. The palette is defined in code, without asset
   catalogs.

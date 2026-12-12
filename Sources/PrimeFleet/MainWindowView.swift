@@ -67,9 +67,16 @@ struct MainWindowView: View {
         // (issue #131), so the Tab-cycle key monitor reads it from the
         // reference object instead of a captured `FocusState.Binding`.
         .onChange(of: appFocus) { _, newValue in
-            focusState.appFocus = newValue
-            if newValue == .composer || newValue == .sidebar || newValue == .subagentTree {
-                focusState.isVoiceButtonFocused = false
+            if let newValue {
+                if newValue != .voiceButton {
+                    focusState.clearVoiceButtonFocus()
+                }
+                if newValue != .activityTrace {
+                    focusState.clearActivityTraceFocus()
+                }
+                focusState.appFocus = newValue
+            } else if !focusState.isVoiceButtonFocused && focusState.focusedActivityTraceControl == nil {
+                focusState.appFocus = nil
             }
         }
         .onChange(of: viewModel.isSidebarVisible) { _, visible in
@@ -92,12 +99,12 @@ struct MainWindowView: View {
         // (issue #123).
         .onChange(of: viewModel.isViewingSubagentChild) { _, viewingChild in
             if viewingChild {
-                focusState.isVoiceButtonFocused = false
+                focusState.clearVoiceButtonFocus()
             }
         }
         .onChange(of: viewModel.selectedEntry) { _, entry in
             if entry == nil {
-                focusState.isVoiceButtonFocused = false
+                focusState.clearVoiceButtonFocus()
             }
         }
         .onAppear {

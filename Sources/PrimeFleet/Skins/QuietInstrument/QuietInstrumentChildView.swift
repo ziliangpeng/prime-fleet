@@ -75,7 +75,8 @@ struct QuietInstrumentChildPaneView: View {
                     voiceClipPlayer: voiceClipPlayer,
                     spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
                     onOpenSpawnLine: viewModel.openSpawnLine,
-                    leadingCardText: node.taskText
+                    leadingCardText: node.taskText,
+                    focusState: context.focusState
                 )
             }
         } else {

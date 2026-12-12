@@ -205,3 +205,39 @@ func escapeWhileIdleOnlyHandlesLeavingTheVoiceButton(current: AppFocusTarget?) {
         voiceInputState: .idle, current: .subagentTree
     ) == nil)
 }
+
+// MARK: - Activity trace stop in Tab cycle and Escape (issue #242)
+
+@Test func activityTraceParticipatesInTabCycleWithSubagentTree() {
+    let stops: [AppFocusTarget] = [.composer, .voiceButton, .activityTrace, .subagentTree, .sidebar]
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: true, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true) == .activityTrace)
+    #expect(AppFocusCycle.next(from: .activityTrace, hasComposer: true, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true) == .subagentTree)
+    #expect(AppFocusCycle.previous(from: .subagentTree, hasComposer: true, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true) == .activityTrace)
+    #expect(AppFocusCycle.previous(from: .activityTrace, hasComposer: true, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true) == .voiceButton)
+    for stop in stops {
+        #expect(
+            AppFocusCycle.previous(
+                from: AppFocusCycle.next(from: stop, hasComposer: true, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true),
+                hasComposer: true, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true
+            ) == stop
+        )
+    }
+}
+
+@Test func activityTraceCyclesInReadOnlyChildTranscript() {
+    #expect(AppFocusCycle.next(from: nil, hasComposer: false, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true) == .activityTrace)
+    #expect(AppFocusCycle.next(from: .activityTrace, hasComposer: false, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true) == .subagentTree)
+    #expect(AppFocusCycle.next(from: .subagentTree, hasComposer: false, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true) == .sidebar)
+    #expect(AppFocusCycle.next(from: .sidebar, hasComposer: false, hasSidebar: true, hasSubagentTree: true, hasActivityTrace: true) == .activityTrace)
+}
+
+@Test func escapeLeavesActivityTraceWhenIdleAndCancelsRecordingWhenActive() {
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, hasActiveComposerPopover: false,
+        voiceInputState: .idle, current: .activityTrace
+    ) == .leaveActivityTrace)
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, hasActiveComposerPopover: false,
+        voiceInputState: .recording(targetKey: "bot-alpha", startedAt: Date()), current: .activityTrace
+    ) == .cancelRecording)
+}

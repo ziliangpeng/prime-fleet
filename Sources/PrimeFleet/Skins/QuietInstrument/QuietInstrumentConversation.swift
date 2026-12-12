@@ -109,7 +109,8 @@ struct QuietInstrumentMainPaneView: View {
             voiceClipPlayer: context.voiceClipPlayer,
             onRetryVoiceClip: { viewModel.retryVoiceClip($0.id) },
             spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
-            onOpenSpawnLine: viewModel.openSpawnLine
+            onOpenSpawnLine: viewModel.openSpawnLine,
+            focusState: context.focusState
         )
     }
 
@@ -344,6 +345,9 @@ struct QuietInstrumentTranscriptView: View {
     /// The child pane's task prompt card (issue #149), rendered above the
     /// items aligned with the body column; `nil` on the root transcript.
     var leadingCardText: String? = nil
+    /// Shared window focus state (issue #242) so the Tab cycle can step
+    /// through activity trace controls; `nil` in standalone fixtures.
+    var focusState: WindowFocusState? = nil
 
     /// Pure follow/at-bottom state (issue #35).
     @State private var follow = ConversationFollowState()
@@ -351,6 +355,13 @@ struct QuietInstrumentTranscriptView: View {
     @State private var bottomScroller = TranscriptBottomScroller()
     /// The bottom-anchored render window (issues #71, #73).
     @State private var window = TranscriptWindowState()
+    /// Session-scoped group and row disclosure state (issue #242).
+    @State private var traceDisclosure = ActivityTraceDisclosureState()
+    /// Native SwiftUI focus for individual activity trace buttons (issue #242).
+    @FocusState private var focusedTraceControl: ActivityTraceControlID?
+    /// Ownership token so an outgoing transcript's `.onDisappear` never clears
+    /// an incoming root/child transcript's focus registration (issue #242).
+    @State private var traceOwnerID = UUID()
     /// Tail snapshot of the previously observed revision (issue #71).
     @State private var previousTailItem: ConversationItem?
     @State private var previousItemCount = 0
@@ -396,6 +407,7 @@ struct QuietInstrumentTranscriptView: View {
                                 hiddenCount: window.hiddenCount(itemCount: items.count)
                             ) {
                                 window.revealEarlier(itemCount: items.count)
+                                syncTraceFocusState()
                             }
                             .padding(.bottom, 6)
                         }
@@ -416,7 +428,12 @@ struct QuietInstrumentTranscriptView: View {
                                 voiceClipPlayer: voiceClipPlayer,
                                 onRetryVoiceClip: onRetryVoiceClip,
                                 onOpenSpawnLine: onOpenSpawnLine,
-                                bubbleMaxWidth: bubbleMaxWidth
+                                bubbleMaxWidth: bubbleMaxWidth,
+                                traceDisclosure: $traceDisclosure,
+                                focusedTraceControl: $focusedTraceControl,
+                                activeTraceControl: focusState != nil
+                                    ? focusState?.focusedActivityTraceControl
+                                    : focusedTraceControl
                             )
                         }
 
@@ -476,20 +493,85 @@ struct QuietInstrumentTranscriptView: View {
                     follow.resume()
                     scrollToBottom(proxy)
                     recordTailBaseline()
+                    syncTraceFocusState()
+                }
+                .onDisappear {
+                    clearTraceFocusState()
                 }
                 .onChange(of: sessionId) { _, _ in
                     window.reset()
+                    traceDisclosure.reset()
+                    if focusState == nil {
+                        focusedTraceControl = nil
+                    }
+                    focusState?.clearActivityTraceFocus()
                     follow.resume()
                     scrollToBottom(proxy)
                     recordTailBaseline()
+                    syncTraceFocusState()
                 }
                 .onChange(of: itemsRevision) { _, _ in
                     let tailChanged = items.count != previousItemCount || items.last != previousTailItem
                     recordTailBaseline()
+                    syncTraceFocusState()
                     if tailChanged || follow.isFollowing {
                         if follow.contentArrived() {
                             scrollToBottom(proxy)
                         }
+                    }
+                }
+                .onChange(of: items.count) { _, _ in
+                    syncTraceFocusState()
+                }
+                .onChange(of: window) { _, _ in
+                    syncTraceFocusState()
+                }
+                .onChange(of: traceDisclosure) { _, _ in
+                    syncTraceFocusState()
+                }
+                .onChange(of: focusState?.focusedActivityTraceControl) { _, newControl in
+                    // Only write native @FocusState when actively transferring
+                    // focus TO a trace control. Never write `nil` on relinquish:
+                    // async `focusedTraceControl = nil` would call AppKit's
+                    // `makeFirstResponder(nil)`, ejecting a newly clicked
+                    // text field's caret or wiping a detail text selection.
+                    if let newControl {
+                        if focusedTraceControl != newControl {
+                            focusedTraceControl = newControl
+                        }
+                        // Deliberate keyboard navigation to a trace control
+                        // pauses bottom-follow before scrolling so
+                        // TranscriptScrollObserver does not yank the viewport
+                        // back to the bottom (without raising hasNewMessages).
+                        let wasFollowing = follow.isFollowing
+                        follow.userScrolled(leftBottom: true)
+                        if wasFollowing {
+                            window.pin(itemCount: items.count)
+                        }
+                        proxy.scrollTo(newControl, anchor: .center)
+                        // In a short or already-at-bottom transcript, scrollTo
+                        // may not move the clip bounds (so boundsDidChange
+                        // never fires). Re-check the measured bottom distance
+                        // on the next run-loop turn so short / bottom-anchored
+                        // transcripts stay following and unpinned.
+                        DispatchQueue.main.async {
+                            if let distance = bottomScroller.currentBottomDistance {
+                                follow.observeBottomDistance(distance)
+                                if follow.isFollowing {
+                                    window.unpin()
+                                }
+                            }
+                        }
+                    }
+                }
+                .onChange(of: focusedTraceControl) { oldControl, newControl in
+                    guard let focusState else { return }
+                    if let newControl {
+                        focusState.focusActivityTrace(newControl)
+                    } else if oldControl != nil, focusState.focusedActivityTraceControl == oldControl {
+                        // Genuine native focus loss after the button held
+                        // SwiftUI focus (click, text selection, another control).
+                        focusState.clearActivityTraceFocus()
                     }
                 }
                 .onChange(of: pendingMessages.count) { oldCount, newCount in
@@ -515,6 +597,41 @@ struct QuietInstrumentTranscriptView: View {
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
         proxy.scrollTo(bottomID, anchor: .bottom)
+    }
+
+    private func syncTraceFocusState() {
+        guard let focusState else { return }
+        let controls = traceDisclosure.focusableControls(in: windowedItems)
+        focusState.registerActivityTrace(
+            ownerID: traceOwnerID,
+            sessionID: sessionId,
+            controls: controls
+        ) { control in
+            activateTraceControl(control)
+        }
+    }
+
+    private func clearTraceFocusState() {
+        focusState?.unregisterActivityTrace(ownerID: traceOwnerID)
+    }
+
+    private func activateTraceControl(_ control: ActivityTraceControlID) {
+        switch control {
+        case let .group(groupID):
+            withAnimation(.easeOut(duration: 0.15)) {
+                traceDisclosure.toggleGroup(groupID)
+            }
+        case let .entry(groupID, entryID):
+            for item in windowedItems {
+                guard case let .activityGroup(group) = item, group.id == groupID else { continue }
+                if let entry = group.entries.first(where: { $0.id == entryID }) {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        traceDisclosure.toggleEntry(entry, inGroup: groupID)
+                    }
+                }
+                break
+            }
+        }
     }
 
     @ViewBuilder
@@ -585,6 +702,9 @@ private struct QuietTranscriptRow: View {
     var onRetryVoiceClip: (VoiceClipItem) -> Void
     let onOpenSpawnLine: (SpawnLineItem) -> Void
     let bubbleMaxWidth: CGFloat
+    @Binding var traceDisclosure: ActivityTraceDisclosureState
+    var focusedTraceControl: FocusState<ActivityTraceControlID?>.Binding
+    let activeTraceControl: ActivityTraceControlID?
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -606,7 +726,13 @@ private struct QuietTranscriptRow: View {
             MarkdownBlocksView(blocks: message.blocks, proseMaxWidth: 760, baseDirectory: transcriptWorkingDirectory)
                 .padding(.vertical, 4)
         case let .activityGroup(group):
-            QuietActivityGroupView(group: group, entryDimmed: entryDimmed)
+            QuietActivityGroupView(
+                group: group,
+                entryDimmed: entryDimmed,
+                disclosure: $traceDisclosure,
+                focusedControl: focusedTraceControl,
+                activeControl: activeTraceControl
+            )
         case let .compaction(compaction):
             QuietCompactionDivider(item: compaction)
         case let .error(error):
@@ -1038,31 +1164,40 @@ private struct QuietWorkingIndicatorRow: View {
     }
 }
 
-/// The collapsible activity group (issues #116, #149): the design's
-/// three-step disclosure — the split-cost summary line (`thought 4.2s · ran
-/// 3 tools (6.8s)`), then the timed rows behind a left hairline, then the
-/// full detail boxes. Thinking rows render italic; errors render red; a
-/// running group keeps its spinner in the summary.
+/// The collapsible activity group (issues #116, #149, #242): two independent
+/// disclosure levels — the group header toggles the timed compact rows behind
+/// a left hairline, and each eligible row independently toggles its own detail
+/// card. Thinking rows render italic; errors render red; a running group keeps
+/// its spinner in the summary.
 private struct QuietActivityGroupView: View {
     let group: ActivityGroup
     var entryDimmed: [Bool] = []
+    @Binding var disclosure: ActivityTraceDisclosureState
+    var focusedControl: FocusState<ActivityTraceControlID?>.Binding
+    let activeControl: ActivityTraceControlID?
 
-    /// 0 = summary only, 1 = rows, 2 = rows + full detail.
-    @State private var level = 0
     @State private var isHovered = false
+
+    private var controlID: ActivityTraceControlID { .group(group.id) }
+    private var isOpen: Bool { disclosure.isGroupOpen(group.id) }
+    private var isFocused: Bool { activeControl == controlID }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Button {
                 withAnimation(.easeOut(duration: 0.15)) {
-                    level = level == 2 ? 0 : level + 1
+                    disclosure.toggleGroup(group.id)
                 }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9))
-                        .foregroundStyle(QuietInstrumentPalette.ink3)
-                        .rotationEffect(.degrees(level > 0 ? 90 : 0))
+                        .foregroundStyle(
+                            (isHovered || isFocused)
+                                ? QuietInstrumentPalette.ink2
+                                : QuietInstrumentPalette.ink3
+                        )
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
                     summaryText
                         .font(.system(size: 12.5))
                         .foregroundStyle(QuietInstrumentPalette.ink2)
@@ -1074,29 +1209,45 @@ private struct QuietActivityGroupView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(QuietInstrumentPalette.red)
                     }
-                    Text(levelHint)
-                        .font(.system(size: 10))
-                        .foregroundStyle(QuietInstrumentPalette.ink3)
-                        .padding(.leading, 4)
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .id(controlID)
+            .focusable(true)
+            .focused(focusedControl, equals: controlID)
+            .focusEffectDisabled()
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isHovered ? QuietInstrumentPalette.hover : Color.clear)
+                    .fill((isHovered || isFocused) ? QuietInstrumentPalette.hover : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(isFocused ? QuietInstrumentPalette.accentLine : Color.clear, lineWidth: 1.5)
             )
             .onHover { isHovered = $0 }
+            .accessibilityLabel(ActivityTraceAccessibility.groupLabel(for: group))
+            .accessibilityValue(ActivityTraceAccessibility.disclosureValue(isExpanded: isOpen))
 
-            if level > 0 {
+            if isOpen {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(group.entries.enumerated()), id: \.element.id) { index, entry in
                         QuietActivityEntryRow(
+                            groupID: group.id,
                             entry: entry,
                             dimmed: index < entryDimmed.count ? entryDimmed[index] : false,
-                            showsDetail: level == 2
+                            isExpanded: disclosure.isEntryExpanded(entry, inGroup: group.id),
+                            focusedControl: focusedControl,
+                            activeControl: activeControl,
+                            onToggle: {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    disclosure.toggleEntry(entry, inGroup: group.id)
+                                }
+                            }
                         )
                     }
                 }
@@ -1109,12 +1260,6 @@ private struct QuietActivityGroupView: View {
                 }
             }
         }
-    }
-
-    private var levelHint: String {
-        if level == 1 { return "click again for detail" }
-        if level == 2 { return "full detail · click to collapse" }
-        return ""
     }
 
     /// The split-cost summary (issue #116's data, the design's phrasing):
@@ -1184,48 +1329,121 @@ private struct QuietActivityGroupView: View {
     }
 }
 
-/// One activity row inside an expanded group (issue #149): the seconds-level
-/// gutter time, the kind glyph, the summary line and the trailing duration;
-/// the full detail card spans below at disclosure level 2.
+/// One activity row inside an open group (issues #149, #242): the seconds-level
+/// gutter time, the leading kind glyph, the single-line summary title, the
+/// trailing duration and a fixed-width trailing disclosure chevron. Eligible
+/// rows toggle their own sibling detail card below; finished empty rows stay
+/// inert while reserving the chevron slot so durations stay aligned.
 private struct QuietActivityEntryRow: View {
+    /// Aligns the sibling detail card to the title column:
+    /// leading padding (4) + gutter (48) + spacing (6) + glyph (18) + spacing (6).
+    private static let detailIndent: CGFloat = 82
+
+    let groupID: String
     let entry: ActivityEntry
     let dimmed: Bool
-    let showsDetail: Bool
+    let isExpanded: Bool
+    var focusedControl: FocusState<ActivityTraceControlID?>.Binding
+    let activeControl: ActivityTraceControlID?
+    let onToggle: () -> Void
+
+    @State private var isHovered = false
+
+    private var canExpand: Bool { ActivityTraceDisclosureState.canExpand(entry) }
+    private var controlID: ActivityTraceControlID { .entry(groupID: groupID, entryID: entry.id) }
+    private var isFocused: Bool { canExpand && activeControl == controlID }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 6) {
+        VStack(alignment: .leading, spacing: 3) {
+            if canExpand {
+                Button(action: onToggle) {
+                    rowHeaderContent
+                }
+                .buttonStyle(.plain)
+                .id(controlID)
+                .focusable(true)
+                .focused(focusedControl, equals: controlID)
+                .focusEffectDisabled()
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(rowBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(isFocused ? QuietInstrumentPalette.accentLine : Color.clear, lineWidth: 1.5)
+                )
+                .onHover { isHovered = $0 }
+                .accessibilityLabel(ActivityTraceAccessibility.entryLabel(for: entry))
+                .accessibilityValue(ActivityTraceAccessibility.disclosureValue(isExpanded: isExpanded))
+            } else {
+                rowHeaderContent
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(ActivityTraceAccessibility.entryLabel(for: entry))
+            }
+
+            if isExpanded {
+                detailCard
+                    .padding(.leading, Self.detailIndent)
+            }
+        }
+    }
+
+    private var rowHeaderContent: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             gutter
             Text(Self.glyph(for: entry.kind))
                 .font(.system(size: 11))
                 .foregroundStyle(QuietInstrumentPalette.ink3)
                 .frame(width: 18)
-                .padding(.top, 2)
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if entry.isRunning {
-                        QuietSpinner()
-                            .padding(.trailing, 2)
-                    }
-                    Text(entry.title)
-                        .font(.system(size: 12.5))
-                        .italic(isThinking)
-                        .foregroundStyle(
-                            entry.isError ? QuietInstrumentPalette.red : QuietInstrumentPalette.ink2
-                        )
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    durationText
-                }
-
-                if showsDetail {
-                    detailCard
-                }
+            if entry.isRunning {
+                QuietSpinner()
+                    .padding(.trailing, 2)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(entry.title)
+                .font(.system(size: 12.5))
+                .italic(isThinking)
+                .foregroundStyle(
+                    entry.isError ? QuietInstrumentPalette.red : QuietInstrumentPalette.ink2
+                )
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            durationText
+            trailingChevron
         }
+        .padding(.horizontal, 4)
         .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private var rowBackground: Color {
+        if isExpanded {
+            return isHovered ? QuietInstrumentPalette.chip : QuietInstrumentPalette.hover
+        }
+        if isHovered || isFocused {
+            return QuietInstrumentPalette.hover
+        }
+        return .clear
+    }
+
+    @ViewBuilder
+    private var trailingChevron: some View {
+        if canExpand {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 8.5, weight: .medium))
+                .foregroundStyle(
+                    (isHovered || isExpanded || isFocused)
+                        ? QuietInstrumentPalette.ink2
+                        : QuietInstrumentPalette.ink3
+                )
+                .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                .frame(width: 14, alignment: .center)
+        } else {
+            Color.clear
+                .frame(width: 14, height: 12)
+                .accessibilityHidden(true)
+        }
     }
 
     @ViewBuilder
@@ -1237,7 +1455,6 @@ private struct QuietActivityEntryRow: View {
                 .foregroundStyle(dimmed ? QuietInstrumentPalette.ink4 : QuietInstrumentPalette.ink3)
                 .lineLimit(1)
                 .frame(width: 48, alignment: .trailing)
-                .padding(.top, 2)
                 .help(Text(TimestampText.tooltip(timestamp)))
         } else {
             Text("").fixedSize().frame(width: 48)
@@ -1264,14 +1481,23 @@ private struct QuietActivityEntryRow: View {
         return false
     }
 
-    /// The detail card: the mono text on the code surface, wrapping like the
-    /// design's pre-wrap box.
+    /// The selectable detail card rendered as a sibling outside the row button,
+    /// so clicking or dragging to select text never toggles the row.
     private var detailCard: some View {
         Group {
-            if entry.detail.isEmpty {
-                Text("(no detail)")
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
+            if !ActivityTraceDisclosureState.hasDetail(entry) {
+                if entry.isRunning {
+                    HStack(spacing: 6) {
+                        QuietSpinner(size: 10)
+                        Text("Running…")
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(QuietInstrumentPalette.ink3)
+                    }
+                } else {
+                    Text("(no detail)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(QuietInstrumentPalette.ink3)
+                }
             } else {
                 Text(entry.detail)
                     .font(.system(size: 11.5, design: .monospaced))

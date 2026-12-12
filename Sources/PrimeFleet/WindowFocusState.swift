@@ -1,5 +1,16 @@
 import FleetCore
+import Foundation
 import Observation
+
+/// Owner- and session-scoped keyboard focus inside the active transcript's
+/// activity trace (issue #242). Bundling owner, session and control into one
+/// value guarantees that a root/child swap or session change never inherits
+/// stale focus even when group or entry IDs coincide.
+struct ActivityTraceFocus: Equatable {
+    let ownerID: UUID
+    let sessionID: String
+    let control: ActivityTraceControlID
+}
 
 /// Reference-backed, observable keyboard-focus state for the main window
 /// (issue #123). The `NSEvent` local monitor for the Tab/Space/Return cycle
@@ -34,4 +45,99 @@ final class WindowFocusState {
     /// back stale or `nil` inside the `NSEvent` monitor (the issue #123
     /// lesson), so the monitor now reads zero captured bindings.
     var appFocus: AppFocusTarget? = nil
+
+    /// Ordered list of visible, keyboard-focusable activity trace controls in
+    /// the active transcript, kept live by `QuietInstrumentTranscriptView`
+    /// (issue #242).
+    private(set) var activityTraceControls: [ActivityTraceControlID] = []
+
+    /// Activates (toggles) one activity trace control on Space / Return when
+    /// `.activityTrace` owns keyboard focus (issue #242).
+    private(set) var activateActivityTraceControl: ((ActivityTraceControlID) -> Void)? = nil
+
+    /// Owner- and session-scoped trace focus state (issue #242).
+    private(set) var activeTraceOwnerID: UUID? = nil
+    private(set) var activeTraceSessionID: String? = nil
+    private(set) var activeTraceFocus: ActivityTraceFocus? = nil
+
+    /// The currently focused activity trace control, only while it belongs to
+    /// the active transcript owner, active session, and visible control list.
+    var focusedActivityTraceControl: ActivityTraceControlID? {
+        guard let focus = activeTraceFocus,
+              focus.ownerID == activeTraceOwnerID,
+              focus.sessionID == activeTraceSessionID,
+              activityTraceControls.contains(focus.control)
+        else { return nil }
+        return focus.control
+    }
+
+    /// Transfers keyboard focus to one visible activity trace control in the
+    /// active transcript. Clears trace focus if the control is not registered.
+    func focusActivityTrace(_ control: ActivityTraceControlID) {
+        guard let ownerID = activeTraceOwnerID,
+              let sessionID = activeTraceSessionID,
+              activityTraceControls.contains(control)
+        else {
+            clearActivityTraceFocus()
+            return
+        }
+        clearVoiceButtonFocus()
+        activeTraceFocus = ActivityTraceFocus(
+            ownerID: ownerID,
+            sessionID: sessionID,
+            control: control
+        )
+        appFocus = .activityTrace
+    }
+
+    /// Atomically clears activity trace focus and any `.activityTrace`
+    /// `appFocus` ownership in one operation.
+    func clearActivityTraceFocus() {
+        activeTraceFocus = nil
+        if appFocus == .activityTrace {
+            appFocus = nil
+        }
+    }
+
+    /// Atomically clears mic-button focus and any `.voiceButton` `appFocus`
+    /// ownership in one operation.
+    func clearVoiceButtonFocus() {
+        isVoiceButtonFocused = false
+        if appFocus == .voiceButton {
+            appFocus = nil
+        }
+    }
+
+    /// Registers the active transcript view's visible trace controls. Any
+    /// owner change (root/child swap) or session switch clears old trace focus
+    /// even when group/entry IDs coincide.
+    func registerActivityTrace(
+        ownerID: UUID,
+        sessionID: String,
+        controls: [ActivityTraceControlID],
+        activate: @escaping (ActivityTraceControlID) -> Void
+    ) {
+        let ownerOrSessionChanged = activeTraceOwnerID != ownerID || activeTraceSessionID != sessionID
+        activeTraceOwnerID = ownerID
+        activeTraceSessionID = sessionID
+        activityTraceControls = controls
+        activateActivityTraceControl = activate
+        if ownerOrSessionChanged {
+            clearActivityTraceFocus()
+        } else if let focus = activeTraceFocus, !controls.contains(focus.control) {
+            clearActivityTraceFocus()
+        }
+    }
+
+    /// Unregisters the transcript view only if it is still the active owner,
+    /// so an outgoing view's `.onDisappear` never wipes an incoming view's
+    /// `.onAppear` registration.
+    func unregisterActivityTrace(ownerID: UUID) {
+        guard activeTraceOwnerID == ownerID else { return }
+        activeTraceOwnerID = nil
+        activeTraceSessionID = nil
+        activityTraceControls = []
+        activateActivityTraceControl = nil
+        clearActivityTraceFocus()
+    }
 }
