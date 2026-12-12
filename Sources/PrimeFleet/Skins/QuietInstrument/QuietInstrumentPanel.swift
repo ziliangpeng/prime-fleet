@@ -14,6 +14,8 @@ struct QuietInstrumentInspectorView: View {
     @State private var filter = ""
     /// The row currently highlighted by keyboard cursor navigation (P10).
     @State private var focusedRowID: String?
+    /// Measured panel width for responsive row indentation and narrow-width model deferral.
+    @State private var panelWidth: CGFloat = 260
 
     private var tree: SubagentNode? { viewModel.selectedSubagentTree }
 
@@ -52,7 +54,15 @@ struct QuietInstrumentInspectorView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(QuietInstrumentPalette.panel)
+        .background {
+            GeometryReader { geo in
+                QuietInstrumentPalette.panel
+                    .onAppear { panelWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, newWidth in
+                        panelWidth = newWidth
+                    }
+            }
+        }
         // The panel records the open time exactly when it appears on screen
         // (issue #61), so the red failure dot clears only on a real look.
         .onAppear {
@@ -200,6 +210,7 @@ struct QuietInstrumentInspectorView: View {
             QuietTreeNodeRow(
                 node: node,
                 depth: depth,
+                panelWidth: panelWidth,
                 isSelected: viewModel.selectedSubagentNode?.id == node.id,
                 isCursorFocused: isCursorFocused,
                 onSelect: {
@@ -212,6 +223,7 @@ struct QuietInstrumentInspectorView: View {
             QuietFoldRow(
                 label: row.foldLabel ?? "",
                 depth: depth,
+                panelWidth: panelWidth,
                 isExpanded: isExpanded,
                 isCursorFocused: isCursorFocused,
                 accessibilityLabel: row.foldAccessibilityLabel ?? (row.foldLabel ?? ""),
@@ -272,22 +284,37 @@ struct QuietInstrumentInspectorView: View {
 private struct QuietTreeNodeRow: View {
     let node: SubagentNode
     let depth: Int
+    let panelWidth: CGFloat
     let isSelected: Bool
     let isCursorFocused: Bool
     let onSelect: () -> Void
 
     @State private var isHovered = false
 
+    private var indentWidth: CGFloat {
+        let step: CGFloat = panelWidth < 230 ? 10 : 14
+        return CGFloat(min(depth, 4)) * step
+    }
+
+    /// Defer the visual model chip only when remaining horizontal space after
+    /// indent, padding, status mark and an unbroken >1h duration is genuinely
+    /// insufficient to show both a readable name and a model chip.
+    private var showsModelChip: Bool {
+        guard let model = node.modelName, !model.isEmpty else { return false }
+        let reserved: CGFloat = 12 + 16 + indentWidth + 14 + 66 + 15
+        return (panelWidth - reserved) >= 68
+    }
+
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             statusMark
 
             nameText
-                .frame(minWidth: 44, alignment: .leading)
+                .frame(minWidth: 0, alignment: .leading)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
-            if let model = node.modelName, !model.isEmpty {
+            if showsModelChip, let model = node.modelName, !model.isEmpty {
                 modelChip(model)
             }
 
@@ -296,7 +323,7 @@ private struct QuietTreeNodeRow: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .padding(.leading, CGFloat(depth) * 16)
+        .padding(.leading, indentWidth)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .background(
@@ -315,7 +342,13 @@ private struct QuietTreeNodeRow: View {
     }
 
     private var nameText: some View {
-        Text(node.name)
+        let modelSuffix: String
+        if !showsModelChip, let model = node.modelName, !model.isEmpty {
+            modelSuffix = " (\(model))"
+        } else {
+            modelSuffix = ""
+        }
+        return Text(node.name)
             .font(.system(size: 12.5))
             .lineLimit(1)
             .truncationMode(.middle)
@@ -324,7 +357,7 @@ private struct QuietTreeNodeRow: View {
                     ? QuietInstrumentPalette.red
                     : QuietInstrumentPalette.ink
             )
-            .help("\(node.name) — \(node.outcome.statusDescription)")
+            .help("\(node.name)\(modelSuffix) — \(node.outcome.statusDescription)")
     }
 
     private func modelChip(_ model: String) -> some View {
@@ -373,6 +406,7 @@ private struct QuietTreeNodeRow: View {
 private struct QuietFoldRow: View {
     let label: String
     let depth: Int
+    let panelWidth: CGFloat
     let isExpanded: Bool
     let isCursorFocused: Bool
     let accessibilityLabel: String
@@ -397,7 +431,7 @@ private struct QuietFoldRow: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .padding(.leading, CGFloat(depth) * 16)
+            .padding(.leading, CGFloat(min(depth, 4)) * (panelWidth < 230 ? 10 : 14))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

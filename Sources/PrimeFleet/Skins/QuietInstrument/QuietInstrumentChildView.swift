@@ -130,18 +130,28 @@ private struct QuietChildHeaderStrip: View {
     let node: SubagentNode
     let path: [SubagentNode]
 
-    /// Below this width (e.g. a 357 pt child pane beside sidebar + inspector),
-    /// split metadata onto a second compact line so elapsed time and status stay
-    /// unbroken and the breadcrumb keeps room.
-    private static let compactWidthThreshold: CGFloat = 520
-
-    @State private var headerWidth: CGFloat = 600
+    @State private var headerWidth: CGFloat = 0
 
     private var viewModel: FleetViewModel { context.viewModel }
 
+    /// Minimum width where a single-row header still leaves genuine room for a
+    /// clickable root/leaf breadcrumb alongside all present metadata (sidebar
+    /// toggle, model pill, >1h duration, optional context stats, and read-only).
+    private var requiredSingleRowWidth: CGFloat {
+        var needed: CGFloat = 30 + 210 + 54 + 68 + 58 + 26 + 56
+        if !viewModel.isSidebarVisible { needed += 36 }
+        if let model = node.modelName, !model.isEmpty {
+            needed += min(130, CGFloat(model.count) * 7 + 20)
+        }
+        if viewModel.childContextStats != nil {
+            needed += 145
+        }
+        return needed
+    }
+
     var body: some View {
         Group {
-            if headerWidth < Self.compactWidthThreshold {
+            if headerWidth < requiredSingleRowWidth {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         if !viewModel.isSidebarVisible {
@@ -157,7 +167,7 @@ private struct QuietChildHeaderStrip: View {
                         SubagentDurationLabel(node: node, fontSize: 12)
                             .layoutPriority(2)
                         if let model = node.modelName, !model.isEmpty {
-                            modelPill(model, maxWidth: 120)
+                            modelPill(model)
                         }
                         if let stats = viewModel.childContextStats {
                             contextStatsView(stats)
@@ -176,7 +186,7 @@ private struct QuietChildHeaderStrip: View {
                         .layoutPriority(1)
                     statusPill
                     if let model = node.modelName, !model.isEmpty {
-                        modelPill(model, maxWidth: 140)
+                        modelPill(model)
                             .layoutPriority(2)
                     }
                     SubagentDurationLabel(node: node, fontSize: 12)
@@ -251,10 +261,9 @@ private struct QuietChildHeaderStrip: View {
         .font(.system(size: 13))
     }
 
-    private func modelPill(_ model: String, maxWidth: CGFloat) -> some View {
+    private func modelPill(_ model: String) -> some View {
         QuietPill(text: model)
             .truncationMode(.tail)
-            .frame(maxWidth: maxWidth, alignment: .leading)
             .help("Model: \(model)")
             .accessibilityLabel("Model \(model)")
     }
