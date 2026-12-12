@@ -63,16 +63,19 @@ struct QuietInstrumentInspectorView: View {
     @ViewBuilder
     private func panelBody(tree: SubagentNode) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text("⑂")
                     .foregroundStyle(QuietInstrumentPalette.accent)
                     .fontWeight(.semibold)
                 Text("Subagents")
                     .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .foregroundStyle(QuietInstrumentPalette.ink)
                 Spacer(minLength: 4)
                 SubagentPanelCounts(tree: tree, running: QuietInstrumentPalette.ink, idle: QuietInstrumentPalette.ink2)
                     .font(.system(size: 11))
+                    .layoutPriority(1)
                 QuietIconButton(
                     systemImage: "xmark",
                     action: { viewModel.toggleSubagentPanel() },
@@ -155,8 +158,9 @@ struct QuietInstrumentInspectorView: View {
 
             QuietHairline()
 
-            // The same outcome vocabulary as the rows, with per-status help and VoiceOver meanings.
-            HStack(spacing: 8) {
+            // The same outcome vocabulary as the rows, wrapping cleanly to two rows
+            // on narrow inspector widths so all five labels stay readable without truncation.
+            SubagentLegendFlowLayout(horizontalSpacing: 8, verticalSpacing: 4) {
                 legendItem(mark: "●", markColor: QuietInstrumentPalette.green, label: "running", outcome: .running)
                 legendItem(mark: "○", markColor: QuietInstrumentPalette.ink3, label: "idle", outcome: .idle)
                 legendItem(mark: "✓", markColor: QuietInstrumentPalette.ink3, label: "done", outcome: .done)
@@ -165,9 +169,8 @@ struct QuietInstrumentInspectorView: View {
             }
             .font(.system(size: 11))
             .foregroundStyle(QuietInstrumentPalette.ink3)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
     }
@@ -182,6 +185,8 @@ struct QuietInstrumentInspectorView: View {
             Text(mark).foregroundStyle(markColor)
             Text(label)
         }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
         .help(outcome.statusDescription)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(outcome.statusDescription)
@@ -277,32 +282,26 @@ private struct QuietTreeNodeRow: View {
         HStack(spacing: 6) {
             statusMark
 
-            Text(node.name)
-                .font(.system(size: 12.5))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .foregroundStyle(
-                    node.outcome == .error
-                        ? QuietInstrumentPalette.red
-                        : QuietInstrumentPalette.ink
-                )
-                .help("\(node.name) — \(node.outcome.statusDescription)")
-
-            Spacer(minLength: 4)
-
             if let model = node.modelName, !model.isEmpty {
-                Text(model)
-                    .font(.system(size: 10))
-                    .lineLimit(1)
-                    .padding(.horizontal, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(QuietInstrumentPalette.chip)
-                    )
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        nameText(includeModelInHelp: false)
+                            .frame(minWidth: 56, maxWidth: .infinity, alignment: .leading)
+                        modelChip(model)
+                            .frame(minWidth: 36, maxWidth: 72, alignment: .trailing)
+                    }
+                    nameText(includeModelInHelp: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .layoutPriority(1)
+            } else {
+                nameText(includeModelInHelp: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(1)
             }
 
             SubagentDurationLabel(node: node, fontSize: 11)
+                .layoutPriority(2)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
@@ -322,6 +321,40 @@ private struct QuietTreeNodeRow: View {
         }
         .onTapGesture { onSelect() }
         .onHover { isHovered = $0 }
+    }
+
+    private func nameText(includeModelInHelp: Bool) -> some View {
+        let modelSuffix: String
+        if includeModelInHelp, let model = node.modelName, !model.isEmpty {
+            modelSuffix = " (\(model))"
+        } else {
+            modelSuffix = ""
+        }
+        return Text(node.name)
+            .font(.system(size: 12.5))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .foregroundStyle(
+                node.outcome == .error
+                    ? QuietInstrumentPalette.red
+                    : QuietInstrumentPalette.ink
+            )
+            .help("\(node.name)\(modelSuffix) — \(node.outcome.statusDescription)")
+    }
+
+    private func modelChip(_ model: String) -> some View {
+        Text(model)
+            .font(.system(size: 10))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(QuietInstrumentPalette.chip)
+            )
+            .foregroundStyle(QuietInstrumentPalette.ink3)
+            .help("Model: \(model)")
+            .accessibilityLabel("Model \(model)")
     }
 
     private var rowBackground: Color {
@@ -399,5 +432,69 @@ private struct QuietFoldRow: View {
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue(accessibilityValue)
         .accessibilityHint("Expand or collapse direct idle and finished subagents")
+    }
+}
+
+/// Simple left-aligned flow layout for the inspector status legend so all five
+/// status labels stay unbroken on one row when wide and wrap cleanly to two
+/// rows on narrow widths (200–260 pt).
+private struct SubagentLegendFlowLayout: Layout {
+    let horizontalSpacing: CGFloat
+    let verticalSpacing: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxRowWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + horizontalSpacing + size.width > maxWidth {
+                maxRowWidth = max(maxRowWidth, x)
+                x = 0
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > 0 { x += horizontalSpacing }
+            x += size.width
+            rowHeight = max(rowHeight, size.height)
+        }
+        maxRowWidth = max(maxRowWidth, x)
+        let width = maxWidth.isFinite ? maxWidth : maxRowWidth
+        return CGSize(width: width, height: y + rowHeight)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + horizontalSpacing + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > bounds.minX { x += horizontalSpacing }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(size)
+            )
+            x += size.width
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }

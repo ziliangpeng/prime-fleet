@@ -38,6 +38,7 @@ struct SubagentPanelCounts: View {
                     .foregroundStyle(idle)
             }
         }
+        .lineLimit(1)
         .fixedSize(horizontal: true, vertical: false)
         .help(Self.scopeHelp)
         .accessibilityElement(children: .combine)
@@ -70,6 +71,8 @@ struct SubagentDurationLabel: View {
         Text(display.text)
             .font(.system(size: fontSize))
             .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(color)
             .help(display.helpText)
             .accessibilityLabel(display.accessibilityLabel)

@@ -130,89 +130,159 @@ private struct QuietChildHeaderStrip: View {
     let node: SubagentNode
     let path: [SubagentNode]
 
+    /// Below this width (e.g. a 357 pt child pane beside sidebar + inspector),
+    /// split metadata onto a second compact line so elapsed time and status stay
+    /// unbroken and the breadcrumb keeps room.
+    private static let compactWidthThreshold: CGFloat = 520
+
+    @State private var headerWidth: CGFloat = 600
+
     private var viewModel: FleetViewModel { context.viewModel }
 
     var body: some View {
-        HStack(spacing: 10) {
-            if !viewModel.isSidebarVisible {
-                SidebarVisibilityButton(viewModel: viewModel)
-            }
-            HStack(spacing: 6) {
-                ForEach(Array(path.enumerated()), id: \.element.id) { index, segment in
-                    if index > 0 {
-                        Text("›")
-                            .foregroundStyle(QuietInstrumentPalette.ink3)
-                    }
-                    if index == path.count - 1 {
-                        Text(segment.name)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(QuietInstrumentPalette.ink)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    } else {
-                        Button {
-                            viewModel.selectSubagentNode(segment.id)
-                        } label: {
-                            HStack(spacing: 3) {
-                                if index == 0 {
-                                    Text("‹")
-                                }
-                                Text(segment.name)
-                            }
-                            .fontWeight(.semibold)
-                            .foregroundStyle(QuietInstrumentPalette.accent)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+        Group {
+            if headerWidth < Self.compactWidthThreshold {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        if !viewModel.isSidebarVisible {
+                            SidebarVisibilityButton(viewModel: viewModel)
                         }
-                        .buttonStyle(.plain)
-                        .help("Show \(segment.name)")
+                        breadcrumbView
+                            .layoutPriority(1)
+                        Spacer(minLength: 6)
+                        statusPill
+                        inspectorToggleButton
+                    }
+                    HStack(spacing: 8) {
+                        SubagentDurationLabel(node: node, fontSize: 12)
+                            .layoutPriority(2)
+                        if let model = node.modelName, !model.isEmpty {
+                            modelPill(model, maxWidth: 120)
+                        }
+                        if let stats = viewModel.childContextStats {
+                            contextStatsView(stats)
+                        }
+                        Spacer(minLength: 4)
+                        readOnlyLabel
                     }
                 }
+                .padding(.vertical, 6)
+            } else {
+                HStack(spacing: 10) {
+                    if !viewModel.isSidebarVisible {
+                        SidebarVisibilityButton(viewModel: viewModel)
+                    }
+                    breadcrumbView
+                        .layoutPriority(1)
+                    statusPill
+                    if let model = node.modelName, !model.isEmpty {
+                        modelPill(model, maxWidth: 140)
+                    }
+                    SubagentDurationLabel(node: node, fontSize: 12)
+                        .layoutPriority(2)
+                    if let stats = viewModel.childContextStats {
+                        contextStatsView(stats)
+                    }
+                    Spacer(minLength: 8)
+                    readOnlyLabel
+                    inspectorToggleButton
+                }
             }
-            .font(.system(size: 13))
-
-            statusPill
-
-            if let model = node.modelName, !model.isEmpty {
-                QuietPill(text: model)
-            }
-
-            SubagentDurationLabel(node: node, fontSize: 12)
-
-            if let stats = viewModel.childContextStats {
-                Text(StatusLineFormat.contextText(stats))
-                    .font(.system(size: 12))
-                    .monospacedDigit()
-                    .foregroundStyle(
-                        stats.isWarning
-                            ? QuietInstrumentPalette.amber
-                            : QuietInstrumentPalette.ink3
-                    )
-                    .help("Context usage against the model's context window")
-            }
-
-            Spacer(minLength: 12)
-
-            Text("read-only")
-                .font(.system(size: 12))
-                .foregroundStyle(QuietInstrumentPalette.ink3)
-
-            QuietIconButton(
-                systemImage: "sidebar.right",
-                action: { viewModel.toggleSubagentPanel() },
-                isOn: viewModel.isSubagentPanelVisible,
-                help: "Subagent panel (⌥⌘I)"
-            )
         }
         .padding(.leading, 18)
         .padding(.trailing, 16)
-        .frame(height: 52)
+        .frame(minHeight: 52)
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { headerWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, newWidth in
+                        headerWidth = newWidth
+                    }
+            }
+        }
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(QuietInstrumentPalette.accentLine)
                 .frame(height: 1)
         }
         .background(QuietInstrumentPalette.accentSoft)
+    }
+
+    private var breadcrumbView: some View {
+        HStack(spacing: 6) {
+            ForEach(Array(path.enumerated()), id: \.element.id) { index, segment in
+                if index > 0 {
+                    Text("›")
+                        .foregroundStyle(QuietInstrumentPalette.ink3)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                if index == path.count - 1 {
+                    Text(segment.name)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(QuietInstrumentPalette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Button {
+                        viewModel.selectSubagentNode(segment.id)
+                    } label: {
+                        HStack(spacing: 3) {
+                            if index == 0 {
+                                Text("‹")
+                            }
+                            Text(segment.name)
+                        }
+                        .fontWeight(.semibold)
+                        .foregroundStyle(QuietInstrumentPalette.accent)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show \(segment.name)")
+                }
+            }
+        }
+        .font(.system(size: 13))
+    }
+
+    private func modelPill(_ model: String, maxWidth: CGFloat) -> some View {
+        QuietPill(text: model)
+            .truncationMode(.tail)
+            .frame(maxWidth: maxWidth, alignment: .leading)
+            .help("Model: \(model)")
+            .accessibilityLabel("Model \(model)")
+    }
+
+    private func contextStatsView(_ stats: ContextStats) -> some View {
+        Text(StatusLineFormat.contextText(stats))
+            .font(.system(size: 12))
+            .monospacedDigit()
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .foregroundStyle(
+                stats.isWarning
+                    ? QuietInstrumentPalette.amber
+                    : QuietInstrumentPalette.ink3
+            )
+            .help("Context usage against the model's context window")
+    }
+
+    private var readOnlyLabel: some View {
+        Text("read-only")
+            .font(.system(size: 12))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(QuietInstrumentPalette.ink3)
+    }
+
+    private var inspectorToggleButton: some View {
+        QuietIconButton(
+            systemImage: "sidebar.right",
+            action: { viewModel.toggleSubagentPanel() },
+            isOn: viewModel.isSubagentPanelVisible,
+            help: "Subagent panel (⌥⌘I)"
+        )
     }
 
     private var statusPill: some View {
@@ -225,6 +295,7 @@ private struct QuietChildHeaderStrip: View {
             case .error: QuietPill(text: "failed", tone: .red)
             }
         }
+        .fixedSize(horizontal: true, vertical: false)
         .help(node.outcome.statusDescription)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(node.outcome.statusAccessibilityLabel)
