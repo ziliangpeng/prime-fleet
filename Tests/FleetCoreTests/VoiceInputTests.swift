@@ -1499,6 +1499,46 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(voiceClips(in: vm.conversationItems).first?.isTranscribing == false)
 }
 
+@Test @MainActor func provisionalSessionRekeyPreservesSideQuestionThreadAndVoiceDelivery() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let liveID = "fake-provisional-live"
+    let durableID = "fake-confirmed-session"
+    let lister = FakeVoiceLister()
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let sender = FakeVoiceSender()
+    let transcriber = FakeVoiceTranscriber()
+    transcriber.result = .success("Side question across rekey.")
+    transcriber.onCall = { for await _ in gate.stream {} }
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: FakeVoiceRecorder(), transcriber: transcriber, sender: sender,
+        withVoiceInput: true, attacher: EmptyTranscriptAttacher(), lister: lister,
+        creator: ProvisionalVoiceSessionCreator()
+    )
+    defer { vm.stop() }
+    #expect(await vm.createSession(cwd: dir.path, modelSpec: nil))
+    #expect(vm.selectedEntry?.sessionId == liveID)
+
+    vm.setSideQuestionPanelDraft("Keep draft across rekey")
+    vm.toggleSideQuestionMode()
+    vm.startVoiceRecording(for: try #require(vm.selectedEntry))
+    await vm.stopAndSendVoiceRecording()
+    #expect(await waitUntil { transcriber.calls.count == 1 })
+
+    lister.setSessions([DaemonSessionInfo(activeSessionId: liveID, sessionId: durableID, hasLiveWorker: true)])
+    await vm.refreshNow()
+    #expect(vm.selectedKey == durableID)
+    #expect(vm.sideQuestions.panelDraft == "Keep draft across rekey")
+
+    gate.continuation.finish()
+    await vm.awaitPendingVoiceTranscriptions()
+    #expect(vm.voiceInputError == nil)
+    #expect(sender.recordedSends().isEmpty)
+    #expect(vm.sideQuestions.turns.map(\.question) == ["Side question across rekey."])
+}
+
+
 @Test @MainActor func failedVoiceDeliveryStaysRetryableAndRetryWakesTheNowOfflineRow() async throws {
     let dir = makeTempDir("pf-voice-delivery")
     defer { try? FileManager.default.removeItem(at: dir) }

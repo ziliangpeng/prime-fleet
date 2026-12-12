@@ -294,3 +294,36 @@ private actor SideQuestionTestSender: SessionSender {
     vm.sideQuestionWindowWidth = 900
     #expect(vm.effectiveSideQuestionLayout == .panel)
 }
+
+@Test @MainActor func toggleSubagentPanelSelectsSubagentsTabWhenBTWIsOpen() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(
+        dir: dir,
+        recorder: FakeVoiceRecorder(),
+        transcriber: FakeVoiceTranscriber(),
+        sender: sender,
+        withVoiceInput: false
+    )
+    vm.setSideQuestionLayoutMode(.panel)
+    vm.sideQuestionWindowWidth = 1100
+    vm.toggleSideQuestionMode()
+    #expect(vm.isSubagentPanelVisible)
+    #expect(vm.rightInspectorTab == .btw)
+
+    // First Cmd+Option+I switches from BTW to Subagents while staying visible.
+    vm.toggleSubagentPanel()
+    #expect(vm.isSubagentPanelVisible)
+    #expect(vm.rightInspectorTab == .subagents)
+
+    // Second Cmd+Option+I closes the panel.
+    vm.toggleSubagentPanel()
+    #expect(!vm.isSubagentPanelVisible)
+
+    // Opening again always selects Subagents.
+    vm.rightInspectorTab = .btw
+    vm.toggleSubagentPanel()
+    #expect(vm.isSubagentPanelVisible)
+    #expect(vm.rightInspectorTab == .subagents)
+}

@@ -57,7 +57,7 @@ struct QuietInstrumentComposerView: View {
         context.composerFocus.wrappedValue == .composer
     }
 
-    var body: some View {
+    private var composerStack: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let error = viewModel.sendError(for: entry.key) {
                 errorRow(error) { viewModel.clearSendError(for: entry.key) }
@@ -91,6 +91,10 @@ struct QuietInstrumentComposerView: View {
             QuietInstrumentStatusLine(context: context, entry: entry)
                 .padding(.top, 6)
         }
+    }
+
+    var body: some View {
+        composerStack
         .padding(.horizontal, 18)
         .padding(.top, 6)
         .padding(.bottom, 10)

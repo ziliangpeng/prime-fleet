@@ -1580,6 +1580,16 @@ public final class FleetViewModel {
         launchVoiceTranscription(clip: retry, target: target)
     }
 
+    private func resolveLiveSideQuestionTarget(for target: SidebarEntry) -> SidebarEntry? {
+        if let exact = entriesByList[target.kind]?[target.key], exact.sessionId == target.sessionId {
+            return exact
+        }
+        if target.kind == .sessions, let liveId = target.activeSessionId {
+            return entriesByList[.sessions]?.values.first { $0.activeSessionId == liveId }
+        }
+        return nil
+    }
+
     private func transcribeSideQuestion(audioURL: URL, target: SidebarEntry) async {
         do {
             guard let config = state.voiceInput else { throw VoiceInputError.notConfigured }
@@ -1587,15 +1597,17 @@ public final class FleetViewModel {
             let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { throw VoiceInputError.emptyTranscription }
             if let wake = activeWakeTasks[target.listID] { await wake.task.value }
-            guard entriesByList[target.kind]?[target.key]?.sessionId == target.sessionId else {
+            guard let resolvedTarget = resolveLiveSideQuestionTarget(for: target) else {
                 throw VoiceInputError.targetMissing
             }
-            guard sideQuestionsBySession[SideQuestionSessionKey(target)]?.isRunning != true else {
+            guard sideQuestionsBySession[SideQuestionSessionKey(resolvedTarget)]?.isRunning != true else {
                 throw VoiceInputError.sendBusy
             }
-            await submitSideQuestion(text, for: target)
+            await submitSideQuestion(text, for: resolvedTarget)
         } catch {
-            if selectedEntry.map(SideQuestionSessionKey.init) == SideQuestionSessionKey(target) {
+            let resolvedKey = resolveLiveSideQuestionTarget(for: target).map(SideQuestionSessionKey.init)
+                ?? SideQuestionSessionKey(target)
+            if selectedEntry.map(SideQuestionSessionKey.init) == resolvedKey {
                 setVoiceInputError(error)
             }
         }
@@ -2422,6 +2434,13 @@ public final class FleetViewModel {
     /// Subagents; issue #50). Opening never moves focus — the caller only
     /// flips this flag.
     public func toggleSubagentPanel() {
+        if isSubagentPanelVisible, rightInspectorTab != .subagents {
+            rightInspectorTab = .subagents
+            return
+        }
+        if !isSubagentPanelVisible {
+            rightInspectorTab = .subagents
+        }
         setSubagentPanelVisible(!isSubagentPanelVisible)
     }
 
@@ -3200,6 +3219,13 @@ public final class FleetViewModel {
                 if realKey != provisionalKey {
                     if provisional.sessionId == provisional.activeSessionId {
                         rekeyProvisionalVoiceClips(from: provisional, to: confirmed)
+                    }
+                    let oldSideKey = SideQuestionSessionKey(provisional)
+                    let newSideKey = SideQuestionSessionKey(confirmed)
+                    if oldSideKey != newSideKey, let existingSide = sideQuestionsBySession.removeValue(forKey: oldSideKey) {
+                        if sideQuestionsBySession[newSideKey] == nil {
+                            sideQuestionsBySession[newSideKey] = existingSide
+                        }
                     }
                     migrateSessionsRowState(from: provisionalKey, to: realKey)
                     stateChanged = true
