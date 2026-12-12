@@ -348,7 +348,7 @@ public final class FleetViewModel {
 
     private var loadedVoiceClipSelection: VoiceClipSelection?
     private struct VoiceTranscriptionAttempt {
-        let sessionId: String
+        var target: SidebarEntry
         var clip: VoiceClipItem
     }
 
@@ -1324,15 +1324,15 @@ public final class FleetViewModel {
     }
 
     private func launchVoiceTranscription(clip: VoiceClipItem, target: SidebarEntry) {
-        transcribingVoiceClips[clip.id] = VoiceTranscriptionAttempt(sessionId: target.sessionId, clip: clip)
+        transcribingVoiceClips[clip.id] = VoiceTranscriptionAttempt(target: target, clip: clip)
         voiceTranscriptionTasks.append(
             Task { [weak self] in
-                await self?.transcribeAndDeliver(clip: clip, target: target)
+                await self?.transcribeAndDeliver(clip: clip)
             }
         )
     }
 
-    private func transcribeAndDeliver(clip: VoiceClipItem, target: SidebarEntry) async {
+    private func transcribeAndDeliver(clip: VoiceClipItem) async {
         defer {
             updateVoiceClip(clipID: clip.id) { $0.isTranscribing = false }
             transcribingVoiceClips.removeValue(forKey: clip.id)
@@ -1350,12 +1350,14 @@ public final class FleetViewModel {
             }
             let duration = now().timeIntervalSince(startedAt)
             elapsed = duration
-            if let wake = activeWakeTasks[target.listID] {
+            if let row = transcribingVoiceClips[clip.id]?.target.listID, let wake = activeWakeTasks[row] {
                 await wake.task.value
             }
             // A reborn bot can reuse the row key, but must not receive a
             // transcript recorded for the previous session.
-            guard entriesByList[target.kind]?[target.key]?.sessionId == target.sessionId else {
+            guard let target = transcribingVoiceClips[clip.id]?.target,
+                entriesByList[target.kind]?[target.key]?.sessionId == target.sessionId
+            else {
                 throw VoiceInputError.targetMissing
             }
             // Use the typed send pipeline without touching the unsent draft.
@@ -1380,18 +1382,21 @@ public final class FleetViewModel {
             case .failed(let error):
                 recordVoiceClipFailure(
                     "Could not deliver transcript: \(error)",
-                    clipID: clip.id, target: target, duration: elapsed
+                    clipID: clip.id, target: transcribingVoiceClips[clip.id]?.target, duration: elapsed
                 )
             }
         } catch {
-            recordVoiceClipFailure(voiceInputErrorMessage(error), clipID: clip.id, target: target, duration: elapsed)
+            recordVoiceClipFailure(
+                voiceInputErrorMessage(error), clipID: clip.id,
+                target: transcribingVoiceClips[clip.id]?.target, duration: elapsed
+            )
         }
     }
 
     private func recordVoiceClipFailure(
-        _ error: String, clipID: String, target: SidebarEntry, duration: TimeInterval? = nil
+        _ error: String, clipID: String, target: SidebarEntry?, duration: TimeInterval? = nil
     ) {
-        if selectedEntry?.listID == target.listID, selectedEntry?.sessionId == target.sessionId {
+        if let target, selectedEntry?.listID == target.listID, selectedEntry?.sessionId == target.sessionId {
             voiceInputError = error
         }
         updateVoiceClip(clipID: clipID) {
@@ -1426,14 +1431,40 @@ public final class FleetViewModel {
         voiceInputError = nil
         loadedVoiceClipSelection = selection
         guard let entry else { return }
+        loadVoiceClips(for: entry)
+    }
+
+    private func loadVoiceClips(for entry: SidebarEntry) {
         voiceClipsByKey[entry.key] = voiceClipStore.clips(forKey: entry.key, sessionId: entry.sessionId)
             .map { clip in
-                guard let active = transcribingVoiceClips[clip.id], active.sessionId == entry.sessionId else {
+                guard let active = transcribingVoiceClips[clip.id], active.target.sessionId == entry.sessionId else {
                     return clip
                 }
                 return active.clip
             }
         voiceClipsRevision &+= 1
+    }
+
+    private func rekeyProvisionalVoiceClips(from old: SidebarEntry, to confirmed: SidebarEntry) {
+        if voiceTarget?.listID == old.listID, voiceTarget?.sessionId == old.sessionId {
+            voiceTarget = confirmed
+            if case let .recording(_, startedAt) = voiceInputState {
+                voiceInputState = .recording(targetKey: confirmed.key, startedAt: startedAt)
+            }
+        }
+        for (id, var attempt) in transcribingVoiceClips
+            where attempt.target.listID == old.listID && attempt.target.sessionId == old.sessionId
+        {
+            attempt.target = confirmed
+            attempt.clip.sessionId = confirmed.sessionId
+            transcribingVoiceClips[id] = attempt
+        }
+        try? voiceClipStore.rekeyProvisionalSession(from: old.key, to: confirmed.sessionId)
+        if voiceClipsByKey.removeValue(forKey: old.key) != nil,
+            selectedKeys[.sessions] != old.key || visibleList != .sessions
+        {
+            loadVoiceClips(for: confirmed)
+        }
     }
 
     /// Clears the inline voice input error (issue #115).
@@ -2782,8 +2813,11 @@ public final class FleetViewModel {
                             && $0.value.savedSessionPath == provisional.savedSessionPath)
                 }?.key
             }
-            if let realKey {
+            if let realKey, let confirmed = entries[realKey] {
                 if realKey != provisionalKey {
+                    if provisional.sessionId == provisional.activeSessionId {
+                        rekeyProvisionalVoiceClips(from: provisional, to: confirmed)
+                    }
                     migrateSessionsRowState(from: provisionalKey, to: realKey)
                     stateChanged = true
                 }

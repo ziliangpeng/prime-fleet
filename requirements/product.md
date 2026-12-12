@@ -241,9 +241,10 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   playable clip in every skin without requiring a new recording. Show the inline composer error
   only if the original row and session are still selected.
 - New clips belong to the durable session selected when recording began, not the bot name
-  (P5, A6). Hold saved clips back while an offline row has no loaded history or its initial
-  attach is still loading an empty transcript; show them with the transcript when the load
-  resolves. Reconnecting with already loaded history does not hide those clips. Clips and
+  (P5, A6). When the roster confirms a provisional Sessions row under its durable ID, keep
+  its saved clips and in-flight transcriptions with that same session. Hold saved clips back
+  while an offline row has no loaded history or its initial attach is still loading an empty
+  transcript; show them with the transcript when the load resolves. Reconnecting with already loaded history does not hide those clips. Clips and
   failure details persist across launches. Rebirth does not delete any audio; the newest
   200 clips are kept by default across all rows. Configure the storage directory and
   retention cap with `voiceClipsDirectory` and `voiceClipsMaxCount` in `state.json` (A6).

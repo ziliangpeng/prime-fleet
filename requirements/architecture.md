@@ -128,7 +128,9 @@ New index entries record the durable `sessionId` alongside `targetKey`. Look up 
 by durable session id across sidebar lists. Older entries without `sessionId` remain readable
 and match `targetKey`; the conversation projection applies the legacy timestamp cutoff (P5).
 A roster refresh reloads the selected row's clips when its durable session id changes.
-Rebirth does not modify or delete stored clips.
+When the roster confirms a provisional Sessions row, rekey its clip metadata and in-flight
+transcriptions to the confirmed durable id without moving the WAV files. Rebirth does not
+modify or delete stored clips.
 Missing or blank uses `voice-clips/` next to `state.json`; expand a leading `~/` against the current
 user's home. `voiceClipsMaxCount` bounds the number of retained clips across all rows (default
 200, minimum 1); pruning evicts the oldest clips and their WAV files. Optional `voiceInput`

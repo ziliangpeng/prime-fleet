@@ -260,8 +260,8 @@ public struct VoiceClipStore: Sendable {
     /// the clips directory, so the index never stores absolute paths.
     struct StoredClip: Codable, Equatable, Sendable {
         let id: String
-        let targetKey: String
-        let sessionId: String?
+        var targetKey: String
+        var sessionId: String?
         let timestamp: Date
         let duration: TimeInterval
         let waveform: [Float]
@@ -342,6 +342,19 @@ public struct VoiceClipStore: Sendable {
         prune(&index)
         try saveIndex(index)
         return item(stored)
+    }
+
+    /// Replace the temporary identity of a confirmed provisional Sessions row.
+    func rekeyProvisionalSession(from oldID: String, to newID: String) throws {
+        var index = loadIndex()
+        var changed = false
+        for i in index.clips.indices where index.clips[i].targetKey == oldID {
+            if let owner = index.clips[i].sessionId, owner != oldID { continue }
+            index.clips[i].sessionId = newID
+            index.clips[i].targetKey = newID
+            changed = true
+        }
+        if changed { try saveIndex(index) }
     }
 
     /// Records a clip's elapsed transcription time (issue #127) in the

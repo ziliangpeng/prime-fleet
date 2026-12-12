@@ -51,7 +51,7 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
     public let waveform: [Float]
     public let timestamp: Date
     /// Durable session that owns this clip; absent in older indexes.
-    public let sessionId: String?
+    public internal(set) var sessionId: String?
     /// Elapsed transcription wall time, `nil` until transcription succeeds.
     public var transcriptionDuration: TimeInterval?
     public var transcriptionError: String?
