@@ -105,7 +105,6 @@ struct TranscriptSelectionQuoter {
 
 struct TranscriptQuoteOverlay: View {
     let viewModel: FleetViewModel
-    @Environment(\.fleetSkin) private var skin
     @State private var controller = TranscriptQuoteFloatingController()
 
     var body: some View {
@@ -141,7 +140,6 @@ struct TranscriptQuoteOverlay: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
-        .onChange(of: skin.id) { _, _ in controller.dismiss() }
         .onChange(of: viewModel.selectedEntry?.id) { _, _ in controller.dismiss() }
         .onChange(of: viewModel.isViewingSubagentChild) { _, _ in controller.dismiss() }
         .onDisappear { controller.stop() }

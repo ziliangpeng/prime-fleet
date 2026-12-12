@@ -10,12 +10,12 @@ final class AppRuntime {
     let newSessionFlow = NewSessionFlow()
     /// Tracks the Command modifier for the sidebar's Cmd+1…9 badges. Owned
     /// here for the whole app lifetime, so the monitor is installed once,
-    /// not on every `SidebarView` init (#62).
+    /// not on every sidebar view init (#62).
     let commandKeyMonitor = CommandKeyMonitor()
     /// The window's shared single-clip voice player (issue #127), hoisted
     /// from the transcript list's `@State` to app level (issue #131): audio
-    /// playback survives any view-tree refresh or future skin switch, and
-    /// the player is passed down to whatever transcript is showing.
+    /// playback survives view-tree refreshes, and the player is passed down
+    /// to whatever transcript is showing.
     let voiceClipPlayer = VoiceClipPlayer()
     let startupError: String?
     private let demoEnvironment: DemoEnvironment?
@@ -195,16 +195,6 @@ struct PrimeFleetApp: App {
 private struct ViewCommands: Commands {
     let viewModel: FleetViewModel?
 
-    /// The selected interface skin (issues #136, #139): the same UserDefaults
-    /// key `MainWindowView` and the header picker observe, so the menu's
-    /// writes repaint the window instantly (and menu checkmarks track
-    /// changes made elsewhere). Field Index is the default (issue #139).
-    @AppStorage("primeFleet.selectedSkinID") private var selectedSkinRaw = FleetSkinID.fieldIndex.rawValue
-
-    private var selectedSkinID: FleetSkinID {
-        FleetSkinID(rawValue: selectedSkinRaw) ?? .fieldIndex
-    }
-
     var body: some Commands {
         CommandMenu("View") {
             SidebarVisibilityMenuItem(viewModel: viewModel)
@@ -223,35 +213,6 @@ private struct ViewCommands: Commands {
                 viewModel?.goToParentSubagentNode()
             }
             .keyboardShortcut("[", modifiers: [.command])
-
-            Divider()
-
-            // Issues #136, #139: View › Interface. Every shipped skin is
-            // listed with a checkmark on the active one. Cycle Interface
-            // sits at the View menu's top level (right below the submenu,
-            // issue #139) so macOS reliably dispatches its
-            // Cmd+Option+Shift+U key equivalent.
-            Menu("Interface") {
-                ForEach(FleetSkinID.allCases) { skinID in
-                    Button {
-                        selectedSkinRaw = skinID.rawValue
-                    } label: {
-                        HStack {
-                            Text(skinID.displayName)
-                            if skinID == selectedSkinID {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            }
-
-            Button("Cycle Interface") {
-                let all = FleetSkinID.allCases
-                let index = all.firstIndex(of: selectedSkinID) ?? 0
-                selectedSkinRaw = all[(index + 1) % all.count].rawValue
-            }
-            .keyboardShortcut("u", modifiers: [.command, .option, .shift])
         }
     }
 }

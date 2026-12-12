@@ -567,9 +567,8 @@ private struct QuietFooterHeader: View {
     }
 }
 
-/// Drag-to-reorder wiring for the pinned rows (issue #159), the same
-/// contract as the Atmospheric Precision sidebar: pinned rows are
-/// draggable and accept drops from other pinned rows, forwarding the
+/// Drag-to-reorder wiring for the pinned rows (issue #159): pinned rows
+/// are draggable and accept drops from other pinned rows, forwarding the
 /// reorder to the shared `movePinned` action. Recent rows never enter a
 /// drag session.
 private struct QuietInstrumentPinnedDragModifier: ViewModifier {

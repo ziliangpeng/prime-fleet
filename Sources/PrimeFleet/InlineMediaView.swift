@@ -28,16 +28,10 @@ struct InlineMediaStyle {
         RoundedRectangle(cornerRadius: cornerRadius, style: continuousCorners ? .continuous : .circular)
     }
 
-    static func standard(skin: FleetSkin) -> Self {
-        Self(chromeBackground: skin.codeBlockBackground, border: Color.primary.opacity(0.10), continuousCorners: false,
-             labelFont: .caption2, labelColor: .secondary, controlColor: .primary, captionFont: .caption, captionColor: .secondary)
-    }
-
-    static func fieldIndex(skin: FleetSkin) -> Self {
-        Self(chromeBackground: FieldIndexInk.codeGround, border: skin.hairlineColor, continuousCorners: true,
-             labelFont: .system(size: 9, design: .monospaced), labelColor: FieldIndexInk.hint,
-             controlColor: FieldIndexInk.codeText, captionFont: .system(size: 11), captionColor: FieldIndexPalette.mutedSage)
-    }
+    static let standard = Self(
+        chromeBackground: QuietInstrumentPalette.markdownCode, border: Color.primary.opacity(0.10), continuousCorners: false,
+        labelFont: .caption2, labelColor: .secondary, controlColor: .primary, captionFont: .caption, captionColor: .secondary
+    )
 }
 
 @MainActor

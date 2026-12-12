@@ -4,7 +4,6 @@ import SwiftUI
 /// Renders block-level Markdown from `FleetCore.MarkdownParser` with selectable
 /// inline formatting (requirements/product.md P5).
 struct MarkdownBlocksView: View {
-    @Environment(\.fleetSkin) private var skin
     let blocks: [MarkdownBlock]
     var proseMaxWidth: CGFloat? = nil
     var baseDirectory: String? = nil
@@ -25,7 +24,7 @@ struct MarkdownBlocksView: View {
         switch block {
         case let .paragraph(text):
             Text(MarkdownParser.inlineAttributedString(text))
-                .font(skin.bodyFont)
+                .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
 
         case let .heading(level, text):
@@ -42,7 +41,7 @@ struct MarkdownBlocksView: View {
                         Text("•")
                             .foregroundStyle(.secondary)
                         Text(MarkdownParser.inlineAttributedString(item.text))
-                            .font(skin.bodyFont)
+                            .font(.body)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(item.depth) * 16)
@@ -58,7 +57,7 @@ struct MarkdownBlocksView: View {
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                         Text(MarkdownParser.inlineAttributedString(item.text))
-                            .font(skin.bodyFont)
+                            .font(.body)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(item.depth) * 16)
@@ -68,7 +67,7 @@ struct MarkdownBlocksView: View {
 
         case let .codeBlock(language, code):
             if language?.lowercased() == "svg" {
-                InlineDiagramView(code: code, style: .standard(skin: skin)) {
+                InlineDiagramView(code: code, style: .standard) {
                     codeBlock(language: language, code: code)
                 }
             } else {
@@ -76,7 +75,7 @@ struct MarkdownBlocksView: View {
             }
 
         case let .image(alt, source):
-            InlineImageView(alt: alt, source: source, baseDirectory: baseDirectory, style: .standard(skin: skin))
+            InlineImageView(alt: alt, source: source, baseDirectory: baseDirectory, style: .standard)
 
         case let .table(table):
             MarkdownTableView(table: table)
@@ -115,14 +114,14 @@ struct MarkdownBlocksView: View {
             }
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(code)
-                    .font(skin.codeFont)
+                    .font(.system(.callout, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            skin.codeBlockBackground,
+            QuietInstrumentPalette.markdownCode,
             in: RoundedRectangle(cornerRadius: 6)
         )
     }

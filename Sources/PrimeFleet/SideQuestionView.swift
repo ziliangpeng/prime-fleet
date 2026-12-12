@@ -10,16 +10,16 @@ enum SideQuestionPalette {
     private static let lightHex = "#0D9488"
     private static let darkHex = "#2DD4BF"
 
-    static let accent = FleetSkin.hexColor(light: lightHex, dark: darkHex)
+    static let accent = AdaptiveColor.hexColor(light: lightHex, dark: darkHex)
     static let wash = translucent(light: 0.10, dark: 0.14)
     static let border = translucent(light: 0.35, dark: 0.45)
-    static let ink = FleetSkin.hexColor(light: "#0B7067", dark: "#2DD4BF")
-    static let onAccent = FleetSkin.hexColor(light: "#FFFFFF", dark: "#0B2A27")
+    static let ink = AdaptiveColor.hexColor(light: "#0B7067", dark: "#2DD4BF")
+    static let onAccent = AdaptiveColor.hexColor(light: "#FFFFFF", dark: "#0B2A27")
 
     private static func translucent(light: CGFloat, dark: CGFloat) -> Color {
-        FleetSkin.color(
-            light: (FleetSkin.nsColor(hex: lightHex) ?? .black).withAlphaComponent(light),
-            dark: (FleetSkin.nsColor(hex: darkHex) ?? .black).withAlphaComponent(dark)
+        AdaptiveColor.color(
+            light: (AdaptiveColor.nsColor(hex: lightHex) ?? .black).withAlphaComponent(light),
+            dark: (AdaptiveColor.nsColor(hex: darkHex) ?? .black).withAlphaComponent(dark)
         )
     }
 }
@@ -96,7 +96,6 @@ private struct SideQuestionBadge: View {
 
 struct SideQuestionInlineCard: View {
     let viewModel: FleetViewModel
-    @Environment(\.fleetSkin) private var skin
 
     var body: some View {
         let thread = viewModel.sideQuestions
@@ -138,7 +137,7 @@ struct SideQuestionInlineCard: View {
                 .frame(maxHeight: 168)
             }
             .frame(maxHeight: 245)
-            .background(skin.composerBackground, in: RoundedRectangle(cornerRadius: 9))
+            .background(QuietInstrumentPalette.card, in: RoundedRectangle(cornerRadius: 9))
             .overlay {
                 RoundedRectangle(cornerRadius: 9)
                     .strokeBorder(SideQuestionPalette.border, lineWidth: 1)
@@ -152,7 +151,6 @@ struct SideQuestionInlineCard: View {
 struct SideQuestionInspector<Subagents: View>: View {
     let viewModel: FleetViewModel
     @ViewBuilder let subagents: () -> Subagents
-    @Environment(\.fleetSkin) private var skin
 
     private var showsTabs: Bool {
         viewModel.effectiveSideQuestionLayout == .panel && viewModel.selectedEntry != nil
@@ -185,7 +183,7 @@ struct SideQuestionInspector<Subagents: View>: View {
                 subagents()
             }
         }
-        .background(skin.subagentPanelBackground)
+        .background(QuietInstrumentPalette.inspectorGround)
     }
 
     private func tab(_ label: String, selected: Bool, action: @escaping () -> Void) -> some View {
