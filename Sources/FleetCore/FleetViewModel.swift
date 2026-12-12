@@ -2145,8 +2145,14 @@ public final class FleetViewModel {
             // otherwise. No match or an ambiguous id stays unknown and the
             // caller defers to the attach snapshot.
             let matches = models.filter { $0.id == modelId }
-            let model = provider.flatMap { provider in matches.first { $0.provider == provider } }
-                ?? (matches.count == 1 ? matches[0] : nil)
+            let model: AvailableModel?
+            if let provider {
+                // A reported provider must match exactly; never fall back to a
+                // sole bare id that belongs to a different provider.
+                model = matches.first { $0.provider == provider }
+            } else {
+                model = matches.count == 1 ? matches[0] : nil
+            }
             if let model {
                 levels = ThinkingLevelMenu.levels(for: model)
             }

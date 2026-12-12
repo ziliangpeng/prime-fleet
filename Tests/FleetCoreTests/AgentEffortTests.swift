@@ -241,6 +241,35 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "high")])
 }
 
+@Test @MainActor func agentEffortDefersProviderMismatchEvenWithASingleCatalogEntry() async throws {
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let fixture = try EffortFixture(levels: ["off", "low", "high"], modelReasoning: true,
+                                    attachGate: gate.stream, modelProvider: "provider-gamma")
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("session-alpha")
+    #expect(vm.selectedEntry?.status?.modelId == "fake-model")
+    #expect(vm.selectedEntry?.status?.modelProvider == "provider-gamma")
+    #expect(vm.connectionState == .attaching)
+
+    await vm.setAgentEffort(.deep)
+    #expect(vm.selectedAgentEffort == .deep)
+    // The roster names provider-gamma but the catalog serves the id only under
+    // fake-provider, so even a sole id match is not accepted: no premature
+    // write happens while the attach snapshot is still pending.
+    #expect(await fixture.daemon.thinkingWrites.isEmpty)
+
+    gate.continuation.finish()
+    try #require(await effortWaitUntil { vm.connectionState == .attached })
+    try #require(await effortWaitUntil { await !fixture.daemon.thinkingWrites.isEmpty })
+    #expect(await fixture.daemon.thinkingWrites == [.init(id: "live-alpha", level: "high")])
+    #expect(await fixture.daemon.modelWrites == 0)
+}
+
 @Test @MainActor func agentEffortRequiresExplicitLevelsEvenForAReasoningModel() async throws {
     let fixture = try EffortFixture(modelReasoning: true)
     defer { fixture.cleanUp() }
