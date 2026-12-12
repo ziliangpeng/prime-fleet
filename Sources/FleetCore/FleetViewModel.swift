@@ -1468,11 +1468,12 @@ public final class FleetViewModel {
         // overlay state; the view model applies it to its fresh row and
         // attaches when the row is selected.
         let wokenId = try await wakeCoordinator.wake(entry: entry)
+        // A roster refresh may have updated or replaced the row while the
+        // open was in flight. Apply the live ID only to the same session.
+        guard let current = entriesByList[list]?[key], current.sessionId == entry.sessionId else {
+            throw CancellationError()
+        }
         onOpened()
-        // Re-read the row instead of writing the captured entry back: a
-        // roster refresh may have updated it while the open was in flight,
-        // and overlaying onto the fresh row keeps those fields (#62).
-        let current = entriesByList[list]?[key] ?? entry
         entriesByList[list]?[key] = current.withLiveState(
             activeSessionId: wokenId,
             isOnline: true,
@@ -1487,6 +1488,11 @@ public final class FleetViewModel {
                 sessionId: entry.sessionId,
                 activeSessionId: wokenId
             )
+            // Attaching also suspends; a send must not use an old live ID
+            // if the row changed while its transcript was loading.
+            guard entriesByList[list]?[key]?.sessionId == entry.sessionId else {
+                throw CancellationError()
+            }
         }
         return wokenId
     }
@@ -1530,8 +1536,10 @@ public final class FleetViewModel {
                 Task { [weak self] in
                     await self?.refreshNow()
                 }
-            } catch {
+            } catch where self.entriesByList[list]?[key]?.sessionId == entry.sessionId {
                 self.wakeCoordinator.recordFailure(id, message: String(describing: error))
+            } catch {
+                // The row disappeared or was replaced; its wake no longer applies.
             }
         }
         activeWakeTasks[id] = (token, task)

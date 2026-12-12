@@ -380,6 +380,8 @@ Developer ID signing.
   the wake runs. A failed wake shows its error in the conversation area with a Retry button that
   wakes at once; the failure never auto-retries — a roster refresh must not restart the dwell —
   and reselecting the row later (another row, then back) starts a new dwell.
+- A wake already in progress when a bot is reborn cannot attach the old transcript or show a
+  wake error in the replacement session.
 - Subagent child views are unchanged: an offline child shows its summary page only, no wake.
 - There is no wake button, no "Wake" context-menu item and no double-click wake.
 

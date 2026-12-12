@@ -1402,6 +1402,47 @@ private func voiceClips(in items: [ConversationItem]) -> [VoiceClipItem] {
     #expect(oldClip.transcriptionError?.hasPrefix("Could not deliver transcript:") == true)
 }
 
+@Test @MainActor func lateWakeDoesNotReplaceTheRebornBotsLiveSession() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let key = "bot-alpha"
+    let lister = FakeVoiceLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-new", sessionId: "fake-session-alpha-new", hasLiveWorker: true
+        ),
+    ])
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    let sender = FakeVoiceSender(wokenSessionID: "live-alpha-old", onOpen: {
+        for await _ in gate.stream {}
+    })
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(), sender: sender,
+        withVoiceInput: true, attacher: RebirthTranscriptAttacher(), lister: lister
+    )
+    defer { vm.stop() }
+    vm.select(key)
+    #expect(vm.selectedEntry?.isOnline == false)
+    let wake = Task { await vm.wake(key) }
+    #expect(await waitUntil { sender.recordedOpens().count == 1 })
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha-new", "status": "active"}
+    """#)
+    await vm.refreshNow()
+    #expect(await waitUntil { vm.conversation.activeSessionId == "live-alpha-new" })
+    gate.continuation.finish()
+    await wake.value
+
+    #expect(vm.selectedEntry?.activeSessionId == "live-alpha-new")
+    #expect(vm.conversation.activeSessionId == "live-alpha-new")
+    #expect(vm.wakeError(for: key) == nil)
+    await vm.sendQuickReply("Fake reply after rebirth.")
+    #expect(sender.recordedSends() == [
+        .init(activeSessionId: "live-alpha-new", message: "Fake reply after rebirth.", mode: .steer)
+    ])
+}
+
 @Test @MainActor func failedVoiceDeliveryStaysRetryableAndRetryWakesTheNowOfflineRow() async throws {
     let dir = makeTempDir("pf-voice-delivery")
     defer { try? FileManager.default.removeItem(at: dir) }
