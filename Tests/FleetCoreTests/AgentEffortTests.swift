@@ -150,6 +150,25 @@ func effortIsIndependentOfRuntimeStatus(isOnline: Bool) {
     #expect(await fixture.daemon.thinkingWrites.isEmpty)
 }
 
+@Test @MainActor func agentEffortRequiresExplicitLevelsEvenForAReasoningModel() async throws {
+    let fixture = try EffortFixture(modelReasoning: true)
+    defer { fixture.cleanUp() }
+    let vm = fixture.viewModel()
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    vm.select("session-alpha")
+    try #require(await effortWaitUntil { vm.connectionState == .attached })
+    #expect(vm.selectedEntry?.isOnline == true)
+    #expect(vm.selectedEntry?.status?.modelReasoning == true)
+    #expect(vm.supportedThinkingLevels == ThinkingLevel.allCases)
+
+    await vm.setAgentEffort(.balanced)
+    await vm.setAgentEffort(.deep)
+    #expect(vm.selectedAgentEffort == .deep)
+    #expect(await fixture.daemon.thinkingWrites.isEmpty)
+}
+
 @Test @MainActor func agentEffortReconcilesIdenticalBodiesDeliveredOutOfSendOrder() async throws {
     let fixture = try EffortFixture(levels: ["off", "medium", "high"])
     defer { fixture.cleanUp() }
@@ -218,12 +237,13 @@ private struct EffortFixture {
     let store: StateStore
     let daemon: EffortDaemon
 
-    init(levels: [String]? = nil, rosterListsSession: Bool = true, refuseThinkingWrite: Bool = false) throws {
+    init(levels: [String]? = nil, rosterListsSession: Bool = true, refuseThinkingWrite: Bool = false,
+         modelReasoning: Bool? = nil) throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("fake-effort-\(UUID())")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         store = StateStore(url: dir.appendingPathComponent("state.json"))
         daemon = EffortDaemon(levels: levels, rosterListsSession: rosterListsSession,
-                              refuseThinkingWrite: refuseThinkingWrite)
+                              refuseThinkingWrite: refuseThinkingWrite, modelReasoning: modelReasoning)
     }
 
     @MainActor func viewModel() -> FleetViewModel {
@@ -246,21 +266,25 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     let levels: [String]?
     let rosterListsSession: Bool
     let refuseThinkingWrite: Bool
+    let modelReasoning: Bool?
     private(set) var thinkingWrites: [ThinkingWrite] = []
     private(set) var modelWrites = 0
     private(set) var prompts: [String] = []
     private var level = "off"
     private var onEvent: (@Sendable (DaemonEventFrame) -> Void)?
 
-    init(levels: [String]?, rosterListsSession: Bool, refuseThinkingWrite: Bool) {
+    init(levels: [String]?, rosterListsSession: Bool, refuseThinkingWrite: Bool, modelReasoning: Bool?) {
         self.levels = levels
         self.rosterListsSession = rosterListsSession
         self.refuseThinkingWrite = refuseThinkingWrite
+        self.modelReasoning = modelReasoning
     }
 
     func listSessions() async throws -> [DaemonSessionInfo] {
         guard rosterListsSession else { return [] }
-        let status = levels.map { _ in SessionStatus(modelId: "fake-model", thinkingLevel: level) }
+        let status = levels != nil || modelReasoning != nil
+            ? SessionStatus(modelId: "fake-model", modelReasoning: modelReasoning, thinkingLevel: level)
+            : nil
         return [DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "session-alpha",
                                   hasLiveWorker: true, status: status)]
     }
@@ -283,7 +307,8 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     }
 
     func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
-        [AvailableModel(provider: "fake-provider", id: "fake-model", availableThinkingLevels: levels)]
+        [AvailableModel(provider: "fake-provider", id: "fake-model", reasoning: modelReasoning,
+                        availableThinkingLevels: levels)]
     }
 
     func setThinkingLevel(activeSessionId: String, level: String) async throws {

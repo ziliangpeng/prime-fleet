@@ -57,8 +57,9 @@ its own and never reads or writes session files behind the daemon's back.
 - Changing Agent Effort on an online session uses `set_thinking_level` only, then refreshes
   the roster on success. Interactive prefers `off`, `minimal`, then `low` (else the first
   supported level); Balanced prefers `medium`, `low`, `high`, `minimal`, `off`, `xhigh`, then
-  `max`; Deep prefers `high` (else the last supported level). Unknown capabilities and empty or
-  single-level sets cause no write.
+  `max`; Deep prefers `high` (else the last supported level). Automatic writes require explicit
+  supported levels from the attach snapshot or model catalog; a reasoning flag alone is not enough.
+  Empty and single-level sets cause no write.
   Sending a prompt does not change the thinking level or use `append_custom_message`.
   Because `set_thinking_level` also updates the daemon's global default, creating a session
   best-effort reapplies the mapped Balanced level if it detects an inherited mismatch (P9).

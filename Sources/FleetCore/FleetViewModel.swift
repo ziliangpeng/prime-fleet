@@ -1734,15 +1734,14 @@ public final class FleetViewModel {
         let isAttached = currentTarget?.activeSessionId == activeId && connectionState == .attached
         let modelId = status?.modelId ?? (isAttached ? attachedStatus?.modelId : nil)
         let provider = status?.modelProvider ?? (isAttached ? attachedStatus?.modelProvider : nil)
-        var reasoning = status?.modelReasoning ?? (isAttached ? attachedStatus?.modelReasoning : nil)
+        let reasoning = status?.modelReasoning ?? (isAttached ? attachedStatus?.modelReasoning : nil)
         var levels = isAttached ? reportedThinkingLevels : nil
         if levels == nil, reasoning != false, let modelId,
            let models = try? await controller.availableModels(activeSessionId: activeId),
            let model = models.first(where: { $0.id == modelId && (provider == nil || $0.provider == provider) }) {
             levels = ThinkingLevelMenu.levels(for: model)
-            reasoning = reasoning ?? model.reasoning
         }
-        guard levels != nil || reasoning != nil else { return [] }
+        guard let levels else { return [] }
         return ThinkingLevelMenu.supportedLevels(availableThinkingLevels: levels, modelReasoning: reasoning)
     }
 
