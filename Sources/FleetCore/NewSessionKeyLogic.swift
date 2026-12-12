@@ -1,5 +1,5 @@
 /// Pure decision logic for the New Session keyboard shortcuts (issue #49,
-/// product.md P9): Cmd+N quick-creates, Cmd+Shift+N opens the options sheet.
+/// requirements/ui/keyboard.md): Cmd+N quick-creates, Cmd+Shift+N opens the options sheet.
 /// The local NSEvent monitor backed by this logic is the single owner of the
 /// N+Command keys: it swallows every key event for the layout's N key with
 /// Command held (any extra modifier, key repeats included) before AppKit's

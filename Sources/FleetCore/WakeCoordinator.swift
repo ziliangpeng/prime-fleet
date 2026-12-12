@@ -238,7 +238,7 @@ public final class WakeCoordinator {
         wakeErrorByEntry[id] = message
     }
 
-    /// The one wake step, shared by send-on-offline (P6), the dwell wake and
+    /// The one wake step, shared by send-on-offline (requirements/system/waking.md), the dwell wake and
     /// its Retry (#83): open the entry's saved session through the daemon
     /// (`create` with the session file — the daemon list row's
     /// `sessionFile` for sessions, the transcript path for bots) and record
@@ -276,7 +276,7 @@ public final class WakeCoordinator {
 
     /// Overlay a just-woken row's live state onto a fresh roster snapshot
     /// until the next refresh confirms it, and drop the overlay when a
-    /// rebirth changed the session id (P2, #62).
+    /// rebirth changed the session id (requirements/system/identity.md, #62).
     public func applyingOverlay(
         list: SidebarListKind,
         previous: [String: SidebarEntry],

@@ -19,7 +19,7 @@ final class NewSessionFlow {
     /// in the home directory with the daemon default model, without the
     /// sheet. A create already in flight does nothing (a double trigger never
     /// creates two sessions and never pops the sheet — only a refused create
-    /// opens this sheet so the error shows inline, P9, and the user can retry
+    /// opens this sheet so the error shows inline (requirements/ui/sidebar/new-session.md), and the user can retry
     /// with options). Used by the sidebar's "+", the Sidebar menu and the
     /// Cmd+N key monitor.
     func quickCreate(viewModel: FleetViewModel) {
@@ -32,11 +32,11 @@ final class NewSessionFlow {
     }
 }
 
-/// The New Session sheet (product.md P9): working directory (default: the
+/// The New Session sheet (requirements/ui/sidebar/new-session.md): working directory (default: the
 /// home directory, with a folder picker) and an optional `provider/model`.
 /// Create sends the daemon `create` command without a sessionPath; on success
 /// the sheet closes, the new session is selected and attached, and the input
-/// bar is focused. Errors show inline and the sheet stays open (P9).
+/// bar is focused. Errors show inline and the sheet stays open (requirements/ui/sidebar/new-session.md).
 struct NewSessionSheetView: View {
     let viewModel: FleetViewModel
     @Bindable var flow: NewSessionFlow

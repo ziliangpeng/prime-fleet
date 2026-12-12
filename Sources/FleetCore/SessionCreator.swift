@@ -1,5 +1,5 @@
 /// Creating new root Prime Agent sessions through the daemon (issue #27,
-/// requirements/product.md P9; requirements/architecture.md A3, A7): the
+/// requirements/system/session-lifecycle.md): the
 /// "+" button sends `create` without `sessionPath`, with `config` carrying the
 /// working directory and an optional provider/model — exactly like starting
 /// `prime-agent` in a terminal.
@@ -92,7 +92,7 @@ public struct CreatedSession: Equatable, Sendable {
 
 /// Anything that can start a new root session through the daemon, so
 /// `FleetViewModel` is unit-tested with fakes while production speaks the
-/// daemon protocol (A3, A7).
+/// daemon protocol (requirements/system/session-lifecycle.md).
 public protocol SessionCreator: Sendable {
     func createSession(config: NewSessionConfig) async throws -> CreatedSession
 }

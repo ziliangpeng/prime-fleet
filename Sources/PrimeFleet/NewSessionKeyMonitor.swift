@@ -1,7 +1,7 @@
 import AppKit
 import FleetCore
 
-/// Intercepts the New Session shortcuts anywhere in the app (issue #49, P9)
+/// Intercepts the New Session shortcuts anywhere in the app (issue #49, requirements/ui/keyboard.md)
 /// and is their single owner: every N-key event with Command held is
 /// swallowed here — Cmd+N and Cmd+Shift+N perform their action, every other
 /// combination (Cmd+Option+N, Cmd+Ctrl+N, key repeats, ...) does nothing —

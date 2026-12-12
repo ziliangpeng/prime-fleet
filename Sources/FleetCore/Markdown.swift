@@ -1,4 +1,4 @@
-/// Block-level Markdown parser and inline AttributedString rendering (requirements/product.md P5).
+/// Block-level Markdown parser and inline AttributedString rendering (requirements/ui/conversation/markdown-and-media.md).
 import Foundation
 
 /// One item in a bullet Markdown list, with its nesting depth (issue #11:
@@ -47,7 +47,7 @@ public struct MarkdownTable: Equatable, Sendable {
     }
 }
 
-/// Block-level Markdown elements rendered in assistant messages (product.md P5).
+/// Block-level Markdown elements rendered in assistant messages (requirements/ui/conversation/markdown-and-media.md).
 public enum MarkdownBlock: Equatable, Sendable {
     case paragraph(String)
     case bulletList([MarkdownBulletItem])

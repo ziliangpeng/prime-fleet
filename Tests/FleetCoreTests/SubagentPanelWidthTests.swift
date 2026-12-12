@@ -187,7 +187,7 @@ private func makeTempDir(_ prefix: String) -> URL {
     defer { demo.stop() }
 
     // A hand-edited state file with an out-of-range width loads clamped,
-    // like every other tolerant field (A6: user-editable file, no crash).
+    // like every other tolerant field (requirements/system/persistence.md: user-editable file, no crash).
     let stateURL = dir.appendingPathComponent("state.json")
     try FileManager.default.createDirectory(
         at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true

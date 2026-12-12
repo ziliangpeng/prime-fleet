@@ -4,7 +4,7 @@ import Testing
 @testable import FleetCore
 
 // Unit tests for the pure follow/at-bottom state of the conversation pane
-// (issue #35, requirements/product.md P5).
+// (issue #35, requirements/ui/conversation.md).
 
 @Test func followsNewContentByDefault() {
     var state = ConversationFollowState()

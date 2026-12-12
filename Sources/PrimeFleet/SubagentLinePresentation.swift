@@ -47,7 +47,7 @@ struct SubagentPanelCounts: View {
 }
 
 /// Compact tabular-digit elapsed/span label for subagent rows and child headers
-/// (issue #244, P10). Uses a local 1-second `TimelineView` only for live nodes
+/// (issue #244, requirements/ui/inspector/subagent-tree.md). Uses a local 1-second `TimelineView` only for live nodes
 /// so ticking never rebuilds the tree hierarchy, counts, or terminal rows, and
 /// stops automatically when the view is hidden or removed.
 struct SubagentDurationLabel: View {

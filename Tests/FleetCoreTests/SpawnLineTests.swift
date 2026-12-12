@@ -3,7 +3,7 @@ import Testing
 @testable import FleetCore
 
 // The inline spawn lines of the parent conversation (issue #52, requirements/
-// product.md P10): a live `rlm_child_update` session event adds the line at
+// ui/conversation/transcript.md): a live `rlm_child_update` session event adds the line at
 // the end, the `rlm_child_terminal_notice` message anchors the line of a
 // finished child in the history, one line per child (`rlmChildId`), and the
 // status comes from the tree model — never from the event payload. All

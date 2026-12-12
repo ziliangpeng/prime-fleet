@@ -4,7 +4,7 @@
 ///
 /// Only `contextUsage.tokens` and `contextUsage.contextWindow` are needed; an
 /// older daemon that omits them decodes to `nil` and the status line simply
-/// hides the context item (requirements/product.md P5).
+/// hides the context item (requirements/ui/status-line.md).
 import Foundation
 
 public struct ContextStats: Equatable, Sendable {

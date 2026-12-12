@@ -1,4 +1,4 @@
-/// The FleetOS roster file `<agent dir>/fleet/fleet.json` (architecture.md A2, A4).
+/// The FleetOS roster file `<agent dir>/fleet/fleet.json` (requirements/system/roster.md).
 import Foundation
 
 public enum BotLabelColor: String, Equatable, Hashable, Sendable, CaseIterable {
@@ -54,7 +54,7 @@ public struct FleetEntry: Equatable, Sendable {
         self.labels = labels
     }
 
-    /// P2: only `active` entries are shown.
+    /// Only `active` entries are shown (requirements/system/roster.md).
     public var isActive: Bool { status == "active" }
 
     /// Retired entries feed the sidebar's Retired footer (issue #99).
@@ -73,7 +73,7 @@ public enum FleetFileError: Error, CustomStringConvertible, Sendable {
     }
 }
 
-/// Reads `fleet.json`. The file is re-read on every roster refresh (P2);
+/// Reads `fleet.json`. The file is re-read on every roster refresh (requirements/system/roster.md);
 /// this loader is therefore cheap and stateless.
 public struct FleetFile: Sendable {
     public let url: URL
@@ -94,7 +94,7 @@ public struct FleetFile: Sendable {
     /// The parsed entries, in file order. A missing file is an empty fleet
     /// (no bots configured); a file that exists but cannot be read or parsed
     /// throws `FleetFileError.unreadable` so the caller can keep its last
-    /// good roster instead of silently showing an empty fleet (A4).
+    /// good roster instead of silently showing an empty fleet (requirements/system/roster.md).
     public func load() throws -> [FleetEntry] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
         guard let data = try? Data(contentsOf: url) else {

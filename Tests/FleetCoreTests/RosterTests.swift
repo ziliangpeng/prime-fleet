@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// Roster rules from requirements/product.md P2, P4 and architecture.md A2, A4.
+// Roster rules from requirements/system/roster.md.
 
 private func tempDir() -> URL {
     let url = FileManager.default.temporaryDirectory
@@ -92,7 +92,7 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
 
 @Test func unreadableFleetFileThrowsInsteadOfLoadingEmpty() throws {
     // A fleet.json that exists but cannot be read (permissions) is an error,
-    // not an empty fleet: the caller keeps its last good roster (A4).
+    // not an empty fleet: the caller keeps its last good roster (requirements/system/roster.md).
     let dir = tempDir()
     let url = dir.appendingPathComponent("fleet/fleet.json")
     try! FileManager.default.createDirectory(

@@ -2,7 +2,7 @@ import FleetCore
 import SwiftUI
 
 /// Renders block-level Markdown from `FleetCore.MarkdownParser` with selectable
-/// inline formatting (requirements/product.md P5).
+/// inline formatting (requirements/ui/conversation/markdown-and-media.md).
 struct MarkdownBlocksView: View {
     let blocks: [MarkdownBlock]
     var proseMaxWidth: CGFloat? = nil

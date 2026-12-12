@@ -7,7 +7,7 @@ import Darwin
 #endif
 
 // Unit tests for ConversationModel against fake snapshots, fake events, and a fake
-// Unix-socket daemon (requirements/product.md P5; architecture.md A3, A5).
+// Unix-socket daemon (requirements/system/conversation-model.md).
 
 private func json(_ raw: String) throws -> JSONValue {
     try JSONValue.fromString(raw)

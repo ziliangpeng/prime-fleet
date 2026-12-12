@@ -1,4 +1,4 @@
-/// The subagent tree panel's model (issue #50, requirements/product.md P10):
+/// The subagent tree panel's model (issue #50, requirements/system/subagents.md):
 /// trees built from daemon roster rows only, node status on two axes
 /// (outcome and worker), the folded row layout the panel renders, and the
 /// red-dot attention rule. No session files are read, so the tree works
@@ -65,7 +65,7 @@ public enum SubagentOutcome: Equatable, Sendable {
     }
 }
 
-/// Which endpoints a subagent duration measures (issue #244, P10).
+/// Which endpoints a subagent duration measures (issue #244, requirements/system/subagents.md).
 public enum SubagentDurationKind: Equatable, Sendable {
     /// Live worker (running or idle): `now - createdAt`, ticks every second.
     case liveElapsedSinceCreation
@@ -73,7 +73,7 @@ public enum SubagentDurationKind: Equatable, Sendable {
     case terminalCreationToLastActivity
 }
 
-/// Resolved duration display for a subagent tree row or child header (issue #244, P10).
+/// Resolved duration display for a subagent tree row or child header (issue #244, requirements/system/subagents.md).
 public struct SubagentDurationDisplay: Equatable, Sendable {
     public let seconds: TimeInterval
     public let kind: SubagentDurationKind
@@ -575,7 +575,7 @@ public enum SubagentTreeLayout {
     }
 }
 
-/// Pure keyboard cursor navigation over `SubagentTreeRow` (P10).
+/// Pure keyboard cursor navigation over `SubagentTreeRow` (requirements/ui/inspector/subagent-tree.md).
 /// Up/Down move a visible cursor without immediately switching the main pane;
 /// Return activates the focused row (selecting a node or toggling a fold).
 public enum SubagentTreeNavigation {

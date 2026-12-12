@@ -2,7 +2,7 @@ import AppKit
 import FleetCore
 
 /// Intercepts Cmd+K anywhere in the app and focuses the chat composer
-/// (product.md P6, issue #94). With an empty draft it also inserts `/` so
+/// (requirements/ui/keyboard.md, issue #94). With an empty draft it also inserts `/` so
 /// the slash popover opens right away; an existing draft is kept as-is.
 ///
 /// A local `NSEvent` monitor for `.keyDown` sees each key event before

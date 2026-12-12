@@ -12,7 +12,7 @@ struct QuietInstrumentInspectorView: View {
     @State private var expandedFolds: Set<String> = []
     /// Narrows the quiet rows above the layout's threshold (issue #50).
     @State private var filter = ""
-    /// The row currently highlighted by keyboard cursor navigation (P10).
+    /// The row currently highlighted by keyboard cursor navigation (requirements/ui/inspector/subagent-tree.md).
     @State private var focusedRowID: String?
     /// Measured panel width for responsive row indentation and narrow-width model deferral.
     @State private var panelWidth: CGFloat = 260

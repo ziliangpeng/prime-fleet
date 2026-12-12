@@ -2,7 +2,7 @@
 /// thinking level (write, sent immediately — issue #89 confirms only when the
 /// target model's context window is smaller than the session's current
 /// context) and viewing its heartbeats and subagents (read only), all through
-/// the daemon socket (requirements/product.md P5; docs/daemon-protocol.md).
+/// the daemon socket (requirements/system/session-controls.md; docs/daemon-protocol.md).
 /// Issue #42 adds the read-only `get_session_stats` query behind the context
 /// item.
 ///
@@ -298,7 +298,7 @@ public struct SubagentChild: Equatable, Identifiable, Sendable {
 
 /// Abstraction over the status-line's daemon commands (issue #38) so
 /// `FleetViewModel` is unit-tested with fakes while production speaks the
-/// daemon protocol (A3, A7).
+/// daemon protocol (requirements/system/session-controls.md).
 public protocol SessionStatusController: Sendable {
     /// The models the session can switch to (`get_available_models`).
     func availableModels(activeSessionId: String) async throws -> [AvailableModel]

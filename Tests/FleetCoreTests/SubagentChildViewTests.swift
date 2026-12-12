@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// The subagent child view (issue #51, requirements/product.md P10): the main
+// The subagent child view (issue #51, requirements/ui/conversation/subagent-view.md): the main
 // pane follows the tree selection — attach to a loaded child only while it
 // is viewed, detach on leaving, read-only send guard, the summary page for
 // unloaded/finished children (roster rows + terminal-notice data, fm-031),
@@ -647,7 +647,7 @@ private func makeViewModel(
     #expect(vm.childViewNotice == nil)
 
     // The child row disappears too: the root takes over WITH a notice naming
-    // the child (P10: the fallback is never silent when the child is known;
+    // the child (requirements/system/subagents.md: the fallback is never silent when the child is known;
     // issue #61 fixed the comment that claimed otherwise).
     rows.removeAll { $0.activeSessionId == "sub-1" }
     lister.setSessions(rows)

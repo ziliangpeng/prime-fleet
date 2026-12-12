@@ -5,7 +5,7 @@ import Testing
 // Unit tests for the wake-at-once path (issues #48, #83): the dwell's fire
 // path and the conversation area's Retry button wake an offline row without
 // sending anything. One wake implementation serves it and send-on-offline
-// (P6): bots wake via their transcript path, sessions via the daemon list
+// (requirements/system/waking.md): bots wake via their transcript path, sessions via the daemon list
 // row's `sessionFile` (a daemon `create` with that path); waking does not
 // change the selection, a second wake while one is in flight is ignored,
 // failures show their error in the conversation area, and waking the

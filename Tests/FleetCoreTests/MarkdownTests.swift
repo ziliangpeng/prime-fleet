@@ -31,7 +31,7 @@ import Testing
     ])
 }
 
-// Block-level Markdown parsing and inline AttributedString rendering (product.md P5).
+// Block-level Markdown parsing and inline AttributedString rendering (requirements/ui/conversation/markdown-and-media.md).
 
 @Test func emptyAndWhitespaceInputProducesNoBlocks() {
     #expect(MarkdownParser.parse("").isEmpty)

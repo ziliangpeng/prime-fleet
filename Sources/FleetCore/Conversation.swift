@@ -1,10 +1,10 @@
 /// Conversation model built from a daemon attach snapshot plus live session events
-/// (requirements/product.md P5; requirements/architecture.md A3, A5).
+/// (requirements/system/conversation-model.md).
 import Foundation
 
 public enum ConversationLimits {
     /// Maximum character length kept in an expanded activity entry's full detail
-    /// before truncation (product.md P5).
+    /// before truncation (requirements/ui/conversation/activity-trace.md).
     public static let maxActivityDetailLength = 20_000
 
     /// Maximum character length of an assistant message rendered while it is
@@ -342,8 +342,8 @@ public struct SpawnLineItem: Equatable, Sendable, Identifiable {
     }
 }
 
-/// One visible item in the conversation pane (product.md P5; the spawn
-/// line is issue #52, product.md P10).
+/// One visible item in the conversation pane (requirements/ui/conversation/transcript.md; the spawn
+/// line is issue #52).
 public enum ConversationItem: Equatable, Sendable, Identifiable {
     /// First user message of the session, collapsed into `▸ session start prompt`.
     case startPrompt(UserMessageItem)

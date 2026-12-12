@@ -394,7 +394,7 @@ enum TerminalClient {
     }
 }
 
-// MARK: - Acceptance scenario (A5)
+// MARK: - Acceptance scenario (requirements/system/daemon-client.md)
 
 func runScenario(existingSessionId: String?, model: String?, cwd: String, keep: Bool) async throws {
     final class Checks {

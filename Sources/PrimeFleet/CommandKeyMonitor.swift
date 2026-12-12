@@ -2,7 +2,7 @@ import AppKit
 import Observation
 
 /// Tracks whether the Command modifier is currently held, so the sidebar can
-/// show each row's Cmd+1…9 shortcut number while the key is down (product.md P4).
+/// show each row's Cmd+1…9 shortcut number while the key is down (requirements/ui/keyboard.md).
 ///
 /// Uses a local `NSEvent` monitor for `.flagsChanged` (fires as modifiers are
 /// pressed and released) and clears the flag when the app resigns active, so

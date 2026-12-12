@@ -19,7 +19,7 @@ import Testing
     #expect(object["sidebarVisible"] == nil)
 }
 
-// Ordering rules from requirements/product.md P3.
+// Ordering rules from requirements/ui/sidebar.md.
 
 private func date(_ s: String) -> Date {
     ISO8601DateFormatter().date(from: s)!

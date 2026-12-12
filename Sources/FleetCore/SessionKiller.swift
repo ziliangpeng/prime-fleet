@@ -5,7 +5,7 @@
 import Foundation
 
 /// Abstraction over the daemon `kill` so `FleetViewModel` is unit-tested with
-/// a recording fake while production speaks the real protocol (A3, A7).
+/// a recording fake while production speaks the real protocol (requirements/system/session-lifecycle.md).
 public protocol SessionKiller: Sendable {
     /// Stop the live worker of `activeSessionId`. A saved (offline) session
     /// keeps its file; `create` with its path brings it back.

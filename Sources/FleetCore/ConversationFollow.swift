@@ -1,7 +1,7 @@
 import CoreGraphics
 
 /// Pure follow/at-bottom state for the conversation transcript
-/// (issue #35, requirements/product.md P5).
+/// (issue #35, requirements/ui/conversation.md).
 ///
 /// Following is driven by explicit user actions rather than inferred from
 /// geometry changes:
