@@ -229,4 +229,3 @@ struct QuietSpinner: View {
             .accessibilityLabel("Working")
     }
 }
-

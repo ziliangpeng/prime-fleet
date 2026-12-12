@@ -122,7 +122,9 @@ struct SubagentPanelResizeHandle: View {
 
     var body: some View {
         ZStack {
-            QuietVerticalHairline()
+            Rectangle()
+                .fill(QuietInstrumentPalette.cardLine)
+                .frame(height: 1)
             Rectangle()
                 .fill(.clear)
                 .frame(width: Self.hitWidth)
