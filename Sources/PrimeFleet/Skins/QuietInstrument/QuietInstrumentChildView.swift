@@ -227,7 +227,7 @@ private struct QuietChildHeaderStrip: View {
         switch node.outcome {
         case .running: QuietPill(text: "running", tone: .accent)
         case .idle: QuietPill(text: "idle")
-        case .done: QuietPill(text: "done", tone: .green)
+        case .done: QuietPill(text: "done")
         case .cancelled: QuietPill(text: "cancelled")
         case .error: QuietPill(text: "error", tone: .red)
         }
@@ -283,7 +283,7 @@ private struct QuietChildFooterBar: View {
                     Button {
                         viewModel.toggleSubagentPanel()
                     } label: {
-                        Text("⑂ \(info.displayCount)")
+                        Text("⑂ \(info.countLabel)")
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .contentShape(Rectangle())
@@ -296,7 +296,7 @@ private struct QuietChildFooterBar: View {
                         idle: QuietInstrumentPalette.ink2,
                         empty: QuietInstrumentPalette.ink3
                     ))
-                    .help(SubagentLinePresentation.tooltip(info, shortcut: "⌘⌥I"))
+                    .help(SubagentLinePresentation.tooltip(info))
                 }
                 Spacer(minLength: 0)
             }

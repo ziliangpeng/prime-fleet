@@ -585,8 +585,8 @@ struct FieldIndexStatsLine: View {
             info,
             failure: skin.statusError,
             running: skin.accent,
-            idle: .primary,
-            empty: FieldIndexPalette.mutedSage
+            idle: .secondary,
+            empty: Color.secondary.opacity(0.65)
         ))
         .help(SubagentLinePresentation.tooltip(info))
     }

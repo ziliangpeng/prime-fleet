@@ -1,26 +1,28 @@
 import FleetCore
 import SwiftUI
 
-/// The Ember & Graphite subagent tree panel (issue #150): the design's fleet
-/// gauge — the uppercase mono head with the live count and close button, the
-/// nested tree rows with their guide rules, two-axis status dots, model
-/// capsules and durations, the "+ N finished" folds, and the root row the
-/// conversation returns to. Row clicks select a node; the selected child
-/// shows in the conversation pane's read-only view (issue #51).
+/// The Ember & Graphite tree shows the shared row layout with nested guide
+/// rules, model capsules and durations.
 struct EmberGraphiteTreePanel: View {
     let viewModel: FleetViewModel
 
-    /// Parent ids whose "+ N finished" fold is expanded.
+    /// Parent ids whose quiet fold is expanded.
     @State private var expandedFolds: Set<String> = []
-    /// Narrows the finished rows above the filter threshold.
+    /// Narrows the quiet rows above the filter threshold.
     @State private var filter = ""
 
     private var tree: SubagentNode? {
         viewModel.selectedSubagentTree
     }
 
-    private var descendantCount: Int {
-        tree.map { $0.runningDescendants.count + $0.finishedDescendants.count } ?? 0
+    private var rows: [SubagentTreeRow] {
+        guard let tree else { return [] }
+        return SubagentTreeLayout.rows(
+            tree: tree,
+            expandedFolds: expandedFolds,
+            selectedNodeID: viewModel.selectedSubagentNodeID,
+            filter: SubagentTreeLayout.activeFilter(filter, in: tree)
+        )
     }
 
     var body: some View {
@@ -30,14 +32,10 @@ struct EmberGraphiteTreePanel: View {
                     .font(.system(size: 11, weight: .bold))
                     .tracking(0.7)
                     .foregroundStyle(EmberGraphitePalette.faint)
-                Text("(\(descendantCount))")
-                    .font(.system(size: 11))
-                    .foregroundStyle(EmberGraphitePalette.faint)
                 Spacer(minLength: 4)
-                if let running = tree?.runningDescendants, !running.isEmpty {
-                    Text("\(running.count) running")
+                if let tree {
+                    SubagentPanelCounts(tree: tree, running: EmberGraphitePalette.green, idle: EmberGraphitePalette.dim)
                         .font(EmberGraphitePalette.mono(10))
-                        .foregroundStyle(EmberGraphitePalette.green)
                 }
                 Button {
                     viewModel.setSubagentPanelVisible(false)
@@ -57,12 +55,12 @@ struct EmberGraphiteTreePanel: View {
             .padding(.top, 10)
             .padding(.bottom, 6)
 
-            if let tree, tree.finishedDescendants.count > SubagentTreeLayout.filterThreshold {
+            if let tree, SubagentTreeLayout.showsFilter(in: tree) {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease.circle")
                         .font(.system(size: 11))
                         .foregroundStyle(EmberGraphitePalette.faint)
-                    TextField("Filter finished", text: $filter)
+                    TextField("Filter idle or finished", text: $filter)
                         .font(.system(size: 11.5))
                         .foregroundStyle(EmberGraphitePalette.dim)
                         .textFieldStyle(.plain)
@@ -85,15 +83,11 @@ struct EmberGraphiteTreePanel: View {
             if let tree, tree.hasDescendants {
                 TimelineView(.periodic(from: .now, by: 5)) { timeline in
                     ScrollView {
-                        EmberGraphiteTreeNodeColumn(
-                            node: tree,
-                            selectedID: viewModel.selectedSubagentNodeID,
-                            expandedFolds: expandedFolds,
-                            filter: filter,
-                            now: timeline.date,
-                            onSelect: { viewModel.selectSubagentNode($0) },
-                            onToggleFold: toggleFold
-                        )
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(rows) { row in
+                                treeRow(row, now: timeline.date)
+                            }
+                        }
                         .padding(.horizontal, 8)
                         .padding(.top, 2)
                         .padding(.bottom, 10)
@@ -133,111 +127,42 @@ struct EmberGraphiteTreePanel: View {
             expandedFolds.insert(parentID)
         }
     }
-}
 
-/// One subtree of the panel: its node row, then the nested children column
-/// with the guide rule, mirroring the shared layout's ordering (running and
-/// idle children first, errors always visible, finished children folded,
-/// newest first once expanded; the selected node never folded away).
-private struct EmberGraphiteTreeNodeColumn: View {
-    let node: SubagentNode
-    let selectedID: String?
-    let expandedFolds: Set<String>
-    let filter: String
-    let now: Date
-    let onSelect: (String) -> Void
-    let onToggleFold: (String) -> Void
-
-    private var needle: String {
-        filter.trimmingCharacters(in: .whitespaces).lowercased()
-    }
-
-    private var isFoldExpanded: Bool {
-        !needle.isEmpty || expandedFolds.contains(node.id)
-    }
-
-    /// The children this subtree renders below its node row.
-    private var visibleChildren: [SubagentNode] {
-        let active = node.childNodes.filter { $0.outcome == .running || $0.outcome == .idle }
-        let failed = node.childNodes.filter { $0.outcome == .error }
-        let finished = node.childNodes
-            .filter { $0.outcome == .done || $0.outcome == .cancelled }
-            .sorted { lhs, rhs in
-                switch (lhs.createdAt, rhs.createdAt) {
-                case let (x?, y?): return x > y
-                case (nil, _?): return false
-                case (_?, nil): return true
-                default: return lhs.id < rhs.id
-                }
+    private func treeRow(_ row: SubagentTreeRow, now: Date) -> some View {
+        HStack(spacing: 0) {
+            ForEach(0..<row.depth, id: \.self) { _ in
+                Rectangle()
+                    .fill(EmberGraphitePalette.hairlineStrong)
+                    .frame(width: 1)
+                    .frame(width: 13, alignment: .leading)
+                    .accessibilityHidden(true)
             }
-        var children = active + failed
-        if isFoldExpanded {
-            for child in finished where needle.isEmpty || child.name.lowercased().contains(needle) {
-                children.append(child)
+            switch row {
+            case let .node(node):
+                EmberGraphiteTreeNodeRow(
+                    node: node,
+                    isSelected: viewModel.selectedSubagentNodeID == node.id,
+                    isRoot: node.depth == 0,
+                    now: now,
+                    onSelect: { viewModel.selectSubagentNode($0) }
+                )
+            case let .quietFold(parentID, _, _, _):
+                foldRow(parentID: parentID, label: row.foldLabel ?? "")
             }
         }
-        return children
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var hiddenFinishedCount: Int {
-        let finished = node.childNodes.filter { $0.outcome == .done || $0.outcome == .cancelled }
-        guard !isFoldExpanded else { return 0 }
-        if needle.isEmpty { return finished.count }
-        return finished.filter { $0.name.lowercased().contains(needle) }.count
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            EmberGraphiteTreeNodeRow(
-                node: node,
-                isSelected: selectedID == node.id,
-                isRoot: node.depth == 0,
-                now: now,
-                onSelect: onSelect
-            )
-
-            let children = visibleChildren
-            let foldCount = hiddenFinishedCount
-            if !children.isEmpty || foldCount > 0 {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(children) { child in
-                        EmberGraphiteTreeNodeColumn(
-                            node: child,
-                            selectedID: selectedID,
-                            expandedFolds: expandedFolds,
-                            filter: filter,
-                            now: now,
-                            onSelect: onSelect,
-                            onToggleFold: onToggleFold
-                        )
-                    }
-                    if foldCount > 0 {
-                        foldRow(count: foldCount)
-                    }
-                }
-                .padding(.leading, 8)
-                .overlay(alignment: .leading) {
-                    Rectangle()
-                        .fill(EmberGraphitePalette.hairlineStrong)
-                        .frame(width: 1)
-                        .padding(.vertical, 2)
-                }
-                .padding(.leading, 13)
-            }
-        }
-    }
-
-    /// The "+ N finished" fold row.
-    private func foldRow(count: Int) -> some View {
+    private func foldRow(parentID: String, label: String) -> some View {
         Button {
-            onToggleFold(node.id)
+            toggleFold(parentID)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8))
                     .foregroundStyle(EmberGraphitePalette.accent)
-                    .rotationEffect(.degrees(isFoldExpanded ? 90 : 0))
-                Text("+ \(count) finished")
+                    .rotationEffect(.degrees(expandedFolds.contains(parentID) ? 90 : 0))
+                Text(label)
                     .font(EmberGraphitePalette.mono(11.5))
                     .foregroundStyle(EmberGraphitePalette.faint)
                 Spacer(minLength: 0)
@@ -247,13 +172,11 @@ private struct EmberGraphiteTreeNodeColumn: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Show the finished subagents, newest first")
+        .help("Show or hide idle and finished subagents")
     }
 }
 
-/// One tree node row: the two-axis status dot, the name (the root's carries
-/// a dim `· root` suffix), the loaded/unloaded marker, and the meta line
-/// with the model capsule and the outcome / duration.
+/// One tree node row: outcome, name, model and duration.
 private struct EmberGraphiteTreeNodeRow: View {
     let node: SubagentNode
     let isSelected: Bool
@@ -272,7 +195,7 @@ private struct EmberGraphiteTreeNodeRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                statusDot
+                EmberGraphiteSubagentDot(outcome: node.outcome)
                 Text(isRoot ? "\(node.name) · root" : node.name)
                     .font(.system(size: 12))
                     .lineLimit(1)
@@ -285,9 +208,6 @@ private struct EmberGraphiteTreeNodeRow: View {
                                 : EmberGraphitePalette.dim
                     )
                 Spacer(minLength: 2)
-                if !isRoot {
-                    loadedDot
-                }
             }
             HStack(spacing: 6) {
                 if let model = node.modelName {
@@ -316,47 +236,6 @@ private struct EmberGraphiteTreeNodeRow: View {
         .help(isRoot ? "Return to the root conversation" : "Open \(node.name)")
     }
 
-    /// The two-axis status dot: color carries the outcome, fill the worker.
-    @ViewBuilder
-    private var statusDot: some View {
-        let color: Color = {
-            switch node.outcome {
-            case .running: return EmberGraphitePalette.green
-            case .idle: return EmberGraphitePalette.faint
-            case .done, .cancelled: return EmberGraphitePalette.accent
-            case .error: return EmberGraphitePalette.red
-            }
-        }()
-        if node.outcome == .running {
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-                .shadow(color: color.opacity(0.5), radius: 2.5)
-        } else if node.outcome == .idle {
-            Circle()
-                .strokeBorder(color, lineWidth: 1.5)
-                .frame(width: 8, height: 8)
-        } else {
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-        }
-    }
-
-    /// The loaded / unloaded marker: a filled ember dot or a hollow ring.
-    @ViewBuilder
-    private var loadedDot: some View {
-        if node.workerLoaded {
-            Circle()
-                .fill(EmberGraphitePalette.accent)
-                .frame(width: 6, height: 6)
-        } else {
-            Circle()
-                .strokeBorder(EmberGraphitePalette.faint, lineWidth: 1)
-                .frame(width: 6, height: 6)
-        }
-    }
-
     private var outcomeLabel: String {
         switch node.outcome {
         case .running: return "running"
@@ -382,6 +261,29 @@ private struct EmberGraphiteTreeNodeRow: View {
 
     private var metaColor: Color {
         node.outcome == .error ? EmberGraphitePalette.red : EmberGraphitePalette.faint
+    }
+}
+
+private struct EmberGraphiteSubagentDot: View {
+    let outcome: SubagentOutcome
+
+    var body: some View {
+        Group {
+            switch outcome {
+            case .running:
+                Circle()
+                    .fill(EmberGraphitePalette.green)
+                    .shadow(color: EmberGraphitePalette.green.opacity(0.5), radius: 2.5)
+            case .idle:
+                Circle().strokeBorder(EmberGraphitePalette.faint, lineWidth: 1.5)
+            case .done, .cancelled:
+                Circle().strokeBorder(EmberGraphitePalette.faint.opacity(0.45), lineWidth: 1.5)
+            case .error:
+                Circle().fill(EmberGraphitePalette.red)
+            }
+        }
+        .frame(width: 8, height: 8)
+        .accessibilityLabel(outcome.statusAccessibilityLabel)
     }
 }
 
@@ -534,7 +436,7 @@ struct EmberGraphiteChildView: View {
     private func metaStrip(_ node: SubagentNode) -> some View {
         HStack(spacing: 8) {
             HStack(spacing: 5) {
-                EmberGraphiteStatusDot(isOnline: node.outcome == .running)
+                EmberGraphiteSubagentDot(outcome: node.outcome)
                 Text(outcomeLabel(node))
                     .foregroundStyle(node.outcome == .error ? EmberGraphitePalette.red : EmberGraphitePalette.dim)
             }

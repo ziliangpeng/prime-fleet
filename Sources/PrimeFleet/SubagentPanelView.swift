@@ -1,21 +1,15 @@
 import FleetCore
 import SwiftUI
 
-/// The subagent tree panel (issue #50, product.md P10): the trailing column
-/// on the right of the main window showing the selected root's subagent
-/// tree, built from roster rows only. Running and idle nodes come first,
-/// error nodes always stay visible (red), finished nodes fold into
-/// "+ N finished" (newest first, with a filter field above 20 finished
-/// rows). The selected node is never folded away. Arrows move the tree
-/// selection, Return selects, and the selected child shows in the main pane
-/// (issue #51).
+/// The trailing subagent tree for the selected root. Arrows move the
+/// selection, and the selected child shows in the main pane.
 struct SubagentPanelView: View {
     @Environment(\.fleetSkin) private var skin
     let viewModel: FleetViewModel
 
-    /// Parent ids whose "+ N finished" fold is expanded.
+    /// Parent ids whose quiet fold is expanded.
     @State private var expandedFolds: Set<String> = []
-    /// Narrows the finished rows when the tree has more than
+    /// Narrows the quiet rows when the tree has more than
     /// `SubagentTreeLayout.filterThreshold` of them.
     @State private var filter = ""
 
@@ -29,7 +23,7 @@ struct SubagentPanelView: View {
             tree: tree,
             expandedFolds: expandedFolds,
             selectedNodeID: viewModel.selectedSubagentNodeID,
-            filter: filter
+            filter: SubagentTreeLayout.activeFilter(filter, in: tree)
         )
     }
 
@@ -67,22 +61,19 @@ struct SubagentPanelView: View {
                 Text("Subagents")
                     .font(.headline)
                 Spacer(minLength: 4)
-                if !tree.runningDescendants.isEmpty {
-                    Text("\(tree.runningDescendants.count) running")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                SubagentPanelCounts(tree: tree, running: .primary, idle: .secondary)
+                    .font(.caption)
             }
             .padding(.horizontal, 12)
             .padding(.top, 10)
             .padding(.bottom, 6)
 
-            // The filter field appears above 20 finished rows (issue #50).
-            if tree.finishedDescendants.count > SubagentTreeLayout.filterThreshold {
+            // The filter field appears above 20 quiet rows (issue #50).
+            if SubagentTreeLayout.showsFilter(in: tree) {
                 HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease.circle")
                         .foregroundStyle(.secondary)
-                    TextField("Filter finished", text: $filter)
+                    TextField("Filter idle or finished", text: $filter)
                         .controlSize(.small)
                     if !filter.isEmpty {
                         Button {
@@ -151,6 +142,7 @@ struct SubagentPanelView: View {
         let content = SubagentTreeRowView(
             row: row,
             now: now,
+            expandedFolds: expandedFolds,
             onToggleFold: toggleFold
         )
         if let node = row.node {
@@ -161,19 +153,18 @@ struct SubagentPanelView: View {
     }
 }
 
-/// One row of the panel (issue #50): a tree node (status dot — filled or
-/// hollow for the worker axis, red for errors — name middle-truncated,
-/// short model, duration) or the "+ N finished" fold.
+/// One node or quiet-fold row in the Classic panel.
 private struct SubagentTreeRowView: View {
     let row: SubagentTreeRow
     let now: Date
+    let expandedFolds: Set<String>
     let onToggleFold: (String) -> Void
 
     var body: some View {
         switch row {
         case let .node(node):
             SubagentTreeNodeRow(node: node, now: now)
-        case let .finishedFold(parentID, count):
+        case let .quietFold(parentID, _, _, _):
             Button {
                 onToggleFold(parentID)
             } label: {
@@ -181,7 +172,8 @@ private struct SubagentTreeRowView: View {
                     Image(systemName: "chevron.right")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text("+ \(count) finished")
+                        .rotationEffect(.degrees(expandedFolds.contains(parentID) ? 90 : 0))
+                    Text(row.foldLabel ?? "")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
@@ -192,8 +184,8 @@ private struct SubagentTreeRowView: View {
             // be toggled; `.borderless` works and is what the sidebar's
             // in-row buttons already use (issue #67, verified by probe).
             .buttonStyle(.borderless)
-            .padding(.leading, 12)
-            .help("Show the finished subagents, newest first")
+            .padding(.leading, CGFloat(row.depth) * 12)
+            .help("Show or hide idle and finished subagents")
         }
     }
 }
@@ -205,7 +197,7 @@ private struct SubagentTreeNodeRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            SubagentStatusDotView(outcome: node.outcome, workerLoaded: node.workerLoaded)
+            SubagentStatusDotView(outcome: node.outcome)
             Text(node.name)
                 .lineLimit(1)
                 // Long worker names keep their head and tail (issue #50).
@@ -230,39 +222,28 @@ private struct SubagentTreeNodeRow: View {
     }
 }
 
-/// The two-axis status dot (issue #50): color carries the outcome (green
-/// running, secondary idle/finished, red error), fill carries the worker
-/// (filled = loaded, hollow = unloaded).
 struct SubagentStatusDotView: View {
     @Environment(\.fleetSkin) private var skin
     let outcome: SubagentOutcome
-    let workerLoaded: Bool
 
     private var color: Color {
         switch outcome {
         case .running: return skin.statusOnline
         case .idle: return .secondary
-        case .done, .cancelled: return .secondary
+        case .done, .cancelled: return Color.secondary.opacity(0.45)
         case .error: return skin.statusError
         }
     }
 
     var body: some View {
-        Circle()
-            .stroke(color, lineWidth: 1.5)
-            .background(Circle().fill(workerLoaded ? color : Color.clear))
-            .frame(width: 8, height: 8)
-            .accessibilityLabel(accessibilityLabel)
-    }
-
-    private var accessibilityLabel: String {
-        let worker = workerLoaded ? "loaded" : "unloaded"
-        switch outcome {
-        case .running: return "Running, \(worker)"
-        case .idle: return "Idle, \(worker)"
-        case .done: return "Done"
-        case .cancelled: return "Cancelled"
-        case .error: return "Failed, \(worker)"
+        Group {
+            if outcome == .running || outcome == .error {
+                Circle().fill(color)
+            } else {
+                Circle().strokeBorder(color, lineWidth: 1.5)
+            }
         }
+        .frame(width: 8, height: 8)
+        .accessibilityLabel(outcome.statusAccessibilityLabel)
     }
 }

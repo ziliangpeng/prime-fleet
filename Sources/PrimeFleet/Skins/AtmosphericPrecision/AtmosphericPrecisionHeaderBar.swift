@@ -109,7 +109,7 @@ struct AtmosphericPrecisionHeaderBar: View {
         .help("Pin / Unpin (Cmd+Shift+X)")
     }
 
-    /// The subagent-panel toggle with the live descendant count (Cmd+Option+I).
+    /// The subagent-panel toggle with the running or idle descendant count (Cmd+Option+I).
     private var subagentToggle: some View {
         let info = viewModel.selectedSubagentLineInfo
         let hasFailure = info?.hasUnopenedFailure == true
@@ -128,7 +128,7 @@ struct AtmosphericPrecisionHeaderBar: View {
             HStack(spacing: 5) {
                 Text("⑂")
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
-                Text("\(info?.displayCount ?? 0)")
+                Text(info?.countLabel ?? "0")
                     .font(.system(size: 12, weight: .medium))
                     .monospacedDigit()
             }

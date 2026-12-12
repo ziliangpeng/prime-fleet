@@ -183,7 +183,7 @@ private struct ChildHeaderStrip: View {
             breadcrumb
             HStack(spacing: 12) {
                 HStack(spacing: 5) {
-                    SubagentStatusDotView(outcome: node.outcome, workerLoaded: node.workerLoaded)
+                    SubagentStatusDotView(outcome: node.outcome)
                     Text(outcomeLabel)
                         .font(.caption)
                         .foregroundStyle(node.outcome == .error ? skin.statusError : Color.secondary)
@@ -337,15 +337,15 @@ private struct ChildFooterBar: View {
                     Button {
                         viewModel.toggleSubagentPanel()
                     } label: {
-                        Text("⑂ \(info.displayCount)")
+                        Text("⑂ \(info.countLabel)")
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(SubagentLinePresentation.tint(
                         info,
                         failure: skin.statusError,
                         running: skin.accent,
-                        idle: .primary,
-                        empty: .secondary
+                        idle: .secondary,
+                        empty: Color.secondary.opacity(0.65)
                     ))
                     .help(SubagentLinePresentation.tooltip(info))
                 }

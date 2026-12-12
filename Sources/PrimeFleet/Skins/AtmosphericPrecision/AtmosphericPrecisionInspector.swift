@@ -1,13 +1,8 @@
 import FleetCore
 import SwiftUI
 
-/// The Atmospheric Precision subagent tree panel (issue #148): the bespoke
-/// trailing inspector — the ⑂ header with the descendant count badge and a
-/// close button, then the tree rendered as indented two-line cards (the
-/// two-axis status dot, name, live duration; the outcome pill and model
-/// pill below), with elbow connectors on the nested rows, the dashed
-/// "+ N finished" fold, and the filter field above 20 finished rows. Row
-/// layout and fold logic are the shared `SubagentTreeLayout`.
+/// The Atmospheric Precision inspector uses the shared tree layout, with
+/// indented two-line cards, outcome and model pills, and dashed folds.
 struct AtmosphericPrecisionInspector: View {
     let context: SkinRootContext
 
@@ -27,7 +22,7 @@ struct AtmosphericPrecisionInspector: View {
             tree: tree,
             expandedFolds: expandedFolds,
             selectedNodeID: viewModel.selectedSubagentNodeID,
-            filter: filter
+            filter: SubagentTreeLayout.activeFilter(filter, in: tree)
         )
     }
 
@@ -36,7 +31,7 @@ struct AtmosphericPrecisionInspector: View {
             if let tree, tree.hasDescendants {
                 VStack(spacing: 0) {
                     header(tree: tree)
-                    if tree.finishedDescendants.count > SubagentTreeLayout.filterThreshold {
+                    if SubagentTreeLayout.showsFilter(in: tree) {
                         filterField
                     }
                     AtmosphericPrecisionHairline()
@@ -79,16 +74,15 @@ struct AtmosphericPrecisionInspector: View {
                 Text("Subagent Tree")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(AtmosphericPrecisionPalette.textPrimary)
-                Text("\(tree.descendants.count)")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .monospacedDigit()
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(AtmosphericPrecisionPalette.surfaceSubtle))
-                    .overlay(Capsule().strokeBorder(AtmosphericPrecisionPalette.hairline, lineWidth: 1))
-                    .foregroundStyle(AtmosphericPrecisionPalette.textSecondary)
             }
             Spacer(minLength: 4)
+            SubagentPanelCounts(
+                tree: tree,
+                running: AtmosphericPrecisionPalette.textPrimary,
+                idle: AtmosphericPrecisionPalette.textSecondary
+            )
+            .font(.system(size: 10.5, design: .monospaced))
+            .monospacedDigit()
             Button {
                 viewModel.setSubagentPanelVisible(false)
             } label: {
@@ -118,7 +112,7 @@ struct AtmosphericPrecisionInspector: View {
             Image(systemName: "line.3.horizontal.decrease.circle")
                 .font(.system(size: 11))
                 .foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
-            TextField("Filter finished", text: $filter)
+            TextField("Filter idle or finished", text: $filter)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
             if !filter.isEmpty {
@@ -144,8 +138,8 @@ struct AtmosphericPrecisionInspector: View {
         switch row {
         case let .node(node):
             nodeCard(node, now: now)
-        case let .finishedFold(parentID, count):
-            foldButton(parentID: parentID, count: count)
+        case let .quietFold(parentID, depth, _, _):
+            foldButton(parentID: parentID, depth: depth, label: row.foldLabel ?? "")
         }
     }
 
@@ -160,7 +154,7 @@ struct AtmosphericPrecisionInspector: View {
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    AtmosphericPrecisionTreeDot(outcome: node.outcome, workerLoaded: node.workerLoaded)
+                    AtmosphericPrecisionTreeDot(outcome: node.outcome)
                     Text(node.name)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(
@@ -237,9 +231,7 @@ struct AtmosphericPrecisionInspector: View {
         return .clear
     }
 
-    /// The dashed "+ N finished" fold (issue #50): toggles one parent's
-    /// finished children, newest first once expanded.
-    private func foldButton(parentID: String, count: Int) -> some View {
+    private func foldButton(parentID: String, depth: Int, label: String) -> some View {
         let isExpanded = expandedFolds.contains(parentID)
         return Button {
             if expandedFolds.contains(parentID) {
@@ -249,7 +241,7 @@ struct AtmosphericPrecisionInspector: View {
             }
         } label: {
             HStack {
-                Text("\(isExpanded ? "▾" : "+") \(count) finished")
+                Text(label)
                     .font(.system(size: 11.5, weight: .medium))
                 Spacer(minLength: 4)
                 Text(isExpanded ? "hide" : "show")
@@ -274,46 +266,35 @@ struct AtmosphericPrecisionInspector: View {
                     style: StrokeStyle(lineWidth: 1, dash: [4, 3])
                 )
         )
-        .padding(.leading, 14)
+        .padding(.leading, CGFloat(depth) * 14)
         .padding(.top, 3)
-        .help("Show the finished subagents, newest first")
+        .help("Show or hide idle and finished subagents")
     }
 }
 
-/// The tree's two-axis status dot (issue #50): color carries the outcome
-/// (emerald running, slate idle / finished, crimson error), fill carries
-/// the worker (filled = loaded, hollow = unloaded).
 struct AtmosphericPrecisionTreeDot: View {
     @Environment(\.fleetSkin) private var skin
     let outcome: SubagentOutcome
-    let workerLoaded: Bool
 
     private var color: Color {
         switch outcome {
         case .running: return AtmosphericPrecisionPalette.green
-        case .idle: return AtmosphericPrecisionPalette.textTertiary
-        case .done, .cancelled: return AtmosphericPrecisionPalette.textTertiary
+        case .idle: return AtmosphericPrecisionPalette.textSecondary
+        case .done, .cancelled: return AtmosphericPrecisionPalette.textTertiary.opacity(0.45)
         case .error: return skin.statusError
         }
     }
 
     var body: some View {
-        Circle()
-            .stroke(color, lineWidth: 1.5)
-            .background(Circle().fill(workerLoaded ? color : Color.clear))
-            .frame(width: 8, height: 8)
-            .accessibilityLabel(accessibilityLabel)
-    }
-
-    private var accessibilityLabel: String {
-        let worker = workerLoaded ? "loaded" : "unloaded"
-        switch outcome {
-        case .running: return "Running, \(worker)"
-        case .idle: return "Idle, \(worker)"
-        case .done: return "Done"
-        case .cancelled: return "Cancelled"
-        case .error: return "Failed, \(worker)"
+        Group {
+            if outcome == .running || outcome == .error {
+                Circle().fill(color)
+            } else {
+                Circle().strokeBorder(color, lineWidth: 1.5)
+            }
         }
+        .frame(width: 8, height: 8)
+        .accessibilityLabel(outcome.statusAccessibilityLabel)
     }
 }
 

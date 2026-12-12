@@ -153,8 +153,8 @@ public enum StatusLineItem: Equatable, Sendable {
     /// The most specific current activity detail.
     case activity(String)
     /// Running subagents (issue #38); issue #50 turns it into the subagent
-    /// tree panel's entry point: with a tree readout it shows `⑂ N` (N =
-    /// live descendants) and toggles the panel, without one it keeps the
+    /// tree panel's entry point: shows the running count, explicitly labels
+    /// idle-only trees, and toggles the panel. Without a tree it keeps the
     /// legacy `⑂ subagents` label from `hasRunningSubagents`.
     case subagents(SubagentLineInfo?)
     /// Heartbeats / registered cron; opens the heartbeats popover (issue
@@ -178,7 +178,7 @@ public enum StatusLineItem: Equatable, Sendable {
         case let .activity(detail): return detail
         case let .subagents(info):
             if let info {
-                return "⑂ \(info.displayCount)"
+                return "⑂ \(info.countLabel)"
             }
             return "⑂ subagents"
         case let .cron(label): return "⏱ \(label)"
@@ -197,6 +197,29 @@ public enum StatusLineItem: Equatable, Sendable {
 /// cumulative token counts and cost are in the context item's tooltip,
 /// not in an inline item (issue #217).
 public enum StatusLineFormat {
+    public static func subagentTooltip(_ info: SubagentLineInfo?) -> String {
+        var lines: [String] = []
+        if let info {
+            if info.runningCount > 0 {
+                lines.append(subagentNames(label: "Running", count: info.runningCount, names: info.runningNames))
+            }
+            if info.idleCount > 0 {
+                lines.append(subagentNames(label: "Idle", count: info.idleCount, names: info.idleNames))
+            }
+            if info.hasUnopenedFailure { lines.append("A subagent failed") }
+        }
+        lines.append("Show the subagent tree (Cmd+Option+I)")
+        return lines.joined(separator: "\n")
+    }
+
+    private static func subagentNames(label: String, count: Int, names: [String]) -> String {
+        let limit = 5
+        var preview = Array(names.prefix(limit))
+        if names.count > limit { preview.append("+\(names.count - limit) more") }
+        let label = "\(label) (\(count))"
+        return preview.isEmpty ? label : label + ": " + preview.joined(separator: ", ")
+    }
+
     public static func line(
         _ status: SessionStatus,
         context: ContextStats? = nil,

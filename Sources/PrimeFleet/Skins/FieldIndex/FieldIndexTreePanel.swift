@@ -1,13 +1,8 @@
 import FleetCore
 import SwiftUI
 
-/// The Field Index subagent tree panel (issue #147): the study's `.tree`
-/// column — the 45 pt title strip with the tree mark and the › collapse, the
-/// EXECUTION LINEAGE eyebrow over the ruled branch column of node cards
-/// (status dot, name, state pill, model pill, duration), the "+ N finished"
-/// folds, and the loaded / unloaded legend at the foot. Selection, folds and
-/// the finished filter reuse the shared `SubagentTreeLayout` (issue #50), so
-/// the tree behaves exactly like Classic's panel.
+/// The Field Index tree uses the shared layout with ruled branch guides,
+/// node cards, and an outcome legend.
 struct FieldIndexTreePanel: View {
     let viewModel: FleetViewModel
     @Environment(\.fleetSkin) private var skin
@@ -23,12 +18,12 @@ struct FieldIndexTreePanel: View {
             tree: tree,
             expandedFolds: expandedFolds,
             selectedNodeID: viewModel.selectedSubagentNodeID,
-            filter: filter
+            filter: SubagentTreeLayout.activeFilter(filter, in: tree)
         )
     }
 
     private var needsFilter: Bool {
-        (tree?.finishedDescendants.count ?? 0) > SubagentTreeLayout.filterThreshold
+        tree.map { SubagentTreeLayout.showsFilter(in: $0) } ?? false
     }
 
     var body: some View {
@@ -83,6 +78,10 @@ struct FieldIndexTreePanel: View {
             .font(.system(size: 13))
             .foregroundStyle(FieldIndexInk.ink)
             Spacer(minLength: 4)
+            if let tree {
+                SubagentPanelCounts(tree: tree, running: FieldIndexInk.ink, idle: .secondary)
+                    .font(.system(size: 10, design: .monospaced))
+            }
             Button {
                 viewModel.setSubagentPanelVisible(false)
             } label: {
@@ -98,14 +97,14 @@ struct FieldIndexTreePanel: View {
         .frame(height: FieldIndexMetrics.chromeHeight)
     }
 
-    /// The finished-rows filter (issue #50, above `filterThreshold` rows) in
+    /// The quiet-rows filter (issue #50, above `filterThreshold` rows) in
     /// the study's quiet mono voice.
     private var filterRow: some View {
         HStack(spacing: 6) {
             Image(systemName: "line.3.horizontal.decrease.circle")
                 .font(.system(size: 10))
                 .foregroundStyle(FieldIndexPalette.mutedSage)
-            TextField("Filter finished", text: $filter)
+            TextField("Filter idle or finished", text: $filter)
                 .font(.system(size: 10, design: .monospaced))
                 .textFieldStyle(.plain)
             if !filter.isEmpty {
@@ -133,9 +132,10 @@ struct FieldIndexTreePanel: View {
                 isActive: viewModel.selectedSubagentNode?.id == node.id,
                 onSelect: { viewModel.selectSubagentNode(node.id) }
             )
-        case let .finishedFold(parentID, count):
+        case let .quietFold(parentID, depth, _, _):
             FieldIndexTreeFoldRow(
-                count: count,
+                label: row.foldLabel ?? "",
+                depth: depth,
                 isExpanded: expandedFolds.contains(parentID)
             ) {
                 if expandedFolds.contains(parentID) {
@@ -147,18 +147,22 @@ struct FieldIndexTreePanel: View {
         }
     }
 
-    /// The study's `.legend`: the two-axis dot vocabulary at the panel's
-    /// foot — filled is loaded, hollow is unloaded.
+    /// Status dot legend.
     private var legend: some View {
         HStack(spacing: 9) {
             HStack(spacing: 4) {
                 Circle().fill(FieldIndexInk.live).frame(width: 7, height: 7)
-                Text("loaded")
+                Text("running")
             }
             HStack(spacing: 4) {
-                Circle().strokeBorder(FieldIndexInk.hint, lineWidth: 1.5)
+                Circle().strokeBorder(Color.secondary, lineWidth: 1.5)
                     .frame(width: 7, height: 7)
-                Text("unloaded")
+                Text("idle")
+            }
+            HStack(spacing: 4) {
+                Circle().strokeBorder(Color.secondary.opacity(0.45), lineWidth: 1.5)
+                    .frame(width: 7, height: 7)
+                Text("finished")
             }
             Spacer(minLength: 0)
         }
@@ -267,32 +271,23 @@ private struct FieldIndexTreeNodeRow: View {
         .help(node.name)
     }
 
-    /// The two-axis status dot: filled while the worker is loaded, hollow
-    /// otherwise; the tone follows the outcome.
     private var dot: some View {
         let color: Color
         switch node.outcome {
         case .running: color = FieldIndexInk.live
-        case .idle: color = FieldIndexInk.hint
-        case .done, .cancelled: color = FieldIndexInk.hint
+        case .idle: color = .secondary
+        case .done, .cancelled: color = Color.secondary.opacity(0.45)
         case .error: color = skin.statusError
         }
-        return Circle()
-            .stroke(color, lineWidth: 1.5)
-            .background(Circle().fill(node.workerLoaded ? color : Color.clear))
-            .frame(width: 7, height: 7)
-            .accessibilityLabel(accessibilityLabel)
-    }
-
-    private var accessibilityLabel: String {
-        let worker = node.workerLoaded ? "loaded" : "unloaded"
-        switch node.outcome {
-        case .running: return "Running, \(worker)"
-        case .idle: return "Idle, \(worker)"
-        case .done: return "Done"
-        case .cancelled: return "Cancelled"
-        case .error: return "Failed, \(worker)"
+        return Group {
+            if node.outcome == .running || node.outcome == .error {
+                Circle().fill(color)
+            } else {
+                Circle().strokeBorder(color, lineWidth: 1.5)
+            }
         }
+        .frame(width: 7, height: 7)
+        .accessibilityLabel(node.outcome.statusAccessibilityLabel)
     }
 
     /// The state pill (`.state`): mono 9 pt — moss on wash while running,
@@ -322,9 +317,10 @@ private struct FieldIndexTreeNodeRow: View {
     }
 }
 
-/// The "+ N finished" fold (`.foldNode`) in the study's mono voice.
+/// The quiet fold (`.foldNode`) in the study's mono voice.
 private struct FieldIndexTreeFoldRow: View {
-    let count: Int
+    let label: String
+    let depth: Int
     let isExpanded: Bool
     let onToggle: () -> Void
     @Environment(\.fleetSkin) private var skin
@@ -332,7 +328,10 @@ private struct FieldIndexTreeFoldRow: View {
     var body: some View {
         Button(action: onToggle) {
             HStack(spacing: 5) {
-                Text(isExpanded ? "−" : "+ \(count) finished")
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                Text(label)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(FieldIndexPalette.mutedSage)
                     .padding(.horizontal, 4)
@@ -342,6 +341,8 @@ private struct FieldIndexTreeFoldRow: View {
             }
         }
         .buttonStyle(.plain)
-        .help("Show the finished subagents, newest first")
+        .foregroundStyle(FieldIndexPalette.mutedSage)
+        .padding(.leading, CGFloat(depth) * 17)
+        .help("Show or hide idle and finished subagents")
     }
 }
