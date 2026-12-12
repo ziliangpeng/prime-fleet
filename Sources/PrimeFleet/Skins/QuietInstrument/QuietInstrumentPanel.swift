@@ -125,7 +125,8 @@ struct QuietInstrumentInspectorView: View {
                     .focused(context.subagentTreeFocus, equals: .subagentTree)
                     .focusEffectDisabled()
                     .onKeyPress(keys: [.upArrow, .downArrow, .return]) { press in
-                        guard press.modifiers.isEmpty else { return .ignored }
+                        let choiceModifiers: EventModifiers = [.shift, .control, .option, .command]
+                        guard press.modifiers.intersection(choiceModifiers).isEmpty else { return .ignored }
                         switch press.key {
                         case .upArrow: return moveCursor(-1, proxy: proxy)
                         case .downArrow: return moveCursor(1, proxy: proxy)

@@ -80,7 +80,9 @@ struct MainWindowView: View {
         }
         .onChange(of: hasSubagentTree) { _, available in
             guard !available, appFocus == .subagentTree || focusState.appFocus == .subagentTree else { return }
-            let target: AppFocusTarget? = hasComposer ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil)
+            let target: AppFocusTarget? = showsBTWTab
+                ? nil
+                : (hasComposer ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil))
             appFocus = target
             focusState.appFocus = target
         }
@@ -111,12 +113,15 @@ struct MainWindowView: View {
         !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
     }
 
-    private var hasSubagentTree: Bool {
-        let inspectorFits = viewModel.sideQuestionWindowWidth >= SideQuestionLayoutMode.panelMinWindowWidth
-        let showsBTWTab = viewModel.effectiveSideQuestionLayout == .panel
+    private var showsBTWTab: Bool {
+        viewModel.effectiveSideQuestionLayout == .panel
             && viewModel.selectedEntry != nil
             && !viewModel.isViewingSubagentChild
             && viewModel.rightInspectorTab == .btw
+    }
+
+    private var hasSubagentTree: Bool {
+        let inspectorFits = viewModel.sideQuestionWindowWidth >= SideQuestionLayoutMode.panelMinWindowWidth
         return inspectorFits
             && viewModel.isSubagentPanelVisible
             && !showsBTWTab
