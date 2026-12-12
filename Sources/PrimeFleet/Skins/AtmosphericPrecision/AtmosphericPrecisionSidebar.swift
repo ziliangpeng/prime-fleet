@@ -608,7 +608,7 @@ private struct AtmosphericPrecisionSidebarRow: View {
             Text(lastActivityText)
                 .font(.system(size: 11))
                 .monospacedDigit()
-                .foregroundStyle(AtmosphericPrecisionPalette.textTertiary)
+                .foregroundStyle(statusTint == .idle ? AtmosphericPrecisionPalette.textTertiary : AtmosphericPrecisionPalette.textPrimary)
         }
     }
 }

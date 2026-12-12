@@ -664,7 +664,7 @@ struct QuietSidebarRow: View {
                 Text(lastActivityText)
                     .font(.system(size: 11))
                     .monospacedDigit()
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
+                    .foregroundStyle(statusTint == .idle ? QuietInstrumentPalette.ink3 : QuietInstrumentPalette.ink)
                     .fixedSize()
                     .layoutPriority(3)
             }
