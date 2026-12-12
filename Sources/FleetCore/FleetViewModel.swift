@@ -1391,17 +1391,26 @@ public final class FleetViewModel {
         }
     }
 
+    private func sideQuestionSessionKey(forRunId runId: String, fallback: SideQuestionSessionKey) -> SideQuestionSessionKey {
+        if sideQuestionsBySession[fallback]?.activeRunId == runId {
+            return fallback
+        }
+        return sideQuestionsBySession.first { $0.value.activeRunId == runId }?.key ?? fallback
+    }
+
     private func failSideQuestion(key: SideQuestionSessionKey, runId: String, message: String) {
-        guard let turn = sideQuestionsBySession[key]?.turns.last,
+        let resolvedKey = sideQuestionSessionKey(forRunId: runId, fallback: key)
+        guard let turn = sideQuestionsBySession[resolvedKey]?.turns.last,
               turn.id == runId, turn.status == .running else { return }
         applySideQuestionEvent(SideQuestionTurn(id: runId, question: turn.question, answer: turn.answer,
-                                               status: .error, errorMessage: message), for: key)
+                                               status: .error, errorMessage: message), for: resolvedKey)
     }
 
     private func applySideQuestionEvent(_ event: SideQuestionTurn, for key: SideQuestionSessionKey) {
-        guard let index = sideQuestionsBySession[key]?.turns.indices.last,
-              sideQuestionsBySession[key]?.activeRunId == event.id else { return }
-        sideQuestionsBySession[key]?.turns[index] = event
+        let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
+        guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
+              sideQuestionsBySession[resolvedKey]?.activeRunId == event.id else { return }
+        sideQuestionsBySession[resolvedKey]?.turns[index] = event
         if event.status != .running {
             sideQuestionRunTargets.removeValue(forKey: event.id)
         }

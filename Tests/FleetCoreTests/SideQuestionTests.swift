@@ -327,3 +327,63 @@ private actor SideQuestionTestSender: SessionSender {
     #expect(vm.isSubagentPanelVisible)
     #expect(vm.rightInspectorTab == .subagents)
 }
+
+private struct ProvisionalSideQuestionCreator: SessionCreator {
+    let liveID: String
+    func createSession(config: NewSessionConfig) async throws -> CreatedSession {
+        CreatedSession(activeSessionId: liveID, sessionId: nil, sessionFile: nil)
+    }
+}
+
+@Test @MainActor func activeSideQuestionStreamCompletesAndAbortsAfterProvisionalRekey() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let liveID = "fake-provisional-live"
+    let durableID = "fake-confirmed-session"
+    let lister = FakeVoiceLister()
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(
+        dir: dir,
+        recorder: FakeVoiceRecorder(),
+        transcriber: FakeVoiceTranscriber(),
+        sender: sender,
+        withVoiceInput: false,
+        attacher: EmptyTranscriptAttacher(),
+        lister: lister,
+        creator: ProvisionalSideQuestionCreator(liveID: liveID)
+    )
+    defer { vm.stop() }
+    #expect(await vm.createSession(cwd: dir.path, modelSpec: nil))
+    #expect(vm.selectedEntry?.sessionId == liveID)
+
+    vm.setDraft("/btw Stream across rekey?", for: liveID)
+    await vm.sendMessage(for: liveID)
+    let runId = try #require(vm.sideQuestions.activeRunId)
+    #expect(vm.sideQuestions.isRunning)
+
+    lister.setSessions([DaemonSessionInfo(activeSessionId: liveID, sessionId: durableID, hasLiveWorker: true)])
+    await vm.refreshNow()
+    #expect(vm.selectedKey == durableID)
+    #expect(vm.sideQuestions.activeRunId == runId)
+
+    await sender.emit(runId: runId, answer: "Partial", status: .running)
+    await sender.emit(runId: runId, answer: "Final answer", status: .complete)
+
+    for _ in 0..<50 where vm.sideQuestions.isRunning {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(vm.sideQuestions.turns.last?.status == .complete)
+    #expect(vm.sideQuestions.turns.last?.answer == "Final answer")
+    #expect(!vm.sideQuestions.isRunning)
+
+    // Follow-up question on the rekeyed row can also abort cleanly.
+    vm.setDraft("/btw Second turn", for: durableID)
+    await vm.sendMessage(for: durableID)
+    let secondId = try #require(vm.sideQuestions.activeRunId)
+    await vm.abortSideQuestion()
+    for _ in 0..<50 where vm.sideQuestions.isRunning {
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(await sender.aborts == [secondId])
+    #expect(vm.sideQuestions.turns.last?.status == .cancelled)
+}
