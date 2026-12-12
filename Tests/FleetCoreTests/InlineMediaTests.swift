@@ -150,3 +150,16 @@ import Testing
 
     #expect(InlineSVGSanitizer.sanitizedSVGData(from: truncatedChild) == nil)
 }
+
+@Test func svgSanitizerSupportsUTF16FileDataAndDeclaredPrologInString() throws {
+    let svgWithProlog = """
+    <?xml version="1.0" encoding="UTF-16"?>
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 80"><rect width="30" height="20"/></svg>
+    """
+    let fromString = try #require(InlineSVGSanitizer.sanitizedSVGData(from: svgWithProlog))
+    #expect(String(decoding: fromString, as: UTF8.self).contains("<rect"))
+
+    let utf16Data = try #require(svgWithProlog.data(using: .utf16))
+    let fromData = try #require(InlineSVGSanitizer.sanitizedSVGData(from: utf16Data))
+    #expect(String(decoding: fromData, as: UTF8.self).contains("<rect"))
+}

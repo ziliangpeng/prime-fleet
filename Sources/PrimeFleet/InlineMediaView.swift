@@ -71,8 +71,10 @@ private enum InlineMediaCache {
         let stamp = values?.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0
         return cached(key: "file:\(stamp):\(url.path)", cost: values?.fileSize ?? 0) {
             if isSVG {
-                guard let code = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-                return decodeSVG(code)
+                guard let rawData = try? Data(contentsOf: url),
+                    let sanitized = InlineSVGSanitizer.sanitizedSVGData(from: rawData)
+                else { return nil }
+                return decodeSanitizedSVG(sanitized)
             }
             // Decode as a bitmap so an SVG renamed to a raster extension cannot
             // bypass sanitization through AppKit's format sniffing.
@@ -86,7 +88,11 @@ private enum InlineMediaCache {
 
     private static func decodeSVG(_ code: String) -> NSImage? {
         guard let data = InlineSVGSanitizer.sanitizedSVGData(from: code) else { return nil }
-        return NSImage(data: data)
+        return decodeSanitizedSVG(data)
+    }
+
+    private static func decodeSanitizedSVG(_ data: Data) -> NSImage? {
+        NSImage(data: data)
     }
 
     private static func cached(key: String, cost: Int, load: () -> NSImage?) -> NSImage? {

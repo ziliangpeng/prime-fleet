@@ -81,15 +81,41 @@ public enum InlineSVGSanitizer {
         return true
     }
 
+    private static let xmlDeclaration = try! NSRegularExpression(
+        pattern: #"^\s*<\?xml\b[^>]*\?>"#,
+        options: .caseInsensitive
+    )
+
     public static func sanitizedSVGData(from raw: String) -> Data? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard looksStructurallyComplete(text) else { return nil }
-        let parser = XMLParser(data: Data(text.utf8))
+        // A Swift String is already decoded; strip any XML encoding prolog
+        // (for example encoding="UTF-16") before passing UTF-8 bytes to XMLParser.
+        let range = NSRange(text.startIndex..., in: text)
+        let withoutProlog = xmlDeclaration.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        return sanitizedSVGData(from: Data(withoutProlog.utf8))
+    }
+
+    public static func sanitizedSVGData(from data: Data) -> Data? {
+        guard !data.isEmpty, !containsASCIICaseInsensitive(data, needle: "<!doctype") else { return nil }
+        let parser = XMLParser(data: data)
         let writer = SVGWriter()
         parser.delegate = writer
         parser.shouldResolveExternalEntities = false
         guard parser.parse(), writer.hasSVGRoot else { return nil }
         return Data(writer.output.utf8)
+    }
+
+    private static func containsASCIICaseInsensitive(_ data: Data, needle: String) -> Bool {
+        if let utf8 = String(data: data, encoding: .utf8),
+           utf8.range(of: needle, options: .caseInsensitive) != nil {
+            return true
+        }
+        if let utf16 = String(data: data, encoding: .utf16),
+           utf16.range(of: needle, options: .caseInsensitive) != nil {
+            return true
+        }
+        return false
     }
 }
 
