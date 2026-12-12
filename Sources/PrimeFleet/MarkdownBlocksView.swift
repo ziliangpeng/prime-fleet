@@ -7,6 +7,7 @@ struct MarkdownBlocksView: View {
     @Environment(\.fleetSkin) private var skin
     let blocks: [MarkdownBlock]
     var proseMaxWidth: CGFloat? = nil
+    var baseDirectory: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -66,24 +67,16 @@ struct MarkdownBlocksView: View {
             .padding(.leading, 4)
 
         case let .codeBlock(language, code):
-            VStack(alignment: .leading, spacing: 4) {
-                if let language, !language.isEmpty {
-                    Text(language)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            if language?.lowercased() == "svg" {
+                InlineDiagramView(code: code, style: .standard(skin: skin)) {
+                    codeBlock(language: language, code: code)
                 }
-                ScrollView(.horizontal, showsIndicators: true) {
-                    Text(code)
-                        .font(skin.codeFont)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+            } else {
+                codeBlock(language: language, code: code)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                skin.codeBlockBackground,
-                in: RoundedRectangle(cornerRadius: 6)
-            )
+
+        case let .image(alt, source):
+            InlineImageView(alt: alt, source: source, baseDirectory: baseDirectory, style: .standard(skin: skin))
 
         case let .table(table):
             MarkdownTableView(table: table)
@@ -93,7 +86,7 @@ struct MarkdownBlocksView: View {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(Color.secondary.opacity(0.4))
                     .frame(width: 3)
-                MarkdownBlocksView(blocks: blocks)
+                MarkdownBlocksView(blocks: blocks, baseDirectory: baseDirectory)
             }
             .padding(.vertical, 2)
             .padding(.leading, 2)
@@ -111,6 +104,27 @@ struct MarkdownBlocksView: View {
     private func maxWidth(for block: MarkdownBlock) -> CGFloat? {
         if case .table = block { return .infinity }
         return proseMaxWidth
+    }
+
+    private func codeBlock(language: String?, code: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let language, !language.isEmpty {
+                Text(language)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(code)
+                    .font(skin.codeFont)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            skin.codeBlockBackground,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
     }
 
     private func headingFont(for level: Int) -> Font {

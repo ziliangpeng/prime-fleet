@@ -605,12 +605,13 @@ private struct EmberGraphiteEllipsis: View {
 
 /// One assistant turn: editorial prose with a 720 pt reading measure and full-width tables.
 private struct EmberGraphiteAssistantMessage: View {
+    @Environment(\.transcriptWorkingDirectory) private var transcriptWorkingDirectory
     let item: AssistantMessageItem
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             EmberGraphiteGutterTime(date: item.timestamp, dimmed: false)
-            MarkdownBlocksView(blocks: item.blocks, proseMaxWidth: 720)
+            MarkdownBlocksView(blocks: item.blocks, proseMaxWidth: 720, baseDirectory: transcriptWorkingDirectory)
         }
     }
 }

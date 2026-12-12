@@ -23,6 +23,7 @@ public struct DaemonSessionInfo: Equatable, Sendable {
     /// and to link a subagent row to its parent (#50: the child's
     /// `parentSessionPath` matches the parent row's `sessionFile`).
     public let sessionFile: String?
+    public let workingDirectory: String?
     /// The parent session's file path (`parentSessionPath`); present on
     /// subagent rows, `nil` on root rows (issue #50).
     public let parentSessionPath: String?
@@ -70,7 +71,8 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         taskState: String? = nil,
         statusLabel: String? = nil,
         answerPreview: String? = nil,
-        status: SessionStatus? = nil
+        status: SessionStatus? = nil,
+        workingDirectory: String? = nil
     ) {
         self.activeSessionId = activeSessionId
         self.sessionId = sessionId
@@ -82,6 +84,7 @@ public struct DaemonSessionInfo: Equatable, Sendable {
         self.rlmDepth = rlmDepth
         self.firstMessage = firstMessage
         self.sessionFile = sessionFile
+        self.workingDirectory = workingDirectory
         self.parentSessionPath = parentSessionPath
         self.rlmChildId = rlmChildId
         self.createdAt = createdAt
@@ -129,7 +132,8 @@ public struct DaemonSessionInfo: Equatable, Sendable {
             taskState: taskState,
             statusLabel: statusLabel,
             answerPreview: answerPreview,
-            status: SessionStatus(value: value)
+            status: SessionStatus(value: value),
+            workingDirectory: value["cwd"]?.stringValue
         )
     }
 }
@@ -278,6 +282,7 @@ public func mergeRoster(
                 ? session?.lastActivityAt
                 : (session?.lastActivityAt ?? offlineLastActivity(entry.sessionId)),
             status: session?.status,
+            workingDirectory: session?.workingDirectory,
             labels: entry.labels
         )
     }
@@ -321,7 +326,8 @@ public func mergeSessions(
                 isWorking: session.hasLiveWorker && session.activity == "working",
                 lastActivityAt: session.lastActivityAt,
                 savedSessionPath: session.sessionFile,
-                status: session.status
+                status: session.status,
+                workingDirectory: session.workingDirectory
             )
         )
     }

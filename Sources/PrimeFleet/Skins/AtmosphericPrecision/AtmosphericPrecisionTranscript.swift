@@ -233,6 +233,7 @@ private struct AtmosphericPrecisionShowEarlierButton: View {
 /// bespoke content. `Equatable` so a streaming delta to the tail re-bodies
 /// only the changed row.
 struct AtmosphericPrecisionFeedRow: View, Equatable {
+    @Environment(\.transcriptWorkingDirectory) private var transcriptWorkingDirectory
     let item: ConversationItem
     let gutterDimmed: Bool
     let entryDimmed: [Bool]
@@ -264,7 +265,7 @@ struct AtmosphericPrecisionFeedRow: View, Equatable {
         case let .user(message):
             AtmosphericPrecisionUserBubble(item: message)
         case let .assistant(message):
-            MarkdownBlocksView(blocks: message.blocks)
+            MarkdownBlocksView(blocks: message.blocks, baseDirectory: transcriptWorkingDirectory)
         case let .activityGroup(group):
             AtmosphericPrecisionActivityGroup(group: group, entryDimmed: entryDimmed)
         case let .compaction(compaction):

@@ -54,6 +54,7 @@ public enum MarkdownBlock: Equatable, Sendable {
     case numberedList([MarkdownListItem])
     case heading(level: Int, text: String)
     case codeBlock(language: String?, code: String)
+    case image(alt: String, source: String)
     case table(MarkdownTable)
     /// A `> quoted` block; the inner content is parsed recursively (issue #11).
     case blockquote([MarkdownBlock])
@@ -91,7 +92,7 @@ public enum MarkdownParser {
     private static let inlineRenderCache = InlineRenderCache()
     /// Parse Markdown text into ordered blocks: headings, paragraphs, bullet
     /// and numbered lists (with nesting, issue #11), fenced and indented code
-    /// blocks, pipe tables, blockquotes, and setext headings.
+    /// blocks, pipe tables, blockquotes, standalone images, and setext headings.
     public static func parse(_ markdown: String) -> [MarkdownBlock] {
         let normalized = markdown
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -257,6 +258,12 @@ public enum MarkdownParser {
                 }
             }
 
+            if let image = parseImage(line) {
+                blocks.append(image)
+                i += 1
+                continue
+            }
+
             var paragraphLines = [line]
             i += 1
             while i < lines.count {
@@ -322,8 +329,23 @@ public enum MarkdownParser {
         if parseNumberedItem(line) != nil { return true }
         if parseTable(lines: lines, start: index) != nil { return true }
         if isBlockquoteLine(line) { return true }
+        if leadingIndent(line) < 4, parseImage(line) != nil { return true }
         if setextUnderlineLevel(line) != nil { return true }
         return false
+    }
+
+    private static let imageLine = try! NSRegularExpression(
+        pattern: #"^!\[([^\]]*)\]\(\s*(?:<([^<>]+)>|([^\s<>()]+))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)$"#
+    )
+
+    private static func parseImage(_ line: String) -> MarkdownBlock? {
+        let text = line.trimmingCharacters(in: .whitespaces)
+        guard text.hasPrefix("!["),
+            let match = imageLine.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+            let alt = Range(match.range(at: 1), in: text),
+            let source = Range(match.range(at: 2), in: text) ?? Range(match.range(at: 3), in: text)
+        else { return nil }
+        return .image(alt: String(text[alt]), source: String(text[source]))
     }
 
     private struct FenceOpen {

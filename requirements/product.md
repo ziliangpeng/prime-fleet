@@ -117,7 +117,15 @@ FleetOS bots. It is a prototype: simple, usable, expected to be rewritten.
   cutoff in a replacement session. With no timestamp, keep the legacy clips.
 - User messages: right-aligned bubbles, plain text.
 - Assistant text: left, full width, rendered Markdown (paragraphs, bullet and numbered lists, headings,
-  fenced code, tables, bold/italic/inline code/links). Text is selectable.
+  fenced code, tables, standalone images, bold/italic/inline code/links). Text is selectable.
+- Complete, decodable `svg` fences render as diagrams with a Diagram/Source switch, source and
+  image copy actions, and an expandable lightbox. Incomplete or invalid SVG fences stay plain code.
+- Standalone Markdown images load only from local files. Paths may be absolute, home-relative,
+  local `file://` URLs, or relative to the viewed session's working directory when known. Files
+  must be PNG, JPG/JPEG, GIF, WebP, TIF/TIFF, HEIC, or SVG and no larger than 20 MiB. Remote,
+  missing, unsupported, oversized, and unreadable images show a compact non-error placeholder
+  with the source and reason. Images show their alt text when present and can be expanded, copied,
+  opened in the default app, or revealed in Finder.
 - Markdown tables use the full available conversation width in every skin, even where prose has
   a narrower reading measure. Cells wrap as the pane resizes. Horizontal scrolling is only used
   when the pane cannot fit all columns at the readable minimum of 60 pt per column, plus gaps and insets.
@@ -458,6 +466,9 @@ session data is ever deleted.
   **Atmospheric Precision**, **Quiet Instrument**, **Ember & Graphite**, and **Classic**.
   Each lays out the sidebar, conversation, composer, status line and subagent panel in its
   own style while sharing the app's behavior and state.
+- All five skins render the same inline diagrams and local images (P5). The media canvas is white
+  in light mode and warm off-white in dark mode without recoloring the image. Media fits the
+  transcript without upscaling, up to 420 pt high; the lightbox may enlarge SVGs, not rasters.
 - In every skin's subagent UI, green and solid mean actively running, nothing else; the
   only other solid status dot is red for failure. Idle workers do not give their parent
   a running sidebar tint (P4, P10).

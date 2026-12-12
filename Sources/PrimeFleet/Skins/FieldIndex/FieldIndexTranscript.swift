@@ -826,12 +826,13 @@ private struct FieldIndexSpawnTask: View {
 /// above block-level Markdown laid directly on the paper — headings in the
 /// display cut, the archival code plate, mono table heads and acid links.
 private struct FieldIndexAssistantMessage: View {
+    @Environment(\.transcriptWorkingDirectory) private var transcriptWorkingDirectory
     let item: AssistantMessageItem
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             FieldIndexEyebrow(text: "Agent")
-            FieldIndexMarkdown(blocks: item.blocks)
+            FieldIndexMarkdown(blocks: item.blocks, baseDirectory: transcriptWorkingDirectory)
         }
     }
 }
