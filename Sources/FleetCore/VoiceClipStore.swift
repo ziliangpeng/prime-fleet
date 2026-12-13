@@ -267,6 +267,8 @@ public struct VoiceClipStore: Sendable {
         let waveform: [Float]
         var transcriptionDuration: TimeInterval?
         var transcriptionError: String? = nil
+        var transcript: String? = nil
+        var deliveryState: VoiceClipDeliveryState? = nil
     }
 
     private struct IndexFile: Codable, Sendable {
@@ -303,7 +305,9 @@ public struct VoiceClipStore: Sendable {
             timestamp: stored.timestamp,
             sessionId: stored.sessionId.flatMap { $0.isEmpty ? nil : $0 },
             transcriptionDuration: stored.transcriptionDuration,
-            transcriptionError: stored.transcriptionError
+            transcriptionError: stored.transcriptionError,
+            transcript: stored.transcript,
+            deliveryState: stored.deliveryState ?? .autoSend
         )
     }
 
@@ -320,7 +324,11 @@ public struct VoiceClipStore: Sendable {
     /// clip with a zero duration and flat bars rather than an error.
     @discardableResult
     public func save(
-        wavData: Data, targetKey: String, sessionId: String? = nil, timestamp: Date
+        wavData: Data,
+        targetKey: String,
+        sessionId: String? = nil,
+        timestamp: Date,
+        deliveryState: VoiceClipDeliveryState = .autoSend
     ) throws -> VoiceClipItem {
         let id = UUID().uuidString
         try FileManager.default.createDirectory(at: clipsDirectory, withIntermediateDirectories: true)
@@ -336,7 +344,8 @@ public struct VoiceClipStore: Sendable {
             timestamp: timestamp,
             duration: analysis.duration,
             waveform: analysis.waveform,
-            transcriptionDuration: nil
+            transcriptionDuration: nil,
+            deliveryState: deliveryState == .autoSend ? nil : deliveryState
         )
         index.clips.append(stored)
         prune(&index)
@@ -365,6 +374,41 @@ public struct VoiceClipStore: Sendable {
         updateClip(clipID: clipID) {
             $0.transcriptionDuration = duration
             $0.transcriptionError = nil
+            $0.deliveryState = .sent
+        }
+    }
+
+    /// Persists a transcribed multi-clip draft in the `unsent` state so its
+    /// transcript survives session switches and restarts until explicitly sent.
+    @discardableResult
+    public func updateUnsentTranscript(
+        clipID: String, transcript: String, duration: TimeInterval
+    ) -> Bool {
+        updateClip(clipID: clipID) {
+            $0.transcript = transcript
+            $0.transcriptionDuration = duration
+            $0.transcriptionError = nil
+            $0.deliveryState = .unsent
+        }
+    }
+
+    /// Marks the given clips as accepted by the daemon in one atomic index write.
+    @discardableResult
+    public func markClipsSent(clipIDs: Set<String>) -> Bool {
+        guard !clipIDs.isEmpty else { return true }
+        var index = loadIndex()
+        var changed = false
+        for i in index.clips.indices where clipIDs.contains(index.clips[i].id) {
+            index.clips[i].deliveryState = .sent
+            index.clips[i].transcriptionError = nil
+            changed = true
+        }
+        guard changed else { return false }
+        do {
+            try saveIndex(index)
+            return true
+        } catch {
+            return false
         }
     }
 

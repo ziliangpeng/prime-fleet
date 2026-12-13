@@ -248,6 +248,9 @@ private struct VoiceToggleMenuItem: View {
 
     private var title: String {
         if case .recording? = viewModel?.voiceInputState {
+            if viewModel?.isMultiClipVoiceMode == true && viewModel?.isRecordingSideQuestion != true {
+                return "Stop & Save Voice Clip"
+            }
             return "Stop & Send Voice Recording"
         }
         return "Start Voice Recording"

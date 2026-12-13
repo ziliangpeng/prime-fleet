@@ -1,17 +1,17 @@
 # Voice
 
-Audio capture, peak normalization, clip store persistence, session-scoped clip projection, transcription delivery, and credential isolation.
+Audio capture, peak normalization, clip store persistence, session-scoped clip projection, single-clip and multi-clip transcription delivery, and credential isolation.
 
 | | |
 |---|---|
 | Parent | [System architecture](../system.md) |
 | Subpages | None |
-| Code | `FleetCore`: `VoiceInput`, `VoiceClipStore`, `VoiceAudioNormalizer`, `FleetViewModel` |
+| Code | `FleetCore`: `VoiceInput`, `VoiceClipStore`, `VoiceAudioNormalizer`, `Conversation`, `FleetViewModel` |
 
 ## 1. Purpose and boundaries
 
-- Owns: transcription endpoint configuration, audio capture and normalization format, WAV/`index.json` clip store, clip ownership and legacy matching, background transcription and steer delivery, BTW temporary-audio cleanup, and voice credential invariants.
-- Does not own: mic/Stop composer button, recording strip, waveform player, and clip bubble layout → [Voice UI](../ui/voice.md).
+- Owns: transcription endpoint configuration, audio capture and normalization format, WAV/`index.json` clip store (`VoiceClipDeliveryState` and stored `transcript`), clip ownership and legacy matching, background transcription, default single-clip auto-send delivery, multi-clip unsent draft accumulation and explicit single-prompt batch delivery, duplicate-send guards, BTW temporary-audio cleanup, and voice credential invariants.
+- Does not own: multi-clip toggle, mic/Stop composer button, recording strip, unsent-clips bar, waveform player, and clip bubble layout → [Voice UI](../ui/voice.md).
 - Does not own: `Cmd+S` / `Esc` global bindings → [Keyboard](../ui/keyboard.md).
 - Does not own: offline wake mechanics triggered on recording start → [Waking](waking.md).
 - Does not own: general `state.json` schema → [Persistence](persistence.md).
@@ -34,17 +34,19 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 |---|---|---|
 | `voiceInput` | `state.json` (optional) | Configured transcription endpoint and model; required for voice input |
 | `voiceClipsDirectory` | `state.json` (optional); missing or blank uses `voice-clips/` next to `state.json`; leading `~/` expands against current user's home | Directory holding WAV files and `index.json` |
-| `index.json` | Inside `voiceClipsDirectory` | Clip metadata: durable `sessionId`, `targetKey`, timestamps, transcription/failure details |
+| `index.json` | Inside `voiceClipsDirectory` | Clip metadata: durable `sessionId`, `targetKey`, timestamps, transcription/failure details, optional `transcript` (for multi-clip drafts), and optional `deliveryState` (`autoSend`, `unsent`, `sent`; absent in older indexes decodes as `autoSend`) |
 
 ## 3. States and transitions
 
 | State | Entered when | Does | Leaves when |
 |---|---|---|---|
 | Idle | No recording active | Ready when `voiceInput` is configured | User starts recording for the selected row (→ Recording) |
-| Recording | User clicks mic, presses `Cmd+S`, or activates focused mic | Captures `16 kHz` mono `Float32` PCM; immediately wakes an offline target ([Waking](waking.md)) | User cancels with `Esc` (discards audio, → Idle); user stops recording (→ Normalizing / Saving for main, or temp-audio transcription for BTW) |
-| Transcribing | User stops recording (main clip saved as WAV + `index.json` entry; composer returns to Idle immediately) | Runs background transcription against configured `voiceInput` endpoint; waits for any in-flight wake before delivery | Transcription and steer delivery succeed (→ Delivered); empty transcription or transcription/delivery error (→ Failed with Retry) |
-| Delivered | Transcript sent as `steer` to the original session | Persists completion metadata on clip | Terminal |
-| Failed | Empty transcription, transcription error, or delivery failure | Persists failure details on the playable clip so the user can Retry without re-recording; shows inline composer error only if the original row and session are still selected | User activates Retry (→ Transcribing) |
+| Recording | User clicks mic, presses `Cmd+S`, or activates focused mic | Captures `16 kHz` mono `Float32` PCM; immediately wakes an offline target ([Waking](waking.md)) | User cancels with `Esc` (discards audio, → Idle); user stops recording (→ Transcribing for main, or temp-audio transcription for BTW) |
+| Transcribing (single-clip, `autoSend`) | User stops recording with multi-clip mode off (main clip saved as WAV + `index.json` entry; composer returns to Idle immediately) | Runs background transcription against configured `voiceInput` endpoint; waits for any in-flight wake before delivery | Transcription and steer delivery succeed (→ Delivered / `sent`); empty transcription or transcription/delivery error (→ Failed with Retry) |
+| Transcribing (multi-clip, `unsent`) | User stops recording with multi-clip mode on (main clip saved with `deliveryState = unsent`; composer returns to Idle immediately so additional clips can be recorded right away) | Runs background transcription against configured `voiceInput` endpoint without calling the daemon | Transcription succeeds (persists `transcript`, keeps `deliveryState = unsent` → Unsent ready); empty transcription or transcription error (→ Failed with Retry, keeping `deliveryState = unsent`) |
+| Unsent ready (`unsent`) | Multi-clip transcription succeeds | Holds clip and its `transcript` as an unsent draft scoped to its durable `sessionId` across row switches and app restarts | User triggers explicit Send and daemon accepts the joined prompt (→ Delivered / `sent`); send failure leaves clips in `unsent` |
+| Delivered (`sent`) | Single-clip auto-send or multi-clip explicit Send is accepted by the daemon | Persists completion metadata (`deliveryState = sent`) on the accepted clip(s) | Terminal |
+| Failed | Empty transcription, transcription error, or single-clip delivery failure | Persists failure details on the playable clip so the user can Retry without re-recording; shows inline composer error only if the original row and session are still selected | User activates Retry (→ Transcribing in the clip's own delivery mode: `autoSend` or `unsent`) |
 
 ## 4. Interactions and contracts
 
@@ -52,13 +54,13 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 
 - New main-conversation clips belong to the durable session selected when recording began — not the bot name — and record durable `sessionId` alongside `targetKey` in `index.json`.
 - Look up tagged clips by durable `sessionId` across sidebar lists.
-- **Provisional rekey**: when the roster confirms a provisional Sessions row under its durable ID ([Identity](identity.md)), rekey its clip metadata and in-flight transcriptions to the confirmed durable ID without moving the WAV files.
-- Clips and failure details persist across app launches.
+- **Provisional rekey**: when the roster confirms a provisional Sessions row under its durable ID ([Identity](identity.md)), rekey its clip metadata, in-flight transcriptions, and any in-flight multi-clip batch send to the confirmed durable ID without moving the WAV files.
+- Clips, unsent multi-clip transcripts, and failure details persist across app launches.
 - Rebirth never modifies or deletes stored clips.
 
 ### Clip selection and conversation projection
 
-- Saved voice clips interleave chronologically with their owning session's transcript ([Transcript](../ui/conversation/transcript.md)).
+- Saved voice clips interleave chronologically with their owning session's transcript ([Transcript](../ui/conversation/transcript.md)), preserving each clip as its own item.
 - A roster refresh reloads the selected row's clips whenever its durable session ID changes.
 - A reborn bot switches immediately to the new session's clips even while it stays selected; the previous session still shows its tagged clips when opened.
 - **Legacy clips** (older `index.json` entries without `sessionId`): remain readable and match by `targetKey`. Hide legacy clips timestamped more than `60 seconds` before the earliest timestamp in the loaded transcript; keep clips within that grace period and clips still transcribing for the selected session. With no transcript timestamp, keep the legacy clips. Retrying a legacy clip does not bypass the `60 seconds` cutoff in a replacement session.
@@ -66,15 +68,23 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 
 ### Transcription delivery
 
-- Delivers the finished transcript to the original session via the shared main-send path as `steer` with the session's Agent Effort prefix ([Sending](sending.md), [Agent effort](agent-effort.md)), without changing the composer draft.
-- Waits for an in-flight wake to finish before delivering ([Waking](waking.md)) and never delivers to a reborn replacement session.
+- **Single-clip default (`autoSend`)**: delivers the finished transcript automatically to the original session via the shared main-send path as `steer` with the session's Agent Effort prefix ([Sending](sending.md), [Agent effort](agent-effort.md)), without changing the composer draft. Waits for an in-flight wake to finish before delivering ([Waking](waking.md)) and never delivers to a reborn replacement session.
+- **Multi-clip mode (`unsent` → `sent`)**:
+  - Recording mode defaults to single-clip (`isMultiClipVoiceMode = false`, in-memory toggle).
+  - Stopping a multi-clip recording saves and transcribes the clip into `deliveryState = unsent` with its stored `transcript`, without issuing a daemon `prompt`. Additional separate recordings can start immediately even while earlier clips are still transcribing.
+  - Explicit Send collects only ready `unsent` clips whose durable `sessionId` matches the target session, in recording order (`timestamp` ascending, stable), joins their trimmed transcripts with blank lines (`\n\n`), and issues **exactly one** daemon `prompt` (`steer`, with the session's Agent Effort prefix) via the shared main-send path without modifying any typed composer draft.
+  - Explicit Send is blocked while any `unsent` clip for that session is still transcribing, or while a send/wake/batch-send is already in flight for that row or durable `sessionId`.
+  - Clips included in the batch are marked `deliveryState = sent` (in memory and atomically in `index.json`) **only** after the daemon accepts the `prompt`. On wake, preparation, or daemon failure, all unsent clips and their transcripts remain `unsent` and any typed draft is preserved.
+  - Retrying a failed `unsent` clip re-transcribes it and keeps it `unsent` (never auto-sends).
 
 ## 5. Edge cases and invariants
 
-- **BTW recording isolation**: a Side Question (BTW) recording uses temporary audio only; it never creates a main voice clip, never writes to `index.json` or the clip store, and never consumes or modifies the main composer draft. Temporary BTW audio is removed after use ([Side questions](side-questions.md)).
+- **Session scoping and cross-session isolation**: unsent multi-clip drafts are matched strictly by durable `sessionId`. Switching rows, viewing another session, or rebirthing a bot never includes another session's unsent clips in a send and never marks another session's clips as sent.
+- **Duplicate-send guard**: concurrent or repeated explicit Send invocations for the same row or durable `sessionId` (including across Bots and Sessions views of the same session) are ignored while a batch send is in flight, ensuring at most one daemon `prompt` per batch.
+- **BTW recording isolation**: a Side Question (BTW) recording uses temporary audio only regardless of multi-clip mode; it never creates a main voice clip, never writes to `index.json` or the clip store, and never consumes or modifies the main composer draft or unsent voice clips. Temporary BTW audio is removed after use ([Side questions](side-questions.md)).
 - **User-initiated upload only**: voice transcription sends recording data only as part of a user-initiated transcription (or explicit Retry) to the configured `voiceInput` service.
 - **Credential isolation**: resolve transcription credentials from the configured environment variable or token command; never persist returned credentials or write them into diagnostics. Neither transcript text nor media may supply that token command ([Invariants](../invariants.md)).
-- **Rebirth isolation**: an in-flight transcription from before a bot rebirth never delivers to the replacement session.
+- **Rebirth isolation**: an in-flight transcription or batch send from before a bot rebirth never delivers to the replacement session.
 
 ## 6. Unshipped approved targets
 
@@ -83,9 +93,9 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 
 ## 7. Related components
 
-- [Voice UI](../ui/voice.md) — mic/Stop control, recording strip, waveform playback, and Retry UI.
+- [Voice UI](../ui/voice.md) — multi-clip toggle, mic/Stop control, recording strip, unsent-clips bar, waveform playback, and Retry UI.
 - [Waking](waking.md) — immediate wake on recording start and wake-before-delivery coordination.
-- [Sending](sending.md) — steer delivery of finished transcripts.
+- [Sending](sending.md) — steer delivery of finished single-clip and joined multi-clip transcripts.
 - [Side questions](side-questions.md) — BTW destination routing and temporary-audio isolation.
 - [Identity](identity.md) — durable session IDs, provisional rekey, and rebirth detection.
 - [Persistence](persistence.md) — `voiceInput`, `voiceClipsDirectory`, and `voiceClipsMaxCount` keys.
