@@ -59,6 +59,12 @@ struct QuietInstrumentComposerView: View {
         return false
     }
 
+    /// Whether a recording is running for a main destination (not BTW);
+    /// the Multi toggle decides that recording's disposition at Stop.
+    private var isRecordingMainVoice: Bool {
+        isRecording && !viewModel.isRecordingSideQuestion
+    }
+
     private var recordingStartedAt: Date? {
         if case let .recording(_, startedAt) = viewModel.voiceInputState { return startedAt }
         return nil
@@ -230,7 +236,12 @@ struct QuietInstrumentComposerView: View {
                 .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
             }
 
-            if !isRecording && !viewModel.isInlineSideQuestionComposerActive {
+            // The Multi toggle stays visible and usable during a main
+            // recording: switching it mid-recording decides whether the
+            // clip in flight is kept as an unsent draft or auto-sent when
+            // Stop is pressed. It stays hidden while recording to BTW and
+            // in the inline BTW composer, which never produce main clips.
+            if !viewModel.isInlineSideQuestionComposerActive && !viewModel.isRecordingSideQuestion {
                 multiClipToggleButton
             }
 
@@ -378,6 +389,18 @@ struct QuietInstrumentComposerView: View {
         return .clear
     }
 
+    private var multiClipHelpText: String {
+        let isOn = viewModel.isMultiClipVoiceMode
+        if isRecordingMainVoice {
+            return isOn
+                ? "Multi-clip voice mode on: this recording will be kept as an unsent draft when stopped"
+                : "Multi-clip voice mode off: turn on to keep this recording as an unsent draft instead of auto-sending it"
+        }
+        return isOn
+            ? "Multi-clip voice mode on: record multiple clips as unsent drafts, then click Send"
+            : "Multi-clip voice mode off: click to record multiple clips before sending"
+    }
+
     private var multiClipToggleButton: some View {
         let isOn = viewModel.isMultiClipVoiceMode
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -409,11 +432,7 @@ struct QuietInstrumentComposerView: View {
         }
         .buttonStyle(.plain)
         .onHover { isMultiClipHovered = $0 }
-        .help(
-            isOn
-                ? "Multi-clip voice mode on: record multiple clips as unsent drafts, then click Send"
-                : "Multi-clip voice mode off: click to record multiple clips before sending"
-        )
+        .help(multiClipHelpText)
         .accessibilityLabel(isOn ? "Disable multi-clip voice mode" : "Enable multi-clip voice mode")
     }
 

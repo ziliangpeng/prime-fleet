@@ -8,7 +8,8 @@ import Testing
 // batch Send joined in recording order with blank lines, mark-sent only on
 // daemon acceptance, duplicate-send guard, draft preservation on errors,
 // session scoping / cross-session & rebirth isolation, retry staying unsent,
-// and persistence across reloads.
+// persistence across reloads, and mid-recording Multi switching deciding the
+// clip's disposition at Stop with BTW precedence preserved.
 
 private func makeMultiClipTempDir(_ prefix: String = "pf-multiclip") -> URL {
     let url = FileManager.default.temporaryDirectory
@@ -295,6 +296,82 @@ private func makeMultiClipFixture(
     let reloaded = f.store.clips(forKey: "bot-alpha", sessionId: "session-alpha")
     #expect(reloaded.count == 3)
     #expect(reloaded.allSatisfy { $0.deliveryState == .sent })
+}
+
+@Test @MainActor func multiClipToggleMidRecordingControlsDispositionAtStop() async {
+    let clock = makeTestClock()
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [
+        .success("Switched to multi mid-recording."),
+        .success("Switched off mid-recording."),
+        .success("BTW question"),
+    ]
+    transcriber.onCall = { _ in clock.advance(1.0) }
+
+    let f = await makeMultiClipFixture(clock: clock, transcriber: transcriber)
+
+    // Clip 1: start with Multi off, switch it on mid-recording — the clip in
+    // flight becomes an unsent draft instead of auto-sending at Stop.
+    await MainActor.run {
+        let alpha = f.vm.selectedEntry!
+        f.vm.startVoiceRecording(for: alpha)
+        #expect(f.vm.isRecordingSideQuestion == false)
+        f.vm.toggleMultiClipVoiceMode()
+        #expect(f.vm.isMultiClipVoiceMode == true)
+    }
+    clock.advance(2.0)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    #expect(f.sender.calls.isEmpty)
+    await MainActor.run {
+        let clips = f.vm.unsentVoiceClips(for: "bot-alpha")
+        #expect(clips.count == 1)
+        #expect(clips[0].deliveryState == .unsent)
+        #expect(clips[0].transcript == "Switched to multi mid-recording.")
+    }
+
+    // Clip 2: start with Multi on, switch it off mid-recording — the clip
+    // auto-sends at Stop while the earlier unsent draft stays untouched.
+    await MainActor.run {
+        let alpha = f.vm.selectedEntry!
+        f.vm.startVoiceRecording(for: alpha)
+        f.vm.toggleMultiClipVoiceMode()
+        #expect(f.vm.isMultiClipVoiceMode == false)
+    }
+    clock.advance(2.0)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    #expect(f.sender.calls.count == 1)
+    #expect(f.sender.calls[0].activeSessionId == "live-alpha")
+    #expect(f.sender.calls[0].mode == .steer)
+    #expect(f.sender.calls[0].message.hasSuffix("Switched off mid-recording."))
+    await MainActor.run {
+        #expect(f.vm.unsentVoiceClips(for: "bot-alpha").count == 1)
+        let allClips = f.vm.voiceClipsByKey["bot-alpha"] ?? []
+        #expect(allClips.count == 2)
+        #expect(allClips[1].deliveryState == .sent)
+    }
+
+    // BTW precedence is preserved: routing to BTW at Stop ignores the Multi
+    // toggle — no main clip is created and no main prompt is issued.
+    await MainActor.run {
+        let alpha = f.vm.selectedEntry!
+        f.vm.toggleMultiClipVoiceMode()
+        f.vm.startVoiceRecording(for: alpha)
+        f.vm.toggleSideQuestionMode()
+        #expect(f.vm.isRecordingSideQuestion == true)
+    }
+    clock.advance(2.0)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    #expect(f.sender.calls.count == 1)
+    await MainActor.run {
+        #expect((f.vm.voiceClipsByKey["bot-alpha"] ?? []).count == 2)
+        #expect(f.vm.unsentVoiceClips(for: "bot-alpha").count == 1)
+        #expect(f.vm.sideQuestions.turns.last?.question == "BTW question")
+    }
+    let stored = f.store.clips(forKey: "bot-alpha", sessionId: "session-alpha")
+    #expect(stored.count == 2)
 }
 
 @Test @MainActor func multiClipSendBlockedWhileTranscribing() async {
