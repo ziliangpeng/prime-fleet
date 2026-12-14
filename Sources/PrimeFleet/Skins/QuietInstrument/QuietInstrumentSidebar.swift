@@ -32,23 +32,8 @@ struct QuietInstrumentSidebarView: View {
         return ordered.firstIndex { $0.key == key } ?? -1
     }
 
-    /// The Bots count for the switcher: every active bot row, even while the
-    /// Sessions list is visible.
-    private var botsCount: Int { viewModel.entryCount(for: .bots) }
-
-    /// The Sessions count for the switcher: every non-archived session row,
-    /// even while the Bots list is visible.
-    private var sessionsCount: Int { viewModel.entryCount(for: .sessions) }
-
     private var hasVisibleRows: Bool {
         !viewModel.pinnedEntries.isEmpty || !viewModel.recentEntries.isEmpty
-    }
-
-    /// The footer rows of the visible list (issue #99).
-    private var hasFooterRows: Bool {
-        viewModel.visibleList == .bots
-            ? !viewModel.retiredBots.isEmpty
-            : !viewModel.archivedSessions.isEmpty
     }
 
     var body: some View {
@@ -83,7 +68,7 @@ struct QuietInstrumentSidebarView: View {
             }
         } message: {
             Text(
-                "Stops any live worker, hides the bot from Bots, and keeps all files and history — 0 tokens."
+                "Stops any live worker, hides the bot from active bot tabs, and keeps all files and history — 0 tokens."
             )
         }
     }
@@ -101,10 +86,7 @@ struct QuietInstrumentSidebarView: View {
                     get: { viewModel.visibleList },
                     set: { viewModel.setVisibleList($0) }
                 ),
-                leftTitle: "Bots",
-                leftCount: botsCount,
-                rightTitle: "Sessions",
-                rightCount: sessionsCount
+                counts: { viewModel.tabCounts(for: $0) }
             )
             .frame(maxWidth: .infinity)
 
@@ -139,64 +121,66 @@ struct QuietInstrumentSidebarView: View {
 
     // MARK: - List
 
-    @ViewBuilder
     private var listBody: some View {
-        if viewModel.hasLoadedRoster && !hasVisibleRows && !hasFooterRows {
-            emptyState
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    TimelineView(.periodic(from: .now, by: 30)) { timeline in
-                        VStack(alignment: .leading, spacing: 0) {
-                            if !viewModel.pinnedEntries.isEmpty {
-                                sectionHeader("Pinned", isPinned: true)
-                                VStack(spacing: 0) {
-                                    ForEach(viewModel.pinnedEntries, id: \.key) { entry in
-                                        row(entry, now: timeline.date)
+        ZStack {
+            if viewModel.hasLoadedRoster && !hasVisibleRows {
+                emptyState
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                            VStack(alignment: .leading, spacing: 0) {
+                                if !viewModel.pinnedEntries.isEmpty {
+                                    sectionHeader("Pinned", isPinned: true)
+                                    VStack(spacing: 0) {
+                                        ForEach(viewModel.pinnedEntries, id: \.key) { entry in
+                                            row(entry, now: timeline.date)
+                                        }
                                     }
+                                    .padding(.vertical, 2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .fill(QuietInstrumentPalette.pinWash)
+                                    )
                                 }
-                                .padding(.vertical, 2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .fill(QuietInstrumentPalette.pinWash)
-                                )
-                            }
 
-                            sectionHeader("Recent")
-                            ForEach(viewModel.recentEntries, id: \.key) { entry in
-                                row(entry, now: timeline.date)
+                                sectionHeader("Recent")
+                                ForEach(viewModel.recentEntries, id: \.key) { entry in
+                                    row(entry, now: timeline.date)
+                                }
                             }
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 8)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .focusable(true)
-            .focused(context.sidebarFocus, equals: .sidebar)
-            .focusEffectDisabled()
-            // Left / Right switch the visible list while the sidebar owns
-            // keyboard focus (Classic's issue #26 rule); Up / Down move the
-            // row selection through the visible list's ordered rows.
-            .onKeyPress(.leftArrow) {
-                guard viewModel.visibleList != .bots else { return .ignored }
-                viewModel.setVisibleList(.bots)
-                return .handled
-            }
-            .onKeyPress(.rightArrow) {
-                guard viewModel.visibleList != .sessions else { return .ignored }
-                viewModel.setVisibleList(.sessions)
-                return .handled
-            }
-            .onKeyPress(.upArrow) {
-                moveSelection(-1)
-            }
-            .onKeyPress(.downArrow) {
-                moveSelection(1)
-            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusable(true)
+        .focused(context.sidebarFocus, equals: .sidebar)
+        .focusEffectDisabled()
+        // Left / Right switch the visible list while the sidebar owns
+        // keyboard focus (Classic's issue #26 rule); Up / Down move the
+        // row selection through the visible list's ordered rows.
+        .onKeyPress(.leftArrow) {
+            guard let target = viewModel.visibleList.leftNeighbor else { return .ignored }
+            viewModel.setVisibleList(target)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard let target = viewModel.visibleList.rightNeighbor else { return .ignored }
+            viewModel.setVisibleList(target)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            moveSelection(-1)
+        }
+        .onKeyPress(.downArrow) {
+            moveSelection(1)
         }
     }
 
@@ -253,7 +237,7 @@ struct QuietInstrumentSidebarView: View {
                 }
             },
             onRetireOrArchive: {
-                if entry.kind == .bots {
+                if entry.kind.isBotList {
                     viewModel.requestRetireBot(entry.key)
                 } else {
                     Task { await viewModel.archiveSession(entry.key) }
@@ -287,6 +271,14 @@ struct QuietInstrumentSidebarView: View {
                 .foregroundStyle(QuietInstrumentPalette.ink3)
         case .sessions:
             Text("No other sessions")
+                .font(.callout)
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+        case .longRunning:
+            Text("No long-running bots")
+                .font(.callout)
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+        case .cron:
+            Text("No cron bots")
                 .font(.callout)
                 .foregroundStyle(QuietInstrumentPalette.ink3)
         }
@@ -386,7 +378,7 @@ struct QuietInstrumentSidebarView: View {
     /// rows with their Reinstate / Restore mini buttons.
     @ViewBuilder
     private var footer: some View {
-        let isBots = viewModel.visibleList == .bots
+        let isBots = viewModel.visibleList.isBotList
         let entries = isBots ? viewModel.retiredBots : []
         let archived = isBots ? [] : viewModel.archivedSessions
         let count = isBots ? entries.count : archived.count
@@ -473,21 +465,20 @@ struct QuietInstrumentSidebarView: View {
     }
 }
 
-/// The design's segmented switcher (issue #149): a 7 pt corner-radius chip
-/// track with two equal segments; the active segment lifts onto the window
-/// surface with a hairline and a soft shadow, the inactive one stays ink-2
-/// on the chip. The live count rides each title in tabular digits.
+/// The design's segmented switcher: a 7 pt corner-radius chip track with four
+/// equal segments (`B`, `S`, `L`, `C`); the active segment lifts onto the window
+/// surface with a hairline and a soft shadow, inactive ones stay ink-2 on the chip.
+/// Each segment displays its single-letter code over `yellow/green/total` counts in
+/// tabular digits, with full names in tooltip and accessibility.
 struct QuietSegmentedSwitcher: View {
     @Binding var selection: SidebarListKind
-    let leftTitle: String
-    let leftCount: Int
-    let rightTitle: String
-    let rightCount: Int
+    let counts: (SidebarListKind) -> SidebarTabCounts
 
     var body: some View {
         HStack(spacing: 2) {
-            segment(.bots, title: leftTitle, count: leftCount)
-            segment(.sessions, title: rightTitle, count: rightCount)
+            ForEach(SidebarListKind.allCases, id: \.self) { kind in
+                segment(kind, tabCounts: counts(kind))
+            }
         }
         .padding(2)
         .background(
@@ -496,29 +487,45 @@ struct QuietSegmentedSwitcher: View {
         )
     }
 
-    private func segment(_ kind: SidebarListKind, title: String, count: Int) -> some View {
-        Button {
+    private func segment(_ kind: SidebarListKind, tabCounts: SidebarTabCounts) -> some View {
+        let isSelected = selection == kind
+        return Button {
             selection = kind
         } label: {
-            HStack(spacing: 3) {
-                Text(title)
-                    .font(.system(size: 12))
-                Text("\(count)")
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
+            VStack(spacing: 1) {
+                Text(kind.shortLabel)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? QuietInstrumentPalette.ink : QuietInstrumentPalette.ink2)
+                HStack(spacing: 0) {
+                    Text("\(tabCounts.attention)")
+                        .foregroundStyle(
+                            tabCounts.attention > 0 ? QuietInstrumentPalette.amber : QuietInstrumentPalette.ink4
+                        )
+                    Text("/")
+                        .foregroundStyle(QuietInstrumentPalette.ink4)
+                    Text("\(tabCounts.running)")
+                        .foregroundStyle(
+                            tabCounts.running > 0 ? QuietInstrumentPalette.green : QuietInstrumentPalette.ink4
+                        )
+                    Text("/")
+                        .foregroundStyle(QuietInstrumentPalette.ink4)
+                    Text("\(tabCounts.total)")
+                        .foregroundStyle(QuietInstrumentPalette.ink3)
+                }
+                .font(.system(size: 9.5))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
+            .padding(.vertical, 3)
+            .padding(.horizontal, 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(
-            selection == kind ? QuietInstrumentPalette.ink : QuietInstrumentPalette.ink2
-        )
         .background(
             Group {
-                if selection == kind {
+                if isSelected {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
                         .fill(QuietInstrumentPalette.window)
                         .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
@@ -529,7 +536,10 @@ struct QuietSegmentedSwitcher: View {
                 }
             }
         )
-        .help(kind == .bots ? "Show bots (⌘⇧[)" : "Show sessions (⌘⇧])")
+        .help(kind.tooltip(counts: tabCounts))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(kind.accessibilityLabel(counts: tabCounts))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -675,7 +685,7 @@ struct QuietSidebarRow: View {
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
                     .onTapGesture { onRetireOrArchive() }
-                    .help(entry.kind == .bots ? "Retire bot" : "Archive session")
+                    .help(entry.kind.isBotList ? "Retire bot" : "Archive session")
             }
 
             if let shortcutNumber {
@@ -719,7 +729,7 @@ struct QuietSidebarRow: View {
             } else {
                 Button("Pin", action: onPinToggle)
             }
-            if entry.kind == .bots {
+            if entry.kind.isBotList {
                 Button("Retire Bot…", action: onRetireOrArchive)
             } else {
                 Button("Archive Session", action: onRetireOrArchive)

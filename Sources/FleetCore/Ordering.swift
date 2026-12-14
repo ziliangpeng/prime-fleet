@@ -175,6 +175,10 @@ public struct AppState: Equatable, Sendable {
     public var wakePrompt: String?
     /// Per-list state of the Sessions sidebar list (issue #24).
     public var sessionsList: SidebarListState
+    /// Per-list state of the Long Running bots sidebar list.
+    public var longRunningList: SidebarListState
+    /// Per-list state of the Cron bots sidebar list.
+    public var cronList: SidebarListState
     /// Which sidebar list is visible; persisted so the choice survives restarts (#24).
     public var sidebarList: SidebarListKind
     /// Whether the sidebar is shown. A missing preference means visible.
@@ -224,6 +228,8 @@ public struct AppState: Equatable, Sendable {
         selected: String? = nil,
         wakePrompt: String? = nil,
         sessionsList: SidebarListState = SidebarListState(),
+        longRunningList: SidebarListState = SidebarListState(),
+        cronList: SidebarListState = SidebarListState(),
         sidebarList: SidebarListKind = .bots,
         subagentPanelOpenedAt: [String: Date] = [:],
         subagentPanelWidth: Double? = nil,
@@ -241,6 +247,8 @@ public struct AppState: Equatable, Sendable {
         self.selected = selected
         self.wakePrompt = wakePrompt
         self.sessionsList = sessionsList
+        self.longRunningList = longRunningList
+        self.cronList = cronList
         self.sidebarList = sidebarList
         self.subagentPanelOpenedAt = subagentPanelOpenedAt
         self.subagentPanelWidth = subagentPanelWidth
@@ -260,6 +268,8 @@ extension AppState: Codable {
         case wakePrompt
         case botsList = "bots"
         case sessionsList = "sessions"
+        case longRunningList = "longRunning"
+        case cronList = "cron"
         case sidebarList
         case sidebarVisible
         case subagentPanelOpenedAt
@@ -294,6 +304,10 @@ extension AppState: Codable {
         }
         wakePrompt = try c.decodeIfPresent(String.self, forKey: .wakePrompt)
         sessionsList = try c.decodeIfPresent(SidebarListState.self, forKey: .sessionsList)
+            ?? SidebarListState()
+        longRunningList = try c.decodeIfPresent(SidebarListState.self, forKey: .longRunningList)
+            ?? SidebarListState()
+        cronList = try c.decodeIfPresent(SidebarListState.self, forKey: .cronList)
             ?? SidebarListState()
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
         sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible)
@@ -330,6 +344,12 @@ extension AppState: Codable {
             forKey: .botsList
         )
         try c.encode(sessionsList, forKey: .sessionsList)
+        if longRunningList != SidebarListState() {
+            try c.encode(longRunningList, forKey: .longRunningList)
+        }
+        if cronList != SidebarListState() {
+            try c.encode(cronList, forKey: .cronList)
+        }
         try c.encode(sidebarList, forKey: .sidebarList)
         try c.encodeIfPresent(sidebarVisible, forKey: .sidebarVisible)
         try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
@@ -408,6 +428,10 @@ public extension AppState {
             )
         case .sessions:
             return sessionsList
+        case .longRunning:
+            return longRunningList
+        case .cron:
+            return cronList
         }
     }
 
@@ -421,6 +445,10 @@ public extension AppState {
             selected = state.selected
         case .sessions:
             sessionsList = state
+        case .longRunning:
+            longRunningList = state
+        case .cron:
+            cronList = state
         }
     }
 
@@ -461,23 +489,12 @@ public extension AppState {
 
     /// Moves records from old names to new names after roster renames (requirements/system/identity.md).
     mutating func applyRenames(_ renames: [Rename]) {
-        for rename in renames {
-            if lastSentAt[rename.from] != nil && lastSentAt[rename.to] == nil {
-                lastSentAt[rename.to] = lastSentAt[rename.from]
+        for list in SidebarListKind.botLists {
+            var listState = listState(list)
+            for rename in renames {
+                listState.moveRecord(from: rename.from, to: rename.to)
             }
-            lastSentAt[rename.from] = nil
-            if lastSeenAt[rename.from] != nil && lastSeenAt[rename.to] == nil {
-                lastSeenAt[rename.to] = lastSeenAt[rename.from]
-            }
-            lastSeenAt[rename.from] = nil
-            if let i = pinned.firstIndex(of: rename.from), !pinned.contains(rename.to) {
-                pinned[i] = rename.to
-            } else {
-                pinned.removeAll { $0 == rename.from }
-            }
-            if selected == rename.from {
-                selected = rename.to
-            }
+            updateList(list, with: listState)
         }
     }
 }

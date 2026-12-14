@@ -255,7 +255,7 @@ struct QuietConversationHeaderView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
 
-            QuietPill(text: entry.kind == .bots ? "FleetOS bot" : "session")
+            QuietPill(text: entry.kind.isBotList ? "FleetOS bot" : "session")
 
             if viewModel.isSelectedEntryPinned {
                 QuietPill(text: "pinned", tone: .accent)

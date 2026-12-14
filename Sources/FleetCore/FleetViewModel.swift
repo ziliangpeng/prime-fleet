@@ -139,6 +139,11 @@ public final class FleetViewModel {
         let row: SidebarEntryID
         let sessionId: String
 
+        init(row: SidebarEntryID, sessionId: String) {
+            self.row = row
+            self.sessionId = sessionId
+        }
+
         init(_ entry: SidebarEntry) {
             row = entry.listID
             sessionId = entry.sessionId
@@ -577,18 +582,40 @@ public final class FleetViewModel {
         pinnedEntries + recentEntries
     }
 
-    /// The active bot rows in sidebar order (Pinned first, then Recent),
-    /// independent of which list is visible — the composer's `@` bot-mention
-    /// popover (issue #107) offers them on both the Bots and the Sessions
-    /// tabs.
+    /// All active bot rows across the bot tabs (`B`, `L`, `C`) in sidebar order
+    /// (Pinned first, then Recent per tab), independent of which list is visible —
+    /// the composer's `@` bot-mention popover offers them on every tab.
     public var activeBots: [SidebarEntry] {
-        (sectionsByList[.bots]?.pinned ?? []) + (sectionsByList[.bots]?.recent ?? [])
+        SidebarListKind.botLists.flatMap { list in
+            (sectionsByList[list]?.pinned ?? []) + (sectionsByList[list]?.recent ?? [])
+        }
     }
 
     /// Number of visible (non-retired / non-archived) rows in `list`,
     /// independent of which list is currently selected.
     public func entryCount(for list: SidebarListKind) -> Int {
         (sectionsByList[list]?.pinned.count ?? 0) + (sectionsByList[list]?.recent.count ?? 0)
+    }
+
+    /// Per-tab yellow (attention / idle unread), green (running / working), and total
+    /// row counts for `list`, independent of which list is currently selected.
+    /// Uses the same precedence as `rowStatusTint(for:)` (working overrides unread).
+    public func tabCounts(for list: SidebarListKind) -> SidebarTabCounts {
+        let sections = sectionsByList[list] ?? .empty
+        let entries = sections.pinned + sections.recent
+        var attention = 0
+        var running = 0
+        for entry in entries {
+            switch rowStatusTint(for: entry) {
+            case .running:
+                running += 1
+            case .needsAttention:
+                attention += 1
+            case .idle:
+                break
+            }
+        }
+        return SidebarTabCounts(attention: attention, running: running, total: entries.count)
     }
 
     /// The visible list's selected row key (requirements/ui/sidebar.md).
@@ -842,9 +869,9 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: false)
     }
 
-    /// Ctrl+Tab: switch the sidebar between Bots and Sessions (#24, requirements/ui/sidebar.md).
+    /// Cmd+E / Ctrl+Tab: cycle the sidebar tabs `B → S → L → C → B` (requirements/ui/sidebar.md).
     public func toggleVisibleList() {
-        setVisibleList(visibleList == .bots ? .sessions : .bots)
+        setVisibleList(visibleList.next)
     }
 
     /// Select a row in the visible list. Clears unread state without changing
@@ -1283,7 +1310,7 @@ public final class FleetViewModel {
             }
             let target = try liveTarget()
             var didSyncConversion = false
-            if target.kind == .bots, effort == .balanced, let durableID = target.durableSessionId,
+            if target.kind.isBotList, effort == .balanced, let durableID = target.durableSessionId,
                state.pendingBalancedSessionIDs.contains(durableID) {
                 didSyncConversion = try await syncConvertedBotBeforeSend(target: target, liveTarget: liveTarget)
                 _ = try liveTarget()
@@ -1311,15 +1338,15 @@ public final class FleetViewModel {
             guard let current = finishSend(pending.id, didWake: didWake) else { return .sent }
 
             let sentAt = now()
-            var listState = state.listState(list)
+            var listState = state.listState(current.kind)
             listState.recordSent(current.key, at: sentAt)
-            state.updateList(list, with: listState)
+            state.updateList(current.kind, with: listState)
             if current.kind == .sessions, effort == .interactive {
                 state.recordInteractiveDefault(for: current)
             }
             markEntrySeen(current.listID)
             persistState()
-            recomputeSections(list)
+            recomputeSections(current.kind)
             reconcilePendingMessages(for: current.listID)
 
             if didWake || didSyncConversion {
@@ -1672,9 +1699,23 @@ public final class FleetViewModel {
         launchVoiceTranscription(clip: retry, target: target)
     }
 
-    private func resolveLiveSideQuestionTarget(for target: SidebarEntry) -> SidebarEntry? {
-        if let exact = entriesByList[target.kind]?[target.key], exact.sessionId == target.sessionId {
+    private func currentBotOrSessionEntry(for target: SidebarEntry) -> SidebarEntry? {
+        if let exact = entriesByList[target.kind]?[target.key] {
             return exact
+        }
+        if target.kind.isBotList {
+            for list in SidebarListKind.botLists where list != target.kind {
+                if let moved = entriesByList[list]?[target.key] {
+                    return moved
+                }
+            }
+        }
+        return nil
+    }
+
+    private func resolveLiveSideQuestionTarget(for target: SidebarEntry) -> SidebarEntry? {
+        if let current = currentBotOrSessionEntry(for: target), current.sessionId == target.sessionId {
+            return current
         }
         if target.kind == .sessions, let liveId = target.activeSessionId {
             return entriesByList[.sessions]?.values.first { $0.activeSessionId == liveId }
@@ -1688,7 +1729,8 @@ public final class FleetViewModel {
             let transcript = try await voiceTranscriber.transcribe(audioURL: audioURL, config: config)
             let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { throw VoiceInputError.emptyTranscription }
-            if let wake = activeWakeTasks[target.listID] { await wake.task.value }
+            let wakeRow = resolveLiveSideQuestionTarget(for: target)?.listID ?? target.listID
+            if let wake = activeWakeTasks[wakeRow] { await wake.task.value }
             guard let resolvedTarget = resolveLiveSideQuestionTarget(for: target) else {
                 throw VoiceInputError.targetMissing
             }
@@ -1875,35 +1917,38 @@ public final class FleetViewModel {
     /// history first for exact pending-bubble reconciliation; the dwell wake
     /// attaches like a send-wake). Returns the live `activeSessionId`.
     private func wake(entry: SidebarEntry, onOpened: () -> Void = {}) async throws -> String {
-        let list = entry.kind
-        let key = entry.key
         // The coordinator opens the saved session and records the roster
         // overlay state; the view model applies it to its fresh row and
         // attaches when the row is selected.
         let wokenId = try await wakeCoordinator.wake(entry: entry)
-        // A roster refresh may have updated or replaced the row while the
-        // open was in flight. Apply the live ID only to the same session.
-        guard let current = entriesByList[list]?[key], current.sessionId == entry.sessionId else {
+        // A roster refresh may have updated, moved across bot tabs, or replaced
+        // the row while the open was in flight. Apply the live ID only to the same session.
+        guard let current = currentBotOrSessionEntry(for: entry), current.sessionId == entry.sessionId else {
             throw CancellationError()
         }
+        if current.listID != entry.listID {
+            wakeCoordinator.rekey(from: entry.listID, to: current.listID)
+        }
+        let currentList = current.kind
+        let currentKey = current.key
         onOpened()
-        entriesByList[list]?[key] = current.withLiveState(
+        entriesByList[currentList]?[currentKey] = current.withLiveState(
             activeSessionId: wokenId,
             isOnline: true,
             isWorking: false,
             lastActivityAt: current.lastActivityAt ?? now()
         )
-        recomputeSections(list)
-        if selectedKeys[list] == key {
+        recomputeSections(currentList)
+        if visibleList == currentList, selectedKeys[currentList] == currentKey {
             await attachForWake(
-                list: list,
-                key: key,
+                list: currentList,
+                key: currentKey,
                 sessionId: entry.sessionId,
                 activeSessionId: wokenId
             )
             // Attaching also suspends; a send must not use an old live ID
             // if the row changed while its transcript was loading.
-            guard entriesByList[list]?[key]?.sessionId == entry.sessionId else {
+            guard currentBotOrSessionEntry(for: current)?.sessionId == entry.sessionId else {
                 throw CancellationError()
             }
         }
@@ -1939,9 +1984,10 @@ public final class FleetViewModel {
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.activeWakeTasks[id]?.token == token {
-                    self.activeWakeTasks.removeValue(forKey: id)
-                    self.wakeCoordinator.endWake(id)
+                let currentID = self.activeWakeTasks.first { $0.value.token == token }?.key ?? id
+                if self.activeWakeTasks[currentID]?.token == token {
+                    self.activeWakeTasks.removeValue(forKey: currentID)
+                    self.wakeCoordinator.endWake(currentID)
                 }
             }
             do {
@@ -1949,10 +1995,13 @@ public final class FleetViewModel {
                 Task { [weak self] in
                     await self?.refreshNow()
                 }
-            } catch where self.entriesByList[list]?[key]?.sessionId == entry.sessionId {
-                self.wakeCoordinator.recordFailure(id, message: String(describing: error))
             } catch {
-                // The row disappeared or was replaced; its wake no longer applies.
+                if let current = self.currentBotOrSessionEntry(for: entry),
+                    current.sessionId == entry.sessionId
+                {
+                    self.wakeCoordinator.recordFailure(current.listID, message: String(describing: error))
+                }
+                // Otherwise the row disappeared or was replaced; its wake no longer applies.
             }
         }
         activeWakeTasks[id] = (token, task)
@@ -1987,7 +2036,9 @@ public final class FleetViewModel {
     /// Open the Retire confirmation for the visible Bots row `key`
     /// (the archivebox button or "Retire Bot…" menu item, issue #99).
     public func requestRetireBot(_ key: String) {
-        guard let entry = entriesByList[.bots]?[key] else { return }
+        guard let entry = SidebarListKind.botLists.lazy.compactMap({ self.entriesByList[$0]?[key] }).first else {
+            return
+        }
         pendingRetireBot = entry
     }
 
@@ -2786,7 +2837,7 @@ public final class FleetViewModel {
     /// panel open marks a root's failures seen.
     private func recomputeSubagentFailureFlags() {
         var keys: Set<String> = []
-        for list in [SidebarListKind.bots, .sessions] {
+        for list in SidebarListKind.allCases {
             for entry in (entriesByList[list] ?? [:]).values {
                 let tree = subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry))
                 if SubagentAttention.needsAttention(
@@ -3601,44 +3652,46 @@ public final class FleetViewModel {
             if state != before {
                 stateChanged = true
             }
-            for rename in snapshot.renames {
-                if selectedKeys[.bots] == rename.from {
-                    selectedKeys[.bots] = rename.to
+            for list in SidebarListKind.botLists {
+                for rename in snapshot.renames {
+                    if selectedKeys[list] == rename.from {
+                        selectedKeys[list] = rename.to
+                    }
+                    if unreadByList[list]?.remove(rename.from) != nil {
+                        unreadByList[list]?.insert(rename.to)
+                    }
+                    let old = SidebarEntryID(list, rename.from)
+                    let new = SidebarEntryID(list, rename.to)
+                    if let baseline = baselineActivityAt.removeValue(forKey: old),
+                        baselineActivityAt[new] == nil
+                    {
+                        baselineActivityAt[new] = baseline
+                    }
+                    if let wasWorking = previousWorking.removeValue(forKey: old),
+                        previousWorking[new] == nil
+                    {
+                        previousWorking[new] = wasWorking
+                    }
+                    if let draft = draftsByEntry.removeValue(forKey: old),
+                        draftsByEntry[new] == nil
+                    {
+                        draftsByEntry[new] = draft
+                    }
+                    if let pending = pendingMessagesByEntry.removeValue(forKey: old),
+                        pendingMessagesByEntry[new] == nil
+                    {
+                        pendingMessagesByEntry[new] = pending
+                    }
+                    if let sendErr = sendErrorByEntry.removeValue(forKey: old),
+                        sendErrorByEntry[new] == nil
+                    {
+                        sendErrorByEntry[new] = sendErr
+                    }
+                    for (token, send) in inFlightSends where send.row == old {
+                        inFlightSends[token]?.row = new
+                    }
+                    wakeCoordinator.rekey(from: old, to: new)
                 }
-                if unreadByList[.bots]?.remove(rename.from) != nil {
-                    unreadByList[.bots]?.insert(rename.to)
-                }
-                if let baseline = baselineActivityAt.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    baselineActivityAt[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    baselineActivityAt[SidebarEntryID(.bots, rename.to)] = baseline
-                }
-                if let wasWorking = previousWorking.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    previousWorking[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    previousWorking[SidebarEntryID(.bots, rename.to)] = wasWorking
-                }
-                if let draft = draftsByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    draftsByEntry[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    draftsByEntry[SidebarEntryID(.bots, rename.to)] = draft
-                }
-                if let pending = pendingMessagesByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    pendingMessagesByEntry[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    pendingMessagesByEntry[SidebarEntryID(.bots, rename.to)] = pending
-                }
-                if let sendErr = sendErrorByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    sendErrorByEntry[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    sendErrorByEntry[SidebarEntryID(.bots, rename.to)] = sendErr
-                }
-                let old = SidebarEntryID(.bots, rename.from)
-                let new = SidebarEntryID(.bots, rename.to)
-                for (token, send) in inFlightSends where send.row == old {
-                    inFlightSends[token]?.row = new
-                }
-                wakeCoordinator.rekey(from: old, to: new)
             }
         }
 
@@ -3646,12 +3699,38 @@ public final class FleetViewModel {
         // stay untouched by it.
         retiredBots = snapshot.retiredBots
 
-        let previousBots = entriesByList[.bots] ?? [:]
-        entriesByList[.bots] = applyingRosterRows(
-            list: .bots,
-            previous: previousBots,
-            next: Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.key, $0) })
+        var previousBots: [String: SidebarEntry] = [:]
+        var nextByBotList: [SidebarListKind: [String: SidebarEntry]] = [:]
+        for list in SidebarListKind.botLists {
+            nextByBotList[list] = [:]
+            for (key, entry) in entriesByList[list] ?? [:] {
+                previousBots[key] = entry
+            }
+        }
+        for entry in snapshot.bots {
+            let targetList: SidebarListKind = entry.kind == .bots
+                ? SidebarListKind.botTab(for: entry.labels)
+                : (entry.kind.isBotList ? entry.kind : .bots)
+            let normalized = entry.kind == targetList ? entry : entry.withKind(targetList)
+            nextByBotList[targetList]?[normalized.key] = normalized
+        }
+        var previousBotByPostRenameKey = previousBots
+        for rename in snapshot.renames {
+            if let prev = previousBots[rename.from] {
+                previousBotByPostRenameKey[rename.to] = prev
+            }
+        }
+        migrateCrossTabBotRuntimeState(
+            previous: previousBotByPostRenameKey,
+            nextByList: nextByBotList
         )
+        for list in SidebarListKind.botLists {
+            entriesByList[list] = applyingRosterRows(
+                list: list,
+                previous: entriesByList[list] ?? [:],
+                next: nextByBotList[list] ?? [:]
+            )
+        }
         // Archived sessions (issue #99) leave the active list and keep their
         // rows for the Archived footer; a Restore returns them through the
         // next refresh.
@@ -3680,8 +3759,9 @@ public final class FleetViewModel {
         // Provisional rows of just-created sessions survive refreshes while
         // the roster lags and merge away once the real row appears (#36).
         reconcileProvisionalSessions()
-        recomputeSections(.bots)
-        recomputeSections(.sessions)
+        for list in SidebarListKind.allCases {
+            recomputeSections(list)
+        }
         // Pending bubbles of rows the user switched away from have no
         // attached transcript to reconcile against, so the roster's row
         // state stands in (#62). Runs before `updateUnread` refreshes
@@ -3749,13 +3829,13 @@ public final class FleetViewModel {
                 let plainAlias = previousSessions[liveID].flatMap {
                     $0.durableSessionId == nil && $0.activeSessionId == liveID ? $0 : nil
                 }
-                if let plainAlias, row.kind == .bots {
+                if let plainAlias, row.kind.isBotList {
                     provisionalSessions.removeValue(forKey: plainAlias.key)
                     state.recordInteractiveDefault(for: plainAlias)
                 }
                 // A cold-start bot row can be the first durable row for a legacy alias.
                 // Keep that value unverified and leave the source alone if the move is unsafe.
-                let recoverLegacyAlias = row.kind == .bots && liveID != durableID
+                let recoverLegacyAlias = row.kind.isBotList && liveID != durableID
                     && previousBots[row.key] == nil && !snapshot.rebornBotNames.contains(row.key)
                     && !snapshot.renames.contains { $0.to == row.key && previousBots[$0.from] != nil }
                     && !durableIDs.contains(liveID) && liveRowsByDurableID[durableID]?.count == 1
@@ -3766,7 +3846,7 @@ public final class FleetViewModel {
                     changed = state.confirmEffortAlias(liveID, as: durableID) || changed
                 }
             }
-            guard row.kind == .bots else { continue }
+            guard row.kind.isBotList else { continue }
             if plainDurableIDs.contains(durableID) {
                 provisionalSessions.removeValue(forKey: durableID)
                 changed = state.recordInteractiveDefault(for: row) || changed
@@ -3774,6 +3854,87 @@ public final class FleetViewModel {
             changed = state.promoteInteractiveDefault(for: durableID) || changed
         }
         return changed
+    }
+
+    /// Migrates in-memory runtime state when an active bot changes sidebar tab
+    /// (`B <-> L <-> C`) due to a `fleet.json` label edit while running.
+    /// Row-owned drafts follow the bot across tabs; session-scoped work
+    /// (in-flight sends, pending bubbles, send/wake state, active voice/side-question
+    /// targets, unread baselines) follows only when `sessionId` matches, preserving
+    /// rebirth isolation. Persisted per-tab state stays independent per tab.
+    private func migrateCrossTabBotRuntimeState(
+        previous: [String: SidebarEntry],
+        nextByList: [SidebarListKind: [String: SidebarEntry]]
+    ) {
+        for (newList, entries) in nextByList {
+            for (key, nextEntry) in entries {
+                guard let prevEntry = previous[key], prevEntry.kind != newList else { continue }
+                let oldList = prevEntry.kind
+                let old = SidebarEntryID(oldList, key)
+                let new = SidebarEntryID(newList, key)
+
+                if let draft = draftsByEntry.removeValue(forKey: old), draftsByEntry[new] == nil {
+                    draftsByEntry[new] = draft
+                }
+
+                guard prevEntry.sessionId == nextEntry.sessionId else {
+                    pendingMessagesByEntry.removeValue(forKey: old)
+                    continue
+                }
+
+                if let pending = pendingMessagesByEntry.removeValue(forKey: old),
+                    pendingMessagesByEntry[new] == nil
+                {
+                    pendingMessagesByEntry[new] = pending
+                }
+                if let sendErr = sendErrorByEntry.removeValue(forKey: old),
+                    sendErrorByEntry[new] == nil
+                {
+                    sendErrorByEntry[new] = sendErr
+                }
+                for (token, send) in inFlightSends
+                    where send.row == old && send.sessionId == nextEntry.sessionId
+                {
+                    inFlightSends[token]?.row = new
+                }
+                wakeCoordinator.rekey(from: old, to: new)
+                if let wakeTask = activeWakeTasks.removeValue(forKey: old),
+                    activeWakeTasks[new] == nil
+                {
+                    activeWakeTasks[new] = wakeTask
+                }
+                if voiceTarget?.listID == old && voiceTarget?.sessionId == nextEntry.sessionId {
+                    voiceTarget = nextEntry
+                }
+                for (clipID, var attempt) in transcribingVoiceClips
+                    where attempt.target.listID == old && attempt.target.sessionId == nextEntry.sessionId
+                {
+                    attempt.target = nextEntry
+                    transcribingVoiceClips[clipID] = attempt
+                }
+                let oldSideKey = SideQuestionSessionKey(row: old, sessionId: nextEntry.sessionId)
+                let newSideKey = SideQuestionSessionKey(nextEntry)
+                if oldSideKey != newSideKey,
+                    let existingSide = sideQuestionsBySession.removeValue(forKey: oldSideKey),
+                    sideQuestionsBySession[newSideKey] == nil
+                {
+                    sideQuestionsBySession[newSideKey] = existingSide
+                }
+                if unreadByList[oldList]?.remove(key) != nil {
+                    unreadByList[newList, default: []].insert(key)
+                }
+                if let baseline = baselineActivityAt.removeValue(forKey: old),
+                    baselineActivityAt[new] == nil
+                {
+                    baselineActivityAt[new] = baseline
+                }
+                if let wasWorking = previousWorking.removeValue(forKey: old),
+                    previousWorking[new] == nil
+                {
+                    previousWorking[new] = wasWorking
+                }
+            }
+        }
     }
 
     /// Applies a fresh roster snapshot's rows to one list: pending bubbles

@@ -57,7 +57,7 @@ Top placement (window width < 900 pt or width < height):
 | Click `⑂`, click conversation/child header `sidebar.right`, or press `Cmd+Option+I` (`View › Show Subagents`) | Any window size | Toggles inspector visibility without taking keyboard focus from the composer (or switches from `BTW` to `Subagents` when the `BTW` tab is showing) |
 | Drag leading edge | Inspector visible in trailing placement | Resizes width within 200–480 pt and persists width in `state.json` |
 | Resize window across trailing/top boundary | Inspector open | Moves inspector between trailing and top without resetting expanded folds, filter text, tree selection/cursor, keyboard focus, or stored width preference; scrolls selected/focused row into view |
-| Switch sidebar row or Bots/Sessions list | Inspector open | Inspector remains open (visibility survives sidebar switches) |
+| Switch sidebar row or sidebar tab | Inspector open | Inspector remains open (visibility survives sidebar switches) |
 
 ## 5. Edge cases and invariants
 

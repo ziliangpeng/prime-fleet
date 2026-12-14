@@ -295,7 +295,11 @@ private func makeViewModel(
     #expect(vm.selectedKey == "live-research")
     vm.select("live-research")
 
-    // Ctrl+Tab toggles back; the bots selection is where it was.
+    // Cmd+E / Ctrl+Tab cycles B → S → L → C → B; each list keeps its own selection.
+    vm.toggleVisibleList()
+    #expect(vm.visibleList == .longRunning)
+    vm.toggleVisibleList()
+    #expect(vm.visibleList == .cron)
     vm.toggleVisibleList()
     #expect(vm.visibleList == .bots)
     #expect(vm.selectedKey == "bot-alpha")

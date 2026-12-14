@@ -309,6 +309,14 @@ private struct SidebarMenuItems: View {
         }
         .keyboardShortcut("]", modifiers: [.command, .shift])
 
+        Button("Show Long Running") {
+            viewModel?.setVisibleList(.longRunning)
+        }
+
+        Button("Show Cron") {
+            viewModel?.setVisibleList(.cron)
+        }
+
         // Issue #101: Cmd+E as a left-hand toggle between the two lists,
         // next to Ctrl+Tab and the Cmd+Shift+[ / ] selectors above. The
         // menu key equivalent alone is enough, also with the composer

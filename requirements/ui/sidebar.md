@@ -10,7 +10,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 
 ## 1. Purpose and boundaries
 
-- Owns: sidebar header layout (list switcher, Sessions count, `+` placement, sidebar toggle placement), Pinned and Recent sections, pin/unpin ordering, drag-to-reorder within Pinned, one-time Pinned sort, Recent sort order, and `daemon unreachable` display.
+- Owns: sidebar header layout (4-tab `B/S/L/C` list switcher, per-tab yellow/green/total counts, tooltips and accessibility labels, `+` placement, sidebar toggle placement), Pinned and Recent sections, pin/unpin ordering, drag-to-reorder within Pinned, one-time Pinned sort, Recent sort order, and `daemon unreachable` display.
 - Does not own: individual row anatomy, tints, badges, and context menu → [Rows](sidebar/rows.md).
 - Does not own: new-session creation flow and options sheet → [New session](sidebar/new-session.md).
 - Does not own: retire, archive, Undo banner, and recovery footers → [Lifecycle actions](sidebar/lifecycle-actions.md).
@@ -21,23 +21,25 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 ## 2. Model
 
 ```
-+-------------------------------------+
-| [ Bots | Sessions (N) ]  [+]  [◧]   |  Header
-+-------------------------------------+
-| PINNED                         [↻]  |  Pinned section (shown when non-empty)
-|   row ...                           |
-|   row ...                           |
-+-------------------------------------+
-| RECENT                              |  Recent section
-|   row ...                           |
-|   row ...                           |
-+-------------------------------------+
-| ▸ Retired (N)  /  ▸ Archived (N)    |  Recovery footer (when non-empty)
-+-------------------------------------+
++-------------------------------------------+
+| [◧]  [ B | S | L | C ]  [+]              |  Header (each tab shows y/g/t)
++-------------------------------------------+
+| PINNED                               [↻]  |  Pinned section (shown when non-empty)
+|   row ...                                 |
+|   row ...                                 |
++-------------------------------------------+
+| RECENT                                    |  Recent section
+|   row ...                                 |
+|   row ...                                 |
++-------------------------------------------+
+| ▸ Retired (N)  /  ▸ Archived (N)          |  Recovery footer (when non-empty)
++-------------------------------------------+
 ```
 
-- **Header**: a compact segmented control switching between **Bots** and **Sessions**, the `+` new-session button ([New session](sidebar/new-session.md)), and the `sidebar.left` visibility toggle (moves to the leading edge of the conversation header when the sidebar is hidden; see [UI architecture](../ui.md)).
-- **Sessions count**: reflects the Pinned and Recent session rows, excluding archived rows, independent of which list is currently selected.
+- **Header**: the `sidebar.left` visibility toggle (moves to the leading edge of the conversation header when the sidebar is hidden; see [UI architecture](../ui.md)), a compact 4-tab segmented control switching between **B** (Bots), **S** (Sessions), **L** (Long Running), and **C** (Cron), and the `+` new-session button ([New session](sidebar/new-session.md)).
+- **Per-tab counts (`yellow / green / total`)**: every tab displays its idle-unread count (yellow/amber), working count (green), and total visible row count (Pinned + Recent, excluding retired/archived rows), independent of which tab is currently selected. Counts follow the row state precedence in [Rows](sidebar/rows.md): working (green) takes precedence over unread (yellow).
+- **Tooltips and accessibility**: each tab's tooltip and accessibility label expose its full name (`Bots`, `Sessions`, `Long Running`, `Cron`) and unread / running / total count breakdown.
+- **Empty tabs stay available**: all four tabs (including **L** and **C**) remain visible and selectable even when they have zero rows; an empty tab shows its empty message alongside any recovery footer ([Lifecycle actions](sidebar/lifecycle-actions.md)) and preserves sidebar keyboard focus for `Left` / `Right` stepping ([Keyboard](keyboard.md)).
 - **Pinned section** (top): rows pinned by the user, ordered manually. When at least two visible pinned rows exist, the header displays a tiny `arrow.clockwise` button next to the Pinned label.
 - **Recent section** (below): all unpinned rows in the active list, sorted by `lastActivityAt` newest first.
 - **Recovery footer**: collapsed disclosure row for retired bots or archived sessions ([Lifecycle actions](sidebar/lifecycle-actions.md)).
@@ -46,8 +48,10 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Bots list | Segmented control selects Bots (or list shortcut) | Shows the active Bots list ([Roster](../system/roster.md), [Identity](../system/identity.md)); preserves Bots' own selection, pins, manual pinned order, and send times | User switches to Sessions |
-| Sessions list | Segmented control selects Sessions (or list shortcut / new session creation) | Shows the ordinary Sessions list ([Roster](../system/roster.md), [Identity](../system/identity.md)); preserves Sessions' own selection, pins, manual pinned order, and send times | User switches to Bots |
+| Bots (`B`) | Segmented control selects `B` (or list shortcut) | Shows plain active bots classified by [Roster](../system/roster.md) ([Identity](../system/identity.md)); preserves Bots' own selection, pins, manual pinned order, and send times | User switches to another tab |
+| Sessions (`S`) | Segmented control selects `S` (or list shortcut / new session creation) | Shows ordinary root sessions ([Roster](../system/roster.md), [Identity](../system/identity.md)); preserves Sessions' own selection, pins, manual pinned order, and send times | User switches to another tab |
+| Long Running (`L`) | Segmented control selects `L` (or list shortcut) | Shows active long-running bots classified by [Roster](../system/roster.md); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
+| Cron (`C`) | Segmented control selects `C` (or list shortcut) | Shows active cron bots classified by [Roster](../system/roster.md); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
 | Pinned sort button visible | At least 2 visible pinned rows in the active list | Shows `arrow.clockwise` next to the Pinned header label | Fewer than 2 visible pinned rows |
 | Daemon unreachable | Daemon error during roster refresh ([Roster](../system/roster.md)) | Keeps the last good rows and displays `daemon unreachable` | Daemon responds on a later refresh |
 
@@ -55,7 +59,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Switch Bots / Sessions | Segmented control click, `Ctrl+Tab`, `Cmd+E`, `Cmd+Shift+[`, `Cmd+Shift+]`, or Left/Right while sidebar focused | Switches visible list; restores that list's independent selection, pins, manual pinned order, and send times; persists choice in [Persistence](../system/persistence.md) |
+| Switch tabs (`B/S/L/C`) | Segmented control click, `Cmd+E` / `Ctrl+Tab` (`B→S→L→C→B`), `Cmd+Shift+[` (Bots), `Cmd+Shift+]` (Sessions), `Sidebar` menu items, or Left/Right stepping while sidebar focused | Switches visible tab; restores that tab's independent selection, pins, manual pinned order, and send times; persists choice in [Persistence](../system/persistence.md) |
 | Pin a row | Row is in Recent (context menu or `Cmd+Shift+X`) | Moves row to the end of **Pinned** |
 | Unpin a row | Row is in Pinned (context menu or `Cmd+Shift+X`) | Moves row back to **Recent** in its activity-sorted position |
 | Drag a pinned row | Dragged within Pinned | Reorders the row manually within Pinned; dragging never pins or unpins a row |
@@ -65,8 +69,8 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 
 - **Recent sort order**: unpinned rows sort by `lastActivityAt` descending (matching the relative time displayed on each row). Rows without activity timestamps sort last; ties sort by row key in ascending order.
 - **Non-sort keys**: neither selection nor the app's recorded send time is a sort key.
-- **List independence**: both Bots and Sessions follow the exact same Pinned/Recent ordering rules while keeping separate selection, pins, manual pinned order, and send times.
-- **List membership**: Bots/Sessions membership and subagent exclusion are owned by [Roster](../system/roster.md).
+- **List independence**: all four tabs (`B`, `S`, `L`, `C`) follow the exact same Pinned/Recent ordering rules while keeping separate selection, pins, manual pinned order, and send times.
+- **List membership**: tab classification (`B`, `S`, `L`, `C`) and subagent exclusion are owned by [Roster](../system/roster.md).
 - **Persistence**: active list choice, pins, manual pinned order, and send times persist across launches ([Persistence](../system/persistence.md)).
 
 ## 6. Unshipped approved targets

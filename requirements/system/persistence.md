@@ -50,7 +50,9 @@ Example version 2 document:
 | `version` | integer | `2` | This page |
 | `bots` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Empty lists/maps, `selected: null` | This page; keyed by bot name ([identity](identity.md)) |
 | `sessions` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Empty lists/maps, `selected: null` | This page; keyed by durable session ID ([identity](identity.md)) |
-| `sidebarList` | `"bots"` \| `"sessions"` | `"bots"` | This page ([ui/sidebar.md](../ui/sidebar.md)) |
+| `longRunning` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`, optional) | Empty lists/maps, `selected: null` (omitted when empty) | This page; keyed by bot name ([identity](identity.md)) |
+| `cron` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`, optional) | Empty lists/maps, `selected: null` (omitted when empty) | This page; keyed by bot name ([identity](identity.md)) |
+| `sidebarList` | `"bots"` \| `"sessions"` \| `"longRunning"` \| `"cron"` | `"bots"` | This page ([ui/sidebar.md](../ui/sidebar.md)) |
 | `sidebarVisible` | boolean | `true` | This page ([ui](../ui.md)) |
 | `archivedSessionKeys` | array of durable session IDs | `[]` | This page; newest first ([session-lifecycle](session-lifecycle.md)) |
 | `agentEffortBySession`, `agentEffortOrigins`, `pendingBalancedSessionIDs` | maps / arrays | Empty | [agent-effort](agent-effort.md) |
@@ -70,7 +72,7 @@ Example version 2 document:
 
 ## 4. Interactions and contracts
 
-- Both sidebar lists (`bots` and `sessions`) use the same object structure (`pinned`, `lastSentAt`,
+- All four sidebar tabs (`bots`, `sessions`, `longRunning`, `cron`) use the same object structure (`pinned`, `lastSentAt`,
   `lastSeenAt`, `selected`).
 - Pins, manual pinned order, send times, `sidebarList`, and `sidebarVisible` persist across app
   restarts.
