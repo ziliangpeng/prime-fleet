@@ -5,7 +5,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 | | |
 |---|---|
 | Parent | [UI architecture](../ui.md) |
-| Subpages | [Rows](sidebar/rows.md), [New session](sidebar/new-session.md), [Lifecycle actions](sidebar/lifecycle-actions.md) |
+| Subpages | [Rows](sidebar/rows.md), [New session](sidebar/new-session.md), [Lifecycle actions](sidebar/lifecycle-actions.md), [Quick search](sidebar/quick-search.md) |
 | Code | `PrimeFleet`: `QuietInstrumentSidebar`, `PinnedSortButton`, `SidebarVisibilityButton`; `FleetCore`: `Ordering`, `SidebarList` |
 
 ## 1. Purpose and boundaries
@@ -14,6 +14,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 - Does not own: individual row anatomy, tints, badges, and context menu → [Rows](sidebar/rows.md).
 - Does not own: new-session creation flow and options sheet → [New session](sidebar/new-session.md).
 - Does not own: retire, archive, Undo banner, and recovery footers → [Lifecycle actions](sidebar/lifecycle-actions.md).
+- Does not own: cross-tab quick-search overlay and matching → [Quick search](sidebar/quick-search.md).
 - Does not own: sidebar hide/show column rule → [UI architecture](../ui.md).
 - Does not own: global keyboard shortcuts for switching lists, toggling the sidebar, pinning, or jumping to rows → [Keyboard](keyboard.md).
 - Does not own: roster classification, refresh cadence, and identity/persistence schemas → [Roster](../system/roster.md), [Identity](../system/identity.md), [Persistence](../system/persistence.md).
@@ -83,6 +84,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 - [Rows](sidebar/rows.md) — row anatomy, tints, badges, and context menu.
 - [New session](sidebar/new-session.md) — `+` button and options sheet.
 - [Lifecycle actions](sidebar/lifecycle-actions.md) — retire, archive, Undo, and recovery footers.
+- [Quick search](sidebar/quick-search.md) — compact cross-tab name search overlay.
 - [Keyboard](keyboard.md) — list-switching, pinning, and `Cmd+1`…`Cmd+9` shortcuts.
 - [Roster](../system/roster.md) — bot and session classification and refresh cadence.
 - [Identity](../system/identity.md) — list keys, rebirth, and rename.

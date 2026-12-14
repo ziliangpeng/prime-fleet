@@ -8,6 +8,7 @@ import SwiftUI
 final class AppRuntime {
     let viewModel: FleetViewModel?
     let newSessionFlow = NewSessionFlow()
+    let quickSearchFlow = QuickSearchFlow()
     /// Tracks the Command modifier for the sidebar's Cmd+1…9 badges. Owned
     /// here for the whole app lifetime, so the monitor is installed once,
     /// not on every sidebar view init (#62).
@@ -152,6 +153,7 @@ struct PrimeFleetApp: App {
                 MainWindowView(
                     viewModel: viewModel,
                     newSessionFlow: runtime.newSessionFlow,
+                    quickSearchFlow: runtime.quickSearchFlow,
                     commandKeyMonitor: runtime.commandKeyMonitor,
                     voiceClipPlayer: runtime.voiceClipPlayer
                 )
@@ -277,7 +279,11 @@ private struct SidebarCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Sidebar") {
-            SidebarMenuItems(viewModel: runtime.viewModel, newSessionFlow: runtime.newSessionFlow)
+            SidebarMenuItems(
+                viewModel: runtime.viewModel,
+                newSessionFlow: runtime.newSessionFlow,
+                quickSearchFlow: runtime.quickSearchFlow
+            )
         }
     }
 }
@@ -291,12 +297,21 @@ private struct SidebarMenuItems: View {
 
     let viewModel: FleetViewModel?
     let newSessionFlow: NewSessionFlow
+    let quickSearchFlow: QuickSearchFlow
 
     private var rowNoun: String {
         (viewModel?.visibleList ?? .bots).rowNoun
     }
 
     var body: some View {
+        Button("Find Bot or Session…") {
+            quickSearchFlow.requestOpen()
+        }
+        .keyboardShortcut("f", modifiers: .command)
+        .disabled(viewModel == nil)
+
+        Divider()
+
         // Issue #26: explicit list selectors next to the Ctrl+Tab toggle. Setting
         // the already-visible list is a no-op in `setVisibleList`.
         Button("Show Bots") {

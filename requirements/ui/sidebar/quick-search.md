@@ -1,0 +1,73 @@
+# Quick search
+
+Compact floating overlay for searching and jumping to any active bot or root session across all four sidebar tabs (`B`, `S`, `L`, `C`).
+
+| | |
+|---|---|
+| Parent | [Sidebar](../sidebar.md) |
+| Subpages | None |
+| Code | `PrimeFleet`: `QuickSearchOverlayView`, `QuickSearchFlow`, `QuickSearchKeyMonitor`, `MainWindowView`; `FleetCore`: `QuickSearchMatcher`, `QuickSearchState`, `QuickSearchKeyLogic`, `FleetViewModel` |
+
+## 1. Purpose and boundaries
+
+- Owns: quick-search overlay layout and compactness, live case-insensitive display-name matching and ranking across `B`/`S`/`L`/`C`, empty-roster and no-match states, overlay-local keys (`Up`/`Down`/`Return`, Tab containment, click-to-open, click-outside-to-dismiss), atomic tab-switch + selection activation, and focus restoration on dismiss and confirm.
+- Does not own: global `F` / `Cmd+F` triggers, editable-field gating, menu registration, and `Esc` precedence → [Keyboard](../keyboard.md).
+- Does not own: sidebar tab classification and active-row inclusion → [Roster](../../system/roster.md).
+- Does not own: row status tint precedence → [Rows](rows.md).
+- Does not own: offline dwell-wake state machine and attachment path → [Waking](../../system/waking.md), [Daemon client](../../system/daemon-client.md).
+
+## 2. Model
+
+- **Overlay**: a compact floating card anchored near the top-center of the main window above a light click-to-dismiss backdrop. Contains:
+  1. Single-line query input (`Find bot or session…`) with a leading search icon and a clear (`×`) button when the query is non-empty.
+  2. Scrollable result list (bounded height) or a single-line empty / no-match message.
+  3. Slim footer showing key hints (`↑↓ select`, `↵ open`, `esc close`) and the match count when non-empty.
+- **Searchable corpus**: all active visible sidebar rows across `B`, `S`, `L`, and `C` in tab order (`B → S → L → C`, Pinned then Recent within each tab). Retired bots, archived sessions, and subagent child nodes are excluded.
+- **Result row**: status dot (matching [Rows](rows.md) tint precedence and online/offline state), display name (italic when derived from first message), and a compact `B` / `S` / `L` / `C` tab badge with full tab title tooltip and accessibility label.
+- **Matching and ranking**:
+  - Empty or whitespace-only query shows the full searchable corpus in its sidebar order.
+  - Non-empty query filters by case-insensitive substring on each row's display name (`localizedCaseInsensitiveContains`), ranked in three tiers while preserving sidebar order within each tier:
+    1. Exact case-insensitive match
+    2. Case-insensitive prefix match
+    3. Case-insensitive substring match
+
+## 3. States and transitions
+
+| State | Entered when | Shows / does | Leaves when |
+|---|---|---|---|
+| Closed | Initial state, after confirm, after dismiss, or when a modal sheet opens | Not rendered | Opened via [Keyboard](../keyboard.md) (`F` outside editable fields, `Cmd+F`, or `Sidebar › Find Bot or Session…`) |
+| Open — empty roster | Opened while all four tabs have zero active rows | Focused query field and `No active bots or sessions.`; `Return` is a no-op | Dismissed (`Esc` or click outside) or roster populates |
+| Open — browsing / matches | Opened with at least one matching row | Focused query field, highlighted result row (default index `0`), scrollable match list | Confirmed (`Return` or row click), query produces zero matches, or dismissed |
+| Open — no matches | Live query matches zero active rows | Focused query field and `No matching bots or sessions.`; `Return` is a no-op | Query edited to match, cleared, or dismissed |
+
+## 4. Interactions and contracts
+
+| Trigger | Condition | Result |
+|---|---|---|
+| Open overlay | Main window key, no modal sheet open | Snapshots current window focus (app focus target, voice/trace focus, and first responder), opens with empty query and index `0`, and focuses the query field |
+| Edit query | Overlay open | Filters results live and resets highlight to index `0` |
+| `Up` / `Down` | Overlay open, no active IME composition | Moves highlighted row by `-1` / `+1`, clamped to `0 ..< count`, and scrolls it into view |
+| `Return` / Keypad Enter or click a row | Overlay open, highlighted/clicked match exists, no active IME composition | Closes overlay; atomically switches to the result's owning tab (`B`/`S`/`L`/`C`) and selects the row via the existing selection, persistence, unread-clearing, dwell-wake, and attachment path (returning to root if viewing a subagent child of the same row); restores composer focus if opened from composer, otherwise sidebar focus when visible |
+| `Return` / Keypad Enter | Overlay open, zero matches | Consumed as a no-op; overlay stays open |
+| `Esc` or click outside | Overlay open (for `Esc`: no active IME composition) | Closes overlay without changing active tab or selection, and restores the snapshotted focus |
+| `Tab` / `Shift+Tab` | Overlay open, no active IME composition | Consumed as a no-op so focus stays inside the overlay |
+| Roster refresh while open | Overlay open | Preserves highlight on the previously highlighted entry if still in results; otherwise clamps index into bounds |
+
+## 5. Edge cases and invariants
+
+- **Atomic cross-tab selection**: switching to a result on another tab updates both `visibleList` and that tab's selection in one step, without attaching to or clearing unread state on the target tab's previously selected row.
+- **Stale result guard**: if a highlighted row disappears between rendering and confirmation, activation is a safe no-op and prior focus is restored.
+- **IME safety**: while the query field has active marked text, `Esc`, `Return`, `Up`, `Down`, and `Tab` pass through to the input method.
+- **Modal sheet preemption**: presenting the New Session options sheet dismisses an open quick-search overlay.
+
+## 6. Unshipped approved targets
+
+None.
+
+## 7. Related components
+
+- [Sidebar](../sidebar.md) — owning parent component and `B`/`S`/`L`/`C` tabs.
+- [Rows](rows.md) — status tint precedence and derived display-name styling.
+- [Keyboard](../keyboard.md) — `F`, `Cmd+F`, menu item, and `Esc` precedence.
+- [Roster](../../system/roster.md) — active bot and session membership.
+- [Waking](../../system/waking.md) — offline dwell-wake triggered by selecting an offline match.

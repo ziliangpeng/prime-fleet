@@ -39,6 +39,10 @@ final class WindowFocusState {
     /// live-read reason as `isVoiceButtonFocused` (issue #123).
     var isComposerPopoverOpen = false
 
+    /// Whether the cross-tab quick-search overlay is currently open, kept live
+    /// on this reference object so key monitors read it without stale captures.
+    var isQuickSearchOpen = false
+
     /// The window's current `@FocusState` target, mirrored here by the
     /// window shell on every change (issue #131): the Tab-cycle key monitor
     /// reads this live instance — a captured `FocusState.Binding` reads

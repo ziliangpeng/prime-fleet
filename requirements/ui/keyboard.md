@@ -6,12 +6,12 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 |---|---|
 | Parent | [UI architecture](../ui.md) |
 | Subpages | None |
-| Code | `PrimeFleet`: `CommandKeyMonitor`, `ComposerFocusKeyMonitor`, `FocusCycleKeyMonitor`, `ListToggleKeyMonitor`, `NewSessionKeyMonitor`, `App`; `FleetCore`: `FocusCycle`, `NewSessionKeyLogic` |
+| Code | `PrimeFleet`: `CommandKeyMonitor`, `ComposerFocusKeyMonitor`, `FocusCycleKeyMonitor`, `ListToggleKeyMonitor`, `NewSessionKeyMonitor`, `QuickSearchKeyMonitor`, `App`; `FleetCore`: `FocusCycle`, `NewSessionKeyLogic`, `QuickSearchKeyLogic` |
 
 ## 1. Purpose and boundaries
 
 - Owns: global shortcut registry, menu items bound to global shortcuts, list-scoped shortcut rule, exact-match key monitoring for `Cmd+N` / `Cmd+Shift+N`, window-wide `Tab` / `Shift+Tab` focus cycle, and `Esc` precedence order.
-- Does not own: component-local keys active only inside a focused control — composer Return/Shift+Return/Option+Return/Control+Return/Command+Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop `Space`/`Return` → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
+- Does not own: component-local keys active only inside a focused control — quick search `Up`/`Down`/`Return`/`Tab` → [Quick search](sidebar/quick-search.md); composer Return/Shift+Return/Option+Return/Control+Return/Command+Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop `Space`/`Return` → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
 
 ## 2. Model
 
@@ -19,6 +19,8 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 | Shortcut | Menu item | Scope / condition | Action | Owning component |
 |---|---|---|---|---|
+| `F` | — | Main window, exact bare `F` (no Command/Shift/Option/Control), only when focus is not inside an editable text control and no modal sheet is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
+| `Cmd+F` | `Sidebar › Find Bot or Session…` | Main window, exact `Cmd+F` (including while composer or another editable field is focused); inert while a modal sheet is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
 | `Ctrl+Tab` | — | Anywhere, including while composer focused (inserts no tab, focus does not move) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
 | `Cmd+E` | `Sidebar › Switch List` | Anywhere, including while composer focused (Edit menu has no Find items) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
 | `Cmd+Shift+[` | `Sidebar › Show Bots` | Anywhere, including while composer focused; no-op if already on Bots | Switch to Bots (`B`) tab | [Sidebar](sidebar.md) |
@@ -63,12 +65,13 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 | Priority | Condition | Result |
 |---|---|---|
 | 1 | Focused editor has active IME composition | Handled by IME (never intercepted) |
-| 2 | Slash or bot-mention popover is open | Closes popover (keeping typed text; mention dismisses for current token without unfocusing composer) |
-| 3 | Voice recording is active | Cancels and discards recording without transcribing, from anywhere in the main window |
-| 4 | Inline Side Question (BTW) mode is active | Exits Side Question mode |
-| 5 | Activity trace control has keyboard focus | Leaves trace focus without altering composer, voice, subagent tree, or sidebar shortcuts |
-| 6 | Subagent tree has keyboard focus | Leaves tree focus without closing the inspector panel |
-| 7 | Composer has focus (popovers closed) | Unfocuses composer and returns focus to the sidebar when visible, so arrow keys navigate the list again |
+| 2 | Quick search overlay is open | Dismisses quick search without changing active tab or selection, and restores prior focus |
+| 3 | Slash or bot-mention popover is open | Closes popover (keeping typed text; mention dismisses for current token without unfocusing composer) |
+| 4 | Voice recording is active | Cancels and discards recording without transcribing, from anywhere in the main window |
+| 5 | Inline Side Question (BTW) mode is active | Exits Side Question mode |
+| 6 | Activity trace control has keyboard focus | Leaves trace focus without altering composer, voice, subagent tree, or sidebar shortcuts |
+| 7 | Subagent tree has keyboard focus | Leaves tree focus without closing the inspector panel |
+| 8 | Composer has focus (popovers closed) | Unfocuses composer and returns focus to the sidebar when visible, so arrow keys navigate the list again |
 
 ## 4. Interactions and contracts
 
@@ -81,7 +84,7 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 
 - **List-scoped shortcuts**: `Cmd+1`…`Cmd+9`, Command-held number badges, and `Cmd+Shift+X` act exclusively on the currently visible sidebar list.
 - **No `File › New Window`**: removed so `Cmd+N` belongs to New Session alone.
-- **No `Edit › Find` collision**: Edit menu has no Find items, leaving `Cmd+E` free for `Sidebar › Switch List`.
+- **No `Edit › Find` collision**: Edit menu has no Find items, leaving `Cmd+E` free for `Sidebar › Switch List` and `Cmd+F` free for `Sidebar › Find Bot or Session…`.
 - **No Esc-to-close inspector**: `Esc` never closes the inspector.
 
 ## 6. Unshipped approved targets
@@ -92,6 +95,7 @@ None.
 
 - [UI architecture](../ui.md) — columns and single-interface rule.
 - [Sidebar](sidebar.md) — list switching, pinning, and `Cmd+1`…`Cmd+9`.
+- [Quick search](sidebar/quick-search.md) — cross-tab quick-search overlay, `F` / `Cmd+F` triggers, and overlay-local keys.
 - [New session](sidebar/new-session.md) — `Cmd+N` / `Cmd+Shift+N` flows.
 - [Composer](composer.md) — editor-local Return keys and Quote Selection.
 - [Popovers](composer/popovers.md) — popover-local `↑`/`↓`/`Tab`/`Enter`/`Esc`.
