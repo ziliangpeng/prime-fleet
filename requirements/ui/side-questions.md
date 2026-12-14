@@ -10,7 +10,7 @@ UI for asking ephemeral side questions against live session context without inte
 
 ## 1. Purpose and boundaries
 
-- Owns: Side Question mode entry and exit, `/btw` direct routing, inline card presentation and actions (`Dismiss`, `Stop`, `Clear`), inspector BTW tab layout (`Promote to panel` / `Move inline`), inline/panel draft behavior, and narrow-window fallback (< 900 pt).
+- Owns: Side Question mode entry and exit, `/btw` direct routing, inline card presentation and actions (`Dismiss`, `Stop`, `Clear`), inspector BTW tab layout (`Promote to panel` / `Move inline`), inline/panel draft behavior, and inline fallback when the inspector is not in trailing placement ([Inspector](inspector.md)).
 - Does not own: `Cmd+B` global binding and Esc precedence order → [Keyboard](keyboard.md).
 - Does not own: slate-teal accent hex values (`#0D9488` / `#2DD4BF`) → [Visual design](visual-design.md).
 - Does not own: `/btw` status-line button placement → [Status line](status-line.md).
@@ -29,7 +29,7 @@ Inline layout (default):
 | [Composer showing side draft when BTW mode active]       |
 +----------------------------------------------------------+
 
-Panel layout (inspector BTW tab, window >= 900 pt):
+Panel layout (inspector BTW tab, trailing placement):
 +-----------------------------+
 | [ Subagents | BTW ]         |  Inspector tabs
 +-----------------------------+
@@ -51,8 +51,8 @@ Panel layout (inspector BTW tab, window >= 900 pt):
 | Inline inactive | Default; BTW mode off and card dismissed/empty | Main composer sends to main conversation; no BTW card shown | `Cmd+B`, `/btw` status-line button, bare `/btw`, or `/btw <question>` |
 | Inline mode active | `Cmd+B`, `/btw` button, or bare `/btw` in `inline` layout | Composer shows the side-question draft without overwriting the main draft; submitting routes to the side thread | `Cmd+B`, `/btw` button, bare `/btw`, `Esc` (after popover and recording handling), or `Promote to panel` |
 | Inline card visible | A side-question turn exists in `inline` layout | Streams Markdown above composer with teal left rule and `not saved to main context`; `Dismiss` hides card without deleting the thread | `Dismiss`, `Clear`, or `Promote to panel` |
-| Panel layout | User clicks `Promote to panel` (and window width >= 900 pt) | BTW thread moves to inspector's `BTW` tab with dedicated input; main composer continues sending main messages; turns and draft preserved | User clicks `Move inline`, or window narrows below 900 pt |
-| Narrow-window fallback | `sideQuestionLayoutMode` is `panel` and window width < 900 pt | Uses the inline surface without rewriting `sideQuestionLayoutMode` | Window widens to >= 900 pt |
+| Panel layout | User clicks `Promote to panel` while inspector placement is `trailing` ([Inspector](inspector.md)) | BTW thread moves to inspector's `BTW` tab with dedicated input; main composer continues sending main messages; turns and draft preserved | User clicks `Move inline`, or inspector placement switches to `top` |
+| Non-trailing fallback | `sideQuestionLayoutMode` is `panel` and inspector placement is `top` ([Inspector](inspector.md)) | Uses the inline surface without rewriting `sideQuestionLayoutMode` | Inspector placement returns to `trailing` |
 | Running question | Side question submitted | Streams answer; `Stop` cancels it (submission gated by [Side questions system](../system/side-questions.md)) | Answer completes, `Stop`, or `Clear` |
 
 ## 4. Interactions and contracts
@@ -64,7 +64,7 @@ Panel layout (inspector BTW tab, window >= 900 pt):
 | Click `Dismiss` | Inline card visible | Hides the card without deleting the thread |
 | Click `Stop` | Side question running | Cancels the running side question |
 | Click `Clear` | Side thread present | Stops a running question if needed and erases the thread |
-| Click `Promote to panel` / `Move inline` | Window >= 900 pt (for promote) | Switches between inline card and inspector BTW tab without losing turns or draft |
+| Click `Promote to panel` / `Move inline` | Inspector placement is `trailing` (for promote; [Inspector](inspector.md)) | Switches between inline card and inspector BTW tab without losing turns or draft |
 | `Esc` | Inline BTW mode active (no open popover, no active recording) | Exits Side Question mode ([Keyboard](keyboard.md)) |
 
 ## 5. Edge cases and invariants

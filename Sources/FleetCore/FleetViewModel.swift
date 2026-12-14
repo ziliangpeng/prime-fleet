@@ -117,10 +117,17 @@ public final class FleetViewModel {
 
     public var rightInspectorTab: RightInspectorTab = .subagents
     public private(set) var isSideQuestionModeActive = false
-    public var sideQuestionWindowWidth: CGFloat = .infinity {
+    public var windowSize: CGSize = CGSize(width: CGFloat.infinity, height: 0) {
         didSet {
-            if oldValue < SideQuestionLayoutMode.panelMinWindowWidth,
-               effectiveSideQuestionLayout == .panel, isSideQuestionModeActive {
+            let oldPlacement = InspectorPlacement.placement(
+                windowWidth: oldValue.width,
+                windowHeight: oldValue.height
+            )
+            let newPlacement = inspectorPlacement
+            guard oldPlacement != newPlacement, isSideQuestionModeActive else { return }
+            if newPlacement == .trailing, effectiveSideQuestionLayout == .panel {
+                revealSideQuestions()
+            } else if newPlacement == .top {
                 revealSideQuestions()
             }
         }
@@ -142,9 +149,13 @@ public final class FleetViewModel {
         selectedEntry.map { sideQuestionsBySession[SideQuestionSessionKey($0), default: .init()] } ?? .init()
     }
 
+    public var inspectorPlacement: InspectorPlacement {
+        InspectorPlacement.placement(windowWidth: windowSize.width, windowHeight: windowSize.height)
+    }
+
     public var sideQuestionLayoutMode: SideQuestionLayoutMode { state.sideQuestionLayoutMode }
     public var effectiveSideQuestionLayout: SideQuestionLayoutMode {
-        sideQuestionLayoutMode.effectiveLayout(windowWidth: sideQuestionWindowWidth)
+        sideQuestionLayoutMode.effectiveLayout(placement: inspectorPlacement)
     }
 
     public var isInlineSideQuestionComposerActive: Bool {
@@ -2627,7 +2638,8 @@ public final class FleetViewModel {
     /// Subagents; issue #50). Opening never moves focus — the caller only
     /// flips this flag.
     public func toggleSubagentPanel() {
-        if isSubagentPanelVisible, rightInspectorTab != .subagents {
+        let showingBTWTab = effectiveSideQuestionLayout == .panel && rightInspectorTab == .btw
+        if isSubagentPanelVisible, showingBTWTab {
             rightInspectorTab = .subagents
             return
         }

@@ -5,6 +5,8 @@ import SwiftUI
 /// status glyphs, and an outcome legend.
 struct QuietInstrumentInspectorView: View {
     let context: SkinRootContext
+    let placement: InspectorPlacement
+    let maxTopHeight: CGFloat
 
     private var viewModel: FleetViewModel { context.viewModel }
 
@@ -16,6 +18,8 @@ struct QuietInstrumentInspectorView: View {
     @State private var focusedRowID: String?
     /// Measured panel width for responsive row indentation and narrow-width model deferral.
     @State private var panelWidth: CGFloat = 260
+    /// Measured intrinsic height of the tree rows inside the scroll view for content-adaptive top placement.
+    @State private var rowsContentHeight: CGFloat = 0
 
     private var tree: SubagentNode? { viewModel.selectedSubagentTree }
 
@@ -49,11 +53,19 @@ struct QuietInstrumentInspectorView: View {
                 Text("No subagents")
                     .font(.system(size: 12.5))
                     .foregroundStyle(QuietInstrumentPalette.ink3)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: placement == .top ? nil : .infinity
+                    )
+                    .frame(height: placement == .top ? InspectorPlacement.topEmptyHeight : nil)
                     .help("Spawned workers of this session appear here")
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(
+            maxWidth: .infinity,
+            maxHeight: placement == .top ? nil : .infinity,
+            alignment: .top
+        )
         .background {
             GeometryReader { geo in
                 QuietInstrumentPalette.panel
@@ -120,6 +132,7 @@ struct QuietInstrumentInspectorView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             ScrollViewReader { proxy in
@@ -132,7 +145,11 @@ struct QuietInstrumentInspectorView: View {
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 8)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                        rowsContentHeight = newHeight
+                    }
                 }
+                .frame(maxHeight: placement == .top && rowsContentHeight > 0 ? rowsContentHeight : nil)
                 .focusable(true)
                 .focused(context.subagentTreeFocus, equals: .subagentTree)
                 .focusEffectDisabled()
@@ -156,6 +173,14 @@ struct QuietInstrumentInspectorView: View {
                     focusedRowID = target
                     if let target {
                         proxy.scrollTo(target)
+                    }
+                }
+                .onChange(of: placement) { _, _ in
+                    scrollActiveRowIntoView(proxy: proxy)
+                }
+                .onChange(of: maxTopHeight) { _, _ in
+                    if placement == .top {
+                        scrollActiveRowIntoView(proxy: proxy)
                     }
                 }
                 .onChange(of: tree.id) { _, _ in
@@ -182,6 +207,7 @@ struct QuietInstrumentInspectorView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -269,6 +295,18 @@ struct QuietInstrumentInspectorView: View {
             toggleFold(parentID)
         }
         return .handled
+    }
+
+    private func scrollActiveRowIntoView(proxy: ScrollViewProxy) {
+        let target: String?
+        if isTreeFocused {
+            target = resolvedCursorRowID
+        } else {
+            target = viewModel.selectedSubagentNode.map { "node:\($0.id)" }
+        }
+        if let target {
+            proxy.scrollTo(target)
+        }
     }
 
     private func toggleFold(_ parentID: String) {

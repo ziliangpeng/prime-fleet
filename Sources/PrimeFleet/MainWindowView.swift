@@ -53,8 +53,8 @@ struct MainWindowView: View {
         QuietInstrumentRootView(context: rootContext)
             .frame(minWidth: 740, minHeight: 480)
             .overlay { TranscriptQuoteOverlay(viewModel: viewModel) }
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
-                viewModel.sideQuestionWindowWidth = $0
+            .onGeometryChange(for: CGSize.self) { $0.size } action: {
+                viewModel.windowSize = $0
             }
         .environment(\.transcriptWorkingDirectory, viewModel.transcriptWorkingDirectory)
         .sheet(isPresented: $newSessionFlow.isPresented) {
@@ -128,9 +128,7 @@ struct MainWindowView: View {
     }
 
     private var hasSubagentTree: Bool {
-        let inspectorFits = viewModel.sideQuestionWindowWidth >= SideQuestionLayoutMode.panelMinWindowWidth
-        return inspectorFits
-            && viewModel.isSubagentPanelVisible
+        viewModel.isSubagentPanelVisible
             && !showsBTWTab
             && (viewModel.selectedSubagentTree?.hasDescendants == true)
     }

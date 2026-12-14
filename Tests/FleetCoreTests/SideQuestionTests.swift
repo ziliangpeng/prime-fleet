@@ -288,11 +288,62 @@ private actor SideQuestionTestSender: SessionSender {
                                       sender: sender, withVoiceInput: false)
     vm.setSideQuestionLayoutMode(.panel)
     #expect(store.load().sideQuestionLayoutMode == .panel)
-    vm.sideQuestionWindowWidth = 899
+    // Narrow landscape falls back to inline without rewriting preference.
+    vm.windowSize = CGSize(width: 899, height: 600)
+    #expect(vm.inspectorPlacement == .top)
     #expect(vm.effectiveSideQuestionLayout == .inline)
     #expect(store.load().sideQuestionLayoutMode == .panel)
-    vm.sideQuestionWindowWidth = 900
+    // Wide portrait also uses top placement and inline BTW fallback.
+    vm.windowSize = CGSize(width: 1000, height: 1001)
+    #expect(vm.inspectorPlacement == .top)
+    #expect(vm.effectiveSideQuestionLayout == .inline)
+    #expect(store.load().sideQuestionLayoutMode == .panel)
+    // Landscape >= 900 restores trailing placement and panel BTW layout.
+    vm.windowSize = CGSize(width: 900, height: 900)
+    #expect(vm.inspectorPlacement == .trailing)
     #expect(vm.effectiveSideQuestionLayout == .panel)
+    #expect(store.load().sideQuestionLayoutMode == .panel)
+}
+
+@Test @MainActor func toggleSubagentPanelWorksInTopPlacementDuringBTWFallback() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(
+        dir: dir,
+        recorder: FakeVoiceRecorder(),
+        transcriber: FakeVoiceTranscriber(),
+        sender: sender,
+        withVoiceInput: false
+    )
+    vm.setSubagentPanelWidth(340)
+    vm.windowSize = CGSize(width: 1100, height: 700)
+    vm.setSideQuestionLayoutMode(.panel)
+    vm.toggleSideQuestionMode()
+    #expect(vm.isSubagentPanelVisible)
+    #expect(vm.rightInspectorTab == .btw)
+
+    // Flip to portrait (.top): BTW falls back inline, preference and width stay intact.
+    vm.windowSize = CGSize(width: 950, height: 1100)
+    #expect(vm.inspectorPlacement == .top)
+    #expect(vm.effectiveSideQuestionLayout == .inline)
+    #expect(vm.isInlineSideQuestionComposerActive)
+    #expect(vm.sideQuestionLayoutMode == .panel)
+    #expect(vm.subagentPanelWidth == 340)
+
+    // In .top the BTW tab is not shown, so toggling closes the inspector immediately.
+    vm.toggleSubagentPanel()
+    #expect(!vm.isSubagentPanelVisible)
+    vm.toggleSubagentPanel()
+    #expect(vm.isSubagentPanelVisible)
+    #expect(vm.rightInspectorTab == .subagents)
+
+    // Flipping back to trailing restores the BTW panel tab while BTW mode is active.
+    vm.windowSize = CGSize(width: 1100, height: 700)
+    #expect(vm.inspectorPlacement == .trailing)
+    #expect(vm.effectiveSideQuestionLayout == .panel)
+    #expect(vm.rightInspectorTab == .btw)
+    #expect(vm.subagentPanelWidth == 340)
 }
 
 @Test @MainActor func toggleSubagentPanelSelectsSubagentsTabWhenBTWIsOpen() async throws {
@@ -307,7 +358,7 @@ private actor SideQuestionTestSender: SessionSender {
         withVoiceInput: false
     )
     vm.setSideQuestionLayoutMode(.panel)
-    vm.sideQuestionWindowWidth = 1100
+    vm.windowSize = CGSize(width: 1100, height: 700)
     vm.toggleSideQuestionMode()
     #expect(vm.isSubagentPanelVisible)
     #expect(vm.rightInspectorTab == .btw)
