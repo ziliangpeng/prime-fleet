@@ -5,7 +5,7 @@ import Testing
 // Unit tests for issues #157 and #173: switching to another chat must not
 // flash bare voice-clip bubbles while the selected conversation's initial
 // transcript is still loading, and clicking an inactive bot must show the
-// offline 3-2-1 dwell-wake countdown instead of its saved bare clips. Voice
+// offline dwell-wake countdown instead of its saved bare clips. Voice
 // clips load synchronously from disk on selection, so without the load gate
 // `conversationItems` briefly contains only the clips until the attach
 // snapshot replaces the empty transcript (and, while offline, until the wake
@@ -291,7 +291,7 @@ private func kindTags(_ items: [ConversationItem]) -> [String] {
 @Test @MainActor func anOfflineRowHoldsClipsBackForTheWakeCountdownThenShowsThemOnAttach() async throws {
     let dir = makeTempDir("pf-clipgate-offline")
     // No live daemon sessions: both rows are offline, so selecting one
-    // never starts an attach — the row dwells on its 3-2-1 wake countdown.
+    // never starts an attach — the row dwells on its wake countdown.
     let lister = GateSessionLister(sessions: [])
     let attacher = GatedAttacher()
     let (vm, clip) = try makeClipGateViewModel(dir: dir, lister: lister, attacher: attacher)

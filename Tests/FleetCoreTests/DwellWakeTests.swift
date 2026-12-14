@@ -2,11 +2,12 @@ import Foundation
 import Testing
 @testable import FleetCore
 
-// Unit tests for issue #83's selection dwell: staying on a selected offline
-// row for 3 s wakes it through the same single wake path a send uses, and
-// every way of leaving the row (another row, an online row, a list switch, a
-// roster refresh that brings it online) cancels the wake. Issue #97 adds the
-// live countdown (3 → 2 → 1) the conversation area renders while dwelling.
+// Unit tests for the selection dwell (issues #83, #265): staying on a
+// selected offline row for 1 s wakes it through the same single wake path a
+// send uses, and every way of leaving the row (another row, an online row, a
+// list switch, a roster refresh that brings it online) cancels the wake.
+// Issue #97 adds the live countdown the conversation area renders while
+// dwelling.
 // The dwell sleeps through an injected gate on an injected clock (no
 // real-time waits) and the daemon is a fake (in-memory sender and attacher);
 // no real daemon is ever contacted.
@@ -307,7 +308,7 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
 
 // MARK: - The dwell
 
-@Test @MainActor func stayingOnAnOfflineRowForThreeSecondsWakesItOnce() async throws {
+@Test @MainActor func stayingOnAnOfflineRowForOneSecondWakesItOnce() async throws {
     let dir = makeTempDir()
     let sender = FakeSender()
     let clock = MutableClock()
@@ -330,8 +331,9 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     #expect(vm.isDwellingWake("bot-gamma"))
     #expect(sender.recordedOpens().isEmpty)
 
-    // Three seconds of dwell, then the timer returns: the row wakes once.
-    clock.date = clock.date.addingTimeInterval(3)
+    // The dwell's full duration on the injected clock, then the timer
+    // returns: the row wakes once.
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration)
     gate.openGate()
     let woke = await waitUntil { sender.recordedOpens().count == 1 }
     #expect(woke)
@@ -351,9 +353,10 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     #expect(vm.wakeError(for: "bot-gamma") == nil)
 }
 
-@Test @MainActor func theDwellCountsDownThreeTwoOneThroughTheViewModel() async throws {
-    // Issue #97: the view model exposes the live countdown (3 → 2 → 1) the
-    // conversation area renders; it is gone once the wake starts.
+@Test @MainActor func theDwellCountsDownThroughTheViewModel() async throws {
+    // Issue #97: the view model exposes the live countdown the conversation
+    // area renders; it is gone once the wake starts. With the 1 s dwell
+    // (#265) the countdown holds its single remaining second for one tick.
     let dir = makeTempDir()
     let sender = FakeSender()
     let time = TickSleepClock()
@@ -376,19 +379,10 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     }
     #expect(started)
     #expect(vm.isDwellingWake("bot-gamma"))
-    #expect(vm.dwellRemainingSeconds(for: "bot-gamma") == 3)
-
-    // Each 1 s tick of dwell time steps the countdown down; another row
-    // never sees a countdown.
-    time.releaseOneTick()
-    let atTwo = await waitUntil { vm.dwellRemainingSeconds(for: "bot-gamma") == 2 }
-    #expect(atTwo)
-    time.releaseOneTick()
-    let atOne = await waitUntil { vm.dwellRemainingSeconds(for: "bot-gamma") == 1 }
-    #expect(atOne)
+    #expect(vm.dwellRemainingSeconds(for: "bot-gamma") == Int(WakeCoordinator.dwellDuration))
     #expect(vm.dwellRemainingSeconds(for: "bot-alpha") == nil)
 
-    // The third tick elapses the dwell: the wake starts and the countdown
+    // The dwell's single tick elapses it: the wake starts and the countdown
     // is gone.
     time.releaseOneTick()
     let woke = await waitUntil {
@@ -398,7 +392,7 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     #expect(vm.dwellRemainingSeconds(for: "bot-gamma") == nil)
 }
 
-@Test @MainActor func switchingRowsBeforeThreeSecondsWakesNothing() async throws {
+@Test @MainActor func switchingRowsBeforeTheDwellElapsesWakesNothing() async throws {
     let dir = makeTempDir()
     let sender = FakeSender()
     let clock = MutableClock()
@@ -419,15 +413,15 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     )
     await vm.refreshNow()
 
-    // Stay on bot-gamma for 2 s, then leave: its dwell dies.
+    // Stay on bot-gamma for half the dwell, then leave: its dwell dies.
     vm.select("bot-gamma")
-    clock.date = clock.date.addingTimeInterval(2)
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration / 2)
     vm.select("bot-delta")
     #expect(!vm.isDwellingWake("bot-gamma"))
     #expect(vm.isDwellingWake("bot-delta"))
 
     // bot-delta has been selected for less than the dwell: nothing wakes.
-    clock.date = clock.date.addingTimeInterval(1)
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration / 2)
     gate.openGate()
     let settled = await waitUntil { !vm.isDwellingWake("bot-delta") }
     #expect(settled)
@@ -547,7 +541,7 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     // Selecting the offline session row in the newly visible list dwells.
     vm.select("fake-session-saved")
     #expect(vm.isDwellingWake("fake-session-saved"))
-    clock.date = clock.date.addingTimeInterval(3)
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration)
     gate.openGate()
     let woke = await waitUntil { sender.recordedOpens().count == 1 }
     #expect(woke)
@@ -665,7 +659,7 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
 
     vm.select("bot-alpha")
     vm.select("bot-gamma")
-    clock.date = clock.date.addingTimeInterval(3)
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration)
     gate.openGate()
     let failed = await waitUntil { vm.wakeError(for: "bot-gamma") != nil }
     #expect(failed)
@@ -712,7 +706,7 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
 
     // First dwell wakes and fails.
     vm.select("bot-gamma")
-    clock.date = clock.date.addingTimeInterval(3)
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration)
     gate.openGate()
     let failed = await waitUntil { vm.wakeError(for: "bot-gamma") != nil }
     #expect(failed)
@@ -729,7 +723,7 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     vm.select("bot-gamma")
     #expect(vm.isDwellingWake("bot-gamma"))
     sender.setOpenError(nil)
-    clock.date = clock.date.addingTimeInterval(3)
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration)
     gate.openGate()
     let woke = await waitUntil { sender.recordedOpens().count == 2 }
     #expect(woke)

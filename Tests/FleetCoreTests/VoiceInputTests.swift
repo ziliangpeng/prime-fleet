@@ -886,7 +886,7 @@ func makeVoiceViewModel(
     vm.select(key)
     let entry = try #require(vm.selectedEntry)
     #expect(!entry.isOnline)
-    #expect(vm.dwellRemainingSeconds(for: key) == 3)
+    #expect(vm.dwellRemainingSeconds(for: key) == Int(WakeCoordinator.dwellDuration))
     #expect(sender.recordedOpens().isEmpty)
 
     vm.startVoiceRecording(for: entry)

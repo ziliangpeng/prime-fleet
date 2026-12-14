@@ -49,7 +49,7 @@ The main content pane displaying the selected root session's header, transcript 
 | Empty selection | No sidebar row selected | Blank conversation body; header still shows `sidebar.left` if sidebar is hidden | User selects a row |
 | Following bottom | Session opens (opens at latest messages) or user scrolls to bottom / clicks **New messages** | Auto-scrolls to follow new streamed output | User scrolls up to read history |
 | Reading history | User scrolls up away from bottom | Viewport stays anchored where the user is reading; shows **New messages** when new output arrives; **Show earlier messages** expands older history | User scrolls to bottom or clicks **New messages** |
-| Dwell countdown | Offline row selected and dwelling ([Waking](../system/waking.md)) | Shows live countdown note (`Waking in 3 s…` → `Waking in 2 s…` → `Waking in 1 s…`); replaces the transcript while offline with no loaded history | Dwell completes, is cancelled, or row comes online |
+| Dwell countdown | Offline row selected and dwelling ([Waking](../system/waking.md)) | Shows live countdown note (`Waking in 1 s…`, the dwell's remaining seconds); replaces the transcript while offline with no loaded history | Dwell completes, is cancelled, or row comes online |
 | Waking | Wake in progress ([Waking](../system/waking.md)) | Shows `Waking…` | Wake succeeds and attaches, or wake fails |
 | Wake failed | Wake returns an error | Shows error note in the conversation area with a **Retry** button | User clicks **Retry** (wakes immediately) or selects another row |
 | Subagent child view | A child node is selected in the subagent tree | Main pane is replaced by [Subagent view](conversation/subagent-view.md) | User returns to root or switches sidebar row |
@@ -78,5 +78,5 @@ None.
 - [UI architecture](../ui.md) — pane layout, selection vs view target, and hidden-sidebar toggle.
 - [Transcript](conversation/transcript.md) — transcript item rendering and timestamps.
 - [Subagent view](conversation/subagent-view.md) — child conversation view replacing the main pane.
-- [Waking](../system/waking.md) — 3 s dwell state machine and cancellation rules.
+- [Waking](../system/waking.md) — dwell state machine and cancellation rules.
 - [Conversation model](../system/conversation-model.md) — transcript snapshot and live event streaming.

@@ -1,6 +1,6 @@
 /// Wake state and logic shared by waking paths (issues #48, #62, #82, #83,
 /// #97): which rows have a wake in flight, the last wake error per row, the
-/// post-wake online overlay that bridges roster lag, and the 3 s selection
+/// post-wake online overlay that bridges roster lag, and the 1 s selection
 /// dwell that wakes an offline row the user stays on — its remaining seconds
 /// count down live while the row stays selected. `FleetViewModel`
 /// forwards selection changes to this type; views only render its state.
@@ -26,13 +26,13 @@ public final class WakeCoordinator {
     public static let overlayGrace: TimeInterval = 30
 
     /// How long the user must stay on a selected offline row before it is
-    /// woken (issue #83). Quick scanning (mouse or arrow keys) resets the
-    /// timer with every selection, so nothing wakes.
-    public static let dwellDuration: TimeInterval = 3
+    /// woken (issues #83, #265). Quick scanning (mouse or arrow keys) resets
+    /// the timer with every selection, so nothing wakes.
+    public static let dwellDuration: TimeInterval = 1
 
     /// One step of the dwell countdown (issue #97): the dwell sleeps this
     /// slice at a time instead of its whole duration, so the remaining
-    /// seconds step down live (3 → 2 → 1) while the user stays on the row.
+    /// seconds update live while the user stays on the row.
     public static let dwellTick: TimeInterval = 1
 
     /// A successful wake: the live id to attach to, and when it happened.
