@@ -1,11 +1,13 @@
 /// The window's keyboard-focus targets for the Tab cycle (issue #119): the
-/// composer, the voice mic/stop button, the subagent tree (when visible with
+/// composer, the voice mic/stop button, the OK quick-reply button (when
+/// shown and enabled, issue #268), the subagent tree (when visible with
 /// subagents), and the sidebar list. Lives in `FleetCore` so both the app
 /// layer (`@FocusState`) and pure logic share one definition; `nil` means
 /// "no target currently focused".
 public enum AppFocusTarget: Hashable, Sendable {
     case composer
     case voiceButton
+    case quickReplyButton
     case activityTrace
     case subagentTree
     case sidebar
@@ -18,12 +20,16 @@ public enum AppFocusCycle {
         hasComposer: Bool,
         hasSidebar: Bool,
         hasSubagentTree: Bool,
-        hasActivityTrace: Bool
+        hasActivityTrace: Bool,
+        hasQuickReply: Bool
     ) -> [AppFocusTarget] {
         var result: [AppFocusTarget] = []
         if hasComposer {
             result.append(.composer)
             result.append(.voiceButton)
+            if hasQuickReply {
+                result.append(.quickReplyButton)
+            }
         }
         if hasActivityTrace {
             result.append(.activityTrace)
@@ -42,13 +48,15 @@ public enum AppFocusCycle {
         hasComposer: Bool,
         hasSidebar: Bool = true,
         hasSubagentTree: Bool = false,
-        hasActivityTrace: Bool = false
+        hasActivityTrace: Bool = false,
+        hasQuickReply: Bool = false
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
             hasSidebar: hasSidebar,
             hasSubagentTree: hasSubagentTree,
-            hasActivityTrace: hasActivityTrace
+            hasActivityTrace: hasActivityTrace,
+            hasQuickReply: hasQuickReply
         )
         guard !stops.isEmpty else { return nil }
         guard let current, let index = stops.firstIndex(of: current) else {
@@ -62,13 +70,15 @@ public enum AppFocusCycle {
         hasComposer: Bool,
         hasSidebar: Bool = true,
         hasSubagentTree: Bool = false,
-        hasActivityTrace: Bool = false
+        hasActivityTrace: Bool = false,
+        hasQuickReply: Bool = false
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
             hasSidebar: hasSidebar,
             hasSubagentTree: hasSubagentTree,
-            hasActivityTrace: hasActivityTrace
+            hasActivityTrace: hasActivityTrace,
+            hasQuickReply: hasQuickReply
         )
         guard !stops.isEmpty else { return nil }
         guard let current, let index = stops.firstIndex(of: current) else {

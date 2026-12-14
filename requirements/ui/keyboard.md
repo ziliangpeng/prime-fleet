@@ -48,11 +48,12 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 1. Composer
 2. Voice button
-3. Visible activity trace controls (when the transcript has activity groups: steps through each group header and each open group's expandable rows before exiting)
-4. Subagent tree (when visible with subagents)
-5. Sidebar (skipped when hidden)
+3. OK quick reply button (when shown and enabled; see below)
+4. Visible activity trace controls (when the transcript has activity groups: steps through each group header and each open group's expandable rows before exiting)
+5. Subagent tree (when visible with subagents)
+6. Sidebar (skipped when hidden)
 
-Only present targets participate. There is no Tab trap. Slash and mention popovers keep their own `Tab` completion behavior ([Popovers](composer/popovers.md)).
+Only present targets participate. The OK quick reply button participates only while it is shown and enabled ([Composer](composer.md)): a root session is selected, no recording is running, inline Side Question mode is off, and the target is not waking or sending. Otherwise the stop is skipped in both directions and the remaining order is unchanged. There is no Tab trap. Moving focus onto the OK button never sends anything; it activates only on click (or a native button press when Full Keyboard Access is on). Slash and mention popovers keep their own `Tab` completion behavior ([Popovers](composer/popovers.md)).
 
 ## 3. States and transitions
 
