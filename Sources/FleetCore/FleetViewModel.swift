@@ -31,7 +31,7 @@
 /// (waking rows, wake errors, post-wake overlay); the view model keeps thin
 /// forwards (`wake(_:)`, `isWaking`, `wakeError`).
 ///
-/// Issue #83 replaces the sidebar's wake controls with a 3 s selection
+/// Issue #83 replaces the sidebar's wake controls with a 1 s selection
 /// dwell: staying on a selected offline row wakes it through the same single
 /// wake path. The dwell timer and its cancel rules live in the coordinator
 /// (injectable sleep and clock); `select(_:)` and list switching only notify
@@ -618,7 +618,7 @@ public final class FleetViewModel {
     /// change and the attach snapshot arriving, `conversation.items` is
     /// temporarily empty, and merging the synchronously disk-loaded clips
     /// would flash bare clip bubbles before the text transcript pops in.
-    /// A selected offline row counts as unresolved too: it shows the 3-2-1
+    /// A selected offline row counts as unresolved too: it shows the
     /// dwell-wake countdown on an empty transcript until the wake attaches,
     /// and its saved clips must not pre-empt that screen with bare audio
     /// bubbles. Every other state is settled — an attached (even genuinely
@@ -637,7 +637,7 @@ public final class FleetViewModel {
     /// conversation that was reset for the newly selected row, so
     /// `conversation.items` is empty only because the snapshot has not
     /// arrived yet. A selected offline row is awaiting as well: it dwells
-    /// on the 3-2-1 wake countdown until the wake attaches, and its saved
+    /// on the wake countdown until the wake attaches, and its saved
     /// clips stay behind the gate until then. A `.reconnecting` attach and
     /// a forced re-attach of the same session keep the already loaded
     /// items, so they never count as awaiting.
@@ -865,7 +865,7 @@ public final class FleetViewModel {
         if let key {
             markEntrySeen(SidebarEntryID(list, key))
         }
-        // The selection dwell (#83): staying on an offline row for 3 s wakes
+        // The selection dwell (#83, #265): staying on an offline row wakes
         // it. Selection change is the one signal; the coordinator owns the
         // timer and its cancel rules.
         wakeCoordinator.select(entry: key.flatMap { entriesByList[list]?[$0] })
@@ -1053,8 +1053,8 @@ public final class FleetViewModel {
     }
 
     /// The seconds still to go in this row's dwell countdown (issue #97):
-    /// 3 → 2 → 1 while the user stays on the offline row, `nil` once the
-    /// wake starts or the dwell is cancelled.
+    /// the remaining dwell seconds while the user stays on the offline row,
+    /// `nil` once the wake starts or the dwell is cancelled.
     public func dwellRemainingSeconds(for key: String) -> Int? {
         wakeCoordinator.dwellRemainingSeconds(for: SidebarEntryID(visibleList, key))
     }

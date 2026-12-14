@@ -5,8 +5,8 @@ import Testing
 // Focused unit tests for the WakeCoordinator (issues #82, #83, #97): the
 // wake lifecycle (a second wake while one is in flight is ignored, errors
 // are set on failure and cleared on retry), the post-wake online overlay with
-// its grace period and rebirth drop, rekey, and the 3 s selection dwell
-// with its live countdown (3 → 2 → 1, issue #97) and its cancel rules. The
+// its grace period and rebirth drop, rekey, and the 1 s selection dwell
+// with its live countdown (issues #97, #265) and its cancel rules. The
 // daemon call is the injected closure (a fake) and the dwell sleeps through
 // an injected gate or clock-advancing fake on an injected clock, so no test
 // waits in real time; no real daemon is ever contacted.
@@ -419,9 +419,10 @@ private func waitBriefly(
     #expect(coordinator.dwellRemainingSeconds(for: entry.listID) == nil)
 }
 
-@Test @MainActor func dwellCountsDownThreeTwoOneThenWakes() async throws {
-    // Issue #97: the shown seconds step down 3 → 2 → 1 as the dwell's 1 s
-    // ticks pass on the injected clock, then the wake fires.
+@Test @MainActor func dwellShowsItsCountdownThenWakes() async throws {
+    // Issue #97: the shown seconds count down as the dwell's 1 s ticks pass
+    // on the injected clock, then the wake fires. With the 1 s dwell (#265)
+    // the countdown holds its single remaining second for one tick.
     let time = TickSleepClock()
     let coordinator = WakeCoordinator(
         openSavedSession: { _ in "woken-session-1" },
@@ -437,34 +438,23 @@ private func waitBriefly(
     let started = await waitBriefly { time.recordedDurations() == [WakeCoordinator.dwellTick] }
     #expect(started)
     #expect(coordinator.isDwelling(entry.listID))
-    #expect(coordinator.dwellRemainingSeconds(for: entry.listID) == 3)
+    #expect(coordinator.dwellRemainingSeconds(for: entry.listID) == Int(WakeCoordinator.dwellDuration))
 
-    // The first 1 s tick passes: the countdown shows 2.
-    time.releaseOneTick()
-    let atTwo = await waitBriefly { coordinator.dwellRemainingSeconds(for: entry.listID) == 2 }
-    #expect(atTwo)
-
-    // The second tick: 1.
-    time.releaseOneTick()
-    let atOne = await waitBriefly { coordinator.dwellRemainingSeconds(for: entry.listID) == 1 }
-    #expect(atOne)
-
-    // The third tick elapses the dwell: the row wakes once and the
+    // The dwell's single tick elapses it: the row wakes once and the
     // countdown is gone (the wake's own state takes over).
     time.releaseOneTick()
     let fired = await waitBriefly { !elapsed.isEmpty && !coordinator.isDwelling(entry.listID) }
     #expect(fired)
     #expect(elapsed == [entry.listID])
-    #expect(time.recordedDurations() == [
-        WakeCoordinator.dwellTick, WakeCoordinator.dwellTick, WakeCoordinator.dwellTick,
-    ])
+    #expect(time.recordedDurations() == [WakeCoordinator.dwellTick])
     #expect(coordinator.dwellRemainingSeconds(for: entry.listID) == nil)
 }
 
 @Test @MainActor func switchingRowsMidCountdownCancelsAndNeverWakes() async throws {
-    // Issue #97: leaving the row mid-countdown (here after the first tick,
-    // with 2 s still shown) drops its countdown at once, and the row never
-    // wakes even after the full duration passes elsewhere.
+    // Issue #97: leaving the row mid-countdown (here while its first tick
+    // is still suspended, with the whole dwell still to go) drops its
+    // countdown at once, and the row never wakes even after the full
+    // duration passes elsewhere.
     let time = TickSleepClock()
     let coordinator = WakeCoordinator(
         openSavedSession: { _ in "woken-session-1" },
@@ -481,30 +471,24 @@ private func waitBriefly(
     let started = await waitBriefly { time.recordedDurations() == [WakeCoordinator.dwellTick] }
     #expect(started)
 
-    // The first tick passes (the countdown shows 2), then the user switches
-    // rows mid-countdown.
-    time.releaseOneTick()
-    let midCountdown = await waitBriefly {
-        coordinator.dwellRemainingSeconds(for: gamma.listID) == 2
-    }
-    #expect(midCountdown)
+    // The user switches rows mid-countdown, before gamma's tick returns.
     coordinator.select(entry: delta)
 
     // The switch cancels the first countdown; only the new row counts.
     #expect(!coordinator.isDwelling(gamma.listID))
     #expect(coordinator.dwellRemainingSeconds(for: gamma.listID) == nil)
     #expect(coordinator.isDwelling(delta.listID))
-    #expect(coordinator.dwellRemainingSeconds(for: delta.listID) == 3)
+    #expect(coordinator.dwellRemainingSeconds(for: delta.listID) == Int(WakeCoordinator.dwellDuration))
 
     // The new row's dwell runs out and wakes it; the old row never fires.
     // (Wait for the cancelled dwell's suspended tick to clean up and the
-    // new dwell's first tick to suspend, so every released tick lands on
+    // new dwell's first tick to suspend, so the released tick lands on
     // the new dwell.)
     let deltaTicking = await waitBriefly {
-        time.recordedDurations().count == 3 && time.suspendedTickCount() == 1
+        time.recordedDurations().count == 2 && time.suspendedTickCount() == 1
     }
     #expect(deltaTicking)
-    for _ in 0..<3 { time.releaseOneTick() }
+    time.releaseOneTick()
     let deltaWoke = await waitBriefly { elapsed.contains(delta.listID) }
     #expect(deltaWoke)
     #expect(!elapsed.contains(gamma.listID))
@@ -524,9 +508,9 @@ private func waitBriefly(
     let entry = offlineEntry()
 
     coordinator.select(entry: entry)
-    // Only 2 s of injected-clock time pass before the sleep returns: the
-    // dwell dies instead of firing.
-    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration - 1)
+    // Only half the dwell's injected-clock time passes before the sleep
+    // returns: the dwell dies instead of firing.
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration / 2)
     gate.openGate()
     let settled = await waitBriefly { !coordinator.isDwelling(entry.listID) }
     #expect(settled)
