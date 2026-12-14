@@ -67,13 +67,19 @@ private final class GatedVoiceSender: SessionSender, @unchecked Sendable {
 
     private let lock = NSLock()
     private var callsStorage: [SendCall] = []
+    private var sideQuestionStreams: [String: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation] = [:]
+    private var sideQuestionStartsStorage: [String] = []
     var sendError: Error?
     var beforeSend: (@Sendable () async -> Void)?
+    var beforeOpenSavedSession: (@Sendable () async -> Void)?
+    var openSavedSessionID = "woken-live-id"
 
     var calls: [SendCall] { lock.withLock { callsStorage } }
+    var sideQuestionStarts: [String] { lock.withLock { sideQuestionStartsStorage } }
 
     func openSavedSession(sessionPath: String) async throws -> String {
-        "woken-live-id"
+        await beforeOpenSavedSession?()
+        return openSavedSessionID
     }
 
     func send(activeSessionId: String, message: String, mode: SendMode) async throws {
@@ -83,6 +89,45 @@ private final class GatedVoiceSender: SessionSender, @unchecked Sendable {
             return sendError
         }
         if let error { throw error }
+    }
+
+    func startSideQuestion(
+        activeSessionId: String,
+        sideQuestionId: String,
+        question: String,
+        previousTurns: [SideQuestionPreviousTurn]
+    ) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
+        let (stream, continuation) = AsyncThrowingStream<SideQuestionTurn, Error>.makeStream()
+        lock.withLock {
+            sideQuestionStartsStorage.append(question)
+            sideQuestionStreams[sideQuestionId] = continuation
+        }
+        continuation.yield(
+            SideQuestionTurn(id: sideQuestionId, question: question, answer: "", status: .running)
+        )
+        return stream
+    }
+
+    func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws {
+        let cont = lock.withLock { sideQuestionStreams.removeValue(forKey: sideQuestionId) }
+        cont?.finish()
+    }
+
+    func finishSideQuestions() {
+        let continuations = lock.withLock { () -> [AsyncThrowingStream<SideQuestionTurn, Error>.Continuation] in
+            let all = Array(sideQuestionStreams.values)
+            sideQuestionStreams.removeAll()
+            return all
+        }
+        for cont in continuations { cont.finish() }
+    }
+}
+
+private struct ProvisionalMultiClipCreator: SessionCreator {
+    let activeSessionId: String
+
+    func createSession(config: NewSessionConfig) async throws -> CreatedSession {
+        CreatedSession(activeSessionId: activeSessionId, sessionId: nil, sessionFile: nil)
     }
 }
 
@@ -150,9 +195,11 @@ private func makeMultiClipFixture(
         ("bot-alpha", "session-alpha", "live-alpha"),
         ("bot-beta", "session-beta", "live-beta"),
     ],
+    extraSessions: [DaemonSessionInfo] = [],
     clock: MultiClipFakeClock = makeTestClock(),
     transcriber: QueuedVoiceTranscriber = QueuedVoiceTranscriber(),
-    sender: GatedVoiceSender = GatedVoiceSender()
+    sender: GatedVoiceSender = GatedVoiceSender(),
+    creator: any SessionCreator = DaemonSessionCreator()
 ) async -> (
     vm: FleetViewModel,
     recorder: FakeVoiceRecorder,
@@ -185,7 +232,7 @@ private func makeMultiClipFixture(
             hasLiveWorker: true,
             sessionFile: "/tmp/\(bot.sessionId).jsonl"
         )
-    }
+    } + extraSessions
     let lister = FakeVoiceLister(sessions: sessions)
     let recorder = FakeVoiceRecorder()
     let clipStore = VoiceClipStore(baseDirectory: tempDir)
@@ -198,6 +245,7 @@ private func makeMultiClipFixture(
         voiceRecorder: recorder,
         voiceTranscriber: transcriber,
         voiceClipStore: clipStore,
+        creator: creator,
         now: { clock.now() }
     )
     await vm.refreshNow()
@@ -628,4 +676,377 @@ private func makeMultiClipFixture(
     await f2.vm.sendUnsentVoiceClips()
     #expect(sender2.calls.count == 1)
     #expect(AgentEffortTag.strip(from: sender2.calls[0].message).text == "Persisted clip")
+}
+
+@Test @MainActor func composerSubmitDoesNotSendUnsentVoiceClipsWhenNonEmptyBtwDraftIsBlocked() async {
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [.success("Keep me unsent")]
+    let sender = GatedVoiceSender()
+    defer { sender.finishSideQuestions() }
+
+    let f = await makeMultiClipFixture(transcriber: transcriber, sender: sender)
+    defer {
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+
+    // Record one ready unsent voice clip in main mode.
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: f.vm.selectedEntry!)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    #expect(f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+
+    // Empty and whitespace-only drafts in main composer route to unsent voice clips.
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .sendUnsentVoiceClips)
+    f.vm.setDraft("   \n  ", for: "bot-alpha")
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .sendUnsentVoiceClips)
+    f.vm.setDraft("", for: "bot-alpha")
+
+    // Inline BTW mode with empty draft never falls back to main unsent voice clips.
+    f.vm.setSideQuestionLayoutMode(.inline)
+    f.vm.toggleSideQuestionMode()
+    #expect(f.vm.isInlineSideQuestionComposerActive)
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .none)
+    await f.vm.submitComposer(for: "bot-alpha", mode: .steer)
+    #expect(sender.calls.isEmpty)
+    #expect(f.vm.unsentVoiceClips(for: "bot-alpha").count == 1)
+
+    // Start a running side question, then switch back to main composer (non-inline BTW).
+    f.vm.setDraft("First side question?", for: "bot-alpha")
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .sendDraft)
+    await f.vm.submitComposer(for: "bot-alpha", mode: .steer)
+    #expect(f.vm.sideQuestions.isRunning)
+    #expect(sender.sideQuestionStarts == ["First side question?"])
+
+    // Exit inline BTW mode (same state as panel BTW or main composer while a BTW runs).
+    f.vm.exitSideQuestionMode()
+    #expect(!f.vm.isInlineSideQuestionComposerActive)
+
+    // Typing a non-empty `/btw <question>` while a side question is already running
+    // blocks `canSendDraft`, and MUST NOT fall back to sending main unsent clips
+    // (button disabled, tooltip stays default, Return / Option+Return / Send click all no-op).
+    f.vm.setDraft("/btw Second blocked question?", for: "bot-alpha")
+    #expect(!f.vm.canSendDraft(for: "bot-alpha"))
+    #expect(f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .none)
+
+    await f.vm.submitComposer(for: "bot-alpha", mode: .steer)
+    await f.vm.submitComposer(for: "bot-alpha", mode: .followUp)
+    #expect(sender.calls.isEmpty)
+    #expect(f.vm.draft(for: "bot-alpha") == "/btw Second blocked question?")
+    #expect(f.vm.unsentVoiceClips(for: "bot-alpha").map(\.deliveryState) == [.unsent])
+
+    // A non-empty regular draft sends only the text draft, leaving the unsent clip alone.
+    f.vm.setDraft("Regular typed draft", for: "bot-alpha")
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .sendDraft)
+    await f.vm.submitComposer(for: "bot-alpha", mode: .steer)
+    #expect(sender.calls.count == 1)
+    #expect(AgentEffortTag.strip(from: sender.calls[0].message).text == "Regular typed draft")
+    #expect(f.vm.unsentVoiceClips(for: "bot-alpha").map(\.deliveryState) == [.unsent])
+
+    // Clearing the draft re-enables the empty-draft unsent-clips fallback.
+    #expect(f.vm.draft(for: "bot-alpha").isEmpty)
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .sendUnsentVoiceClips)
+    await f.vm.submitComposer(for: "bot-alpha", mode: .steer)
+    #expect(sender.calls.count == 2)
+    #expect(AgentEffortTag.strip(from: sender.calls[1].message).text == "Keep me unsent")
+    #expect(f.vm.unsentVoiceClips(for: "bot-alpha").isEmpty)
+}
+
+@Test @MainActor func provisionalSessionRekeyDuringInFlightMultiClipBatchSendKeepsGuardAndMarksSent() async throws {
+    let liveID = "fake-provisional-live"
+    let durableID = "fake-confirmed-session"
+    let sendGate = AsyncGate()
+    let sender = GatedVoiceSender()
+    sender.beforeSend = { await sendGate.wait() }
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [.success("Provisional batch clip")]
+
+    let f = await makeMultiClipFixture(
+        transcriber: transcriber,
+        sender: sender,
+        creator: ProvisionalMultiClipCreator(activeSessionId: liveID)
+    )
+    defer {
+        sendGate.release()
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+
+    #expect(await f.vm.createSession(cwd: f.dir.path, modelSpec: nil))
+    #expect(f.vm.selectedEntry?.sessionId == liveID)
+
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: try #require(f.vm.selectedEntry))
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    #expect(f.vm.canSendUnsentVoiceClips(for: liveID))
+
+    // Start explicit batch send and pause inside daemon `send`.
+    let batchTask = Task { await f.vm.sendUnsentVoiceClips(for: liveID) }
+    await sendGate.waitUntilEntered()
+    #expect(f.vm.isSendingUnsentVoiceClips(for: liveID))
+
+    // Confirm the provisional session under its durable ID mid-flight.
+    f.lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "session-alpha", name: "bot-alpha", hasLiveWorker: true, sessionFile: "/tmp/session-alpha.jsonl"),
+        DaemonSessionInfo(activeSessionId: "live-beta", sessionId: "session-beta", name: "bot-beta", hasLiveWorker: true, sessionFile: "/tmp/session-beta.jsonl"),
+        DaemonSessionInfo(activeSessionId: liveID, sessionId: durableID, hasLiveWorker: true, sessionFile: "/tmp/confirmed.jsonl"),
+    ])
+    await f.vm.refreshNow()
+    #expect(f.vm.selectedKey == durableID)
+
+    // In-flight batch-send guard migrated to the confirmed durable ID.
+    #expect(f.vm.isSendingUnsentVoiceClips(for: durableID))
+    #expect(!f.vm.canSendUnsentVoiceClips(for: durableID))
+    await f.vm.sendUnsentVoiceClips(for: durableID)
+
+    // Finish the in-flight daemon send.
+    sendGate.release()
+    await batchTask.value
+
+    #expect(sender.calls.count == 1)
+    #expect(sender.calls[0].activeSessionId == liveID)
+    #expect(AgentEffortTag.strip(from: sender.calls[0].message).text == "Provisional batch clip")
+    #expect(!f.vm.isSendingUnsentVoiceClips(for: durableID))
+    #expect(f.vm.unsentVoiceClips(for: durableID).isEmpty)
+
+    let stored = f.store.clips(forKey: durableID, sessionId: durableID)
+    #expect(stored.count == 1)
+    #expect(stored[0].deliveryState == .sent)
+}
+
+@Test @MainActor func multiClipOutOfOrderTranscriptionAndSameSecondReloadPreserveRecordingOrder() async {
+    let dir = makeMultiClipTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Same timestamp for both clips; Clip 1's STT is held so Clip 2 finishes first.
+    let clock = makeTestClock()
+    let clip1Gate = AsyncGate()
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [.success("First clip"), .success("Second clip")]
+    transcriber.onCall = { index in
+        if index == 0 { await clip1Gate.wait() }
+    }
+
+    let f1 = await makeMultiClipFixture(dir: dir, clock: clock, transcriber: transcriber)
+    defer {
+        clip1Gate.release()
+        f1.vm.stop()
+    }
+
+    f1.vm.setMultiClipVoiceMode(true)
+    f1.vm.startVoiceRecording(for: f1.vm.selectedEntry!)
+    await f1.vm.stopAndSendVoiceRecording()
+    await clip1Gate.waitUntilEntered()
+
+    // Record Clip 2 at the exact same second and let it complete before Clip 1.
+    f1.vm.startVoiceRecording(for: f1.vm.selectedEntry!)
+    await f1.vm.stopAndSendVoiceRecording()
+    let clip2Finished = await waitUntilMain {
+        let clips = f1.vm.unsentVoiceClips(for: "bot-alpha")
+        return clips.count == 2 && clips[0].isTranscribing && clips[1].transcript == "Second clip"
+    }
+    #expect(clip2Finished)
+    #expect(!f1.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+
+    clip1Gate.release()
+    await f1.vm.awaitPendingVoiceTranscriptions()
+
+    // Reload from whole-second ISO 8601 `index.json` into a fresh ViewModel.
+    let sender2 = GatedVoiceSender()
+    let f2 = await makeMultiClipFixture(dir: dir, clock: clock, sender: sender2)
+    defer { f2.vm.stop() }
+
+    #expect(f2.vm.unsentVoiceClips(for: "bot-alpha").map(\.transcript) == ["First clip", "Second clip"])
+    await f2.vm.sendUnsentVoiceClips()
+    #expect(sender2.calls.count == 1)
+    #expect(AgentEffortTag.strip(from: sender2.calls[0].message).text == "First clip\n\nSecond clip")
+}
+
+@Test @MainActor func rebirthDuringOfflineMultiClipBatchWakePreservesUnsentClipsWithoutErrorLeak() async throws {
+    let dir = makeMultiClipTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Seed an unsent clip for `bot-alpha` (`session-alpha`) while the bot is offline.
+    let clipStore = VoiceClipStore(baseDirectory: dir)
+    let wav = Data(repeating: 0, count: 64)
+    let saved = try clipStore.save(
+        wavData: wav,
+        targetKey: "bot-alpha",
+        sessionId: "session-alpha",
+        timestamp: makeTestClock().now(),
+        deliveryState: .unsent
+    )
+    clipStore.updateUnsentTranscript(clipID: saved.id, transcript: "Offline unsent clip", duration: 0.8)
+
+    let fleetFile = writeMultiClipFleetJSON(
+        dir,
+        botsJSON: """
+        {"name": "bot-alpha", "status": "active", "sessionId": "session-alpha", "transcript": "/tmp/session-alpha.jsonl"}
+        """
+    )
+    let stateStore = StateStore(url: dir.appendingPathComponent("state.json"))
+    var state = AppState()
+    state.voiceInput = VoiceInputConfig(
+        endpointURL: "https://example.invalid/v1/audio/transcriptions",
+        model: "whisper-fake"
+    )
+    try stateStore.save(state)
+
+    // Start with `bot-alpha` offline (no live daemon session).
+    let lister = FakeVoiceLister(sessions: [])
+    let wakeGate = AsyncGate()
+    let sender = GatedVoiceSender()
+    sender.beforeOpenSavedSession = { await wakeGate.wait() }
+
+    let vm = FleetViewModel(
+        store: stateStore,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: EmptyTranscriptAttacher(),
+        sender: sender,
+        voiceRecorder: FakeVoiceRecorder(),
+        voiceTranscriber: QueuedVoiceTranscriber(),
+        voiceClipStore: clipStore
+    )
+    defer {
+        wakeGate.release()
+        vm.stop()
+    }
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.isOnline == false)
+    #expect(vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+
+    // Start explicit batch send (triggers offline wake) and pause inside `openSavedSession`.
+    let sendTask = Task { await vm.sendUnsentVoiceClips(for: "bot-alpha") }
+    await wakeGate.waitUntilEntered()
+
+    // Rebirth `bot-alpha` to `session-alpha-v2` before wake finishes.
+    _ = writeMultiClipFleetJSON(
+        dir,
+        botsJSON: """
+        {"name": "bot-alpha", "status": "active", "sessionId": "session-alpha-v2", "transcript": "/tmp/session-alpha-v2.jsonl"}
+        """
+    )
+    lister.setSessions([
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-v2",
+            sessionId: "session-alpha-v2",
+            name: "bot-alpha",
+            hasLiveWorker: true,
+            sessionFile: "/tmp/session-alpha-v2.jsonl"
+        )
+    ])
+    await vm.refreshNow()
+
+    wakeGate.release()
+    await sendTask.value
+
+    // Nothing was sent to the reborn bot, no error leaked onto it, and the original clip stayed unsent.
+    #expect(sender.calls.isEmpty)
+    #expect(vm.sendError(for: "bot-alpha") == nil)
+    #expect(vm.voiceInputError == nil)
+    let stored = clipStore.clips(forKey: "bot-alpha", sessionId: "session-alpha")
+    #expect(stored.count == 1)
+    #expect(stored[0].deliveryState == .unsent)
+    #expect(stored[0].transcript == "Offline unsent clip")
+}
+
+@Test @MainActor func mixedReadyAndFailedUnsentClipsBlockSendWhileRetryingAndSendAfterMultiOff() async {
+    enum FakeSTTError: Error { case transient }
+    let retryGate = AsyncGate()
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [
+        .success("Clip one"),
+        .failure(FakeSTTError.transient),
+        .success("Clip two"),
+    ]
+    transcriber.onCall = { index in
+        if index == 2 { await retryGate.wait() }
+    }
+
+    let clock = makeTestClock()
+    let f = await makeMultiClipFixture(clock: clock, transcriber: transcriber)
+    defer {
+        retryGate.release()
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: f.vm.selectedEntry!)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+
+    clock.advance(5)
+    f.vm.startVoiceRecording(for: f.vm.selectedEntry!)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+
+    let clips = f.vm.unsentVoiceClips(for: "bot-alpha")
+    #expect(clips.count == 2)
+    #expect(clips[0].isReadyToSend)
+    #expect(clips[1].canRetryTranscription)
+    #expect(f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+
+    // Starting Retry on the failed clip synchronously blocks batch Send and composer fallback.
+    f.vm.retryVoiceClip(clips[1].id)
+    #expect(!f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .none)
+    await retryGate.waitUntilEntered()
+    await f.vm.sendUnsentVoiceClips(for: "bot-alpha")
+    #expect(f.sender.calls.isEmpty)
+
+    retryGate.release()
+    await f.vm.awaitPendingVoiceTranscriptions()
+
+    // Toggling Multi off does not strand or auto-send existing unsent clips.
+    f.vm.setMultiClipVoiceMode(false)
+    #expect(!f.vm.isMultiClipVoiceMode)
+    #expect(f.sender.calls.isEmpty)
+    #expect(f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+
+    await f.vm.sendUnsentVoiceClips(for: "bot-alpha")
+    #expect(f.sender.calls.count == 1)
+    #expect(AgentEffortTag.strip(from: f.sender.calls[0].message).text == "Clip one\n\nClip two")
+}
+
+@Test @MainActor func subagentChildViewBlocksMultiClipSendAndComposerSubmit() async {
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [.success("Parent unsent clip")]
+    let childSession = DaemonSessionInfo(
+        activeSessionId: "sub-live-1",
+        sessionId: "sub-session-1",
+        name: "worker-1",
+        hasLiveWorker: true,
+        rlmDepth: 1,
+        sessionFile: "/tmp/sub-session-1.jsonl",
+        parentSessionPath: "/tmp/session-alpha.jsonl",
+        rlmChildId: "sub-1"
+    )
+
+    let f = await makeMultiClipFixture(extraSessions: [childSession], transcriber: transcriber)
+    defer {
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: f.vm.selectedEntry!)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    #expect(f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .sendUnsentVoiceClips)
+
+    // Viewing a subagent child puts the pane into read-only mode.
+    f.vm.selectSubagentNode("sub-live-1")
+    #expect(f.vm.isViewingSubagentChild)
+    #expect(!f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+    #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .none)
+
+    await f.vm.sendUnsentVoiceClips(for: "bot-alpha")
+    await f.vm.submitComposer(for: "bot-alpha", mode: .steer)
+    #expect(f.sender.calls.isEmpty)
+    #expect(f.vm.unsentVoiceClips(for: "bot-alpha").map(\.deliveryState) == [.unsent])
 }

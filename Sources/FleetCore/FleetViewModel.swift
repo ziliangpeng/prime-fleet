@@ -93,6 +93,14 @@ public enum ConversationConnectionState: Equatable, Sendable {
     case error(String)
 }
 
+/// Shared composer submission action for the Send button, its tooltip, and
+/// Return / Option+Return key submission.
+public enum ComposerSubmitAction: Equatable, Sendable {
+    case none
+    case sendDraft
+    case sendUnsentVoiceClips
+}
+
 @MainActor
 @Observable
 public final class FleetViewModel {
@@ -1074,6 +1082,46 @@ public final class FleetViewModel {
         guard !isViewingSubagentChild else { return false }
         guard let key = selectedKey else { return false }
         return canSendDraft(for: key)
+    }
+
+    /// Single source of truth for the composer Send button, its tooltip, and
+    /// Return / Option+Return submission. Falling back to unsent multi-clip
+    /// voice drafts requires an empty (trimmed) text draft in main-composer
+    /// mode — never inline BTW mode and never a non-empty draft whose own send
+    /// is currently blocked (for example `/btw <question>` while a side
+    /// question is already running).
+    public func composerSubmitAction(for key: String) -> ComposerSubmitAction {
+        guard !isViewingSubagentChild else { return .none }
+        if canSendDraft(for: key) {
+            return .sendDraft
+        }
+        guard !(key == selectedKey && isInlineSideQuestionComposerActive) else {
+            return .none
+        }
+        let isDraftEmpty = draft(for: key)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+        guard isDraftEmpty, canSendUnsentVoiceClips(for: key) else {
+            return .none
+        }
+        return .sendUnsentVoiceClips
+    }
+
+    /// Dispatch a composer submission (Return, Option+Return, or composer Send
+    /// button) through `composerSubmitAction(for:)`.
+    public func submitComposer(
+        for targetKey: String? = nil,
+        mode: SendMode = .steer
+    ) async {
+        guard let key = targetKey ?? selectedKey else { return }
+        switch composerSubmitAction(for: key) {
+        case .none:
+            return
+        case .sendDraft:
+            await sendMessage(for: key, mode: mode)
+        case .sendUnsentVoiceClips:
+            await sendUnsentVoiceClips(for: key, mode: mode)
+        }
     }
 
     /// Submit the selected row's current draft through the daemon.

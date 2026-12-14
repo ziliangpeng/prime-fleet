@@ -12,7 +12,7 @@ The multi-line message editor below the main transcript, with send controls, **O
 
 - Owns: editor key bindings (Return, Option/Shift/Control/Command+Return, IME guard), absence of a steer/follow-up key hint, inline `waking…` and send-failure states, draft restore on failure, **OK** quick reply, and Quote Selection UI.
 - Does not own: slash-command and bot-mention popovers → [Popovers](composer/popovers.md).
-- Does not own: voice Mic / Stop & Send button and recording strip → [Voice](voice.md).
+- Does not own: voice `Multi` toggle, Mic / Stop control, recording strip, and unsent-clips bar → [Voice](voice.md).
 - Does not own: Side Question mode and inline BTW card → [Side questions](side-questions.md).
 - Does not own: global shortcuts (`Cmd+K`, `Cmd+'`, `Esc`, Tab cycle) → [Keyboard](keyboard.md).
 - Does not own: pending bubble display and `steer` / `follow-up` tags → [Transcript](conversation/transcript.md).
@@ -32,7 +32,7 @@ The multi-line message editor below the main transcript, with send controls, **O
 
 - **Editor**: multi-line input field keeping a per-row draft in memory while the app runs ([Identity](../system/identity.md)). Keeps the iris accent ([Visual design](visual-design.md)).
 - **OK quick reply**: one-click button that sends `OK` as steer without touching the unsent draft; hidden while recording ([Voice](voice.md)).
-- **Voice slot**: Mic button or Stop & Send control ([Voice](voice.md)).
+- **Voice slot**: Mic button or Stop control ([Voice](voice.md)).
 - **Send button**: submits the current draft as steer.
 - **No key hint**: the composer does not display a steer/follow-up key hint.
 - **Floating Quote button**: shown when transcript text is selected for Quote Selection.
@@ -44,14 +44,14 @@ The multi-line message editor below the main transcript, with send controls, **O
 | Idle / editing | Selected root session is ready | Multi-line editor with row's draft, **OK**, Mic (when voice enabled), and **Send** | User sends, starts recording, enters inline BTW mode, or switches row |
 | Waking on send | User submits (or clicks **OK**) to an offline row | Shows `waking…` while the wake runs ([Waking](../system/waking.md)) | Wake finishes and send proceeds, or fails |
 | Send failed | Send or pre-dispatch update fails | Restores the original typed draft if no new draft was entered, and shows an error line on the sending row | User edits/retries or switches row |
-| Recording | Voice recording active | **OK** button is hidden; Mic slot becomes **Stop & Send** ([Voice](voice.md)) | Recording stops or is cancelled |
+| Recording | Voice recording active | **OK** button is hidden; Mic slot becomes **Stop** ([Voice](voice.md)) | Recording stops or is cancelled |
 | Inline BTW mode | Side Question mode active in inline layout | Editor shows the side-question draft without overwriting the main draft ([Side questions](side-questions.md)) | User exits BTW mode or promotes to panel |
 
 ## 4. Interactions and contracts
 
 | Trigger | Condition | Result |
 |---|---|---|
-| `Return` / `Option+Return` / **Send** button | No active IME composition and no open popover intercepting `Enter` | Sends message as **steer** (delivered into the running turn) |
+| `Return` / `Option+Return` / **Send** button | No active IME composition and no open popover intercepting `Enter` | Sends a non-empty draft as **steer** (delivered into the running turn); when the text draft is empty in main mode, falls back to ready unsent voice clips if any ([Voice](voice.md)) |
 | `Shift+Return` / `Shift+Option+Return` | Editor focused | Inserts a newline |
 | `Control+Return` | Editor focused | Inserts a line break (AppKit binding) |
 | `Command+Return` | Editor focused | Does nothing (AppKit binding) |
@@ -72,7 +72,7 @@ None.
 ## 7. Related components
 
 - [Popovers](composer/popovers.md) — slash-command and bot-mention popovers.
-- [Voice](voice.md) — Mic / Stop & Send slot and voice clip bubbles.
+- [Voice](voice.md) — `Multi` toggle, Mic / Stop slot, empty-draft unsent-clip submission, and voice clip bubbles.
 - [Side questions](side-questions.md) — inline BTW draft sharing and card above composer.
 - [Keyboard](keyboard.md) — `Cmd+K`, `Cmd+'`, `Esc`, and Tab cycle.
 - [Sending](../system/sending.md) — wire send pipeline and failure handling.
