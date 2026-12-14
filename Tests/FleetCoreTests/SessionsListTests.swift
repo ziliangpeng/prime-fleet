@@ -564,6 +564,55 @@ private func makeViewModel(
     ))
 }
 
+// MARK: - Cmd+Shift+E reverse-cycle key logic
+
+@Test func reverseCycleKeyLogicMatchesOnlyExactCmdShiftE() {
+    // Exact Cmd+Shift+E matches on either character case.
+    #expect(SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: "E",
+        controlPressed: false, optionPressed: false, commandPressed: true, shiftPressed: true
+    ))
+    #expect(SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: "e",
+        controlPressed: false, optionPressed: false, commandPressed: true, shiftPressed: true
+    ))
+    // Plain Cmd+E stays with the menu item's forward cycle.
+    #expect(!SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: "e",
+        controlPressed: false, optionPressed: false, commandPressed: true, shiftPressed: false
+    ))
+    // Extra modifiers, missing modifiers, other keys, and missing
+    // characters are left to AppKit's normal behavior.
+    #expect(!SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: "E",
+        controlPressed: false, optionPressed: true, commandPressed: true, shiftPressed: true
+    ))
+    #expect(!SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: "E",
+        controlPressed: true, optionPressed: false, commandPressed: true, shiftPressed: true
+    ))
+    #expect(!SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: "E",
+        controlPressed: false, optionPressed: false, commandPressed: false, shiftPressed: true
+    ))
+    #expect(!SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: "E",
+        controlPressed: false, optionPressed: false, commandPressed: false, shiftPressed: false
+    ))
+    #expect(!SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: "f",
+        controlPressed: false, optionPressed: false, commandPressed: true, shiftPressed: true
+    ))
+    #expect(!SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: "\t",
+        controlPressed: true, optionPressed: false, commandPressed: false, shiftPressed: false
+    ))
+    #expect(!SidebarToggleKeyLogic.shouldReverseCycle(
+        charactersIgnoringModifiers: nil,
+        controlPressed: false, optionPressed: false, commandPressed: true, shiftPressed: true
+    ))
+}
+
 // MARK: - Demo mode includes fake non-bot sessions
 
 @Test @MainActor func demoModeIncludesNonBotSessions() async throws {

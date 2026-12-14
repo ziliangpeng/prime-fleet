@@ -10,7 +10,7 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 ## 1. Purpose and boundaries
 
-- Owns: global shortcut registry, menu items bound to global shortcuts, list-scoped shortcut rule, exact-match key monitoring for `Cmd+N` / `Cmd+Shift+N` and `F` / `Cmd+F`, window-wide `Tab` / `Shift+Tab` focus cycle, and `Esc` precedence order.
+- Owns: global shortcut registry, menu items bound to global shortcuts, list-scoped shortcut rule, exact-match key monitoring for `Cmd+N` / `Cmd+Shift+N`, `F` / `Cmd+F`, and `Cmd+Shift+E`, window-wide `Tab` / `Shift+Tab` focus cycle, and `Esc` precedence order.
 - Does not own: component-local keys active only inside a focused control — quick search `Up`/`Down`/`Return`/`Tab` → [Quick search](sidebar/quick-search.md); composer Return/Shift+Return/Option+Return/Control+Return/Command+Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop `Space`/`Return` → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
 
 ## 2. Model
@@ -23,6 +23,7 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 | `Cmd+F` | `Sidebar › Find Bot or Session…` | Main window, exact `Cmd+F` (including while composer or another editable field is focused); inert while a modal sheet or dialog is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
 | `Ctrl+Tab` | — | Anywhere, including while composer focused (inserts no tab, focus does not move) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
 | `Cmd+E` | `Sidebar › Switch List` | Anywhere, including while composer focused (Edit menu has no Find items) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
+| `Cmd+Shift+E` | `Sidebar › Switch List Backward` | Anywhere, including while composer focused; exact match only (intercepted ahead of menu matching so it never fires `Cmd+E`); inert while quick search is open | Cycle sidebar tabs in reverse `B → C → L → S → B` | [Sidebar](sidebar.md) |
 | `Cmd+Shift+[` | `Sidebar › Show Bots` | Anywhere, including while composer focused; no-op if already on Bots | Switch to Bots (`B`) tab | [Sidebar](sidebar.md) |
 | `Cmd+Shift+]` | `Sidebar › Show Sessions` | Anywhere, including while composer focused; no-op if already on Sessions | Switch to Sessions (`S`) tab | [Sidebar](sidebar.md) |
 | — | `Sidebar › Show Long Running` | Menu item | Switch to Long Running (`L`) tab | [Sidebar](sidebar.md) |

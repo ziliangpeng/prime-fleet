@@ -59,6 +59,16 @@ public enum SidebarListKind: String, Codable, Sendable, CaseIterable {
         }
     }
 
+    /// Previous tab in the `Cmd+Shift+E` reverse cycle: `B → C → L → S → B`.
+    public var previous: SidebarListKind {
+        switch self {
+        case .bots: return .cron
+        case .sessions: return .bots
+        case .longRunning: return .sessions
+        case .cron: return .longRunning
+        }
+    }
+
     /// Adjacent tab to the left in the switcher (`nil` at the leading edge).
     public var leftNeighbor: SidebarListKind? {
         let all = Self.allCases
@@ -281,9 +291,10 @@ public enum SessionDisplayName {
     }
 }
 
-/// Pure decision logic for the Ctrl+Tab sidebar-list toggle (issue #24, requirements/ui/keyboard.md):
-/// plain Control-Tab switches Bots ⇄ Sessions; any other modifier
-/// combination is left to AppKit's normal behavior.
+/// Pure decision logic for the sidebar-list keyboard switching (issue #24, #272,
+/// requirements/ui/keyboard.md): plain Control-Tab cycles forward
+/// `B → S → L → C → B`, exact Cmd+Shift+E cycles in reverse `B → C → L → S → B`;
+/// any other modifier combination is left to AppKit's normal behavior.
 public enum SidebarToggleKeyLogic {
     public static func shouldToggle(
         charactersIgnoringModifiers: String?,
@@ -294,5 +305,21 @@ public enum SidebarToggleKeyLogic {
     ) -> Bool {
         guard charactersIgnoringModifiers == "\t" else { return false }
         return controlPressed && !optionPressed && !commandPressed && !shiftPressed
+    }
+
+    /// Exact `Cmd+Shift+E` only: Command and Shift held, no Option or
+    /// Control, on the layout's E key (case-insensitive, so the shifted
+    /// uppercase `E` and an unshifted `e` both match). Every other
+    /// combination is left to AppKit (the `Cmd+E` menu item keeps owning
+    /// the forward cycle).
+    public static func shouldReverseCycle(
+        charactersIgnoringModifiers: String?,
+        controlPressed: Bool,
+        optionPressed: Bool,
+        commandPressed: Bool,
+        shiftPressed: Bool
+    ) -> Bool {
+        guard charactersIgnoringModifiers?.lowercased() == "e" else { return false }
+        return commandPressed && shiftPressed && !optionPressed && !controlPressed
     }
 }
