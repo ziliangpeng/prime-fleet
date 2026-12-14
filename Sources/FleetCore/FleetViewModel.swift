@@ -158,6 +158,23 @@ public final class FleetViewModel {
         sideQuestionLayoutMode.effectiveLayout(placement: inspectorPlacement)
     }
 
+    /// Whether the inspector can show the `Subagents | BTW` tab bar in `placement`.
+    public func showsInspectorTabs(for placement: InspectorPlacement) -> Bool {
+        sideQuestionLayoutMode.effectiveLayout(placement: placement) == .panel
+            && selectedEntry != nil
+            && !isViewingSubagentChild
+    }
+
+    /// Whether the inspector can show the `Subagents | BTW` tab bar at the current window size.
+    public var showsInspectorTabs: Bool {
+        showsInspectorTabs(for: inspectorPlacement)
+    }
+
+    /// Whether the inspector is currently displaying the `BTW` tab body.
+    public var isShowingBTWInspectorTab: Bool {
+        isSubagentPanelVisible && showsInspectorTabs && rightInspectorTab == .btw
+    }
+
     public var isInlineSideQuestionComposerActive: Bool {
         isSideQuestionModeActive && effectiveSideQuestionLayout == .inline
     }
@@ -2638,9 +2655,8 @@ public final class FleetViewModel {
     /// Subagents; issue #50). Opening never moves focus — the caller only
     /// flips this flag.
     public func toggleSubagentPanel() {
-        let showingBTWTab = effectiveSideQuestionLayout == .panel && rightInspectorTab == .btw
-        if isSubagentPanelVisible, showingBTWTab {
-            rightInspectorTab = .subagents
+        if isShowingBTWInspectorTab {
+            exitSideQuestionMode()
             return
         }
         if !isSubagentPanelVisible {

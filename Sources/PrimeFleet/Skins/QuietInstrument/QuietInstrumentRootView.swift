@@ -81,7 +81,7 @@ struct QuietInstrumentRootView: View {
                             QuietHairline()
                         }
 
-                        SideQuestionInspector(viewModel: viewModel) {
+                        SideQuestionInspector(viewModel: viewModel, placement: placement) {
                             QuietInstrumentInspectorView(
                                 context: context,
                                 placement: placement,
@@ -89,9 +89,11 @@ struct QuietInstrumentRootView: View {
                             )
                         }
                         .frame(width: placement == .trailing ? inspectorWidth : nil)
+                        .clipped()
                         .accessibilitySortPriority(placement == .top ? 1 : 0)
                     }
                 }
+                .accessibilityElement(children: .contain)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(width: geo.size.width, height: geo.size.height)

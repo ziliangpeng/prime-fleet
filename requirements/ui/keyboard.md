@@ -80,7 +80,7 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 - **List-scoped shortcuts**: `Cmd+1`…`Cmd+9`, Command-held number badges, and `Cmd+Shift+X` act exclusively on the currently visible sidebar list.
 - **No `File › New Window`**: removed so `Cmd+N` belongs to New Session alone.
 - **No `Edit › Find` collision**: Edit menu has no Find items, leaving `Cmd+E` free for `Sidebar › Switch List`.
-- **No Esc-to-close inspector**: `Esc` never closes the inspector column.
+- **No Esc-to-close inspector**: `Esc` never closes the inspector.
 
 ## 6. Unshipped approved targets
 

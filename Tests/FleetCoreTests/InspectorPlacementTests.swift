@@ -14,8 +14,12 @@ import Testing
 }
 
 @Test func inspectorMaxTopHeightBounds() {
-    #expect(InspectorPlacement.maxTopHeight(paneHeight: 480) == 180)
-    #expect(InspectorPlacement.maxTopHeight(paneHeight: 500) == 200)
+    #expect(InspectorPlacement.topEmptyHeight == 44)
+    #expect(InspectorPlacement.topDividerHeight == 1)
+
+    #expect(InspectorPlacement.maxTopHeight(paneHeight: 480) == 179)
+    #expect(InspectorPlacement.maxTopHeight(paneHeight: 499) == 198)
+    #expect(InspectorPlacement.maxTopHeight(paneHeight: 500) == 199)
     #expect(InspectorPlacement.maxTopHeight(paneHeight: 501) == 200)
     #expect(InspectorPlacement.maxTopHeight(paneHeight: 680) == 272)
     #expect(InspectorPlacement.maxTopHeight(paneHeight: 800) == 320)
@@ -23,18 +27,23 @@ import Testing
     #expect(InspectorPlacement.maxTopHeight(paneHeight: 2000) == 320)
 
     // Never below the 132 pt floor, even at unsupported small heights.
+    #expect(InspectorPlacement.maxTopHeight(paneHeight: 433) == 132)
     #expect(InspectorPlacement.maxTopHeight(paneHeight: 432) == 132)
     #expect(InspectorPlacement.maxTopHeight(paneHeight: 400) == 132)
     #expect(InspectorPlacement.maxTopHeight(paneHeight: 200) == 132)
     #expect(InspectorPlacement.maxTopHeight(paneHeight: 0) == 132)
 
-    // At every supported window height (>= 480), the conversation keeps >= 300 pt.
+    // At every supported window height (>= 480), the conversation keeps >= 300 pt
+    // after subtracting both the top inspector strip and its 1 pt bottom hairline.
     for height in 480...2000 {
         let paneHeight = CGFloat(height)
         let cap = InspectorPlacement.maxTopHeight(paneHeight: paneHeight)
         #expect(cap >= InspectorPlacement.topMinHeight)
         #expect(cap <= InspectorPlacement.topMaxHeight)
-        #expect(paneHeight - cap >= InspectorPlacement.topReservedConversationHeight)
+        #expect(
+            paneHeight - cap - InspectorPlacement.topDividerHeight
+                >= InspectorPlacement.topReservedConversationHeight
+        )
     }
 }
 

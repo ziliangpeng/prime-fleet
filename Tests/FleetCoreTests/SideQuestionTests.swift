@@ -363,10 +363,19 @@ private actor SideQuestionTestSender: SessionSender {
     #expect(vm.isSubagentPanelVisible)
     #expect(vm.rightInspectorTab == .btw)
 
-    // First Cmd+Option+I switches from BTW to Subagents while staying visible.
+    // First Cmd+Option+I switches from BTW to Subagents, exits BTW mode, and stays visible.
     vm.toggleSubagentPanel()
     #expect(vm.isSubagentPanelVisible)
     #expect(vm.rightInspectorTab == .subagents)
+    #expect(!vm.isSideQuestionModeActive)
+
+    // Resizing into top placement after switching away from BTW must not hijack composer into BTW.
+    vm.windowSize = CGSize(width: 800, height: 600)
+    #expect(vm.inspectorPlacement == .top)
+    #expect(!vm.isSideQuestionModeActive)
+    #expect(!vm.isInlineSideQuestionComposerActive)
+    #expect(!vm.sideQuestions.isInlineCardVisible)
+    vm.windowSize = CGSize(width: 1100, height: 700)
 
     // Second Cmd+Option+I closes the panel.
     vm.toggleSubagentPanel()
@@ -377,6 +386,60 @@ private actor SideQuestionTestSender: SessionSender {
     vm.toggleSubagentPanel()
     #expect(vm.isSubagentPanelVisible)
     #expect(vm.rightInspectorTab == .subagents)
+}
+
+@Test @MainActor func toggleSubagentPanelClosesImmediatelyForChildViewAndNoSelection() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let rootPath = dir.appendingPathComponent("fake-root.jsonl").path
+    let lister = FakeVoiceLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha", sessionId: "fake-session-alpha",
+            hasLiveWorker: true, rlmDepth: 0, sessionFile: rootPath
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "fake-child", rlmDepth: 1,
+            sessionFile: dir.appendingPathComponent("fake-child.jsonl").path,
+            parentSessionPath: rootPath, rlmChildId: "fake-child"
+        ),
+    ])
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(
+        dir: dir,
+        recorder: FakeVoiceRecorder(),
+        transcriber: FakeVoiceTranscriber(),
+        sender: sender,
+        withVoiceInput: false,
+        lister: lister
+    )
+    defer { vm.stop() }
+    vm.select("bot-alpha")
+    vm.windowSize = CGSize(width: 1100, height: 700)
+    vm.setSideQuestionLayoutMode(.panel)
+    vm.toggleSideQuestionMode()
+    #expect(vm.showsInspectorTabs(for: .trailing))
+    #expect(!vm.showsInspectorTabs(for: .top))
+    #expect(vm.isShowingBTWInspectorTab)
+
+    // Opening a subagent child hides the BTW tab bar; the first toggle must close the inspector.
+    vm.selectSubagentNode("fake-child")
+    #expect(vm.isViewingSubagentChild)
+    #expect(!vm.showsInspectorTabs)
+    #expect(!vm.isShowingBTWInspectorTab)
+    vm.toggleSubagentPanel()
+    #expect(!vm.isSubagentPanelVisible)
+
+    // With no selection, the BTW tab bar is also hidden and the first toggle closes immediately.
+    vm.selectSubagentNode(nil)
+    vm.toggleSubagentPanel()
+    #expect(vm.isSubagentPanelVisible)
+    vm.rightInspectorTab = .btw
+    vm.select(nil)
+    #expect(vm.selectedEntry == nil)
+    #expect(!vm.showsInspectorTabs)
+    #expect(!vm.isShowingBTWInspectorTab)
+    vm.toggleSubagentPanel()
+    #expect(!vm.isSubagentPanelVisible)
 }
 
 private struct ProvisionalSideQuestionCreator: SessionCreator {
