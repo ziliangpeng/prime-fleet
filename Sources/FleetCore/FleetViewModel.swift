@@ -549,18 +549,40 @@ public final class FleetViewModel {
         pinnedEntries + recentEntries
     }
 
-    /// The active bot rows in sidebar order (Pinned first, then Recent),
-    /// independent of which list is visible — the composer's `@` bot-mention
-    /// popover (issue #107) offers them on both the Bots and the Sessions
-    /// tabs.
+    /// All active bot rows across the bot tabs (`B`, `L`, `C`) in sidebar order
+    /// (Pinned first, then Recent per tab), independent of which list is visible —
+    /// the composer's `@` bot-mention popover offers them on every tab.
     public var activeBots: [SidebarEntry] {
-        (sectionsByList[.bots]?.pinned ?? []) + (sectionsByList[.bots]?.recent ?? [])
+        SidebarListKind.botLists.flatMap { list in
+            (sectionsByList[list]?.pinned ?? []) + (sectionsByList[list]?.recent ?? [])
+        }
     }
 
     /// Number of visible (non-retired / non-archived) rows in `list`,
     /// independent of which list is currently selected.
     public func entryCount(for list: SidebarListKind) -> Int {
         (sectionsByList[list]?.pinned.count ?? 0) + (sectionsByList[list]?.recent.count ?? 0)
+    }
+
+    /// Per-tab yellow (attention / idle unread), green (running / working), and total
+    /// row counts for `list`, independent of which list is currently selected.
+    /// Uses the same precedence as `rowStatusTint(for:)` (working overrides unread).
+    public func tabCounts(for list: SidebarListKind) -> SidebarTabCounts {
+        let sections = sectionsByList[list] ?? .empty
+        let entries = sections.pinned + sections.recent
+        var attention = 0
+        var running = 0
+        for entry in entries {
+            switch rowStatusTint(for: entry) {
+            case .running:
+                running += 1
+            case .needsAttention:
+                attention += 1
+            case .idle:
+                break
+            }
+        }
+        return SidebarTabCounts(attention: attention, running: running, total: entries.count)
     }
 
     /// The visible list's selected row key (requirements/ui/sidebar.md).
@@ -814,9 +836,9 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: false)
     }
 
-    /// Ctrl+Tab: switch the sidebar between Bots and Sessions (#24, requirements/ui/sidebar.md).
+    /// Cmd+E / Ctrl+Tab: cycle the sidebar tabs `B → S → L → C → B` (requirements/ui/sidebar.md).
     public func toggleVisibleList() {
-        setVisibleList(visibleList == .bots ? .sessions : .bots)
+        setVisibleList(visibleList.next)
     }
 
     /// Select a row in the visible list. Clears unread state without changing
@@ -1255,7 +1277,7 @@ public final class FleetViewModel {
             }
             let target = try liveTarget()
             var didSyncConversion = false
-            if target.kind == .bots, effort == .balanced, let durableID = target.durableSessionId,
+            if target.kind.isBotList, effort == .balanced, let durableID = target.durableSessionId,
                state.pendingBalancedSessionIDs.contains(durableID) {
                 didSyncConversion = try await syncConvertedBotBeforeSend(target: target, liveTarget: liveTarget)
                 _ = try liveTarget()
@@ -1959,7 +1981,9 @@ public final class FleetViewModel {
     /// Open the Retire confirmation for the visible Bots row `key`
     /// (the archivebox button or "Retire Bot…" menu item, issue #99).
     public func requestRetireBot(_ key: String) {
-        guard let entry = entriesByList[.bots]?[key] else { return }
+        guard let entry = SidebarListKind.botLists.lazy.compactMap({ self.entriesByList[$0]?[key] }).first else {
+            return
+        }
         pendingRetireBot = entry
     }
 
@@ -2758,7 +2782,7 @@ public final class FleetViewModel {
     /// panel open marks a root's failures seen.
     private func recomputeSubagentFailureFlags() {
         var keys: Set<String> = []
-        for list in [SidebarListKind.bots, .sessions] {
+        for list in SidebarListKind.allCases {
             for entry in (entriesByList[list] ?? [:]).values {
                 let tree = subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry))
                 if SubagentAttention.needsAttention(
@@ -3573,44 +3597,46 @@ public final class FleetViewModel {
             if state != before {
                 stateChanged = true
             }
-            for rename in snapshot.renames {
-                if selectedKeys[.bots] == rename.from {
-                    selectedKeys[.bots] = rename.to
+            for list in SidebarListKind.botLists {
+                for rename in snapshot.renames {
+                    if selectedKeys[list] == rename.from {
+                        selectedKeys[list] = rename.to
+                    }
+                    if unreadByList[list]?.remove(rename.from) != nil {
+                        unreadByList[list]?.insert(rename.to)
+                    }
+                    let old = SidebarEntryID(list, rename.from)
+                    let new = SidebarEntryID(list, rename.to)
+                    if let baseline = baselineActivityAt.removeValue(forKey: old),
+                        baselineActivityAt[new] == nil
+                    {
+                        baselineActivityAt[new] = baseline
+                    }
+                    if let wasWorking = previousWorking.removeValue(forKey: old),
+                        previousWorking[new] == nil
+                    {
+                        previousWorking[new] = wasWorking
+                    }
+                    if let draft = draftsByEntry.removeValue(forKey: old),
+                        draftsByEntry[new] == nil
+                    {
+                        draftsByEntry[new] = draft
+                    }
+                    if let pending = pendingMessagesByEntry.removeValue(forKey: old),
+                        pendingMessagesByEntry[new] == nil
+                    {
+                        pendingMessagesByEntry[new] = pending
+                    }
+                    if let sendErr = sendErrorByEntry.removeValue(forKey: old),
+                        sendErrorByEntry[new] == nil
+                    {
+                        sendErrorByEntry[new] = sendErr
+                    }
+                    for (token, send) in inFlightSends where send.row == old {
+                        inFlightSends[token]?.row = new
+                    }
+                    wakeCoordinator.rekey(from: old, to: new)
                 }
-                if unreadByList[.bots]?.remove(rename.from) != nil {
-                    unreadByList[.bots]?.insert(rename.to)
-                }
-                if let baseline = baselineActivityAt.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    baselineActivityAt[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    baselineActivityAt[SidebarEntryID(.bots, rename.to)] = baseline
-                }
-                if let wasWorking = previousWorking.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    previousWorking[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    previousWorking[SidebarEntryID(.bots, rename.to)] = wasWorking
-                }
-                if let draft = draftsByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    draftsByEntry[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    draftsByEntry[SidebarEntryID(.bots, rename.to)] = draft
-                }
-                if let pending = pendingMessagesByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    pendingMessagesByEntry[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    pendingMessagesByEntry[SidebarEntryID(.bots, rename.to)] = pending
-                }
-                if let sendErr = sendErrorByEntry.removeValue(forKey: SidebarEntryID(.bots, rename.from)),
-                    sendErrorByEntry[SidebarEntryID(.bots, rename.to)] == nil
-                {
-                    sendErrorByEntry[SidebarEntryID(.bots, rename.to)] = sendErr
-                }
-                let old = SidebarEntryID(.bots, rename.from)
-                let new = SidebarEntryID(.bots, rename.to)
-                for (token, send) in inFlightSends where send.row == old {
-                    inFlightSends[token]?.row = new
-                }
-                wakeCoordinator.rekey(from: old, to: new)
             }
         }
 
@@ -3618,12 +3644,28 @@ public final class FleetViewModel {
         // stay untouched by it.
         retiredBots = snapshot.retiredBots
 
-        let previousBots = entriesByList[.bots] ?? [:]
-        entriesByList[.bots] = applyingRosterRows(
-            list: .bots,
-            previous: previousBots,
-            next: Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.key, $0) })
-        )
+        var previousBots: [String: SidebarEntry] = [:]
+        var nextByBotList: [SidebarListKind: [String: SidebarEntry]] = [:]
+        for list in SidebarListKind.botLists {
+            nextByBotList[list] = [:]
+            for (key, entry) in entriesByList[list] ?? [:] {
+                previousBots[key] = entry
+            }
+        }
+        for entry in snapshot.bots {
+            let targetList: SidebarListKind = entry.kind == .bots
+                ? SidebarListKind.botTab(for: entry.labels)
+                : (entry.kind.isBotList ? entry.kind : .bots)
+            let normalized = entry.kind == targetList ? entry : entry.withKind(targetList)
+            nextByBotList[targetList]?[normalized.key] = normalized
+        }
+        for list in SidebarListKind.botLists {
+            entriesByList[list] = applyingRosterRows(
+                list: list,
+                previous: entriesByList[list] ?? [:],
+                next: nextByBotList[list] ?? [:]
+            )
+        }
         // Archived sessions (issue #99) leave the active list and keep their
         // rows for the Archived footer; a Restore returns them through the
         // next refresh.
@@ -3652,8 +3694,9 @@ public final class FleetViewModel {
         // Provisional rows of just-created sessions survive refreshes while
         // the roster lags and merge away once the real row appears (#36).
         reconcileProvisionalSessions()
-        recomputeSections(.bots)
-        recomputeSections(.sessions)
+        for list in SidebarListKind.allCases {
+            recomputeSections(list)
+        }
         // Pending bubbles of rows the user switched away from have no
         // attached transcript to reconcile against, so the roster's row
         // state stands in (#62). Runs before `updateUnread` refreshes
@@ -3721,13 +3764,13 @@ public final class FleetViewModel {
                 let plainAlias = previousSessions[liveID].flatMap {
                     $0.durableSessionId == nil && $0.activeSessionId == liveID ? $0 : nil
                 }
-                if let plainAlias, row.kind == .bots {
+                if let plainAlias, row.kind.isBotList {
                     provisionalSessions.removeValue(forKey: plainAlias.key)
                     state.recordInteractiveDefault(for: plainAlias)
                 }
                 // A cold-start bot row can be the first durable row for a legacy alias.
                 // Keep that value unverified and leave the source alone if the move is unsafe.
-                let recoverLegacyAlias = row.kind == .bots && liveID != durableID
+                let recoverLegacyAlias = row.kind.isBotList && liveID != durableID
                     && previousBots[row.key] == nil && !snapshot.rebornBotNames.contains(row.key)
                     && !snapshot.renames.contains { $0.to == row.key && previousBots[$0.from] != nil }
                     && !durableIDs.contains(liveID) && liveRowsByDurableID[durableID]?.count == 1
@@ -3738,7 +3781,7 @@ public final class FleetViewModel {
                     changed = state.confirmEffortAlias(liveID, as: durableID) || changed
                 }
             }
-            guard row.kind == .bots else { continue }
+            guard row.kind.isBotList else { continue }
             if plainDurableIDs.contains(durableID) {
                 provisionalSessions.removeValue(forKey: durableID)
                 changed = state.recordInteractiveDefault(for: row) || changed

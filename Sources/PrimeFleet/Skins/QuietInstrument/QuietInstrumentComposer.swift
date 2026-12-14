@@ -533,7 +533,7 @@ struct QuietInstrumentComposerView: View {
         }
         guard !isRecording else { return }
         let bots = viewModel.activeBots
-            .filter { entry.kind != .bots || $0.key != entry.key }
+            .filter { !entry.kind.isBotList || $0.key != entry.key }
             .map { BotMentionCandidate(name: $0.key, isOnline: $0.isOnline) }
         mentionSession.update(
             text: viewModel.draft(for: entry.key),

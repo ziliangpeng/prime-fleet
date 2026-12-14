@@ -272,7 +272,7 @@ public func mergeRoster(
         let session = bySessionId[entry.sessionId]
         let online = session?.hasLiveWorker == true
         return SidebarEntry(
-            kind: .bots,
+            kind: SidebarListKind.botTab(for: entry.labels),
             key: entry.name,
             sessionId: entry.sessionId,
             activeSessionId: online ? session?.activeSessionId : nil,

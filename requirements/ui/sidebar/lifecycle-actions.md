@@ -29,11 +29,11 @@ Footer (Sessions):       ▸ Archived (N)
                            session-title      [Restore]
 ```
 
-- **Row action button**: compact trailing icon button using SF Symbol `archivebox`, hidden at rest and shown while the row is hovered or selected on every row of both lists. Tooltip is `Retire bot` in Bots and `Archive session` in Sessions.
+- **Row action button**: compact trailing icon button using SF Symbol `archivebox`, hidden at rest and shown while the row is hovered or selected on every row of every tab. Tooltip is `Retire bot` in bot tabs (`B`, `L`, `C`) and `Archive session` in Sessions (`S`).
 - **Retire dialog** (Bots): confirmation dialog titled `Retire <name>?`, explaining that it stops any live worker, hides the bot from Bots, and keeps all files and history (0 tokens).
 - **Undo banner** (Sessions): banner with an **Undo** button shown for the archive Undo window ([Session lifecycle](../../system/session-lifecycle.md)).
 - **Recovery footers**:
-  - Bottom of **Bots**: collapsed `Retired (N)` disclosure row (shown when at least one retired bot exists) that expands to list retired bots, each with a **Reinstate** button.
+  - Bottom of bot tabs (**Bots**, **Long Running**, **Cron**): collapsed `Retired (N)` disclosure row (shown when at least one retired bot exists) that expands to list retired bots, each with a **Reinstate** button.
   - Bottom of **Sessions**: collapsed `Archived (N)` disclosure row (shown when at least one archived session exists) that expands to list archived sessions, each with a **Restore** button.
 
 ## 3. States and transitions

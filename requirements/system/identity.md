@@ -22,7 +22,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 ### List keys
 
-- **Bots list:** keyed by **bot name** (the FleetOS roster entry name).
+- **Bot tabs (`Bots`, `Long Running`, `Cron`):** keyed by **bot name** (the FleetOS roster entry name).
 - **Sessions list:** keyed by **durable root session ID**.
 
 ### Identity and lifetime table
@@ -42,7 +42,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 | Event | Trigger | Effect |
 |---|---|---|
 | Bot rebirth | Roster keeps the same bot name with a new `sessionId` | Bot keeps its sidebar row, pin, and position; the conversation pane switches to the new session; session-scoped work (pending sends, wake completion, side thread, voice clips, session Effort) does not carry over to the replacement. |
-| Bot rename | Roster entry lists `previousNames` | Persisted records under an old name move to the new name. |
+| Bot rename | Roster entry lists `previousNames` | Persisted records under an old name move to the new name across all bot tabs (`Bots`, `Long Running`, `Cron`). |
 | Bot retirement | Roster marks bot retired | Persisted records of retired bots are kept (not deleted). |
 | Provisional rekey | Roster confirms a newly created Sessions row under its durable session ID (or replaces a live-only row with a single durable row for the same live worker) | In-flight sends ([sending](sending.md)), Effort provenance ([agent-effort](agent-effort.md)), and voice clip metadata ([voice](voice.md)) move to the confirmed durable ID. |
 

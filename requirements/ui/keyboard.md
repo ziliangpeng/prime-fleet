@@ -19,10 +19,12 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 | Shortcut | Menu item | Scope / condition | Action | Owning component |
 |---|---|---|---|---|
-| `Ctrl+Tab` | — | Anywhere, including while composer focused (inserts no tab, focus does not move) | Toggle between Bots and Sessions | [Sidebar](sidebar.md) |
-| `Cmd+E` | `Sidebar › Switch List` | Anywhere, including while composer focused (Edit menu has no Find items) | Toggle between Bots and Sessions | [Sidebar](sidebar.md) |
-| `Cmd+Shift+[` | `Sidebar › Show Bots` | Anywhere, including while composer focused; no-op if already on Bots | Switch to Bots list | [Sidebar](sidebar.md) |
-| `Cmd+Shift+]` | `Sidebar › Show Sessions` | Anywhere, including while composer focused; no-op if already on Sessions | Switch to Sessions list | [Sidebar](sidebar.md) |
+| `Ctrl+Tab` | — | Anywhere, including while composer focused (inserts no tab, focus does not move) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
+| `Cmd+E` | `Sidebar › Switch List` | Anywhere, including while composer focused (Edit menu has no Find items) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
+| `Cmd+Shift+[` | `Sidebar › Show Bots` | Anywhere, including while composer focused; no-op if already on Bots | Switch to Bots (`B`) tab | [Sidebar](sidebar.md) |
+| `Cmd+Shift+]` | `Sidebar › Show Sessions` | Anywhere, including while composer focused; no-op if already on Sessions | Switch to Sessions (`S`) tab | [Sidebar](sidebar.md) |
+| — | `Sidebar › Show Long Running` | Menu item | Switch to Long Running (`L`) tab | [Sidebar](sidebar.md) |
+| — | `Sidebar › Show Cron` | Menu item | Switch to Cron (`C`) tab | [Sidebar](sidebar.md) |
 | `Cmd+D` | `View › Hide Sidebar` / `Show Sidebar` | Anywhere | Toggle sidebar visibility without changing selection | [UI architecture](../ui.md) |
 | `Cmd+Shift+X` | `Sidebar › Pin / Unpin` | Visible list only | Toggle pin/unpin of selected row | [Sidebar](sidebar.md) |
 | `Cmd+1`…`Cmd+9` | `Sidebar › Go to Bot/Session 1…9` | Visible list only (Pinned first, then Recent); no-op beyond list length | Select N-th visible row | [Rows](sidebar/rows.md) |
@@ -37,7 +39,7 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 ### Sidebar-focused directional keys
 
-- `Left` / `Right`: switch to Bots / Sessions **only** while the sidebar list has keyboard focus (in the composer, arrows keep moving the text cursor).
+- `Left` / `Right`: step to the adjacent tab in `B | S | L | C` order (clamped at edges) **only** while the sidebar list has keyboard focus (in the composer, arrows keep moving the text cursor).
 - `Up` / `Down`: normal row selection while the sidebar has keyboard focus.
 
 ### Tab focus cycle

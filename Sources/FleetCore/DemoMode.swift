@@ -1591,7 +1591,7 @@ public enum DemoFixtures {
     {
       "version": 1,
       "labels": {
-        "long-running": {"displayName": "Long-running", "color": "blue", "description": "A fake bot with an ongoing task"},
+        "priority": {"displayName": "Priority", "color": "blue", "description": "Example priority label"},
         "ops": {"displayName": "Ops", "color": "amber", "description": "Example operations label"}
       },
       "bots": [
@@ -1599,7 +1599,7 @@ public enum DemoFixtures {
           "name": "bot-alpha",
           "sessionId": "fake-session-alpha",
           "status": "active",
-          "labels": ["long-running", "ops"],
+          "labels": ["priority", "ops"],
           "previousSessionIds": ["fake-session-alpha-old"]
         },
         {
