@@ -43,7 +43,6 @@ struct QuietInstrumentComposerView: View {
 
     private var isWaking: Bool { viewModel.isWaking(entry.key) }
     private var isSending: Bool { viewModel.isSending(entry.key) }
-    private var canSend: Bool { viewModel.canSendDraft(for: entry.key) }
     private var unsentVoiceClips: [VoiceClipItem] {
         guard !viewModel.isInlineSideQuestionComposerActive else { return [] }
         return viewModel.unsentVoiceClips(for: entry.key)
@@ -52,7 +51,10 @@ struct QuietInstrumentComposerView: View {
         !viewModel.isInlineSideQuestionComposerActive
             && viewModel.canSendUnsentVoiceClips(for: entry.key)
     }
-    private var canSubmitComposer: Bool { canSend || canSendUnsentVoiceClips }
+    private var composerSubmitAction: ComposerSubmitAction {
+        viewModel.composerSubmitAction(for: entry.key)
+    }
+    private var canSubmitComposer: Bool { composerSubmitAction != .none }
 
     private var isRecording: Bool {
         if case .recording = viewModel.voiceInputState { return true }
@@ -531,7 +533,11 @@ struct QuietInstrumentComposerView: View {
         )
         .opacity(canSubmitComposer ? 1 : 0.4)
         .disabled(!canSubmitComposer)
-        .help(isWaking ? "Waking…" : (!canSend && canSendUnsentVoiceClips ? "Send unsent voice clips (↩)" : "Send (↩)"))
+        .help(
+            isWaking
+                ? "Waking…"
+                : (composerSubmitAction == .sendUnsentVoiceClips ? "Send unsent voice clips (↩)" : "Send (↩)")
+        )
     }
 
     // MARK: - Recording row
@@ -722,14 +728,9 @@ struct QuietInstrumentComposerView: View {
 
     private func submit(_ mode: SendMode) {
         let targetKey = entry.key
-        if canSend {
-            Task {
-                await viewModel.sendMessage(for: targetKey, mode: mode)
-            }
-        } else if canSendUnsentVoiceClips {
-            Task {
-                await viewModel.sendUnsentVoiceClips(for: targetKey, mode: mode)
-            }
+        guard viewModel.composerSubmitAction(for: targetKey) != .none else { return }
+        Task {
+            await viewModel.submitComposer(for: targetKey, mode: mode)
         }
     }
 

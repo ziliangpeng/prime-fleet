@@ -196,17 +196,36 @@ private func clipItem(
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = VoiceClipStore(clipsDirectory: dir)
     let legacy = #"""
-    {"version":1,"clips":[{"id":"fake-clip","targetKey":"bot-alpha",
-    "timestamp":"2026-02-01T11:00:00Z","duration":1,"waveform":[0.5]}]}
+    {"version":1,"clips":[
+      {"id":"fake-clip","targetKey":"bot-alpha",
+       "timestamp":"2026-02-01T11:00:00Z","duration":1,"waveform":[0.5]},
+      {"id":"fake-completed-clip","targetKey":"bot-alpha",
+       "timestamp":"2026-02-01T11:01:00Z","duration":2,"waveform":[0.5],
+       "transcriptionDuration":1.4}
+    ]}
     """#
     try Data(legacy.utf8).write(to: dir.appendingPathComponent("index.json"))
 
-    let clip = try #require(store.clips(forKey: "bot-alpha", sessionId: "fake-session-alpha").first)
-    #expect(clip.id == "fake-clip")
-    #expect(clip.sessionId == nil)
-    #expect(clip.transcriptionError == nil)
-    #expect(!clip.isTranscribing)
-    #expect(clip.canRetryTranscription)
+    let clips = store.clips(forKey: "bot-alpha", sessionId: "fake-session-alpha")
+    #expect(clips.count == 2)
+
+    let incomplete = clips[0]
+    #expect(incomplete.id == "fake-clip")
+    #expect(incomplete.sessionId == nil)
+    #expect(incomplete.transcriptionError == nil)
+    #expect(incomplete.transcript == nil)
+    #expect(incomplete.deliveryState == .autoSend)
+    #expect(!incomplete.isUnsent)
+    #expect(!incomplete.isTranscribing)
+    #expect(incomplete.canRetryTranscription)
+
+    let completed = clips[1]
+    #expect(completed.id == "fake-completed-clip")
+    #expect(completed.transcript == nil)
+    #expect(completed.deliveryState == .autoSend)
+    #expect(!completed.isUnsent)
+    #expect(!completed.isTranscribing)
+    #expect(!completed.canRetryTranscription)
 }
 
 @Test func storeMatchesSessionAcrossSidebarKeysAndDoesNotMixRebornBotClips() throws {
