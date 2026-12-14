@@ -69,7 +69,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [ui/voice.md](ui/voice.md) | Mic and Stop control, recording strip, clip bubble states |
 | [ui/side-questions.md](ui/side-questions.md) | BTW mode entry/exit, inline card, inspector tab, responsive layouts |
 | [ui/status-line.md](ui/status-line.md) | Status items and formats, menus, tooltips, heartbeat popover |
-| [ui/inspector.md](ui/inspector.md) | Trailing inspector column, tabs, resize, visibility rules |
+| [ui/inspector.md](ui/inspector.md) | Responsive inspector placement, top height bounds, tabs, resize, visibility |
 | [ui/inspector/subagent-tree.md](ui/inspector/subagent-tree.md) | Subagent tree rows, header counts, quiet-children disclosure, filter, tree keys |
 | [ui/keyboard.md](ui/keyboard.md) | Global shortcut registry, menus, focus cycle, Esc precedence |
 | [ui/visual-design.md](ui/visual-design.md) | Palette, status color language, tints, motion, media canvas, icon |

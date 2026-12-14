@@ -11,7 +11,7 @@ Isolated daemon wire protocol and in-memory thread state for `/btw` side questio
 ## 1. Purpose and boundaries
 
 - Owns: `start_side_question` and `abort_side_question` wire routing, dedicated side daemon attachment, `side_question_event` handling, in-memory thread/draft/visibility state, and strict isolation from the main transcript and disk persistence.
-- Does not own: BTW mode entry/exit, inline card, inspector tab, and responsive `< 900 pt` layout switching → [Side questions UI](../ui/side-questions.md).
+- Does not own: BTW mode entry/exit, inline card, inspector tab, and responsive layout switching → [Side questions UI](../ui/side-questions.md).
 - Does not own: `sideQuestionLayoutMode` persistence → [Persistence](persistence.md).
 - Does not own: temporary BTW voice recording audio cleanup → [Voice](voice.md).
 - Does not own: Agent Effort prefix exclusion rule → [Agent effort](agent-effort.md).

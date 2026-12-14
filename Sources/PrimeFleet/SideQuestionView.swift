@@ -66,7 +66,7 @@ struct SideQuestionComposerContext: View {
                 Text("Esc to exit")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 8)
-                if viewModel.sideQuestionWindowWidth >= SideQuestionLayoutMode.panelMinWindowWidth {
+                if viewModel.inspectorPlacement == .trailing {
                     Button {
                         viewModel.setSideQuestionLayoutMode(.panel)
                     } label: {
@@ -109,7 +109,7 @@ struct SideQuestionInlineCard: View {
                         .lineLimit(2)
                     Spacer(minLength: 4)
                     SideQuestionActions(viewModel: viewModel)
-                    if viewModel.sideQuestionWindowWidth >= SideQuestionLayoutMode.panelMinWindowWidth {
+                    if viewModel.inspectorPlacement == .trailing {
                         Button("Promote to panel →") {
                             viewModel.setSideQuestionLayoutMode(.panel)
                         }
@@ -150,11 +150,11 @@ struct SideQuestionInlineCard: View {
 
 struct SideQuestionInspector<Subagents: View>: View {
     let viewModel: FleetViewModel
+    let placement: InspectorPlacement
     @ViewBuilder let subagents: () -> Subagents
 
     private var showsTabs: Bool {
-        viewModel.effectiveSideQuestionLayout == .panel && viewModel.selectedEntry != nil
-            && !viewModel.isViewingSubagentChild
+        viewModel.showsInspectorTabs(for: placement)
     }
 
     var body: some View {

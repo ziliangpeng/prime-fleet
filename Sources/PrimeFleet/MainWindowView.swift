@@ -53,8 +53,8 @@ struct MainWindowView: View {
         QuietInstrumentRootView(context: rootContext)
             .frame(minWidth: 740, minHeight: 480)
             .overlay { TranscriptQuoteOverlay(viewModel: viewModel) }
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
-                viewModel.sideQuestionWindowWidth = $0
+            .onGeometryChange(for: CGSize.self) { $0.size } action: {
+                viewModel.windowSize = $0
             }
         .environment(\.transcriptWorkingDirectory, viewModel.transcriptWorkingDirectory)
         .sheet(isPresented: $newSessionFlow.isPresented) {
@@ -87,7 +87,7 @@ struct MainWindowView: View {
         }
         .onChange(of: hasSubagentTree) { _, available in
             // Let the BTW draft take focus when the tree unmounts.
-            guard !available, !showsBTWTab,
+            guard !available, !viewModel.isShowingBTWInspectorTab,
                   appFocus == .subagentTree || focusState.appFocus == .subagentTree else { return }
             let target: AppFocusTarget? = hasComposer ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil)
             appFocus = target
@@ -120,18 +120,9 @@ struct MainWindowView: View {
         !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
     }
 
-    private var showsBTWTab: Bool {
-        viewModel.effectiveSideQuestionLayout == .panel
-            && viewModel.selectedEntry != nil
-            && !viewModel.isViewingSubagentChild
-            && viewModel.rightInspectorTab == .btw
-    }
-
     private var hasSubagentTree: Bool {
-        let inspectorFits = viewModel.sideQuestionWindowWidth >= SideQuestionLayoutMode.panelMinWindowWidth
-        return inspectorFits
-            && viewModel.isSubagentPanelVisible
-            && !showsBTWTab
+        viewModel.isSubagentPanelVisible
+            && !viewModel.isShowingBTWInspectorTab
             && (viewModel.selectedSubagentTree?.hasDescendants == true)
     }
 

@@ -21,9 +21,6 @@ struct QuietInstrumentRootView: View {
     /// minimum and resize handle when clamping the inspector's max width.
     static let reservedLeadingWidth: Double = 607
 
-    /// Below this window width the inspector stays hidden (issue #50).
-    static let inspectorMinWindowWidth: CGFloat = SideQuestionLayoutMode.panelMinWindowWidth
-
     /// The inspector width while a resize drag is in progress; `nil` when no
     /// drag runs, so the panel shows the persisted width (issue #64).
     @State private var dragWidth: Double?
@@ -34,9 +31,12 @@ struct QuietInstrumentRootView: View {
         // the `$focusState` binding the composer takes.
         @Bindable var focusState = context.focusState
         return GeometryReader { geo in
-            let inspectorFits = geo.size.width >= Self.inspectorMinWindowWidth
-            let inspectorWanted = viewModel.isSubagentPanelVisible
-            let inspectorShown = inspectorFits && inspectorWanted
+            let placement = InspectorPlacement.placement(
+                windowWidth: geo.size.width,
+                windowHeight: geo.size.height
+            )
+            let maxTopHeight = InspectorPlacement.maxTopHeight(paneHeight: geo.size.height)
+            let inspectorShown = viewModel.isSubagentPanelVisible
             // The widest width the inspector may take here: the leading
             // columns claim the reserved leading width (the sidebar plus the
             // conversation pane's own minimum), so a wider panel would
@@ -56,40 +56,140 @@ struct QuietInstrumentRootView: View {
                     QuietVerticalHairline()
                 }
 
-                QuietInstrumentMainPaneView(
-                    context: context,
-                    composerPopoverOpen: $focusState.isComposerPopoverOpen
-                )
-                .frame(maxWidth: .infinity)
-
-                if inspectorShown {
-                    SubagentPanelResizeHandle(
-                        committedWidth: viewModel.subagentPanelWidth,
-                        onResize: { dragWidth in
-                            self.dragWidth = min(
-                                SubagentPanelWidth.normalized(dragWidth),
-                                inspectorMaxWidth
-                            )
-                        },
-                        onEnd: { width in
-                            self.dragWidth = nil
-                            viewModel.setSubagentPanelWidth(width)
-                        }
+                InspectorSplitLayout(placement: placement) {
+                    QuietInstrumentMainPaneView(
+                        context: context,
+                        composerPopoverOpen: $focusState.isComposerPopoverOpen
                     )
-                    SideQuestionInspector(viewModel: viewModel) {
-                        QuietInstrumentInspectorView(context: context)
+
+                    if inspectorShown {
+                        if placement == .trailing {
+                            SubagentPanelResizeHandle(
+                                committedWidth: viewModel.subagentPanelWidth,
+                                onResize: { dragWidth in
+                                    self.dragWidth = min(
+                                        SubagentPanelWidth.normalized(dragWidth),
+                                        inspectorMaxWidth
+                                    )
+                                },
+                                onEnd: { width in
+                                    self.dragWidth = nil
+                                    viewModel.setSubagentPanelWidth(width)
+                                }
+                            )
+                        } else {
+                            QuietHairline()
+                        }
+
+                        SideQuestionInspector(viewModel: viewModel, placement: placement) {
+                            QuietInstrumentInspectorView(
+                                context: context,
+                                placement: placement,
+                                maxTopHeight: maxTopHeight
+                            )
+                        }
+                        .frame(width: placement == .trailing ? inspectorWidth : nil)
+                        .clipped()
+                        .accessibilitySortPriority(placement == .top ? 1 : 0)
                     }
-                    .frame(width: inspectorWidth)
                 }
+                .accessibilityElement(children: .contain)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             // The window's canvas behind its panes.
             .background(QuietInstrumentPalette.window)
-            // A hidden inspector ends any drag, so a live width captured
-            // before it hid cannot survive as a stale value (PR #68).
+            // A hidden inspector or a flip away from trailing ends any width
+            // drag, so a live width captured before cannot survive as stale.
             .onChange(of: inspectorShown) { _, shown in
                 if !shown { dragWidth = nil }
             }
+            .onChange(of: placement) { _, newPlacement in
+                if newPlacement != .trailing { dragWidth = nil }
+            }
+        }
+    }
+}
+
+/// Places the main pane, separator, and inspector either side-by-side
+/// (`.trailing`) or stacked with the inspector above the conversation (`.top`)
+/// while preserving the inspector's SwiftUI view identity across flips.
+private struct InspectorSplitLayout: Layout {
+    let placement: InspectorPlacement
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let mainPane = subviews.first else { return }
+        guard subviews.count >= 3 else {
+            mainPane.place(
+                at: bounds.origin,
+                anchor: .topLeading,
+                proposal: ProposedViewSize(bounds.size)
+            )
+            return
+        }
+
+        let divider = subviews[1]
+        let inspector = subviews[2]
+
+        switch placement {
+        case .trailing:
+            let dividerSize = divider.sizeThatFits(ProposedViewSize(width: nil, height: bounds.height))
+            let inspectorSize = inspector.sizeThatFits(ProposedViewSize(width: nil, height: bounds.height))
+            let mainWidth = max(0, bounds.width - dividerSize.width - inspectorSize.width)
+
+            mainPane.place(
+                at: bounds.origin,
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: mainWidth, height: bounds.height)
+            )
+            divider.place(
+                at: CGPoint(x: bounds.minX + mainWidth, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: dividerSize.width, height: bounds.height)
+            )
+            inspector.place(
+                at: CGPoint(x: bounds.minX + mainWidth + dividerSize.width, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: inspectorSize.width, height: bounds.height)
+            )
+
+        case .top:
+            let maxTopHeight = InspectorPlacement.maxTopHeight(paneHeight: bounds.height)
+            let dividerSize = divider.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            let inspectorMeasured = inspector.sizeThatFits(
+                ProposedViewSize(width: bounds.width, height: maxTopHeight)
+            )
+            let inspectorHeight = min(inspectorMeasured.height, maxTopHeight)
+            let mainHeight = max(0, bounds.height - inspectorHeight - dividerSize.height)
+
+            inspector.place(
+                at: bounds.origin,
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: inspectorHeight)
+            )
+            divider.place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + inspectorHeight),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: dividerSize.height)
+            )
+            mainPane.place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + inspectorHeight + dividerSize.height),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: mainHeight)
+            )
         }
     }
 }

@@ -34,7 +34,7 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 | `Cmd+'` | `Edit › Quote Selection` | Transcript text selected (never editable fields) | Append selection as Markdown blockquote and move focus to end of draft | [Composer](composer.md) |
 | `Cmd+S` | `File › Start Voice Recording` / `Stop & Send Voice Recording` (replaces Save) | Anywhere in main window when voice input is enabled | Toggle voice recording | [Voice](voice.md) |
 | `Cmd+B` | — | Main window (also works before or during `Cmd+S` recording) | Toggle Side Question (BTW) mode, or re-route active voice recording to/from BTW | [Side questions](side-questions.md), [Voice](voice.md) |
-| `Cmd+Option+I` | `View › Show Subagents` | Window >= ~900 pt | Toggle right-side inspector without stealing composer focus | [Inspector](inspector.md) |
+| `Cmd+Option+I` | `View › Show Subagents` | Anywhere in main window | Toggle inspector without stealing composer focus | [Inspector](inspector.md) |
 | `Cmd+[` | `Go to Parent Subagent` | Viewing a descendant in subagent view | Move up one level per press | [Subagent view](conversation/subagent-view.md) |
 
 ### Sidebar-focused directional keys
@@ -82,7 +82,7 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 - **List-scoped shortcuts**: `Cmd+1`…`Cmd+9`, Command-held number badges, and `Cmd+Shift+X` act exclusively on the currently visible sidebar list.
 - **No `File › New Window`**: removed so `Cmd+N` belongs to New Session alone.
 - **No `Edit › Find` collision**: Edit menu has no Find items, leaving `Cmd+E` free for `Sidebar › Switch List`.
-- **No Esc-to-close inspector**: `Esc` never closes the inspector column.
+- **No Esc-to-close inspector**: `Esc` never closes the inspector.
 
 ## 6. Unshipped approved targets
 
