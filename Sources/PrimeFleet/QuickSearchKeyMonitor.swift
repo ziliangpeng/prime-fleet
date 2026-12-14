@@ -19,6 +19,16 @@ final class QuickSearchKeyMonitor {
 
     static func isEditableTextResponder(_ responder: NSResponder?) -> Bool {
         guard let responder else { return false }
+        // ComposerTextView temporarily toggles `isEditable = false` during
+        // `isWaking || isSending` (`ComposerTextEditor.swift`); bare `F` must
+        // still never hijack a focused composer.
+        if responder is ComposerTextView {
+            return true
+        }
+        if let textView = responder as? NSTextView {
+            return textView.isEditable
+                || (textView.isFieldEditor && (textView.delegate as? NSTextField)?.isEditable == true)
+        }
         if let text = responder as? NSText {
             return text.isEditable
         }

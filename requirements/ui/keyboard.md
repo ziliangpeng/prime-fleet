@@ -10,7 +10,7 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 ## 1. Purpose and boundaries
 
-- Owns: global shortcut registry, menu items bound to global shortcuts, list-scoped shortcut rule, exact-match key monitoring for `Cmd+N` / `Cmd+Shift+N`, window-wide `Tab` / `Shift+Tab` focus cycle, and `Esc` precedence order.
+- Owns: global shortcut registry, menu items bound to global shortcuts, list-scoped shortcut rule, exact-match key monitoring for `Cmd+N` / `Cmd+Shift+N` and `F` / `Cmd+F`, window-wide `Tab` / `Shift+Tab` focus cycle, and `Esc` precedence order.
 - Does not own: component-local keys active only inside a focused control — quick search `Up`/`Down`/`Return`/`Tab` → [Quick search](sidebar/quick-search.md); composer Return/Shift+Return/Option+Return/Control+Return/Command+Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop `Space`/`Return` → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
 
 ## 2. Model
@@ -19,8 +19,8 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 | Shortcut | Menu item | Scope / condition | Action | Owning component |
 |---|---|---|---|---|
-| `F` | — | Main window, exact bare `F` (no Command/Shift/Option/Control), only when focus is not inside an editable text control and no modal sheet is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
-| `Cmd+F` | `Sidebar › Find Bot or Session…` | Main window, exact `Cmd+F` (including while composer or another editable field is focused); inert while a modal sheet is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
+| `F` | — | Main window, exact bare `F` (no Command/Shift/Option/Control), only when focus is not inside an editable text control (including a temporarily disabled composer) and no modal sheet or dialog is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
+| `Cmd+F` | `Sidebar › Find Bot or Session…` | Main window, exact `Cmd+F` (including while composer or another editable field is focused); inert while a modal sheet or dialog is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
 | `Ctrl+Tab` | — | Anywhere, including while composer focused (inserts no tab, focus does not move) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
 | `Cmd+E` | `Sidebar › Switch List` | Anywhere, including while composer focused (Edit menu has no Find items) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
 | `Cmd+Shift+[` | `Sidebar › Show Bots` | Anywhere, including while composer focused; no-op if already on Bots | Switch to Bots (`B`) tab | [Sidebar](sidebar.md) |
@@ -79,6 +79,7 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 | Trigger | Condition | Result |
 |---|---|---|
 | `N` + Command key event | Any modifier combination with Command + `N` | Local key monitor intercepts ahead of menu matching: exact `Cmd+N` triggers quick create, exact `Cmd+Shift+N` opens options sheet, and other combinations (such as `Cmd+Option+N`) do nothing; all do nothing while the options sheet is open |
+| `F` / `Cmd+F` key event | Main window key, no modal sheet or dialog open | Local key monitor intercepts ahead of menu matching: exact bare `F` (outside editable text controls, including a temporarily disabled composer) or exact `Cmd+F` opens quick search; other `F` modifier combinations (such as `Cmd+Option+F`, `Cmd+Shift+F`, or `⌃⌘F`) do not trigger `Sidebar › Find Bot or Session…` |
 | Hold Command key | Main window focused | Shows `1`…`9` badges on the first 9 visible rows of the visible list ([Rows](sidebar/rows.md)) |
 
 ## 5. Edge cases and invariants

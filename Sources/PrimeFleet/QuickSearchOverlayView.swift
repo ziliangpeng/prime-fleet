@@ -8,6 +8,10 @@ import SwiftUI
 @Observable
 final class QuickSearchFlow {
     private(set) var openRequestCount = 0
+    /// Live presentation flag mirrored by `MainWindowView` so app-lifetime key
+    /// monitors (`AppRuntime`) do not steal focus or mutate state behind the
+    /// open overlay.
+    var isPresented = false
 
     func requestOpen() {
         openRequestCount += 1
@@ -62,7 +66,15 @@ struct QuickSearchOverlayView: View {
                 footerHint
             }
             .frame(maxWidth: 380)
-            .background(QuietInstrumentPalette.chrome)
+            .background {
+                // Consume clicks on non-interactive card regions (footer hints,
+                // empty/no-match copy, icon padding) behind the card's controls
+                // so they never fall through to the backdrop's dismiss gesture
+                // or interfere with TextField/Button/row hit testing.
+                QuietInstrumentPalette.chrome
+                    .contentShape(Rectangle())
+                    .onTapGesture {}
+            }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)

@@ -6,7 +6,7 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 |---|---|
 | Parent | [Sidebar](../sidebar.md) |
 | Subpages | None |
-| Code | `PrimeFleet`: `QuickSearchOverlayView`, `QuickSearchFlow`, `QuickSearchKeyMonitor`, `MainWindowView`; `FleetCore`: `QuickSearchMatcher`, `QuickSearchState`, `QuickSearchKeyLogic`, `FleetViewModel` |
+| Code | `PrimeFleet`: `QuickSearchOverlayView`, `QuickSearchFlow`, `QuickSearchKeyMonitor`, `MainWindowView`; `FleetCore`: `QuickSearchMatcher`, `QuickSearchState`, `QuickSearchKeyLogic`, `QuickSearchFocusLogic`, `FleetViewModel` |
 
 ## 1. Purpose and boundaries
 
@@ -35,7 +35,7 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Closed | Initial state, after confirm, after dismiss, or when a modal sheet opens | Not rendered | Opened via [Keyboard](../keyboard.md) (`F` outside editable fields, `Cmd+F`, or `Sidebar › Find Bot or Session…`) |
+| Closed | Initial state, after confirm, after dismiss, or when a modal sheet or dialog opens | Not rendered | Opened via [Keyboard](../keyboard.md) (`F` outside editable fields, `Cmd+F`, or `Sidebar › Find Bot or Session…`) |
 | Open — empty roster | Opened while all four tabs have zero active rows | Focused query field and `No active bots or sessions.`; `Return` is a no-op | Dismissed (`Esc` or click outside) or roster populates |
 | Open — browsing / matches | Opened with at least one matching row | Focused query field, highlighted result row (default index `0`), scrollable match list | Confirmed (`Return` or row click), query produces zero matches, or dismissed |
 | Open — no matches | Live query matches zero active rows | Focused query field and `No matching bots or sessions.`; `Return` is a no-op | Query edited to match, cleared, or dismissed |
@@ -44,12 +44,12 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Open overlay | Main window key, no modal sheet open | Snapshots current window focus (app focus target, voice/trace focus, and first responder), opens with empty query and index `0`, and focuses the query field |
+| Open overlay | Main window key, no modal sheet or dialog open | Snapshots current live window focus (app focus target including OK quick reply, voice/trace focus, and first responder unwrapped from any shared field editor), clears active focus rings behind the overlay, opens with empty query and index `0`, and focuses the query field |
 | Edit query | Overlay open | Filters results live and resets highlight to index `0` |
 | `Up` / `Down` | Overlay open, no active IME composition | Moves highlighted row by `-1` / `+1`, clamped to `0 ..< count`, and scrolls it into view |
 | `Return` / Keypad Enter or click a row | Overlay open, highlighted/clicked match exists, no active IME composition | Closes overlay; atomically switches to the result's owning tab (`B`/`S`/`L`/`C`) and selects the row via the existing selection, persistence, unread-clearing, dwell-wake, and attachment path (returning to root if viewing a subagent child of the same row); restores composer focus if opened from composer, otherwise sidebar focus when visible |
 | `Return` / Keypad Enter | Overlay open, zero matches | Consumed as a no-op; overlay stays open |
-| `Esc` or click outside | Overlay open (for `Esc`: no active IME composition) | Closes overlay without changing active tab or selection, and restores the snapshotted focus |
+| `Esc` or click outside | Overlay open (for `Esc`: no active IME composition) | Closes overlay without changing active tab or selection, and restores the snapshotted focus (including composer, OK quick reply button, or non-composer text fields); clicking non-interactive areas inside the card does not dismiss |
 | `Tab` / `Shift+Tab` | Overlay open, no active IME composition | Consumed as a no-op so focus stays inside the overlay |
 | Roster refresh while open | Overlay open | Preserves highlight on the previously highlighted entry if still in results; otherwise clamps index into bounds |
 
@@ -58,7 +58,8 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 - **Atomic cross-tab selection**: switching to a result on another tab updates both `visibleList` and that tab's selection in one step, without attaching to or clearing unread state on the target tab's previously selected row.
 - **Stale result guard**: if a highlighted row disappears between rendering and confirmation, activation is a safe no-op and prior focus is restored.
 - **IME safety**: while the query field has active marked text, `Esc`, `Return`, `Up`, `Down`, and `Tab` pass through to the input method.
-- **Modal sheet preemption**: presenting the New Session options sheet dismisses an open quick-search overlay.
+- **Modal preemption**: presenting a modal sheet or confirmation dialog (such as New Session options, Retire, or Model Switch) dismisses an open quick-search overlay without stealing focus back to the main window.
+- **Overlay shortcut containment**: while quick search is open, `Cmd+K`, `Ctrl+Tab`, `Cmd+N`, and `Cmd+Shift+N` do not steal focus or mutate state behind the overlay.
 
 ## 6. Unshipped approved targets
 

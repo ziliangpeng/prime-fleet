@@ -939,6 +939,10 @@ public final class FleetViewModel {
             return true
         }
 
+        let previousList = visibleList
+        if let previousKey = selectedKeys[previousList], entriesByList[previousList]?[previousKey] != nil {
+            markEntrySeen(SidebarEntryID(previousList, previousKey))
+        }
         visibleList = list
         selectedKeys[list] = key
         var stateChanged = false
