@@ -133,7 +133,17 @@ struct MainWindowView: View {
         }
         .onChange(of: newSessionFlow.isPresented) { _, presented in
             if presented && quickSearchState.isPresented {
-                dismissQuickSearch()
+                dismissQuickSearch(restoreFocus: false)
+            }
+        }
+        .onChange(of: viewModel.pendingRetireBot != nil) { _, presented in
+            if presented && quickSearchState.isPresented {
+                dismissQuickSearch(restoreFocus: false)
+            }
+        }
+        .onChange(of: viewModel.pendingModelSwitch != nil) { _, presented in
+            if presented && quickSearchState.isPresented {
+                dismissQuickSearch(restoreFocus: false)
             }
         }
         .onAppear {
@@ -145,11 +155,25 @@ struct MainWindowView: View {
             focusCycleMonitor = nil
             quickSearchKeyMonitor?.stop()
             quickSearchKeyMonitor = nil
+            focusState.isQuickSearchOpen = false
+            quickSearchFlow.isPresented = false
         }
     }
 
     private var hasComposer: Bool {
         !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
+    }
+
+    /// Whether the composer's OK quick-reply button is a Tab-cycle stop
+    /// (issue #268): shown and enabled only while a root session is
+    /// selected, not recording, not in inline Side Question mode, and the
+    /// target is not waking or sending.
+    private var hasQuickReply: Bool {
+        guard let entry = viewModel.selectedEntry else { return false }
+        if case .recording = viewModel.voiceInputState { return false }
+        return hasComposer
+            && !viewModel.isInlineSideQuestionComposerActive
+            && viewModel.canSendQuickReply(for: entry.key)
     }
 
     private var hasSubagentTree: Bool {
@@ -179,6 +203,7 @@ struct MainWindowView: View {
             hasComposer: { hasComposer },
             hasSidebar: { viewModel.isSidebarVisible },
             hasSubagentTree: { hasSubagentTree },
+            hasQuickReply: { hasQuickReply },
             activateVoiceButton: {
                 // Space/Return on the mic button (issue #119): start a
                 // recording, or stop the running one — the clip shows at
@@ -210,11 +235,37 @@ struct MainWindowView: View {
         )
     }
 
+    /// Live AppKit + SwiftUI modal guard shared by both `QuickSearchKeyMonitor`
+    /// and the menu-triggered `openQuickSearch()` path so quick search never
+    /// opens behind a sheet, confirmation dialog, or modal panel.
+    private var isModalPresented: Bool {
+        guard let window = NSApp.mainWindow,
+              NSApp.keyWindow === window,
+              window.attachedSheet == nil,
+              NSApp.modalWindow == nil
+        else { return true }
+        return newSessionFlow.isPresented
+            || viewModel.pendingRetireBot != nil
+            || viewModel.pendingModelSwitch != nil
+    }
+
+    /// Unwraps AppKit's shared window field editor (`NSTextView` with
+    /// `isFieldEditor == true`) to its owning control (`delegate`, typically an
+    /// `NSTextField`), because opening the quick-search `TextField` rebinds the
+    /// same shared field editor to the overlay's own field.
+    private static func restorableFirstResponder(for responder: NSResponder?) -> NSResponder? {
+        guard let responder else { return nil }
+        if let textView = responder as? NSTextView, textView.isFieldEditor {
+            return textView.delegate as? NSResponder
+        }
+        return responder
+    }
+
     private func installQuickSearchKeyMonitor() {
         guard quickSearchKeyMonitor == nil else { return }
         quickSearchKeyMonitor = QuickSearchKeyMonitor(
             focusState: focusState,
-            isModalPresented: { newSessionFlow.isPresented },
+            isModalPresented: { isModalPresented },
             open: { openQuickSearch() },
             moveSelection: { delta in
                 let count = quickSearchState.results(in: viewModel.allSearchableEntries).count
@@ -231,28 +282,62 @@ struct MainWindowView: View {
     }
 
     private func openQuickSearch() {
-        guard !quickSearchState.isPresented, !newSessionFlow.isPresented else { return }
+        guard !quickSearchState.isPresented, !isModalPresented else { return }
         let window = NSApp.mainWindow
-        let currentAppFocus: AppFocusTarget? = (window?.firstResponder is ComposerTextView)
-            ? .composer
-            : (appFocus ?? focusState.appFocus)
+        let rawFirstResponder = window?.firstResponder
+        let isComposerResponder = rawFirstResponder is ComposerTextView
+        let isOtherEditableField = !isComposerResponder
+            && QuickSearchKeyMonitor.isEditableTextResponder(rawFirstResponder)
+        // Always read live `focusState.appFocus` (never captured `@FocusState`,
+        // issues #123/#131) because this runs from an escaping NSEvent monitor.
+        let currentAppFocus: AppFocusTarget?
+        let wasVoiceButtonFocused: Bool
+        let priorTraceControl: ActivityTraceControlID?
+        if isComposerResponder {
+            currentAppFocus = .composer
+            wasVoiceButtonFocused = false
+            priorTraceControl = nil
+        } else if isOtherEditableField {
+            currentAppFocus = nil
+            wasVoiceButtonFocused = false
+            priorTraceControl = nil
+        } else {
+            currentAppFocus = focusState.appFocus
+            wasVoiceButtonFocused = focusState.isVoiceButtonFocused
+            priorTraceControl = focusState.focusedActivityTraceControl
+        }
+        let restorableResponder: NSResponder? = (currentAppFocus == nil
+            && !wasVoiceButtonFocused
+            && priorTraceControl == nil)
+            ? Self.restorableFirstResponder(for: rawFirstResponder)
+            : nil
         quickSearchPriorFocus = QuickSearchPriorFocus(
             appFocus: currentAppFocus,
-            isVoiceButtonFocused: focusState.isVoiceButtonFocused,
-            activityTraceControl: focusState.focusedActivityTraceControl,
-            firstResponder: window?.firstResponder
+            isVoiceButtonFocused: wasVoiceButtonFocused,
+            activityTraceControl: priorTraceControl,
+            firstResponder: restorableResponder
         )
+        // Clear transient focus rings behind the overlay so they never stay
+        // lit while quick search is open or leak if confirmation lands on nil.
+        focusState.clearVoiceButtonFocus()
+        focusState.clearActivityTraceFocus()
+        focusState.appFocus = nil
+        appFocus = nil
         focusState.isQuickSearchOpen = true
+        quickSearchFlow.isPresented = true
         quickSearchState.open()
     }
 
-    private func dismissQuickSearch() {
+    private func dismissQuickSearch(restoreFocus: Bool = true) {
         guard quickSearchState.isPresented else { return }
         let prior = quickSearchPriorFocus
         quickSearchPriorFocus = nil
         quickSearchState.dismiss()
         focusState.isQuickSearchOpen = false
-        restoreFocusAfterDismiss(prior)
+        quickSearchFlow.isPresented = false
+        if restoreFocus {
+            restoreFocusAfterDismiss(prior)
+        }
     }
 
     private func confirmQuickSearchSelection(_ entry: SidebarEntry) {
@@ -260,20 +345,30 @@ struct MainWindowView: View {
         quickSearchPriorFocus = nil
         quickSearchState.dismiss()
         focusState.isQuickSearchOpen = false
+        quickSearchFlow.isPresented = false
         guard viewModel.select(key: entry.key, in: entry.kind) else {
             restoreFocusAfterDismiss(prior)
             return
         }
-        if prior?.appFocus == .composer && hasComposer {
+        focusState.clearVoiceButtonFocus()
+        focusState.clearActivityTraceFocus()
+        let target = QuickSearchFocusLogic.confirmTarget(
+            priorAppFocus: prior?.appFocus,
+            hasComposer: hasComposer,
+            hasSidebar: viewModel.isSidebarVisible
+        )
+        switch target {
+        case .composer:
             appFocus = .composer
             focusState.appFocus = .composer
-        } else if viewModel.isSidebarVisible {
-            appFocus = .sidebar
-            focusState.appFocus = .sidebar
-        } else if hasComposer {
-            appFocus = .composer
-            focusState.appFocus = .composer
-        } else {
+            if case .idle = viewModel.voiceInputState {
+                viewModel.requestInputFocus()
+            }
+        case let other?:
+            NSApp.mainWindow?.makeFirstResponder(nil)
+            appFocus = other
+            focusState.appFocus = other
+        case nil:
             NSApp.mainWindow?.makeFirstResponder(nil)
             appFocus = nil
             focusState.appFocus = nil
@@ -282,46 +377,72 @@ struct MainWindowView: View {
 
     private func restoreFocusAfterDismiss(_ prior: QuickSearchPriorFocus?) {
         let window = NSApp.mainWindow
-        if let control = prior?.activityTraceControl,
-           focusState.activityTraceControls.contains(control)
-        {
+        let restorableView: NSView? = {
+            guard let view = prior?.firstResponder as? NSView, view.window === window else {
+                return nil
+            }
+            return view
+        }()
+        let resolution = QuickSearchFocusLogic.dismissTarget(
+            priorAppFocus: prior?.appFocus,
+            wasVoiceButtonFocused: prior?.isVoiceButtonFocused == true,
+            priorTraceControl: prior?.activityTraceControl,
+            hasRestorableFirstResponder: restorableView != nil,
+            hasComposer: hasComposer,
+            hasSidebar: viewModel.isSidebarVisible,
+            hasSubagentTree: hasSubagentTree,
+            hasQuickReply: hasQuickReply,
+            availableTraceControls: focusState.activityTraceControls
+        )
+        switch resolution {
+        case .activityTrace(let control):
+            window?.makeFirstResponder(nil)
             focusState.focusActivityTrace(control)
+            appFocus = nil
+        case .appFocus(let target):
+            focusState.clearVoiceButtonFocus()
+            focusState.clearActivityTraceFocus()
+            if target == .voiceButton {
+                focusState.isVoiceButtonFocused = true
+                window?.makeFirstResponder(nil)
+            } else if target == .quickReplyButton || target == .sidebar || target == .subagentTree {
+                window?.makeFirstResponder(nil)
+            }
+            appFocus = target
+            focusState.appFocus = target
+            if target == .composer, case .idle = viewModel.voiceInputState {
+                viewModel.requestInputFocus()
+            }
+        case .firstResponder:
+            focusState.clearVoiceButtonFocus()
+            focusState.clearActivityTraceFocus()
+            appFocus = nil
+            focusState.appFocus = nil
+            window?.makeFirstResponder(nil)
+            guard let view = restorableView else { return }
+            // Defer until SwiftUI finishes unmounting QuickSearchOverlayView so
+            // the overlay's TextField teardown does not release or re-clobber
+            // the shared AppKit field editor after we restore it.
+            let focusState = self.focusState
+            DispatchQueue.main.async { [weak window, weak view] in
+                guard let window, let view,
+                      view.window === window,
+                      window === NSApp.keyWindow,
+                      window.attachedSheet == nil,
+                      NSApp.modalWindow == nil,
+                      !focusState.isQuickSearchOpen,
+                      focusState.appFocus == nil,
+                      !focusState.isVoiceButtonFocused,
+                      focusState.focusedActivityTraceControl == nil
+                else { return }
+                window.makeFirstResponder(view)
+            }
+        case .clear:
+            focusState.clearVoiceButtonFocus()
+            focusState.clearActivityTraceFocus()
             window?.makeFirstResponder(nil)
             appFocus = nil
-            return
+            focusState.appFocus = nil
         }
-        if prior?.isVoiceButtonFocused == true && hasComposer {
-            focusState.clearActivityTraceFocus()
-            focusState.isVoiceButtonFocused = true
-            focusState.appFocus = .voiceButton
-            window?.makeFirstResponder(nil)
-            appFocus = .voiceButton
-            return
-        }
-        if let target = prior?.appFocus {
-            let targetAvailable: Bool
-            switch target {
-            case .composer: targetAvailable = hasComposer
-            case .sidebar: targetAvailable = viewModel.isSidebarVisible
-            case .subagentTree: targetAvailable = hasSubagentTree
-            case .voiceButton: targetAvailable = hasComposer
-            case .activityTrace: targetAvailable = false
-            }
-            if targetAvailable {
-                appFocus = target
-                focusState.appFocus = target
-                return
-            }
-        }
-        if let responder = prior?.firstResponder,
-           let view = responder as? NSView,
-           view.window === window
-        {
-            window?.makeFirstResponder(responder)
-            return
-        }
-        window?.makeFirstResponder(nil)
-        appFocus = nil
-        focusState.appFocus = nil
     }
 }

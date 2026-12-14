@@ -55,7 +55,8 @@ final class AppRuntime {
         guard let vm = self.viewModel else { return }
         // Ctrl+Tab toggles the sidebar list (issue #24); installed here so it
         // works no matter which view has focus, the composer included.
-        self.listToggleMonitor = ListToggleKeyMonitor {
+        self.listToggleMonitor = ListToggleKeyMonitor { [weak self] in
+            guard let self, !self.quickSearchFlow.isPresented else { return }
             vm.toggleVisibleList()
         }
         // Cmd+N quick-creates and Cmd+Shift+N opens the options sheet
@@ -68,12 +69,15 @@ final class AppRuntime {
                 self?.newSessionFlow.present()
             },
             isOptionsSheetPresented: { [weak self] in
-                self?.newSessionFlow.isPresented ?? false
+                (self?.newSessionFlow.isPresented ?? false)
+                    || (self?.quickSearchFlow.isPresented ?? false)
             }
         )
         // Cmd+K focuses the composer and opens the slash popover on an empty
-        // draft (issue #94).
-        self.composerFocusMonitor = ComposerFocusKeyMonitor {
+        // draft (issue #94); inert while quick search is open so it cannot
+        // steal focus or insert `/` behind the overlay.
+        self.composerFocusMonitor = ComposerFocusKeyMonitor { [weak self] in
+            guard let self, !self.quickSearchFlow.isPresented else { return }
             vm.requestInputFocus()
             if vm.currentDraft.isEmpty {
                 vm.currentDraft = "/"
@@ -304,11 +308,21 @@ private struct SidebarMenuItems: View {
     }
 
     var body: some View {
+        // Routed through QuickSearchKeyMonitor (exact Cmd+F and bare F ahead
+        // of menu matching), so the item carries no key equivalent — AppKit's
+        // lenient menu matching would otherwise fire on Cmd+Option+F /
+        // Cmd+Shift+F or during modal sheets (same single-owner pattern as
+        // NewSessionKeyMonitor, issue #62) and would contend with macOS
+        // Ctrl+Cmd+F full screen.
         Button("Find Bot or Session…") {
             quickSearchFlow.requestOpen()
         }
-        .keyboardShortcut("f", modifiers: .command)
-        .disabled(viewModel == nil)
+        .disabled(
+            viewModel == nil
+                || newSessionFlow.isPresented
+                || viewModel?.pendingRetireBot != nil
+                || viewModel?.pendingModelSwitch != nil
+        )
 
         Divider()
 

@@ -241,3 +241,87 @@ func escapeWhileIdleOnlyHandlesLeavingTheVoiceButton(current: AppFocusTarget?) {
         voiceInputState: .recording(targetKey: "bot-alpha", startedAt: Date()), current: .activityTrace
     ) == .cancelRecording)
 }
+
+// MARK: - OK quick reply stop in Tab cycle (issue #268)
+
+@Test func quickReplySitsBetweenVoiceButtonAndSidebar() {
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: true, hasQuickReply: true) == .quickReplyButton)
+    #expect(AppFocusCycle.next(from: .quickReplyButton, hasComposer: true, hasQuickReply: true) == .sidebar)
+    #expect(AppFocusCycle.previous(from: .sidebar, hasComposer: true, hasQuickReply: true) == .quickReplyButton)
+    #expect(AppFocusCycle.previous(from: .quickReplyButton, hasComposer: true, hasQuickReply: true) == .voiceButton)
+    #expect(AppFocusCycle.next(from: .composer, hasComposer: true, hasQuickReply: true) == .voiceButton)
+}
+
+@Test func quickReplyStopIsSkippedWhenUnavailable() {
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: true, hasQuickReply: false) == .sidebar)
+    #expect(AppFocusCycle.previous(from: .sidebar, hasComposer: true, hasQuickReply: false) == .voiceButton)
+    // A stale focused OK (its button disappeared) re-enters at the composer.
+    #expect(AppFocusCycle.next(from: .quickReplyButton, hasComposer: true, hasQuickReply: false) == .composer)
+    #expect(AppFocusCycle.previous(from: .quickReplyButton, hasComposer: true, hasQuickReply: false) == .sidebar)
+}
+
+@Test func quickReplyNeedsAComposer() {
+    #expect(AppFocusCycle.next(from: .sidebar, hasComposer: false, hasQuickReply: true) == .sidebar)
+    #expect(AppFocusCycle.next(from: nil, hasComposer: false, hasQuickReply: true) == .sidebar)
+    #expect(AppFocusCycle.previous(from: .quickReplyButton, hasComposer: false, hasQuickReply: true) == .sidebar)
+}
+
+@Test func quickReplyKeepsItsPlaceAmongAllStops() {
+    let stops: [AppFocusTarget] = [.composer, .voiceButton, .quickReplyButton, .activityTrace, .subagentTree, .sidebar]
+    #expect(AppFocusCycle.next(
+        from: .voiceButton, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, hasQuickReply: true
+    ) == .quickReplyButton)
+    #expect(AppFocusCycle.next(
+        from: .quickReplyButton, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, hasQuickReply: true
+    ) == .activityTrace)
+    #expect(AppFocusCycle.previous(
+        from: .activityTrace, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, hasQuickReply: true
+    ) == .quickReplyButton)
+    for stop in stops {
+        #expect(
+            AppFocusCycle.previous(
+                from: AppFocusCycle.next(
+                    from: stop, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                    hasActivityTrace: true, hasQuickReply: true
+                ),
+                hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                hasActivityTrace: true, hasQuickReply: true
+            ) == stop
+        )
+    }
+}
+
+// Focusing the OK stop is only a focus move: Space / Return (keyCodes 49 /
+// 36) are not classified as a cycle action and never activate anything for
+// the quick reply stop — activation stays a click (or a native button
+// press), so focus alone cannot send.
+
+@Test func spaceOrReturnOnFocusedQuickReplyIsNotAnActivation() {
+    for keyCode in [49, 36] {
+        #expect(FocusCycleEscape.action(
+            keyCode: keyCode, hasModifiers: false, hasMarkedText: false,
+            hasActiveComposerPopover: false, voiceInputState: .idle, current: .quickReplyButton
+        ) == nil)
+        #expect(FocusCycleTab.kind(keyCode: keyCode, shift: false, hasOtherModifiers: false) == nil)
+    }
+    // While recording, Esc still cancels from anywhere — including a stale
+    // focused OK stop.
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false,
+        hasActiveComposerPopover: false,
+        voiceInputState: .recording(targetKey: "bot-alpha", startedAt: Date()),
+        current: .quickReplyButton
+    ) == .cancelRecording)
+}
+
+@Test func existingEscapeBehaviorIsUnchangedWithQuickReplyFocused() {
+    // Idle Esc does not treat the OK stop like the voice button: it stays
+    // unhandled by the cycle so native behavior applies.
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false,
+        hasActiveComposerPopover: false, voiceInputState: .idle, current: .quickReplyButton
+    ) == nil)
+}

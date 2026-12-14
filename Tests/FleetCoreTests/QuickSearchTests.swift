@@ -259,18 +259,20 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
         isAlreadyOpen: false
     ))
 
-    // Cmd+Shift+F / Cmd+Option+F do not open.
-    #expect(!QuickSearchKeyLogic.shouldOpen(
-        charactersIgnoringModifiers: "f",
-        commandPressed: true,
-        shiftPressed: true,
-        optionPressed: false,
-        controlPressed: false,
-        isRepeat: false,
-        isEditableTextFocused: false,
-        isModalPresented: false,
-        isAlreadyOpen: false
-    ))
+    // Cmd+Shift+F / Cmd+Option+F / Cmd+Control+F do not open.
+    for (shift, option, control) in [(true, false, false), (false, true, false), (false, false, true)] {
+        #expect(!QuickSearchKeyLogic.shouldOpen(
+            charactersIgnoringModifiers: "f",
+            commandPressed: true,
+            shiftPressed: shift,
+            optionPressed: option,
+            controlPressed: control,
+            isRepeat: false,
+            isEditableTextFocused: false,
+            isModalPresented: false,
+            isAlreadyOpen: false
+        ))
+    }
 
     // Modal sheet, key repeat, and already-open all block opening.
     #expect(!QuickSearchKeyLogic.shouldOpen(
@@ -569,4 +571,171 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
     #expect(vm.select(key: "bot-beta", in: .bots))
     #expect(vm.selectedEntry?.key == "bot-beta")
     #expect(store.load().selected == "bot-beta")
+}
+
+// MARK: - Focus restoration & cross-tab edge cases
+
+@Test func focusLogicRestoresQuickReplyButtonVoiceTraceComposerAndFieldFallback() {
+    let traceControl = ActivityTraceControlID.group("g-1")
+
+    // Activity trace takes precedence while still registered.
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .activityTrace,
+        wasVoiceButtonFocused: false,
+        priorTraceControl: traceControl,
+        hasRestorableFirstResponder: false,
+        hasComposer: true,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: true,
+        availableTraceControls: [traceControl]
+    ) == .activityTrace(traceControl))
+
+    // Gone trace control clears instead of restoring stale .activityTrace.
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .activityTrace,
+        wasVoiceButtonFocused: false,
+        priorTraceControl: traceControl,
+        hasRestorableFirstResponder: false,
+        hasComposer: true,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: true,
+        availableTraceControls: []
+    ) == .clear)
+
+    // Voice button restores when composer is still present.
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .voiceButton,
+        wasVoiceButtonFocused: true,
+        priorTraceControl: nil,
+        hasRestorableFirstResponder: false,
+        hasComposer: true,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: true,
+        availableTraceControls: []
+    ) == .appFocus(.voiceButton))
+
+    // OK quick reply button (PR #269) restores when available, clears when unavailable.
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .quickReplyButton,
+        wasVoiceButtonFocused: false,
+        priorTraceControl: nil,
+        hasRestorableFirstResponder: false,
+        hasComposer: true,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: true,
+        availableTraceControls: []
+    ) == .appFocus(.quickReplyButton))
+
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .quickReplyButton,
+        wasVoiceButtonFocused: false,
+        priorTraceControl: nil,
+        hasRestorableFirstResponder: false,
+        hasComposer: true,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: false,
+        availableTraceControls: []
+    ) == .clear)
+
+    // Non-composer TextField (BTW / subagent filter) restores via firstResponder fallback.
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: nil,
+        wasVoiceButtonFocused: false,
+        priorTraceControl: nil,
+        hasRestorableFirstResponder: true,
+        hasComposer: true,
+        hasSidebar: true,
+        hasSubagentTree: true,
+        hasQuickReply: true,
+        availableTraceControls: []
+    ) == .firstResponder)
+
+    // Confirm focus resolution: composer if opened from composer, else sidebar if visible, else composer, else nil.
+    #expect(QuickSearchFocusLogic.confirmTarget(priorAppFocus: .composer, hasComposer: true, hasSidebar: true) == .composer)
+    #expect(QuickSearchFocusLogic.confirmTarget(priorAppFocus: .sidebar, hasComposer: true, hasSidebar: true) == .sidebar)
+    #expect(QuickSearchFocusLogic.confirmTarget(priorAppFocus: .quickReplyButton, hasComposer: true, hasSidebar: true) == .sidebar)
+    #expect(QuickSearchFocusLogic.confirmTarget(priorAppFocus: .quickReplyButton, hasComposer: true, hasSidebar: false) == .composer)
+    #expect(QuickSearchFocusLogic.confirmTarget(priorAppFocus: .voiceButton, hasComposer: false, hasSidebar: false) == nil)
+}
+
+@MainActor
+@Test func searchableEntriesExcludeSubagentsAndCrossTabJumpMarksOutgoingSeenAndResetsChildView() async throws {
+    let dir = makeTempDir("pf-qs-vm-cross-subagent")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let t0 = isoDate("2026-12-14T10:00:00Z")
+    let t1 = isoDate("2026-12-14T10:05:00Z")
+    let rootFile = dir.appendingPathComponent("s-alpha.jsonl").path
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
+        {"name": "bot-cron", "sessionId": "s-cron", "status": "active", "labels": ["cron"]}
+    """#)
+
+    let sessions = [
+        DaemonSessionInfo(
+            activeSessionId: "w-alpha",
+            sessionId: "s-alpha",
+            hasLiveWorker: true,
+            lastActivityAt: t1,
+            sessionFile: rootFile
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "w-child",
+            sessionId: "s-child",
+            name: "worker-subagent",
+            hasLiveWorker: true,
+            lastActivityAt: t1,
+            rlmDepth: 1,
+            parentSessionPath: rootFile,
+            rlmChildId: "child-1"
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "w-cron",
+            sessionId: "s-cron",
+            hasLiveWorker: true,
+            lastActivityAt: t0
+        ),
+    ]
+
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    var initial = AppState(sidebarList: .bots)
+    initial.selected = "bot-alpha"
+    initial.lastSeenAt = ["bot-alpha": t0]
+    try store.save(initial)
+
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: StaticSessionLister(sessions: sessions)),
+        attacher: RecordingAttacher(),
+        sender: RecordingWakeSender(),
+        now: { t1 }
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+
+    // Subagent child sessions are never included in allSearchableEntries.
+    #expect(vm.allSearchableEntries.map(\.listID) == [
+        SidebarEntryID(.bots, "bot-alpha"),
+        SidebarEntryID(.cron, "bot-cron"),
+    ])
+
+    // Enter a subagent child on Bots, then jump cross-tab to Cron via quick search.
+    let childID = try #require(vm.selectedSubagentTree?.childNodes.first?.id)
+    vm.selectSubagentNode(childID)
+    #expect(vm.isViewingSubagentChild)
+
+    #expect(vm.select(key: "bot-cron", in: .cron))
+    #expect(vm.visibleList == .cron)
+    #expect(vm.selectedEntry?.key == "bot-cron")
+    #expect(!vm.isViewingSubagentChild)
+
+    // Outgoing row bot-alpha was marked seen before switching tabs, so a refresh does not mark it unread.
+    await vm.refreshNow()
+    #expect(vm.tabCounts(for: .bots).attention == 0)
+    #expect(store.load().lastSeenAt["bot-alpha"] == t1)
 }

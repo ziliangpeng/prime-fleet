@@ -45,7 +45,7 @@ public enum QuickSearchMatcher {
         if name.localizedCaseInsensitiveCompare(query) == .orderedSame {
             return .exact
         }
-        if name.range(of: query, options: [.caseInsensitive, .anchored]) != nil {
+        if name.range(of: query, options: [.caseInsensitive, .anchored], locale: .current) != nil {
             return .prefix
         }
         if name.localizedCaseInsensitiveContains(query) {
@@ -217,6 +217,73 @@ public enum QuickSearchKeyLogic {
             return .consumeNoOp
         }
 
+        return nil
+    }
+}
+
+/// Focus target to restore when dismissing quick search without activating a match
+/// (`requirements/ui/sidebar/quick-search.md`).
+public enum QuickSearchDismissFocus: Equatable, Sendable {
+    case activityTrace(ActivityTraceControlID)
+    case appFocus(AppFocusTarget)
+    case firstResponder
+    case clear
+}
+
+/// Pure focus-resolution rules for closing quick search on dismiss or confirm
+/// (`requirements/ui/sidebar/quick-search.md`).
+public enum QuickSearchFocusLogic {
+    /// Resolves which focus target to restore when quick search is dismissed
+    /// without selecting a row.
+    public static func dismissTarget(
+        priorAppFocus: AppFocusTarget?,
+        wasVoiceButtonFocused: Bool,
+        priorTraceControl: ActivityTraceControlID?,
+        hasRestorableFirstResponder: Bool,
+        hasComposer: Bool,
+        hasSidebar: Bool,
+        hasSubagentTree: Bool,
+        hasQuickReply: Bool,
+        availableTraceControls: [ActivityTraceControlID]
+    ) -> QuickSearchDismissFocus {
+        if let control = priorTraceControl, availableTraceControls.contains(control) {
+            return .activityTrace(control)
+        }
+        if wasVoiceButtonFocused && hasComposer {
+            return .appFocus(.voiceButton)
+        }
+        if let target = priorAppFocus {
+            let available: Bool
+            switch target {
+            case .composer: available = hasComposer
+            case .sidebar: available = hasSidebar
+            case .subagentTree: available = hasSubagentTree
+            case .voiceButton: available = hasComposer
+            case .quickReplyButton: available = hasQuickReply
+            case .activityTrace: available = false
+            }
+            if available {
+                return .appFocus(target)
+            }
+        }
+        return hasRestorableFirstResponder ? .firstResponder : .clear
+    }
+
+    /// Resolves which focus target receives focus after confirming a result.
+    public static func confirmTarget(
+        priorAppFocus: AppFocusTarget?,
+        hasComposer: Bool,
+        hasSidebar: Bool
+    ) -> AppFocusTarget? {
+        if priorAppFocus == .composer && hasComposer {
+            return .composer
+        }
+        if hasSidebar {
+            return .sidebar
+        }
+        if hasComposer {
+            return .composer
+        }
         return nil
     }
 }
