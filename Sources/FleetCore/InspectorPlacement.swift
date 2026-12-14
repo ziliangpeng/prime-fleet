@@ -19,6 +19,8 @@ public enum InspectorPlacement: Equatable, Sendable {
     public static let topMaxHeightFraction: CGFloat = 0.40
     /// Conversation height preserved below the top inspector strip at supported window heights.
     public static let topReservedConversationHeight: CGFloat = 300
+    /// Bottom hairline height separating the top inspector strip from the conversation.
+    public static let topDividerHeight: CGFloat = 1
 
     /// Places the inspector on the right only when the window is at least 900 pt wide
     /// and at least as wide as it is tall; otherwise places it above the conversation.
@@ -26,10 +28,11 @@ public enum InspectorPlacement: Equatable, Sendable {
         (windowWidth >= trailingMinWindowWidth && windowWidth >= windowHeight) ? .trailing : .top
     }
 
-    /// Maximum height for a populated top inspector strip in a main pane of `paneHeight` points.
+    /// Maximum height for a populated top inspector strip in a main pane of `paneHeight` points,
+    /// reserving both the 1 pt bottom hairline and the minimum conversation height.
     public static func maxTopHeight(paneHeight: CGFloat) -> CGFloat {
         let proportional = floor(paneHeight * topMaxHeightFraction)
-        let leavingConversation = paneHeight - topReservedConversationHeight
+        let leavingConversation = paneHeight - topReservedConversationHeight - topDividerHeight
         return max(topMinHeight, min(topMaxHeight, min(proportional, leavingConversation)))
     }
 }

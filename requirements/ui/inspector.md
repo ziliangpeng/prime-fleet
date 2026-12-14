@@ -37,7 +37,7 @@ Top placement (window width < 900 pt or width < height):
 ```
 
 - **Responsive placement**: placed as a trailing column on the right side of the main pane when window width >= 900 pt and window width >= window height; otherwise placed as a top strip above the conversation inside the main pane column while the sidebar stays on the left. Placement depends only on window dimensions, not sidebar visibility.
-- **Top-strip sizing**: height adapts to the rendered tree rows up to `max(132, min(320, floor(0.40 * paneHeight), paneHeight - 300))` pt, scrolling internally once the cap is reached so the conversation keeps at least 300 pt at supported window heights (>= 480 pt). When the session has no subagents, the top strip uses a compact 44 pt empty state.
+- **Top-strip sizing**: height adapts to the rendered tree rows up to `max(132, min(320, floor(0.40 * paneHeight), paneHeight - 300 - 1))` pt (accounting for the 1 pt bottom hairline), scrolling internally once the cap is reached so the conversation keeps at least 300 pt at supported window heights (>= 480 pt). When the session has no subagents, the top strip uses a compact 44 pt empty state.
 - **Tabs**: `Subagents` ([Subagent tree](inspector/subagent-tree.md)) in both placements; `BTW` ([Side questions](side-questions.md)) in trailing placement only.
 - **Resize handle**: available in trailing placement only; dragging the leading edge resizes the panel between 200 pt and 480 pt (default 260 pt), persisted in `state.json` ([Persistence](../system/persistence.md)). Top placement has no height drag handle, does not read or rewrite the persisted width, and replaces the drag strip with a 1 pt bottom hairline.
 
@@ -73,7 +73,7 @@ None.
 
 ## 7. Related components
 
-- [UI architecture](../ui.md) — three-column window layout and selection rules.
+- [UI architecture](../ui.md) — window layout and selection rules.
 - [Subagent tree](inspector/subagent-tree.md) — `Subagents` tab contents.
 - [Side questions](side-questions.md) — `BTW` tab contents.
 - [Status line](status-line.md) — `⑂` toggle trigger.

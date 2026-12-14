@@ -150,11 +150,11 @@ struct SideQuestionInlineCard: View {
 
 struct SideQuestionInspector<Subagents: View>: View {
     let viewModel: FleetViewModel
+    let placement: InspectorPlacement
     @ViewBuilder let subagents: () -> Subagents
 
     private var showsTabs: Bool {
-        viewModel.effectiveSideQuestionLayout == .panel && viewModel.selectedEntry != nil
-            && !viewModel.isViewingSubagentChild
+        viewModel.showsInspectorTabs(for: placement)
     }
 
     var body: some View {

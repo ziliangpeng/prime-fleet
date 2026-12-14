@@ -176,11 +176,15 @@ struct QuietInstrumentInspectorView: View {
                     }
                 }
                 .onChange(of: placement) { _, _ in
-                    scrollActiveRowIntoView(proxy: proxy)
-                }
-                .onChange(of: maxTopHeight) { _, _ in
-                    if placement == .top {
+                    DispatchQueue.main.async {
                         scrollActiveRowIntoView(proxy: proxy)
+                    }
+                }
+                .onChange(of: maxTopHeight) { oldMax, newMax in
+                    if placement == .top, isTreeFocused, newMax < oldMax {
+                        DispatchQueue.main.async {
+                            scrollActiveRowIntoView(proxy: proxy)
+                        }
                     }
                 }
                 .onChange(of: tree.id) { _, _ in

@@ -14,7 +14,7 @@ UI for asking ephemeral side questions against live session context without inte
 - Does not own: `Cmd+B` global binding and Esc precedence order → [Keyboard](keyboard.md).
 - Does not own: slate-teal accent hex values (`#0D9488` / `#2DD4BF`) → [Visual design](visual-design.md).
 - Does not own: `/btw` status-line button placement → [Status line](status-line.md).
-- Does not own: `BTW` tab hosting inside the inspector column → [Inspector](inspector.md).
+- Does not own: `BTW` tab hosting inside the inspector → [Inspector](inspector.md).
 - Does not own: `sideQuestionLayoutMode` persistence key → [Persistence](../system/persistence.md).
 - Does not own: wire protocol, thread state isolation, single in-flight submit guard, and omission of Agent Effort prefix → [Side questions system](../system/side-questions.md), [Agent Effort](../system/agent-effort.md).
 
@@ -41,7 +41,7 @@ Panel layout (inspector BTW tab, trailing placement):
 ```
 
 - **Inline card**: dismissible card above the composer with rendered Markdown, a teal left rule ([Visual design](visual-design.md)), and the label `not saved to main context`. Includes `Stop`, `Clear`, `Promote to panel`, and `Dismiss`.
-- **Inspector BTW tab**: second tab in the right inspector next to `Subagents` (no extra column added; see [Inspector](inspector.md)), containing the thread, `Stop` and `Clear` actions, `Move inline`, and a dedicated bottom input.
+- **Inspector BTW tab**: second tab in the trailing inspector next to `Subagents` (no extra column added; see [Inspector](inspector.md)), containing the thread, `Stop` and `Clear` actions, `Move inline`, and a dedicated bottom input.
 - **Layout preference**: `sideQuestionLayoutMode` (`inline` by default, including for older state files, or `panel`; persisted in [Persistence](../system/persistence.md)).
 
 ## 3. States and transitions
