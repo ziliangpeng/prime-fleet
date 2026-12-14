@@ -377,6 +377,13 @@ private final class ControlledSender: SessionSender, @unchecked Sendable {
         let mode: SendMode
     }
 
+    struct SideQuestionStart: Equatable, Sendable {
+        let activeSessionId: String
+        let runId: String
+        let question: String
+        let previousTurns: [SideQuestionPreviousTurn]
+    }
+
     private let lock = NSLock()
     private var records: [SentRecord] = []
     private var sendGate: CheckedContinuation<Void, Error>?
@@ -388,7 +395,11 @@ private final class ControlledSender: SessionSender, @unchecked Sendable {
     private var holdNextWake = false
     private var defaultWakeID = "w-woken"
 
+    private var sideStarts: [SideQuestionStart] = []
+    private var sideStreams: [String: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation] = [:]
+
     var sent: [SentRecord] { lock.withLock { records } }
+    var sideQuestionStarts: [SideQuestionStart] { lock.withLock { sideStarts } }
 
     func setHoldNextSend(_ hold: Bool) {
         lock.withLock { holdNextSend = hold }
@@ -486,20 +497,146 @@ private final class ControlledSender: SessionSender, @unchecked Sendable {
         }
         return fallback
     }
+
+    func startSideQuestion(
+        activeSessionId: String,
+        sideQuestionId: String,
+        question: String,
+        previousTurns: [SideQuestionPreviousTurn]
+    ) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
+        let (stream, continuation) = AsyncThrowingStream<SideQuestionTurn, Error>.makeStream()
+        lock.withLock {
+            sideStarts.append(
+                SideQuestionStart(
+                    activeSessionId: activeSessionId,
+                    runId: sideQuestionId,
+                    question: question,
+                    previousTurns: previousTurns
+                )
+            )
+            sideStreams[sideQuestionId] = continuation
+        }
+        return stream
+    }
+
+    func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws {
+        emitSideQuestion(runId: sideQuestionId, answer: "", status: .cancelled)
+    }
+
+    func emitSideQuestion(
+        runId: String,
+        answer: String,
+        status: SideQuestionStatus,
+        errorMessage: String? = nil
+    ) {
+        let (question, continuation): (String?, AsyncThrowingStream<SideQuestionTurn, Error>.Continuation?) =
+            lock.withLock {
+                let q = sideStarts.first { $0.runId == runId }?.question
+                let cont = status == .running ? sideStreams[runId] : sideStreams.removeValue(forKey: runId)
+                return (q, cont)
+            }
+        guard let question, let continuation else { return }
+        continuation.yield(
+            SideQuestionTurn(
+                id: runId,
+                question: question,
+                answer: answer,
+                status: status,
+                errorMessage: errorMessage
+            )
+        )
+        if status != .running {
+            continuation.finish()
+        }
+    }
+}
+
+private final class ControlledVoiceTranscriber: VoiceTranscribing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var holdNext = false
+    private var gate: CheckedContinuation<String, Error>?
+    private var started: CheckedContinuation<Void, Never>?
+    private var defaultResult: Result<String, Error> = .success("fake transcript")
+
+    func setHoldNext(_ hold: Bool, defaultResult: Result<String, Error> = .success("fake transcript")) {
+        lock.withLock {
+            holdNext = hold
+            self.defaultResult = defaultResult
+        }
+    }
+
+    func waitForStart() async {
+        await withCheckedContinuation { cont in
+            lock.withLock {
+                if gate != nil {
+                    cont.resume()
+                } else {
+                    started = cont
+                }
+            }
+        }
+    }
+
+    func complete(result: Result<String, Error>) {
+        let continuation: CheckedContinuation<String, Error>? = lock.withLock {
+            defer { gate = nil }
+            return gate
+        }
+        switch result {
+        case .success(let text): continuation?.resume(returning: text)
+        case .failure(let error): continuation?.resume(throwing: error)
+        }
+    }
+
+    func transcribe(audioURL: URL, config: VoiceInputConfig) async throws -> String {
+        let (shouldHold, fallback): (Bool, Result<String, Error>) = lock.withLock {
+            let hold = holdNext
+            holdNext = false
+            return (hold, defaultResult)
+        }
+        if shouldHold {
+            return try await withCheckedThrowingContinuation { cont in
+                let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+                    gate = cont
+                    defer { started = nil }
+                    return started
+                }
+                waiter?.resume()
+            }
+        }
+        return try fallback.get()
+    }
 }
 
 private final class StreamingAttacher: SessionAttacher, @unchecked Sendable {
     private final class ReadyHandle: AttachedSessionHandle, @unchecked Sendable {
         let onStart: @Sendable () -> Void
-        init(onStart: @escaping @Sendable () -> Void) { self.onStart = onStart }
+        let onDetach: @Sendable () -> Void
+        init(
+            onStart: @escaping @Sendable () -> Void,
+            onDetach: @escaping @Sendable () -> Void = {}
+        ) {
+            self.onStart = onStart
+            self.onDetach = onDetach
+        }
         func startDeliveringEvents() { onStart() }
-        func detach() async {}
+        func detach() async { onDetach() }
     }
 
     private let lock = NSLock()
+    private let messagesBySession: [String: [JSONValue]]
     private var handlers: [String: @Sendable (DaemonEventFrame) -> Void] = [:]
     private var started: Set<String> = []
     private var waiters: [String: CheckedContinuation<Void, Never>] = [:]
+    private var attached: [String] = []
+    private var detached: [String] = []
+
+    init(messagesBySession: [String: [JSONValue]] = [:]) {
+        self.messagesBySession = messagesBySession
+    }
+
+    var attachedIDs: [String] { lock.withLock { attached } }
+    var detachedIDs: [String] { lock.withLock { detached } }
 
     func attach(
         activeSessionId: String,
@@ -507,21 +644,30 @@ private final class StreamingAttacher: SessionAttacher, @unchecked Sendable {
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
-        lock.withLock { handlers[activeSessionId] = onEvent }
-        let handle = ReadyHandle { [weak self] in
-            guard let self else { return }
-            let waiter: CheckedContinuation<Void, Never>? = self.lock.withLock {
-                self.started.insert(activeSessionId)
-                return self.waiters.removeValue(forKey: activeSessionId)
-            }
-            waiter?.resume()
+        lock.withLock {
+            handlers[activeSessionId] = onEvent
+            attached.append(activeSessionId)
         }
+        let handle = ReadyHandle(
+            onStart: { [weak self] in
+                guard let self else { return }
+                let waiter: CheckedContinuation<Void, Never>? = self.lock.withLock {
+                    self.started.insert(activeSessionId)
+                    return self.waiters.removeValue(forKey: activeSessionId)
+                }
+                waiter?.resume()
+            },
+            onDetach: { [weak self] in
+                guard let self else { return }
+                self.lock.withLock { self.detached.append(activeSessionId) }
+            }
+        )
         return AttachResult(
             snapshot: DaemonSnapshot(
                 activeSessionId: activeSessionId,
                 sessionFile: nil,
                 snapshot: .object([:]),
-                messages: [],
+                messages: messagesBySession[activeSessionId] ?? [],
                 lastEventSequence: 0,
                 lastEventGeneration: "g0",
                 chunkCount: 0
@@ -1264,5 +1410,590 @@ private struct FakeSendError: Error, CustomStringConvertible {
     let persisted = store.load()
     #expect(persisted.pendingBalancedSessionIDs.contains("s-conv-l"))
     #expect(persisted.pendingBalancedSessionIDs.contains("s-conv-c"))
+}
+
+// MARK: - Hidden-tab wake non-hijack, standalone wake, voice, and BTW runtime moves & rebirth
+
+private func assistantSnapshotMessage(_ text: String) -> JSONValue {
+    .object([
+        "role": .string("assistant"),
+        "content": .array([
+            .object([
+                "type": .string("text"),
+                "text": .string(text),
+            ])
+        ]),
+    ])
+}
+
+@MainActor
+private func waitForCondition(_ predicate: () -> Bool) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(2)
+    while !predicate(), clock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return predicate()
+}
+
+private func writeVoiceEnabledState(
+    _ store: StateStore,
+    mutate: (inout AppState) -> Void = { _ in }
+) throws {
+    var state = AppState(sidebarList: .bots)
+    state.voiceInput = VoiceInputConfig(
+        endpointURL: "https://api.example.com/v1/audio/transcriptions",
+        model: "whisper-1"
+    )
+    mutate(&state)
+    try store.save(state)
+}
+
+@Test @MainActor func hiddenTabWakeDoesNotHijackVisibleConversationOrClearHiddenUnread() async throws {
+    let dir = makeTempDir("pf-bslc-hidden-wake")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let t0 = isoDate("2026-03-03T10:00:00Z")
+    let t1 = t0.addingTimeInterval(120)
+
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-offline", "sessionId": "s-off-1", "status": "active"},
+        {"name": "bot-stay", "sessionId": "s-stay", "status": "active"},
+        {"name": "bot-off-2", "sessionId": "s-off-2", "status": "active"}
+    """#)
+    let lister = StaticSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "w-stay", sessionId: "s-stay", activity: "idle", hasLiveWorker: true, lastActivityAt: t1),
+        DaemonSessionInfo(activeSessionId: "w-plain", sessionId: "s-plain", name: "plain-session", activity: "idle", hasLiveWorker: true, lastActivityAt: t0),
+    ])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    var seeded = AppState(sidebarList: .bots)
+    seeded.updateList(.bots, with: SidebarListState(selected: "bot-offline"))
+    seeded.longRunningList = SidebarListState(lastSeenAt: ["bot-offline": t0])
+    try store.save(seeded)
+
+    let attacher = StreamingAttacher(messagesBySession: [
+        "w-stay": [assistantSnapshotMessage("Visible stay transcript")],
+        "w-off-1": [assistantSnapshotMessage("Hidden woken transcript")],
+        "w-plain": [assistantSnapshotMessage("Plain session transcript")],
+        "w-off-2": [assistantSnapshotMessage("Second hidden woken transcript")],
+    ])
+    let sender = ControlledSender()
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(
+            fleetFile: fleetFile,
+            lister: lister,
+            offlineLastActivity: { sessionId in
+                sessionId == "s-off-1" ? t1 : t0
+            }
+        ),
+        attacher: attacher,
+        sender: sender,
+        now: { t1 }
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+
+    // 1. Offline bot moves from visible B to hidden L while its wake is in flight.
+    #expect(vm.visibleList == .bots)
+    #expect(vm.selectedKey == "bot-offline")
+    sender.setHoldNextWake(true, defaultID: "w-off-1")
+    let moveWakeTask = Task { await vm.wake("bot-offline") }
+    await sender.waitForWakeStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-offline", "sessionId": "s-off-1", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-stay", "sessionId": "s-stay", "status": "active"},
+        {"name": "bot-off-2", "sessionId": "s-off-2", "status": "active"}
+    """#)
+    await vm.refreshNow()
+
+    // Visible B falls back to bot-stay and attaches to w-stay; hidden L auto-selects bot-offline with unread attention.
+    #expect(vm.visibleList == .bots)
+    #expect(vm.selectedKey == "bot-stay")
+    await attacher.waitForStart(activeSessionId: "w-stay")
+    #expect(vm.connectionState == .attached)
+    #expect(vm.conversation.activeSessionId == "w-stay")
+    #expect(vm.tabCounts(for: .longRunning) == SidebarTabCounts(attention: 1, running: 0, total: 1))
+
+    // Resolve the hidden wake while user remains on B viewing bot-stay.
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "w-stay", sessionId: "s-stay", activity: "idle", hasLiveWorker: true, lastActivityAt: t1),
+        DaemonSessionInfo(activeSessionId: "w-plain", sessionId: "s-plain", name: "plain-session", activity: "idle", hasLiveWorker: true, lastActivityAt: t0),
+        DaemonSessionInfo(activeSessionId: "w-off-1", sessionId: "s-off-1", activity: "idle", hasLiveWorker: true, lastActivityAt: t1),
+    ])
+    sender.completeWake(activeSessionId: "w-off-1")
+    await moveWakeTask.value
+    await vm.refreshNow()
+
+    // Visible pane MUST stay attached to w-stay and hidden tab L MUST keep its unread count.
+    #expect(vm.visibleList == .bots)
+    #expect(vm.selectedKey == "bot-stay")
+    #expect(vm.connectionState == .attached)
+    #expect(vm.conversation.activeSessionId == "w-stay")
+    #expect(!attacher.attachedIDs.contains("w-off-1"))
+    #expect(!attacher.detachedIDs.contains("w-stay"))
+    let visibleTexts = vm.conversation.items.compactMap { item -> String? in
+        if case let .assistant(msg) = item { return msg.text }
+        return nil
+    }
+    #expect(visibleTexts == ["Visible stay transcript"])
+    #expect(vm.tabCounts(for: .longRunning) == SidebarTabCounts(attention: 1, running: 0, total: 1))
+
+    // Switching to L now attaches to the woken session and clears its unread count.
+    vm.setVisibleList(.longRunning)
+    await attacher.waitForStart(activeSessionId: "w-off-1")
+    #expect(vm.selectedKey == "bot-offline")
+    #expect(vm.connectionState == .attached)
+    #expect(vm.conversation.activeSessionId == "w-off-1")
+    #expect(!vm.isWaking("bot-offline"))
+    #expect(vm.tabCounts(for: .longRunning) == SidebarTabCounts(attention: 0, running: 0, total: 1))
+
+    // 2. User manually switches tabs (B -> S) while a wake is in flight on B (no label move).
+    vm.setVisibleList(.bots)
+    vm.select("bot-off-2")
+    #expect(vm.selectedKey == "bot-off-2")
+    sender.setHoldNextWake(true, defaultID: "w-off-2")
+    let tabSwitchWakeTask = Task { await vm.wake("bot-off-2") }
+    await sender.waitForWakeStart()
+
+    vm.setVisibleList(.sessions)
+    await attacher.waitForStart(activeSessionId: "w-plain")
+    #expect(vm.connectionState == .attached)
+    #expect(vm.conversation.activeSessionId == "w-plain")
+
+    sender.completeWake(activeSessionId: "w-off-2")
+    await tabSwitchWakeTask.value
+    #expect(vm.visibleList == .sessions)
+    #expect(vm.selectedKey == "s-plain")
+    #expect(vm.connectionState == .attached)
+    #expect(vm.conversation.activeSessionId == "w-plain")
+    #expect(!attacher.attachedIDs.contains("w-off-2"))
+    #expect(!attacher.detachedIDs.contains("w-plain"))
+
+    // 3. Last offline bot moves out of visible B to hidden C mid-wake, leaving B empty (selectedEntry == nil).
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-last", "sessionId": "s-last", "status": "active"}
+    """#)
+    lister.setSessions([])
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    #expect(vm.selectedKey == "bot-last")
+
+    sender.setHoldNextWake(true, defaultID: "w-last")
+    let emptyTabWakeTask = Task { await vm.wake("bot-last") }
+    await sender.waitForWakeStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-last", "sessionId": "s-last", "status": "active", "labels": ["cron"]}
+    """#)
+    await vm.refreshNow()
+    #expect(vm.visibleList == .bots)
+    #expect(vm.selectedEntry == nil)
+    #expect(vm.connectionState == .none)
+
+    sender.completeWake(activeSessionId: "w-last")
+    await emptyTabWakeTask.value
+    #expect(vm.visibleList == .bots)
+    #expect(vm.selectedEntry == nil)
+    #expect(vm.connectionState == .none)
+    #expect(vm.conversation.items.isEmpty)
+    #expect(!attacher.attachedIDs.contains("w-last"))
+}
+
+@Test @MainActor func standaloneWakeMigratesFailureAndCleanupAcrossTabsAndIsolatesRebirth() async throws {
+    let dir = makeTempDir("pf-bslc-standalone-wake")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-wake", "sessionId": "s-wake-1", "status": "active"},
+        {"name": "bot-wake-2", "sessionId": "s-w2-old", "status": "active", "labels": ["long-running"]}
+    """#)
+    let lister = StaticSessionLister(sessions: [])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let attacher = StreamingAttacher()
+    let sender = ControlledSender()
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: sender
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+
+    // 1. Standalone wake fails after bot moves B -> L: failure lands on L and activeWakeTasks/endWake clean up.
+    sender.setHoldNextWake(true)
+    let failWakeTask = Task { await vm.wake("bot-wake") }
+    await sender.waitForWakeStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-wake", "sessionId": "s-wake-1", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-wake-2", "sessionId": "s-w2-old", "status": "active", "labels": ["long-running"]}
+    """#)
+    await vm.refreshNow()
+    vm.setVisibleList(.longRunning)
+    vm.select("bot-wake")
+    #expect(vm.isWaking("bot-wake"))
+
+    sender.completeWake(error: FakeSendError(description: "daemon wake refused"))
+    await failWakeTask.value
+    #expect(!vm.isWaking("bot-wake"))
+    #expect(vm.wakeError(for: "bot-wake")?.contains("daemon wake refused") == true)
+
+    // Subsequent retry on L starts and succeeds cleanly (proving activeWakeTasks + wakeCoordinator cleaned up).
+    sender.setHoldNextWake(false, defaultID: "w-wake-retry")
+    await vm.wake("bot-wake")
+    #expect(!vm.isWaking("bot-wake"))
+    #expect(vm.wakeError(for: "bot-wake") == nil)
+    #expect(vm.selectedEntry?.isOnline == true)
+    #expect(vm.selectedEntry?.activeSessionId == "w-wake-retry")
+
+    // 2. Rebirth + move L -> C during failing standalone wake: no error or stuck waking state leaks to C.
+    vm.select("bot-wake-2")
+    sender.setHoldNextWake(true)
+    let rebornFailTask = Task { await vm.wake("bot-wake-2") }
+    await sender.waitForWakeStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-wake", "sessionId": "s-wake-1", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-wake-2", "sessionId": "s-w2-new", "status": "active", "labels": ["cron"]}
+    """#)
+    await vm.refreshNow()
+
+    sender.completeWake(error: FakeSendError(description: "old session wake error"))
+    await rebornFailTask.value
+    vm.setVisibleList(.cron)
+    #expect(!vm.isWaking("bot-wake-2"))
+    #expect(vm.wakeError(for: "bot-wake-2") == nil)
+    #expect(vm.selectedEntry?.isOnline == false)
+
+    // 3. Rebirth + move C -> B during succeeding standalone wake: stale live ID never attaches or marks reborn bot online.
+    sender.setHoldNextWake(true, defaultID: "w-stale-old")
+    let rebornSuccessTask = Task { await vm.wake("bot-wake-2") }
+    await sender.waitForWakeStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-wake", "sessionId": "s-wake-1", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-wake-2", "sessionId": "s-w2-newest", "status": "active"}
+    """#)
+    await vm.refreshNow()
+
+    sender.completeWake(activeSessionId: "w-stale-old")
+    await rebornSuccessTask.value
+    vm.setVisibleList(.bots)
+    #expect(!vm.isWaking("bot-wake-2"))
+    #expect(vm.wakeError(for: "bot-wake-2") == nil)
+    #expect(vm.selectedEntry?.isOnline == false)
+    #expect(!attacher.attachedIDs.contains("w-stale-old"))
+}
+
+@Test @MainActor func voiceRecordingTranscriptionAndOfflineWakeMigrateAcrossTabsAndIsolateRebirth() async throws {
+    let dir = makeTempDir("pf-bslc-voice-move")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let sendTime = isoDate("2026-03-04T12:00:00Z")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-voice", "sessionId": "s-voice-1", "status": "active"},
+        {"name": "bot-reborn-rec", "sessionId": "s-rec-1", "status": "active"},
+        {"name": "bot-reborn-tx", "sessionId": "s-tx-1", "status": "active"}
+    """#)
+    let lister = StaticSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "w-rec-1", sessionId: "s-rec-1", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "w-tx-1", sessionId: "s-tx-1", hasLiveWorker: true),
+    ])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try writeVoiceEnabledState(store) { $0.updateList(.bots, with: SidebarListState(selected: "bot-voice")) }
+
+    let recorder = FakeVoiceRecorder()
+    let transcriber = ControlledVoiceTranscriber()
+    let clipStore = VoiceClipStore(clipsDirectory: dir.appendingPathComponent("voice-clips", isDirectory: true))
+    let sender = ControlledSender()
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: NoopAttacher(),
+        sender: sender,
+        voiceRecorder: recorder,
+        voiceTranscriber: transcriber,
+        voiceClipStore: clipStore,
+        now: { sendTime }
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+
+    // 1. Offline voice recording: start on B (triggers wake), move B -> L while recording (voiceTarget + activeWakeTasks),
+    //    stop on L, move L -> C while transcribing (transcribingVoiceClips + activeWakeTasks), deliver on C after wake resolves.
+    sender.setHoldNextWake(true, defaultID: "w-voice-1")
+    transcriber.setHoldNext(true)
+    let offlineVoiceEntry = try #require(vm.selectedEntry)
+    vm.startVoiceRecording(for: offlineVoiceEntry)
+    await sender.waitForWakeStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-voice", "sessionId": "s-voice-1", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-reborn-rec", "sessionId": "s-rec-1", "status": "active"},
+        {"name": "bot-reborn-tx", "sessionId": "s-tx-1", "status": "active"}
+    """#)
+    await vm.refreshNow()
+
+    await vm.stopAndSendVoiceRecording()
+    await transcriber.waitForStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-voice", "sessionId": "s-voice-1", "status": "active", "labels": ["cron"]},
+        {"name": "bot-reborn-rec", "sessionId": "s-rec-1", "status": "active"},
+        {"name": "bot-reborn-tx", "sessionId": "s-tx-1", "status": "active"}
+    """#)
+    await vm.refreshNow()
+    vm.setVisibleList(.cron)
+    #expect(vm.isWaking("bot-voice"))
+
+    // Transcription finishes while wake is still held; delivery waits for the migrated activeWakeTasks entry.
+    transcriber.complete(result: .success("voice transcript across tabs"))
+    await Task.yield()
+    #expect(sender.sent.isEmpty)
+
+    sender.completeWake(activeSessionId: "w-voice-1")
+    await vm.awaitPendingVoiceTranscriptions()
+
+    #expect(sender.sent.count == 1)
+    #expect(sender.sent.first?.activeSessionId == "w-voice-1")
+    #expect(sender.sent.first?.mode == .steer)
+    #expect(sender.sent.first?.message.hasSuffix("voice transcript across tabs") == true)
+    #expect(!vm.isWaking("bot-voice"))
+    #expect(vm.voiceInputError == nil)
+    #expect(store.load().cronList.lastSentAt["bot-voice"] == sendTime)
+    let migratedClips = vm.voiceClipsByKey["bot-voice"] ?? []
+    #expect(migratedClips.count == 1)
+    #expect(migratedClips.first?.isTranscribing == false)
+    #expect(migratedClips.first?.transcriptionError == nil)
+
+    // 2. Rebirth + label move (B -> L) during active voice recording: no clip, send, or error leaks to reborn bot.
+    vm.setVisibleList(.bots)
+    vm.select("bot-reborn-rec")
+    let recEntry = try #require(vm.selectedEntry)
+    transcriber.setHoldNext(false, defaultResult: .success("old recording transcript"))
+    vm.startVoiceRecording(for: recEntry)
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-voice", "sessionId": "s-voice-1", "status": "active", "labels": ["cron"]},
+        {"name": "bot-reborn-rec", "sessionId": "s-rec-2", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-reborn-tx", "sessionId": "s-tx-1", "status": "active"}
+    """#)
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "w-rec-2", sessionId: "s-rec-2", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "w-tx-1", sessionId: "s-tx-1", hasLiveWorker: true),
+    ])
+    await vm.refreshNow()
+    vm.setVisibleList(.longRunning)
+
+    await vm.stopAndSendVoiceRecording()
+    await vm.awaitPendingVoiceTranscriptions()
+
+    #expect(!sender.sent.contains { $0.activeSessionId == "w-rec-2" })
+    #expect(vm.voiceInputError == nil)
+    #expect((vm.voiceClipsByKey["bot-reborn-rec"] ?? []).isEmpty)
+
+    // 3. Rebirth + label move (B -> C) during active voice transcription: no clip, send, or error leaks to reborn bot.
+    vm.setVisibleList(.bots)
+    vm.select("bot-reborn-tx")
+    let txEntry = try #require(vm.selectedEntry)
+    transcriber.setHoldNext(true)
+    vm.startVoiceRecording(for: txEntry)
+    await vm.stopAndSendVoiceRecording()
+    await transcriber.waitForStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-voice", "sessionId": "s-voice-1", "status": "active", "labels": ["cron"]},
+        {"name": "bot-reborn-rec", "sessionId": "s-rec-2", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-reborn-tx", "sessionId": "s-tx-2", "status": "active", "labels": ["cron"]}
+    """#)
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "w-rec-2", sessionId: "s-rec-2", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "w-tx-2", sessionId: "s-tx-2", hasLiveWorker: true),
+    ])
+    await vm.refreshNow()
+    vm.setVisibleList(.cron)
+    vm.select("bot-reborn-tx")
+
+    transcriber.complete(result: .success("stale transcription"))
+    await vm.awaitPendingVoiceTranscriptions()
+
+    #expect(!sender.sent.contains { $0.activeSessionId == "w-tx-2" })
+    #expect(vm.voiceInputError == nil)
+    #expect((vm.voiceClipsByKey["bot-reborn-tx"] ?? []).isEmpty)
+}
+
+@Test @MainActor func sideQuestionsTextAndVoiceMigrateAcrossTabsAndIsolateRebirth() async throws {
+    let dir = makeTempDir("pf-bslc-btw-move")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-btw", "sessionId": "s-btw-1", "status": "active"},
+        {"name": "bot-btw-voice", "sessionId": "s-btwv-1", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-stay-l", "sessionId": "s-stay-l", "status": "active", "labels": ["long-running"]}
+    """#)
+    let lister = StaticSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "w-btw-1", sessionId: "s-btw-1", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "w-stay-l", sessionId: "s-stay-l", hasLiveWorker: true),
+    ])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try writeVoiceEnabledState(store) {
+        $0.updateList(.bots, with: SidebarListState(selected: "bot-btw"))
+        $0.longRunningList = SidebarListState(selected: "bot-btw-voice")
+    }
+
+    let attacher = StreamingAttacher(messagesBySession: [
+        "w-stay-l": [assistantSnapshotMessage("Long-running stay transcript")],
+        "w-btwv-1": [assistantSnapshotMessage("Hidden voice BTW woken transcript")],
+    ])
+    let recorder = FakeVoiceRecorder()
+    let transcriber = ControlledVoiceTranscriber()
+    let clipStore = VoiceClipStore(clipsDirectory: dir.appendingPathComponent("voice-clips", isDirectory: true))
+    let sender = ControlledSender()
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: sender,
+        voiceRecorder: recorder,
+        voiceTranscriber: transcriber,
+        voiceClipStore: clipStore
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+
+    // 1. Text BTW streaming across B -> L keeps thread state, delivers events to L, and carries context into follow-up.
+    await vm.submitSideQuestion("What changed?")
+    let run1 = try #require(sender.sideQuestionStarts.first)
+    #expect(run1.activeSessionId == "w-btw-1")
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-btw", "sessionId": "s-btw-1", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-btw-voice", "sessionId": "s-btwv-1", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-stay-l", "sessionId": "s-stay-l", "status": "active", "labels": ["long-running"]}
+    """#)
+    await vm.refreshNow()
+    vm.setVisibleList(.longRunning)
+    vm.select("bot-btw")
+    #expect(vm.sideQuestions.isRunning)
+    #expect(vm.sideQuestions.turns.count == 1)
+
+    sender.emitSideQuestion(runId: run1.runId, answer: "Checking...", status: .running)
+    #expect(await waitForCondition { vm.sideQuestions.turns.first?.answer == "Checking..." })
+    sender.emitSideQuestion(runId: run1.runId, answer: "All good.", status: .complete)
+    #expect(await waitForCondition { !vm.sideQuestions.isRunning })
+    #expect(vm.sideQuestions.turns.first?.status == .complete)
+    #expect(vm.sideQuestions.turns.first?.answer == "All good.")
+
+    await vm.submitSideQuestion("And next?")
+    let run2 = try #require(sender.sideQuestionStarts.last)
+    #expect(run2.previousTurns == [SideQuestionPreviousTurn(question: "What changed?", answer: "All good.")])
+    sender.emitSideQuestion(runId: run2.runId, answer: "Ready.", status: .complete)
+    #expect(await waitForCondition { !vm.sideQuestions.isRunning })
+
+    // 2. Voice BTW on offline bot in L: record + wake starts on L, bot moves L -> C during transcription & wake
+    //    while user remains on L viewing bot-stay-l -> waits for migrated wake, starts side question on C,
+    //    and does NOT hijack visible L attachment.
+    vm.select("bot-btw-voice")
+    if !vm.isSideQuestionModeActive {
+        vm.toggleSideQuestionMode()
+    }
+    sender.setHoldNextWake(true, defaultID: "w-btwv-1")
+    transcriber.setHoldNext(true)
+    let offlineBtwEntry = try #require(vm.selectedEntry)
+    vm.startVoiceRecording(for: offlineBtwEntry)
+    await sender.waitForWakeStart()
+
+    await vm.stopAndSendVoiceRecording()
+    await transcriber.waitForStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-btw", "sessionId": "s-btw-1", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-btw-voice", "sessionId": "s-btwv-1", "status": "active", "labels": ["cron"]},
+        {"name": "bot-stay-l", "sessionId": "s-stay-l", "status": "active", "labels": ["long-running"]}
+    """#)
+    await vm.refreshNow()
+    vm.select("bot-stay-l")
+    await attacher.waitForStart(activeSessionId: "w-stay-l")
+    #expect(vm.conversation.activeSessionId == "w-stay-l")
+
+    let startsBeforeVoiceBtw = sender.sideQuestionStarts.count
+    transcriber.complete(result: .success("Spoken side question"))
+    await Task.yield()
+    #expect(sender.sideQuestionStarts.count == startsBeforeVoiceBtw)
+
+    sender.completeWake(activeSessionId: "w-btwv-1")
+    await vm.awaitPendingVoiceTranscriptions()
+
+    #expect(sender.sideQuestionStarts.count == startsBeforeVoiceBtw + 1)
+    let voiceRun = try #require(sender.sideQuestionStarts.last)
+    #expect(voiceRun.activeSessionId == "w-btwv-1")
+    #expect(voiceRun.question == "Spoken side question")
+    #expect(vm.visibleList == .longRunning)
+    #expect(vm.selectedKey == "bot-stay-l")
+    #expect(vm.conversation.activeSessionId == "w-stay-l")
+    #expect(!attacher.attachedIDs.contains("w-btwv-1"))
+
+    sender.emitSideQuestion(runId: voiceRun.runId, answer: "Voice BTW answer.", status: .complete)
+    vm.setVisibleList(.cron)
+    #expect(await waitForCondition { vm.sideQuestions.turns.last?.status == .complete })
+    #expect(vm.sideQuestions.turns.last?.question == "Spoken side question")
+    #expect(vm.sideQuestions.turns.last?.answer == "Voice BTW answer.")
+
+    // 3. Rebirth + label move isolates both active text BTW (L -> C) and in-flight voice BTW (C -> B).
+    vm.setVisibleList(.longRunning)
+    vm.select("bot-btw")
+    await vm.submitSideQuestion("Old session text btw")
+    let staleTextRun = try #require(sender.sideQuestionStarts.last)
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-btw", "sessionId": "s-btw-2", "status": "active", "labels": ["cron"]},
+        {"name": "bot-btw-voice", "sessionId": "s-btwv-1", "status": "active", "labels": ["cron"]},
+        {"name": "bot-stay-l", "sessionId": "s-stay-l", "status": "active", "labels": ["long-running"]}
+    """#)
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "w-btw-2", sessionId: "s-btw-2", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "w-stay-l", sessionId: "s-stay-l", hasLiveWorker: true),
+    ])
+    await vm.refreshNow()
+    sender.emitSideQuestion(runId: staleTextRun.runId, answer: "Stale answer", status: .complete)
+
+    vm.setVisibleList(.cron)
+    vm.select("bot-btw")
+    #expect(vm.sideQuestions.turns.isEmpty)
+    #expect(!vm.sideQuestions.isRunning)
+
+    // Now start a voice BTW on bot-btw (s-btw-2) on C, then rebirth + move to B while transcribing.
+    if !vm.isSideQuestionModeActive {
+        vm.toggleSideQuestionMode()
+    }
+    transcriber.setHoldNext(true)
+    let rebornBtwEntry = try #require(vm.selectedEntry)
+    vm.startVoiceRecording(for: rebornBtwEntry)
+    await vm.stopAndSendVoiceRecording()
+    await transcriber.waitForStart()
+
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-btw", "sessionId": "s-btw-3", "status": "active"},
+        {"name": "bot-btw-voice", "sessionId": "s-btwv-1", "status": "active", "labels": ["cron"]},
+        {"name": "bot-stay-l", "sessionId": "s-stay-l", "status": "active", "labels": ["long-running"]}
+    """#)
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "w-btw-3", sessionId: "s-btw-3", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "w-stay-l", sessionId: "s-stay-l", hasLiveWorker: true),
+    ])
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    vm.select("bot-btw")
+
+    let startsBeforeRebornVoice = sender.sideQuestionStarts.count
+    transcriber.complete(result: .success("Stale spoken btw"))
+    await vm.awaitPendingVoiceTranscriptions()
+
+    #expect(sender.sideQuestionStarts.count == startsBeforeRebornVoice)
+    #expect(vm.sideQuestions.turns.isEmpty)
+    #expect(vm.voiceInputError == nil)
 }
 
