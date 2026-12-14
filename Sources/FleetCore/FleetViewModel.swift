@@ -1911,7 +1911,7 @@ public final class FleetViewModel {
             lastActivityAt: current.lastActivityAt ?? now()
         )
         recomputeSections(currentList)
-        if selectedKeys[currentList] == currentKey {
+        if visibleList == currentList, selectedKeys[currentList] == currentKey {
             await attachForWake(
                 list: currentList,
                 key: currentKey,
