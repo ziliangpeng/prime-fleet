@@ -152,6 +152,18 @@ struct MainWindowView: View {
         !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
     }
 
+    /// Whether the composer's OK quick-reply button is a Tab-cycle stop
+    /// (issue #268): shown and enabled only while a root session is
+    /// selected, not recording, not in inline Side Question mode, and the
+    /// target is not waking or sending.
+    private var hasQuickReply: Bool {
+        guard let entry = viewModel.selectedEntry else { return false }
+        if case .recording = viewModel.voiceInputState { return false }
+        return hasComposer
+            && !viewModel.isInlineSideQuestionComposerActive
+            && viewModel.canSendQuickReply(for: entry.key)
+    }
+
     private var hasSubagentTree: Bool {
         viewModel.isSubagentPanelVisible
             && !viewModel.isShowingBTWInspectorTab
@@ -179,6 +191,7 @@ struct MainWindowView: View {
             hasComposer: { hasComposer },
             hasSidebar: { viewModel.isSidebarVisible },
             hasSubagentTree: { hasSubagentTree },
+            hasQuickReply: { hasQuickReply },
             activateVoiceButton: {
                 // Space/Return on the mic button (issue #119): start a
                 // recording, or stop the running one — the clip shows at
