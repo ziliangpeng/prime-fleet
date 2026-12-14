@@ -59,7 +59,7 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 - **Stale result guard**: if a highlighted row disappears between rendering and confirmation, activation is a safe no-op and prior focus is restored.
 - **IME safety**: while the query field has active marked text, `Esc`, `Return`, `Up`, `Down`, and `Tab` pass through to the input method.
 - **Modal preemption**: presenting a modal sheet or confirmation dialog (such as New Session options, Retire, or Model Switch) dismisses an open quick-search overlay without stealing focus back to the main window.
-- **Overlay shortcut containment**: while quick search is open, `Cmd+K`, `Ctrl+Tab`, `Cmd+N`, and `Cmd+Shift+N` do not steal focus or mutate state behind the overlay.
+- **Overlay shortcut containment**: while quick search is open, `Cmd+K`, `Ctrl+Tab`, `Cmd+Shift+E`, `Cmd+N`, and `Cmd+Shift+N` do not steal focus or mutate state behind the overlay.
 
 ## 6. Unshipped approved targets
 

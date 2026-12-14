@@ -883,6 +883,12 @@ public final class FleetViewModel {
         setVisibleList(visibleList.next)
     }
 
+    /// Cmd+Shift+E: cycle the sidebar tabs in reverse `B → C → L → S → B`
+    /// (requirements/ui/sidebar.md).
+    public func toggleVisibleListBackward() {
+        setVisibleList(visibleList.previous)
+    }
+
     /// Select a row in the visible list. Clears unread state without changing
     /// Recent order (requirements/ui/sidebar.md).
     public func select(_ key: String?) {

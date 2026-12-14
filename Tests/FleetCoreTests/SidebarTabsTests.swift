@@ -184,6 +184,49 @@ private struct NoopAttacher: SessionAttacher {
     #expect(SidebarListKind.cron.rightNeighbor == nil)
 }
 
+// MARK: - Cmd+Shift+E reverse cycle
+
+@Test @MainActor func cmdShiftECyclesBSLCBackwardAndWrapsToBots() async throws {
+    let dir = makeTempDir("pf-bslc-reverse-cycle")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let fleetFile = writeFleetJSON(dir, botsJSON: "")
+    let lister = StaticSessionLister(sessions: [])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: NoopAttacher(),
+        sender: NoopSender()
+    )
+    defer { vm.stop() }
+
+    // Reverse cycle: B → C → L → S → B, persisted like the forward cycle.
+    #expect(vm.visibleList == .bots)
+    vm.toggleVisibleListBackward()
+    #expect(vm.visibleList == .cron)
+    #expect(vm.state.sidebarList == .cron)
+    vm.toggleVisibleListBackward()
+    #expect(vm.visibleList == .longRunning)
+    vm.toggleVisibleListBackward()
+    #expect(vm.visibleList == .sessions)
+    vm.toggleVisibleListBackward()
+    #expect(vm.visibleList == .bots)
+    #expect(vm.state.sidebarList == .bots)
+
+    // `previous` mirrors `next` around the same B | S | L | C order.
+    #expect(SidebarListKind.bots.previous == .cron)
+    #expect(SidebarListKind.cron.previous == .longRunning)
+    #expect(SidebarListKind.longRunning.previous == .sessions)
+    #expect(SidebarListKind.sessions.previous == .bots)
+
+    // Forward and reverse cancel out from any starting tab.
+    vm.setVisibleList(.longRunning)
+    vm.toggleVisibleList()
+    vm.toggleVisibleListBackward()
+    #expect(vm.visibleList == .longRunning)
+}
+
 // MARK: - Yellow / Green / Total tab counts & row state precedence
 
 @Test @MainActor func tabCountsFollowRowStatePrecedenceAcrossAllFourTabs() async throws {

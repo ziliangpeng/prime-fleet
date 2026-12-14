@@ -45,6 +45,9 @@ a small mode tag until the daemon delivers it.
   input bar; no tab is inserted and focus does not move).
 - `Cmd+E` — toggle the sidebar between **Bots** and **Sessions** as a left-hand alternative (also
   the **Sidebar** menu's "Switch List"); works while typing in the input bar too.
+- `Cmd+Shift+E` — cycle the sidebar tabs backwards (`B → C → L → S → B`; also the **Sidebar**
+  menu's "Switch List Backward"); works while typing in the input bar, and does nothing while
+  quick search is open.
 - `Cmd+Shift+[` / `Cmd+Shift+]` — show **Bots** / **Sessions** (also in the **Sidebar** menu; works
   while typing in the input bar; pressing the key for the list already shown does nothing).
 - `←` / `→` — show **Bots** / **Sessions** while the sidebar list has keyboard focus; in the input

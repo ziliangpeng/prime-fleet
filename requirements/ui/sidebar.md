@@ -60,7 +60,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Switch tabs (`B/S/L/C`) | Segmented control click, `Cmd+E` / `Ctrl+Tab` (`B→S→L→C→B`), `Cmd+Shift+[` (Bots), `Cmd+Shift+]` (Sessions), `Sidebar` menu items, or Left/Right stepping while sidebar focused | Switches visible tab; restores that tab's independent selection, pins, manual pinned order, and send times; persists choice in [Persistence](../system/persistence.md) |
+| Switch tabs (`B/S/L/C`) | Segmented control click, `Cmd+E` / `Ctrl+Tab` (`B→S→L→C→B`), `Cmd+Shift+E` (`B→C→L→S→B`), `Cmd+Shift+[` (Bots), `Cmd+Shift+]` (Sessions), `Sidebar` menu items, or Left/Right stepping while sidebar focused | Switches visible tab; restores that tab's independent selection, pins, manual pinned order, and send times; persists choice in [Persistence](../system/persistence.md) |
 | Pin a row | Row is in Recent (context menu or `Cmd+Shift+X`) | Moves row to the end of **Pinned** |
 | Unpin a row | Row is in Pinned (context menu or `Cmd+Shift+X`) | Moves row back to **Recent** in its activity-sorted position |
 | Drag a pinned row | Dragged within Pinned | Reorders the row manually within Pinned; dragging never pins or unpins a row |

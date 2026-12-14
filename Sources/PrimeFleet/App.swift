@@ -53,12 +53,20 @@ final class AppRuntime {
         }
 
         guard let vm = self.viewModel else { return }
-        // Ctrl+Tab toggles the sidebar list (issue #24); installed here so it
-        // works no matter which view has focus, the composer included.
-        self.listToggleMonitor = ListToggleKeyMonitor { [weak self] in
-            guard let self, !self.quickSearchFlow.isPresented else { return }
-            vm.toggleVisibleList()
-        }
+        // Ctrl+Tab cycles the sidebar list forward and Cmd+Shift+E cycles it
+        // in reverse (issues #24, #272); installed here so both work no matter
+        // which view has focus, the composer included. Both are inert while
+        // quick search is open so neither changes state behind the overlay.
+        self.listToggleMonitor = ListToggleKeyMonitor(
+            toggle: { [weak self] in
+                guard let self, !self.quickSearchFlow.isPresented else { return }
+                vm.toggleVisibleList()
+            },
+            reverseToggle: { [weak self] in
+                guard let self, !self.quickSearchFlow.isPresented else { return }
+                vm.toggleVisibleListBackward()
+            }
+        )
         // Cmd+N quick-creates and Cmd+Shift+N opens the options sheet
         // (issue #49); exact modifier matching, ahead of menu key equivalents.
         self.newSessionKeyMonitor = NewSessionKeyMonitor(
@@ -356,6 +364,17 @@ private struct SidebarMenuItems: View {
             viewModel?.toggleVisibleList()
         }
         .keyboardShortcut("e", modifiers: .command)
+
+        // Issue #272: Cmd+Shift+E cycles the tabs in reverse (B → C → L → S → B).
+        // The keyboard event is owned by ListToggleKeyMonitor (exact modifier
+        // matching, ahead of menu matching), so the item carries no key
+        // equivalent — AppKit's lenient matching would otherwise fire the
+        // Cmd+E "Switch List" item on Cmd+Shift+E, and a displayed ⌘⇧E would
+        // never fire from the keyboard (same single-owner pattern as the New
+        // Session items, #62).
+        Button("Switch List Backward") {
+            viewModel?.toggleVisibleListBackward()
+        }
 
         Divider()
 
