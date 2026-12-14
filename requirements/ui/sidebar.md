@@ -39,7 +39,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 - **Header**: the `sidebar.left` visibility toggle (moves to the leading edge of the conversation header when the sidebar is hidden; see [UI architecture](../ui.md)), a compact 4-tab segmented control switching between **B** (Bots), **S** (Sessions), **L** (Long Running), and **C** (Cron), and the `+` new-session button ([New session](sidebar/new-session.md)).
 - **Per-tab counts (`yellow / green / total`)**: every tab displays its idle-unread count (yellow/amber), working count (green), and total visible row count (Pinned + Recent, excluding retired/archived rows), independent of which tab is currently selected. Counts follow the row state precedence in [Rows](sidebar/rows.md): working (green) takes precedence over unread (yellow).
 - **Tooltips and accessibility**: each tab's tooltip and accessibility label expose its full name (`Bots`, `Sessions`, `Long Running`, `Cron`) and unread / running / total count breakdown.
-- **Empty tabs stay available**: all four tabs (including **L** and **C**) remain visible and selectable even when they have zero rows.
+- **Empty tabs stay available**: all four tabs (including **L** and **C**) remain visible and selectable even when they have zero rows; an empty tab shows its empty message alongside any recovery footer ([Lifecycle actions](sidebar/lifecycle-actions.md)) and preserves sidebar keyboard focus for `Left` / `Right` stepping ([Keyboard](keyboard.md)).
 - **Pinned section** (top): rows pinned by the user, ordered manually. When at least two visible pinned rows exist, the header displays a tiny `arrow.clockwise` button next to the Pinned label.
 - **Recent section** (below): all unpinned rows in the active list, sorted by `lastActivityAt` newest first.
 - **Recovery footer**: collapsed disclosure row for retired bots or archived sessions ([Lifecycle actions](sidebar/lifecycle-actions.md)).
@@ -48,10 +48,10 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Bots (`B`) | Segmented control selects `B` (or list shortcut) | Shows active bots without `long-running` or `cron` labels ([Roster](../system/roster.md), [Identity](../system/identity.md)); preserves Bots' own selection, pins, manual pinned order, and send times | User switches to another tab |
+| Bots (`B`) | Segmented control selects `B` (or list shortcut) | Shows plain active bots classified by [Roster](../system/roster.md) ([Identity](../system/identity.md)); preserves Bots' own selection, pins, manual pinned order, and send times | User switches to another tab |
 | Sessions (`S`) | Segmented control selects `S` (or list shortcut / new session creation) | Shows ordinary root sessions ([Roster](../system/roster.md), [Identity](../system/identity.md)); preserves Sessions' own selection, pins, manual pinned order, and send times | User switches to another tab |
-| Long Running (`L`) | Segmented control selects `L` (or list shortcut) | Shows active bots labeled `long-running` (excluding `cron`, [Roster](../system/roster.md)); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
-| Cron (`C`) | Segmented control selects `C` (or list shortcut) | Shows active bots labeled `cron` ([Roster](../system/roster.md)); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
+| Long Running (`L`) | Segmented control selects `L` (or list shortcut) | Shows active long-running bots classified by [Roster](../system/roster.md); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
+| Cron (`C`) | Segmented control selects `C` (or list shortcut) | Shows active cron bots classified by [Roster](../system/roster.md); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
 | Pinned sort button visible | At least 2 visible pinned rows in the active list | Shows `arrow.clockwise` next to the Pinned header label | Fewer than 2 visible pinned rows |
 | Daemon unreachable | Daemon error during roster refresh ([Roster](../system/roster.md)) | Keeps the last good rows and displays `daemon unreachable` | Daemon responds on a later refresh |
 

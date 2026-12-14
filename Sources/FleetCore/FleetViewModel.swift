@@ -132,6 +132,11 @@ public final class FleetViewModel {
         let row: SidebarEntryID
         let sessionId: String
 
+        init(row: SidebarEntryID, sessionId: String) {
+            self.row = row
+            self.sessionId = sessionId
+        }
+
         init(_ entry: SidebarEntry) {
             row = entry.listID
             sessionId = entry.sessionId
@@ -1305,15 +1310,15 @@ public final class FleetViewModel {
             guard let current = finishSend(pending.id, didWake: didWake) else { return .sent }
 
             let sentAt = now()
-            var listState = state.listState(list)
+            var listState = state.listState(current.kind)
             listState.recordSent(current.key, at: sentAt)
-            state.updateList(list, with: listState)
+            state.updateList(current.kind, with: listState)
             if current.kind == .sessions, effort == .interactive {
                 state.recordInteractiveDefault(for: current)
             }
             markEntrySeen(current.listID)
             persistState()
-            recomputeSections(list)
+            recomputeSections(current.kind)
             reconcilePendingMessages(for: current.listID)
 
             if didWake || didSyncConversion {
@@ -1666,9 +1671,23 @@ public final class FleetViewModel {
         launchVoiceTranscription(clip: retry, target: target)
     }
 
-    private func resolveLiveSideQuestionTarget(for target: SidebarEntry) -> SidebarEntry? {
-        if let exact = entriesByList[target.kind]?[target.key], exact.sessionId == target.sessionId {
+    private func currentBotOrSessionEntry(for target: SidebarEntry) -> SidebarEntry? {
+        if let exact = entriesByList[target.kind]?[target.key] {
             return exact
+        }
+        if target.kind.isBotList {
+            for list in SidebarListKind.botLists where list != target.kind {
+                if let moved = entriesByList[list]?[target.key] {
+                    return moved
+                }
+            }
+        }
+        return nil
+    }
+
+    private func resolveLiveSideQuestionTarget(for target: SidebarEntry) -> SidebarEntry? {
+        if let current = currentBotOrSessionEntry(for: target), current.sessionId == target.sessionId {
+            return current
         }
         if target.kind == .sessions, let liveId = target.activeSessionId {
             return entriesByList[.sessions]?.values.first { $0.activeSessionId == liveId }
@@ -1682,7 +1701,8 @@ public final class FleetViewModel {
             let transcript = try await voiceTranscriber.transcribe(audioURL: audioURL, config: config)
             let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { throw VoiceInputError.emptyTranscription }
-            if let wake = activeWakeTasks[target.listID] { await wake.task.value }
+            let wakeRow = resolveLiveSideQuestionTarget(for: target)?.listID ?? target.listID
+            if let wake = activeWakeTasks[wakeRow] { await wake.task.value }
             guard let resolvedTarget = resolveLiveSideQuestionTarget(for: target) else {
                 throw VoiceInputError.targetMissing
             }
@@ -1869,35 +1889,38 @@ public final class FleetViewModel {
     /// history first for exact pending-bubble reconciliation; the dwell wake
     /// attaches like a send-wake). Returns the live `activeSessionId`.
     private func wake(entry: SidebarEntry, onOpened: () -> Void = {}) async throws -> String {
-        let list = entry.kind
-        let key = entry.key
         // The coordinator opens the saved session and records the roster
         // overlay state; the view model applies it to its fresh row and
         // attaches when the row is selected.
         let wokenId = try await wakeCoordinator.wake(entry: entry)
-        // A roster refresh may have updated or replaced the row while the
-        // open was in flight. Apply the live ID only to the same session.
-        guard let current = entriesByList[list]?[key], current.sessionId == entry.sessionId else {
+        // A roster refresh may have updated, moved across bot tabs, or replaced
+        // the row while the open was in flight. Apply the live ID only to the same session.
+        guard let current = currentBotOrSessionEntry(for: entry), current.sessionId == entry.sessionId else {
             throw CancellationError()
         }
+        if current.listID != entry.listID {
+            wakeCoordinator.rekey(from: entry.listID, to: current.listID)
+        }
+        let currentList = current.kind
+        let currentKey = current.key
         onOpened()
-        entriesByList[list]?[key] = current.withLiveState(
+        entriesByList[currentList]?[currentKey] = current.withLiveState(
             activeSessionId: wokenId,
             isOnline: true,
             isWorking: false,
             lastActivityAt: current.lastActivityAt ?? now()
         )
-        recomputeSections(list)
-        if selectedKeys[list] == key {
+        recomputeSections(currentList)
+        if visibleList == currentList, selectedKeys[currentList] == currentKey {
             await attachForWake(
-                list: list,
-                key: key,
+                list: currentList,
+                key: currentKey,
                 sessionId: entry.sessionId,
                 activeSessionId: wokenId
             )
             // Attaching also suspends; a send must not use an old live ID
             // if the row changed while its transcript was loading.
-            guard entriesByList[list]?[key]?.sessionId == entry.sessionId else {
+            guard currentBotOrSessionEntry(for: current)?.sessionId == entry.sessionId else {
                 throw CancellationError()
             }
         }
@@ -1933,9 +1956,10 @@ public final class FleetViewModel {
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.activeWakeTasks[id]?.token == token {
-                    self.activeWakeTasks.removeValue(forKey: id)
-                    self.wakeCoordinator.endWake(id)
+                let currentID = self.activeWakeTasks.first { $0.value.token == token }?.key ?? id
+                if self.activeWakeTasks[currentID]?.token == token {
+                    self.activeWakeTasks.removeValue(forKey: currentID)
+                    self.wakeCoordinator.endWake(currentID)
                 }
             }
             do {
@@ -1943,10 +1967,13 @@ public final class FleetViewModel {
                 Task { [weak self] in
                     await self?.refreshNow()
                 }
-            } catch where self.entriesByList[list]?[key]?.sessionId == entry.sessionId {
-                self.wakeCoordinator.recordFailure(id, message: String(describing: error))
             } catch {
-                // The row disappeared or was replaced; its wake no longer applies.
+                if let current = self.currentBotOrSessionEntry(for: entry),
+                    current.sessionId == entry.sessionId
+                {
+                    self.wakeCoordinator.recordFailure(current.listID, message: String(describing: error))
+                }
+                // Otherwise the row disappeared or was replaced; its wake no longer applies.
             }
         }
         activeWakeTasks[id] = (token, task)
@@ -3659,6 +3686,16 @@ public final class FleetViewModel {
             let normalized = entry.kind == targetList ? entry : entry.withKind(targetList)
             nextByBotList[targetList]?[normalized.key] = normalized
         }
+        var previousBotByPostRenameKey = previousBots
+        for rename in snapshot.renames {
+            if let prev = previousBots[rename.from] {
+                previousBotByPostRenameKey[rename.to] = prev
+            }
+        }
+        migrateCrossTabBotRuntimeState(
+            previous: previousBotByPostRenameKey,
+            nextByList: nextByBotList
+        )
         for list in SidebarListKind.botLists {
             entriesByList[list] = applyingRosterRows(
                 list: list,
@@ -3789,6 +3826,87 @@ public final class FleetViewModel {
             changed = state.promoteInteractiveDefault(for: durableID) || changed
         }
         return changed
+    }
+
+    /// Migrates in-memory runtime state when an active bot changes sidebar tab
+    /// (`B <-> L <-> C`) due to a `fleet.json` label edit while running.
+    /// Row-owned drafts follow the bot across tabs; session-scoped work
+    /// (in-flight sends, pending bubbles, send/wake state, active voice/side-question
+    /// targets, unread baselines) follows only when `sessionId` matches, preserving
+    /// rebirth isolation. Persisted per-tab state stays independent per tab.
+    private func migrateCrossTabBotRuntimeState(
+        previous: [String: SidebarEntry],
+        nextByList: [SidebarListKind: [String: SidebarEntry]]
+    ) {
+        for (newList, entries) in nextByList {
+            for (key, nextEntry) in entries {
+                guard let prevEntry = previous[key], prevEntry.kind != newList else { continue }
+                let oldList = prevEntry.kind
+                let old = SidebarEntryID(oldList, key)
+                let new = SidebarEntryID(newList, key)
+
+                if let draft = draftsByEntry.removeValue(forKey: old), draftsByEntry[new] == nil {
+                    draftsByEntry[new] = draft
+                }
+
+                guard prevEntry.sessionId == nextEntry.sessionId else {
+                    pendingMessagesByEntry.removeValue(forKey: old)
+                    continue
+                }
+
+                if let pending = pendingMessagesByEntry.removeValue(forKey: old),
+                    pendingMessagesByEntry[new] == nil
+                {
+                    pendingMessagesByEntry[new] = pending
+                }
+                if let sendErr = sendErrorByEntry.removeValue(forKey: old),
+                    sendErrorByEntry[new] == nil
+                {
+                    sendErrorByEntry[new] = sendErr
+                }
+                for (token, send) in inFlightSends
+                    where send.row == old && send.sessionId == nextEntry.sessionId
+                {
+                    inFlightSends[token]?.row = new
+                }
+                wakeCoordinator.rekey(from: old, to: new)
+                if let wakeTask = activeWakeTasks.removeValue(forKey: old),
+                    activeWakeTasks[new] == nil
+                {
+                    activeWakeTasks[new] = wakeTask
+                }
+                if voiceTarget?.listID == old && voiceTarget?.sessionId == nextEntry.sessionId {
+                    voiceTarget = nextEntry
+                }
+                for (clipID, var attempt) in transcribingVoiceClips
+                    where attempt.target.listID == old && attempt.target.sessionId == nextEntry.sessionId
+                {
+                    attempt.target = nextEntry
+                    transcribingVoiceClips[clipID] = attempt
+                }
+                let oldSideKey = SideQuestionSessionKey(row: old, sessionId: nextEntry.sessionId)
+                let newSideKey = SideQuestionSessionKey(nextEntry)
+                if oldSideKey != newSideKey,
+                    let existingSide = sideQuestionsBySession.removeValue(forKey: oldSideKey),
+                    sideQuestionsBySession[newSideKey] == nil
+                {
+                    sideQuestionsBySession[newSideKey] = existingSide
+                }
+                if unreadByList[oldList]?.remove(key) != nil {
+                    unreadByList[newList, default: []].insert(key)
+                }
+                if let baseline = baselineActivityAt.removeValue(forKey: old),
+                    baselineActivityAt[new] == nil
+                {
+                    baselineActivityAt[new] = baseline
+                }
+                if let wasWorking = previousWorking.removeValue(forKey: old),
+                    previousWorking[new] == nil
+                {
+                    previousWorking[new] = wasWorking
+                }
+            }
+        }
     }
 
     /// Applies a fresh roster snapshot's rows to one list: pending bubbles

@@ -48,7 +48,7 @@ leading-edge drag handle (~200–480 pt, default ~260 pt)
 |---|---|---|
 | Click `⑂`, click child header `sidebar.right`, or press `Cmd+Option+I` (`View › Show Subagents`) | Window >= ~900 pt | Toggles inspector visibility without taking keyboard focus from the composer |
 | Drag leading edge | Inspector visible | Resizes width within ~200–480 pt and persists width in `state.json` |
-| Switch sidebar row or Bots/Sessions list | Inspector open | Inspector remains open (visibility survives sidebar switches) |
+| Switch sidebar row or sidebar tab | Inspector open | Inspector remains open (visibility survives sidebar switches) |
 
 ## 5. Edge cases and invariants
 

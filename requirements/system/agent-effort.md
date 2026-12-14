@@ -24,7 +24,7 @@ Per-session effort tier model, defaults, provenance, same-session bot conversion
 | Tier | Wire value | Default for | Thinking-level preference order | Fallback if none match |
 |---|---|---|---|---|
 | Interactive | `interactive` | Plain Sessions rows (no saved tier) | `off`, `minimal`, `low` | First supported level |
-| Balanced | `balanced` | Bots rows (no saved tier) | `medium`, `low`, `high`, `minimal`, `off`, `xhigh`, `max` | — |
+| Balanced | `balanced` | Bot rows across all bot tabs (`B`, `L`, `C`) (no saved tier) | `medium`, `low`, `high`, `minimal`, `off`, `xhigh`, `max` | — |
 | Deep | `deep` | None (explicit only) | `high` | Last supported level |
 
 ### Persisted keys and provenance

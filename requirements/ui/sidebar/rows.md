@@ -1,6 +1,6 @@
 # Sidebar rows
 
-Visual anatomy, status indicators, background tints, shortcut badges, and context menu for each row in the Bots and Sessions lists.
+Visual anatomy, status indicators, background tints, shortcut badges, and context menu for each row across all sidebar tabs.
 
 | | |
 |---|---|
@@ -56,7 +56,7 @@ Precedence: selection takes precedence over hover styling; working (green tint) 
 ## 5. Edge cases and invariants
 
 - **Idle workers never tint the parent green**: idle loaded subagents or idle root workers never give a sidebar row a running (green) tint.
-- **No label pills on Sessions**: label pills are Bots-only and strictly read-only.
+- **No label pills on Sessions**: label pills appear only on bot tabs (`B`, `L`, `C`) and are strictly read-only.
 - **Badge coexistence**: Command-held shortcut badges appear alongside any visible activity indicator and row action without replacing them.
 
 ## 6. Unshipped approved targets

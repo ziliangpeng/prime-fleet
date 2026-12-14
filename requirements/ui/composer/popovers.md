@@ -36,10 +36,10 @@ Inline completion popovers directly above the composer for slash commands (`/`) 
 ### Bot-mention popover
 
 - Opens directly above the input box when `@` is typed at the start of the composer or right after whitespace (an `@` inside a word, such as an email address, never opens it).
-- Lists active bots in sidebar order (Pinned, then Recent) with their online status dots:
-  - While chatting with a bot: lists the other active bots (never the bot itself).
+- Lists active bots across all bot tabs (`B`, `L`, `C`) in tab order — within each tab, Pinned then Recent — with their online status dots:
+  - While chatting with a bot in any bot tab: lists the other active bots (never the bot itself).
   - In a non-bot session: lists all active bots.
-  - Works on both the Bots and Sessions tabs.
+  - Works on all four sidebar tabs (`B`, `S`, `L`, `C`).
 - Filters live while typing after `@` (case-insensitive substring).
 
 ## 3. States and transitions
