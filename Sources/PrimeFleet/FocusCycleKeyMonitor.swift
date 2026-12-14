@@ -61,6 +61,8 @@ final class FocusCycleKeyMonitor {
             window.attachedSheet == nil,
             NSApp.modalWindow == nil
         else { return false }
+        // Quick search owns Tab, Esc, Up, Down, and Return while open.
+        guard !focusState.isQuickSearchOpen else { return false }
         // The effective current focus (issues #123, #131), derived from
         // live AppKit state plus the reference-backed `WindowFocusState` —
         // a captured `FocusState.Binding` reads back stale or `nil` inside

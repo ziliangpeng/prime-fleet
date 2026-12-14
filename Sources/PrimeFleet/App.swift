@@ -8,6 +8,7 @@ import SwiftUI
 final class AppRuntime {
     let viewModel: FleetViewModel?
     let newSessionFlow = NewSessionFlow()
+    let quickSearchFlow = QuickSearchFlow()
     /// Tracks the Command modifier for the sidebar's Cmd+1…9 badges. Owned
     /// here for the whole app lifetime, so the monitor is installed once,
     /// not on every sidebar view init (#62).
@@ -54,7 +55,8 @@ final class AppRuntime {
         guard let vm = self.viewModel else { return }
         // Ctrl+Tab toggles the sidebar list (issue #24); installed here so it
         // works no matter which view has focus, the composer included.
-        self.listToggleMonitor = ListToggleKeyMonitor {
+        self.listToggleMonitor = ListToggleKeyMonitor { [weak self] in
+            guard let self, !self.quickSearchFlow.isPresented else { return }
             vm.toggleVisibleList()
         }
         // Cmd+N quick-creates and Cmd+Shift+N opens the options sheet
@@ -67,12 +69,15 @@ final class AppRuntime {
                 self?.newSessionFlow.present()
             },
             isOptionsSheetPresented: { [weak self] in
-                self?.newSessionFlow.isPresented ?? false
+                (self?.newSessionFlow.isPresented ?? false)
+                    || (self?.quickSearchFlow.isPresented ?? false)
             }
         )
         // Cmd+K focuses the composer and opens the slash popover on an empty
-        // draft (issue #94).
-        self.composerFocusMonitor = ComposerFocusKeyMonitor {
+        // draft (issue #94); inert while quick search is open so it cannot
+        // steal focus or insert `/` behind the overlay.
+        self.composerFocusMonitor = ComposerFocusKeyMonitor { [weak self] in
+            guard let self, !self.quickSearchFlow.isPresented else { return }
             vm.requestInputFocus()
             if vm.currentDraft.isEmpty {
                 vm.currentDraft = "/"
@@ -152,6 +157,7 @@ struct PrimeFleetApp: App {
                 MainWindowView(
                     viewModel: viewModel,
                     newSessionFlow: runtime.newSessionFlow,
+                    quickSearchFlow: runtime.quickSearchFlow,
                     commandKeyMonitor: runtime.commandKeyMonitor,
                     voiceClipPlayer: runtime.voiceClipPlayer
                 )
@@ -277,7 +283,11 @@ private struct SidebarCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Sidebar") {
-            SidebarMenuItems(viewModel: runtime.viewModel, newSessionFlow: runtime.newSessionFlow)
+            SidebarMenuItems(
+                viewModel: runtime.viewModel,
+                newSessionFlow: runtime.newSessionFlow,
+                quickSearchFlow: runtime.quickSearchFlow
+            )
         }
     }
 }
@@ -291,12 +301,31 @@ private struct SidebarMenuItems: View {
 
     let viewModel: FleetViewModel?
     let newSessionFlow: NewSessionFlow
+    let quickSearchFlow: QuickSearchFlow
 
     private var rowNoun: String {
         (viewModel?.visibleList ?? .bots).rowNoun
     }
 
     var body: some View {
+        // Routed through QuickSearchKeyMonitor (exact Cmd+F and bare F ahead
+        // of menu matching), so the item carries no key equivalent — AppKit's
+        // lenient menu matching would otherwise fire on Cmd+Option+F /
+        // Cmd+Shift+F or during modal sheets (same single-owner pattern as
+        // NewSessionKeyMonitor, issue #62) and would contend with macOS
+        // Ctrl+Cmd+F full screen.
+        Button("Find Bot or Session…") {
+            quickSearchFlow.requestOpen()
+        }
+        .disabled(
+            viewModel == nil
+                || newSessionFlow.isPresented
+                || viewModel?.pendingRetireBot != nil
+                || viewModel?.pendingModelSwitch != nil
+        )
+
+        Divider()
+
         // Issue #26: explicit list selectors next to the Ctrl+Tab toggle. Setting
         // the already-visible list is a no-op in `setVisibleList`.
         Button("Show Bots") {

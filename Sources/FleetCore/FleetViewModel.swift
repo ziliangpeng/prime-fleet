@@ -591,6 +591,15 @@ public final class FleetViewModel {
         }
     }
 
+    /// All active sidebar rows across all four tabs (`B`, `S`, `L`, `C`) in
+    /// tab order (Pinned first, then Recent per tab), excluding retired bots
+    /// and archived sessions (`requirements/ui/sidebar/quick-search.md`).
+    public var allSearchableEntries: [SidebarEntry] {
+        SidebarListKind.allCases.flatMap { list in
+            (sectionsByList[list]?.pinned ?? []) + (sectionsByList[list]?.recent ?? [])
+        }
+    }
+
     /// Number of visible (non-retired / non-archived) rows in `list`,
     /// independent of which list is currently selected.
     public func entryCount(for list: SidebarListKind) -> Int {
@@ -908,6 +917,54 @@ public final class FleetViewModel {
     public func select(atSidebarIndex index: Int) {
         guard let entry = entry(atSidebarIndex: index) else { return }
         select(entry.key)
+    }
+
+    /// Select a row in a specific sidebar tab (`B`, `S`, `L`, or `C`),
+    /// switching to that tab atomically when needed (`requirements/ui/sidebar/quick-search.md`).
+    /// Uses the same persistence, unread-clearing, dwell-wake, and attachment
+    /// path as clicking the row directly, without disturbing the target tab's
+    /// previously selected row when switching tabs. Returns `false` if the row
+    /// is no longer active in `list`.
+    @discardableResult
+    public func select(key: String, in list: SidebarListKind) -> Bool {
+        guard let targetEntry = entriesByList[list]?[key] else { return false }
+        if list == visibleList {
+            if selectedKeys[list] == key {
+                if isViewingSubagentChild {
+                    selectSubagentNode(nil)
+                }
+                return true
+            }
+            select(key)
+            return true
+        }
+
+        let previousList = visibleList
+        if let previousKey = selectedKeys[previousList], entriesByList[previousList]?[previousKey] != nil {
+            markEntrySeen(SidebarEntryID(previousList, previousKey))
+        }
+        visibleList = list
+        selectedKeys[list] = key
+        var stateChanged = false
+        if state.sidebarList != list {
+            state.sidebarList = list
+            stateChanged = true
+        }
+        var listState = state.listState(list)
+        if listState.selected != key {
+            listState.selected = key
+            state.updateList(list, with: listState)
+            stateChanged = true
+        }
+        if stateChanged {
+            persistState()
+        }
+        markEntrySeen(SidebarEntryID(list, key))
+        wakeCoordinator.select(entry: targetEntry)
+        syncStatusActionState()
+        syncVoiceClipsForSelection()
+        syncAttachmentForSelection(forceReconnect: false)
+        return true
     }
 
     /// Pin a row of the visible list (appends to the end of Pinned and persists; requirements/ui/sidebar.md).
