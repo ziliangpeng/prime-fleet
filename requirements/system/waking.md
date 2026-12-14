@@ -21,7 +21,7 @@ Selection-dwell and immediate-wake state machine for bringing offline sessions a
 
 Inputs:
 
-- Currently selected sidebar row and active list (Bots or Sessions) from [Roster](roster.md).
+- Currently selected sidebar row and active sidebar tab (`B`, `S`, `L`, `C`) from [Roster](roster.md).
 - Row liveness (online vs. offline), row kind (bot vs. plain session), and `sessionFile`.
 - Immediate wake signals from [Sending](sending.md), [Voice](voice.md) recording start, and the conversation Retry action.
 - Rebirth notifications from [Identity](identity.md).
@@ -36,7 +36,7 @@ Outputs:
 | State | Entered when | Does | Leaves when |
 |---|---|---|---|
 | Idle | Row is online, app launches with a restored selection, or dwell is cancelled | Nothing; online rows never schedule a dwell | User selects an offline row, switches to a list whose selected row is offline, or triggers an immediate wake |
-| Dwelling | User selects an offline row in either list, or switches to a list whose selected row is offline | Runs a `3 s` countdown without waking or sending | Countdown reaches `0` (→ Waking); user selects another row, switches Bots/Sessions, or row comes online (→ Idle); user sends a message or starts a voice recording (→ Waking immediately) |
+| Dwelling | User selects an offline row in any tab, or switches to a tab whose selected row is offline | Runs a `3 s` countdown without waking or sending | Countdown reaches `0` (→ Waking); user selects another row, switches sidebar tabs, or row comes online (→ Idle); user sends a message or starts a voice recording (→ Waking immediately) |
 | Waking | `3 s` dwell completes, user sends to an offline row, user starts a voice recording on an offline row, or user activates Retry after failure | Cancels any active dwell; wakes the target through the daemon without sending a message; attaches the selected row on success | Wake succeeds and row attaches (→ Idle); wake fails (→ Failed); bot is reborn while wake is in flight (result discarded, → Idle) |
 | Failed | Daemon wake command fails | Holds the error for the conversation pane's Retry action; never auto-retries | User activates Retry (→ Waking immediately); user selects another row and later selects this row again (→ Dwelling); row comes online (→ Idle) |
 
@@ -58,7 +58,7 @@ Outputs:
 ## 5. Edge cases and invariants
 
 - **No launch dwell**: a selection restored at app launch does not start a dwell by itself; the user must select a row or switch lists.
-- **Fast scanning wakes nothing**: selecting another row, switching between Bots and Sessions, or the row coming online cancels the dwell immediately so scanning with the mouse or arrow keys wakes nothing.
+- **Fast scanning wakes nothing**: selecting another row, switching sidebar tabs, or the row coming online cancels the dwell immediately so scanning with the mouse or arrow keys wakes nothing.
 - **No auto-retry on failure**: a failed wake never retries automatically, and a roster refresh must not restart the dwell. Reselecting the row later (selecting another row, then back) starts a fresh `3 s` dwell; Retry wakes immediately.
 - **Rebirth isolation**: a wake already in progress when a bot is reborn cannot attach the old transcript or display a wake error in the replacement session ([Identity](identity.md)).
 - **No manual wake controls**: there is no wake button, no `"Wake"` context-menu item, and no double-click wake.

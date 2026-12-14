@@ -36,13 +36,6 @@ struct QuietInstrumentSidebarView: View {
         !viewModel.pinnedEntries.isEmpty || !viewModel.recentEntries.isEmpty
     }
 
-    /// The footer rows of the visible list (issue #99).
-    private var hasFooterRows: Bool {
-        viewModel.visibleList.isBotList
-            ? !viewModel.retiredBots.isEmpty
-            : !viewModel.archivedSessions.isEmpty
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             switcherRow
@@ -75,7 +68,7 @@ struct QuietInstrumentSidebarView: View {
             }
         } message: {
             Text(
-                "Stops any live worker, hides the bot from Bots, and keeps all files and history — 0 tokens."
+                "Stops any live worker, hides the bot from active bot tabs, and keeps all files and history — 0 tokens."
             )
         }
     }
@@ -128,64 +121,66 @@ struct QuietInstrumentSidebarView: View {
 
     // MARK: - List
 
-    @ViewBuilder
     private var listBody: some View {
-        if viewModel.hasLoadedRoster && !hasVisibleRows && !hasFooterRows {
-            emptyState
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    TimelineView(.periodic(from: .now, by: 30)) { timeline in
-                        VStack(alignment: .leading, spacing: 0) {
-                            if !viewModel.pinnedEntries.isEmpty {
-                                sectionHeader("Pinned", isPinned: true)
-                                VStack(spacing: 0) {
-                                    ForEach(viewModel.pinnedEntries, id: \.key) { entry in
-                                        row(entry, now: timeline.date)
+        ZStack {
+            if viewModel.hasLoadedRoster && !hasVisibleRows {
+                emptyState
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                            VStack(alignment: .leading, spacing: 0) {
+                                if !viewModel.pinnedEntries.isEmpty {
+                                    sectionHeader("Pinned", isPinned: true)
+                                    VStack(spacing: 0) {
+                                        ForEach(viewModel.pinnedEntries, id: \.key) { entry in
+                                            row(entry, now: timeline.date)
+                                        }
                                     }
+                                    .padding(.vertical, 2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .fill(QuietInstrumentPalette.pinWash)
+                                    )
                                 }
-                                .padding(.vertical, 2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .fill(QuietInstrumentPalette.pinWash)
-                                )
-                            }
 
-                            sectionHeader("Recent")
-                            ForEach(viewModel.recentEntries, id: \.key) { entry in
-                                row(entry, now: timeline.date)
+                                sectionHeader("Recent")
+                                ForEach(viewModel.recentEntries, id: \.key) { entry in
+                                    row(entry, now: timeline.date)
+                                }
                             }
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 8)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .focusable(true)
-            .focused(context.sidebarFocus, equals: .sidebar)
-            .focusEffectDisabled()
-            // Left / Right switch the visible list while the sidebar owns
-            // keyboard focus (Classic's issue #26 rule); Up / Down move the
-            // row selection through the visible list's ordered rows.
-            .onKeyPress(.leftArrow) {
-                guard let target = viewModel.visibleList.leftNeighbor else { return .ignored }
-                viewModel.setVisibleList(target)
-                return .handled
-            }
-            .onKeyPress(.rightArrow) {
-                guard let target = viewModel.visibleList.rightNeighbor else { return .ignored }
-                viewModel.setVisibleList(target)
-                return .handled
-            }
-            .onKeyPress(.upArrow) {
-                moveSelection(-1)
-            }
-            .onKeyPress(.downArrow) {
-                moveSelection(1)
-            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusable(true)
+        .focused(context.sidebarFocus, equals: .sidebar)
+        .focusEffectDisabled()
+        // Left / Right switch the visible list while the sidebar owns
+        // keyboard focus (Classic's issue #26 rule); Up / Down move the
+        // row selection through the visible list's ordered rows.
+        .onKeyPress(.leftArrow) {
+            guard let target = viewModel.visibleList.leftNeighbor else { return .ignored }
+            viewModel.setVisibleList(target)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard let target = viewModel.visibleList.rightNeighbor else { return .ignored }
+            viewModel.setVisibleList(target)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            moveSelection(-1)
+        }
+        .onKeyPress(.downArrow) {
+            moveSelection(1)
         }
     }
 
