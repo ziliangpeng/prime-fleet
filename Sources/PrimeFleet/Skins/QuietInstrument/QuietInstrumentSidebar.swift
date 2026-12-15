@@ -620,6 +620,23 @@ private struct QuietInstrumentPinnedDragModifier: ViewModifier {
     }
 }
 
+/// Appends the `Shown in Bots` phrase to the name's accessibility label
+/// only when the passive `B` badge is shown (Sessions rows opted into
+/// Bots), so labeled bot rows keep their own accessibility summary from
+/// `sidebarBotLabels` (requirements/ui/sidebar/rows.md, issue #286).
+private struct BotsBadgeNameAccessibility: ViewModifier {
+    let showsBadge: Bool
+    let name: String
+
+    func body(content: Content) -> some View {
+        if showsBadge {
+            content.accessibilityLabel(Text(verbatim: "\(name), Shown in Bots"))
+        } else {
+            content
+        }
+    }
+}
+
 /// One Quiet Instrument sidebar row (issue #149): 30 pt tall, 7 pt corner
 /// radius, hover wash, accent-soft selection wash; contents per the design —
 /// dot, name, badges, spinner or time, hover-revealed archive action, and
@@ -662,7 +679,7 @@ struct QuietSidebarRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .sidebarBotLabels(for: entry, cornerRadius: 5, selectionStyle: isSelectedRow ? .monochrome : .normal)
-                .accessibilityLabel(showsBotsBadge ? "\(entry.displayName), Shown in Bots" : entry.displayName)
+                .modifier(BotsBadgeNameAccessibility(showsBadge: showsBotsBadge, name: entry.displayName))
 
             if showsBotsBadge {
                 Text("B")
