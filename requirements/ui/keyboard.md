@@ -29,8 +29,8 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 | — | `Sidebar › Show Long Running` | Menu item | Switch to Long Running (`L`) tab | [Sidebar](sidebar.md) |
 | — | `Sidebar › Show Cron` | Menu item | Switch to Cron (`C`) tab | [Sidebar](sidebar.md) |
 | `Cmd+D` | `View › Hide Sidebar` / `Show Sidebar` | Anywhere | Toggle sidebar visibility without changing selection | [UI architecture](../ui.md) |
-| `Cmd+Shift+X` | `Sidebar › Pin / Unpin` | Visible list only | Toggle pin/unpin of selected row | [Sidebar](sidebar.md) |
-| `Cmd+1`…`Cmd+9` | `Sidebar › Go to Bot/Session 1…9` | Visible list only (Pinned first, then Recent); no-op beyond list length | Select N-th visible row | [Rows](sidebar/rows.md) |
+| `Cmd+Shift+X` | `Sidebar › Pin / Unpin` | Visible list only, when the selected row can be pinned (see [Sidebar](sidebar.md)) | Toggle pin/unpin of selected row | [Sidebar](sidebar.md) |
+| `Cmd+1`…`Cmd+9` | `Sidebar › Go to Bot/Session 1…9` | Visible list in [sidebar order](sidebar.md); no-op beyond list length | Select N-th visible row | [Rows](sidebar/rows.md) |
 | `Cmd+N` | `Sidebar › New Session` | Exact match only; inert while options sheet is open; no `File › New Window` | Quick-create new session (home dir, default model) | [New session](sidebar/new-session.md) |
 | `Cmd+Shift+N` | `Sidebar › New Session with Options…` | Exact match only; inert while options sheet is open | Open New Session options sheet | [New session](sidebar/new-session.md) |
 | `Cmd+K` | — | Main window | Focus composer; if draft is empty, insert `/` to open slash popover (never overwrites an existing draft) | [Composer](composer.md), [Popovers](composer/popovers.md) |

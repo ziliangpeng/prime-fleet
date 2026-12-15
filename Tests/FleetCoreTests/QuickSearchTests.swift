@@ -42,12 +42,32 @@ private final class StaticSessionLister: SessionLister, @unchecked Sendable {
 
 private final class RecordingWakeSender: SessionSender, @unchecked Sendable {
     private let lock = NSLock()
-    private(set) var openedPaths: [String] = []
+    private var paths: [String] = []
+    private let opens = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+    var openedPaths: [String] { lock.withLock { paths } }
+
+    func waitForOpen() async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask { [stream = opens.stream] in
+                var events = stream.makeAsyncIterator()
+                return await events.next() != nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(5))
+                return false
+            }
+            let opened = await group.next() == true
+            group.cancelAll()
+            return opened
+        }
+    }
 
     func send(activeSessionId: String, message: String, mode: SendMode) async throws {}
 
     func openSavedSession(sessionPath: String) async throws -> String {
-        lock.withLock { openedPaths.append(sessionPath) }
+        lock.withLock { paths.append(sessionPath) }
+        opens.continuation.yield(())
         return "woken-live-id"
     }
 }
@@ -59,7 +79,9 @@ private struct NoopAttachedHandle: AttachedSessionHandle {
 
 private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
     private let lock = NSLock()
-    private(set) var attachedActiveIDs: [String] = []
+    private var activeIDs: [String] = []
+
+    var attachedActiveIDs: [String] { lock.withLock { activeIDs } }
 
     func attach(
         activeSessionId: String,
@@ -67,7 +89,7 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
-        lock.withLock { attachedActiveIDs.append(activeSessionId) }
+        lock.withLock { activeIDs.append(activeSessionId) }
         return AttachResult(
             snapshot: DaemonSnapshot(
                 activeSessionId: activeSessionId,
@@ -451,8 +473,7 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
         private let lock = NSLock()
         private var date = Date(timeIntervalSince1970: 1_700_000_000)
         func now() -> Date { lock.withLock { date } }
-        func sleep(_ seconds: TimeInterval) async throws {
-            await Task.yield()
+        func advance(_ seconds: TimeInterval) {
             lock.withLock { date = date.addingTimeInterval(seconds) }
         }
     }
@@ -466,7 +487,7 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
         sender: wakeSender,
         sessionPath: { dir.appendingPathComponent("\($0).jsonl").path },
         now: { clock.now() },
-        sleep: { try await clock.sleep($0) }
+        sleep: { clock.advance($0) }
     )
     defer { vm.stop() }
     vm.setAppActive(true)
@@ -492,12 +513,9 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
     #expect(!attacher.attachedActiveIDs.contains("w-cron-a"))
     #expect(vm.tabCounts(for: .cron).attention == 1)
 
-    // Wait deterministically for the injected dwell wake to fire.
-    let deadline = Date().addingTimeInterval(2.0)
-    while !wakeSender.openedPaths.contains(cronBFile.path), Date() < deadline {
-        try await Task.sleep(nanoseconds: 5_000_000)
-    }
-    #expect(wakeSender.openedPaths.contains(cronBFile.path))
+    try #require(vm.isDwellingWake("bot-cron-b"))
+    try #require(await wakeSender.waitForOpen())
+    #expect(wakeSender.openedPaths == [cronBFile.path])
 
     // Persisted state records both the new tab and selection.
     let reloaded = store.load()

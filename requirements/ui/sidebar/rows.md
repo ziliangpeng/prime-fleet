@@ -27,7 +27,7 @@ Visual anatomy, status indicators, background tints, shortcut badges, and contex
 
 - **Status dot**: filled green dot with a soft glow ring when online; hollow gray ring when offline. A parent row also carries a red dot while a failed descendant is unopened (cleared by opening the subagent panel; see [Subagents](../../system/subagents.md)).
 - **Display name**: single-line truncated label supplied by [Roster](../../system/roster.md); unnamed Sessions rows render their fallback text in italics.
-- **Label pills** (bot tabs `B`, `L`, `C` only; session rows have none): read-only pills shown beside the bot name using the label order, display names, and color fallbacks from [Roster](../../system/roster.md). `ViewThatFits` renders up to three pills and drops trailing pills as space shrinks; the full label list remains available via hover and accessibility.
+- **Label pills** (bot rows only; session rows have none): read-only pills shown beside the bot name using the label order, display names, and color fallbacks from [Roster](../../system/roster.md). `ViewThatFits` renders up to three pills and drops trailing pills as space shrinks; the full label list remains available via hover and accessibility.
 - **Trailing activity indicator**: a spinner while the row is working, or the last activity as a relative time (`2m`, `1h`, `3d`) when idle and known. Hover or selection hides only the idle relative time; the spinner stays visible.
 - **Shortcut number badge**: while the Command key is held, each of the first 9 visible rows shows a small trailing number badge (`1`…`9`) alongside whatever activity indicator and row action are already visible.
 - **Trailing row action**: `archivebox` button shown on hover or selection ([Lifecycle actions](lifecycle-actions.md)).
@@ -48,15 +48,16 @@ Precedence: selection takes precedence over hover styling; working (green tint) 
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Right-click row (context menu) | Any row in a bot tab (`B`, `L`, `C`) | Shows `Pin` / `Unpin` and `Retire Bot…` |
-| Right-click row (context menu) | Any row in Sessions | Shows `Pin` / `Unpin` and `Archive Session` |
+| Right-click row (context menu) | FleetOS bot row in `B`, `L`, or `C` | Shows `Pin` / `Unpin` and `Retire Bot…` |
+| Right-click row (context menu) | Row in `S` | Shows `Pin` / `Unpin` and `Archive Session`. For an eligible session, also shows `Show in Bots` or `Remove from Bots` (see [Sidebar](../sidebar.md)). |
+| Right-click row (context menu) | Session row shown in `B` | Shows `Remove from Bots` and `Archive Session`. |
 | Hover or select row | Idle row with relative time | Hides the idle relative time and reveals the `archivebox` action button; spinner stays visible if working |
-| Hold Command key | App has focus | Displays shortcut number badges on the first 9 visible rows (Pinned first, then Recent) |
+| Hold Command key | App has focus | Displays shortcut number badges on the first 9 visible rows in [sidebar order](../sidebar.md) |
 
 ## 5. Edge cases and invariants
 
 - **Idle workers never tint the parent green**: idle loaded subagents or idle root workers never give a sidebar row a running (green) tint.
-- **No label pills on Sessions**: label pills appear only on bot tabs (`B`, `L`, `C`) and are strictly read-only.
+- **No label pills on Sessions**: label pills appear only on bot rows and are strictly read-only.
 - **Badge coexistence**: Command-held shortcut badges appear alongside any visible activity indicator and row action without replacing them.
 
 ## 6. Unshipped approved targets

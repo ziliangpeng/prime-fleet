@@ -69,7 +69,7 @@ struct MainWindowView: View {
                     QuickSearchOverlayView(
                         viewModel: viewModel,
                         state: $quickSearchState,
-                        onSelect: { confirmQuickSearchSelection($0) },
+                        onSelect: { confirmQuickSearchSelection($0, in: $1) },
                         onDismiss: { dismissQuickSearch() }
                     )
                 }
@@ -275,7 +275,7 @@ struct MainWindowView: View {
                 guard let entry = quickSearchState.selectedEntry(in: viewModel.allSearchableEntries) else {
                     return
                 }
-                confirmQuickSearchSelection(entry)
+                confirmQuickSearchSelection(entry, in: viewModel.quickSearchTab(for: entry))
             },
             dismiss: { dismissQuickSearch() }
         )
@@ -340,13 +340,13 @@ struct MainWindowView: View {
         }
     }
 
-    private func confirmQuickSearchSelection(_ entry: SidebarEntry) {
+    private func confirmQuickSearchSelection(_ entry: SidebarEntry, in tab: SidebarListKind) {
         let prior = quickSearchPriorFocus
         quickSearchPriorFocus = nil
         quickSearchState.dismiss()
         focusState.isQuickSearchOpen = false
         quickSearchFlow.isPresented = false
-        guard viewModel.select(key: entry.key, in: entry.kind) else {
+        guard viewModel.selectSearchResult(entry, in: tab) else {
             restoreFocusAfterDismiss(prior)
             return
         }

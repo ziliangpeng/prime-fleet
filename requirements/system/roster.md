@@ -11,7 +11,7 @@ liveness, working state, activity timestamps, labels, and unread state.
 
 ## 1. Purpose and boundaries
 
-- Owns: sidebar tab membership rules (Bots, Long Running, Cron, Sessions), `fleet.json` label vocabulary and bot label fields,
+- Owns: canonical bot and session classification (Bots, Long Running, Cron, Sessions), `fleet.json` label vocabulary and bot label fields,
   online/working/last-activity projection, `cwd` propagation, session display-name fallback data,
   unread/seen state rules, refresh cadence, and daemon-error fallback.
 - Does not own: sidebar ordering, header layout, and `daemon unreachable` placement →
@@ -57,19 +57,19 @@ Unread state (shipped):
 ### Classification
 
 Active entries of `~/.prime/agent/fleet/fleet.json` (`status == "active"`) are partitioned into three
-disjoint bot tabs using explicit `labels` IDs only (the app never adds or modifies labels):
+disjoint bot groups using explicit `labels` IDs only (the app never adds or modifies labels):
 
 - **Cron (`C`):** active bots whose `labels` array includes `"cron"`. When a bot carries both
   `"cron"` and `"long-running"`, Cron takes precedence so the bot appears only in Cron with no
   duplicates.
 - **Long Running (`L`):** active bots whose `labels` array includes `"long-running"` and does not
   include `"cron"`.
-- **Bots (`B`):** active bots with neither `"cron"` nor `"long-running"`. Ordinary sessions and
-  retired bots are not shown.
-- **Sessions (`S`, shipped):** unchanged — root sessions (`rlmDepth` 0) from the daemon session
+- **Bots (`B`):** active bots with neither `"cron"` nor `"long-running"`. This roster group excludes
+  ordinary sessions and retired bots.
+- **Sessions (`S`, shipped):** root sessions (`rlmDepth` 0) from the daemon session
   list excluding all active `fleet.json` entries (across Bots, Long Running, and Cron) and archived
   sessions (`archivedSessionKeys` in [persistence](persistence.md)). Ordinary drafts and live/saved
-  roots are shown; subagents are never shown.
+  roots are shown; subagents are never shown. The [Sidebar](../ui/sidebar.md) owns any extra display of a Sessions row in Bots; it does not change roster classification.
 
 ### Refresh cadence
 

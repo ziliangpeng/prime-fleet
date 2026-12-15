@@ -188,6 +188,11 @@ private final class FakeSender: SessionSender, @unchecked Sendable {
     private var opens: [String] = []
     private var sends: [String] = []
     private var openError: Error?
+    private let openGate: GateSleep?
+
+    init(openGate: GateSleep? = nil) {
+        self.openGate = openGate
+    }
 
     func setOpenError(_ error: Error?) {
         lock.withLock { openError = error }
@@ -211,6 +216,7 @@ private final class FakeSender: SessionSender, @unchecked Sendable {
             return openError
         }
         if let error { throw error }
+        try await openGate?.sleep(seconds: 0)
         return "woken-session-1"
     }
 }
@@ -546,6 +552,85 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     let woke = await waitUntil { sender.recordedOpens().count == 1 }
     #expect(woke)
     #expect(sender.recordedOpens() == ["/tmp/fake-sessions/fake-session-saved.jsonl"])
+}
+
+private enum ProjectedSessionTabSwitch: CaseIterable {
+    case sidebar, quickSearch
+}
+
+@Test(arguments: ProjectedSessionTabSwitch.allCases)
+@MainActor private func switchingTabsRestartsTheSameSessionDwellWithoutInterruptingItsWake(
+    _ route: ProjectedSessionTabSwitch
+) async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let id = "fake-session-notes"
+    let path = "/tmp/fake-sessions/fake-session-notes.jsonl"
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(
+        selected: id,
+        sessionsList: SidebarListState(selected: id),
+        botsSessions: [id]
+    ))
+    let time = TickSleepClock()
+    let openGate = GateSleep()
+    defer { openGate.openGate() }
+    let sender = FakeSender(openGate: openGate)
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: "",
+        sessions: [DaemonSessionInfo(
+            activeSessionId: id,
+            sessionId: id,
+            name: "fake-notes",
+            activity: "idle",
+            hasLiveWorker: false,
+            sessionFile: path
+        )],
+        sender: sender,
+        now: { time.now() },
+        sleep: { try await time.sleep(seconds: $0) }
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    let row = try #require(vm.selectedEntry)
+    #expect(row.listID == SidebarEntryID(.sessions, id))
+    try #require(await waitUntil { time.suspendedTickCount() == 1 })
+
+    func switchToBots() {
+        switch route {
+        case .sidebar:
+            vm.setVisibleList(.bots)
+        case .quickSearch:
+            let tab = vm.quickSearchTab(for: row)
+            #expect(tab == .bots)
+            #expect(vm.selectSearchResult(row, in: tab))
+        }
+    }
+
+    switchToBots()
+    #expect(vm.visibleList == .bots)
+    #expect(vm.selectedEntry?.listID == row.listID)
+    #expect(vm.isDwellingWake(id))
+    try #require(await waitUntil {
+        time.recordedDurations() == [WakeCoordinator.dwellTick, WakeCoordinator.dwellTick]
+            && time.suspendedTickCount() == 1
+    })
+    #expect(sender.recordedOpens().isEmpty)
+
+    time.releaseOneTick()
+    try #require(await waitUntil { sender.recordedOpens() == [path] })
+    vm.setVisibleList(.sessions)
+    switchToBots()
+    #expect(vm.selectedEntry?.listID == row.listID)
+    #expect(vm.isWaking(id))
+    #expect(!vm.isDwellingWake(id))
+
+    openGate.openGate()
+    #expect(await waitUntil { vm.connectionState == .attached && !vm.isWaking(id) })
+    #expect(sender.recordedOpens() == [path])
+    #expect(sender.recordedSends().isEmpty)
 }
 
 @Test @MainActor func aRowComingOnlineCancelsItsDwell() async throws {

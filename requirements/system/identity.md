@@ -22,15 +22,15 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 ### List keys
 
-- **Bot tabs (`Bots`, `Long Running`, `Cron`):** keyed by **bot name** (the FleetOS roster entry name).
-- **Sessions list:** keyed by **durable root session ID**.
+- **Bot rows (`Bots`, `Long Running`, `Cron`):** keyed by **bot name** (the FleetOS roster entry name).
+- **Sessions list:** keyed by **durable root session ID**. Displaying a session in `B` (see [Sidebar](../ui/sidebar.md)) still uses its canonical Sessions identity for conversation, drafts, pending sends, wake, read state, and session controls. Switching tabs without changing the canonical selection does not reconnect the session.
 
 ### Identity and lifetime table
 
 | State or work | Owner / identity | Lifetime |
 |---|---|---|
 | Bot pin, order, and selected row | Fleet roster name | Persist across rebirth; follow a verified rename. |
-| Plain-session pin, order, selection, and archive | Durable root session ID | Persist for the same session. |
+| Plain-session pin, order, selections, Bots membership, and archive | Durable root session ID | Persist for the same session. |
 | Main composer draft | Sidebar row | In memory only while the app runs; a row-keyed draft is not a guarantee of session-scoped delivery. |
 | Pending send and wake completion | Original session identity | Rekey only when the roster confirms the same session; never complete against a replacement. |
 | Session Agent Effort and provenance | Durable session ID (verified live alias where needed) | Automatic defaults, legacy values with unknown provenance, and pending writes stay with that session; rebirth starts with the new-bot default (Balanced). |
