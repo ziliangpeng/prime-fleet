@@ -6,7 +6,7 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 |---|---|
 | Parent | [Sidebar](../sidebar.md) |
 | Subpages | None |
-| Code | `PrimeFleet`: `QuickSearchOverlayView`, `QuickSearchFlow`, `QuickSearchKeyMonitor`, `MainWindowView`; `FleetCore`: `QuickSearchMatcher`, `QuickSearchState`, `QuickSearchKeyLogic`, `QuickSearchFocusLogic`, `FleetViewModel` |
+| Code | `PrimeFleet`: `QuickSearchOverlayView`, `QuickSearchTextField`, `QuickSearchFlow`, `QuickSearchKeyMonitor`, `MainWindowView`; `FleetCore`: `QuickSearchMatcher`, `QuickSearchState`, `QuickSearchKeyLogic`, `QuickSearchFocusLogic`, `FleetViewModel` |
 
 ## 1. Purpose and boundaries
 
@@ -44,7 +44,7 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Open overlay | Main window key, no modal sheet or dialog open | Snapshots current live window focus (app focus target including OK quick reply, voice/trace focus, and first responder unwrapped from any shared field editor), clears active focus rings behind the overlay, opens with empty query and index `0`, and focuses the query field |
+| Open overlay | Main window key, no modal sheet or dialog open | Snapshots current live window focus (app focus target including OK quick reply, voice/trace focus, and first responder unwrapped from any shared field editor), clears active focus rings behind the overlay, opens with empty query and index `0`, and focuses the query field as the window's AppKit first responder so the first typed keystroke enters the query immediately without clicking (whether opened via `F`, `Cmd+F`, or the menu) |
 | Edit query | Overlay open | Filters results live and resets highlight to index `0` |
 | `Up` / `Down` | Overlay open, no active IME composition | Moves highlighted row by `-1` / `+1`, clamped to `0 ..< count`, and scrolls it into view |
 | `Return` / Keypad Enter or click a row | Overlay open, highlighted/clicked match exists, no active IME composition | Closes overlay; atomically switches to the result's owning tab (`B`/`S`/`L`/`C`) and selects the row via the existing selection, persistence, unread-clearing, dwell-wake, and attachment path (returning to root if viewing a subagent child of the same row); restores composer focus if opened from composer, otherwise sidebar focus when visible |
@@ -57,7 +57,8 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 
 - **Atomic cross-tab selection**: switching to a result on another tab updates both `visibleList` and that tab's selection in one step, without attaching to or clearing unread state on the target tab's previously selected row.
 - **Stale result guard**: if a highlighted row disappears between rendering and confirmation, activation is a safe no-op and prior focus is restored.
-- **IME safety**: while the query field has active marked text, `Esc`, `Return`, `Up`, `Down`, and `Tab` pass through to the input method.
+- **Immediate AppKit first-responder focus**: the query input is backed by an AppKit `NSTextField` (`QuickSearchTextField`) that claims `window.makeFirstResponder(_:)` on attach and re-asserts on the next main-queue turn (while active and no modal/sheet is present), so clearing `MainWindowView.appFocus` in the same update transaction never leaves `window.firstResponder` on `NSWindow`; clicking the clear (`×`) button also re-asserts first responder on the query field.
+- **IME safety**: while the query field has active marked text, programmatic text sync does not overwrite the field and `Esc`, `Return`, `Up`, `Down`, and `Tab` pass through to the input method.
 - **Modal preemption**: presenting a modal sheet or confirmation dialog (such as New Session options, Retire, or Model Switch) dismisses an open quick-search overlay without stealing focus back to the main window.
 - **Overlay shortcut containment**: while quick search is open, `Cmd+K`, `Ctrl+Tab`, `Cmd+Shift+E`, `Cmd+N`, and `Cmd+Shift+N` do not steal focus or mutate state behind the overlay.
 
