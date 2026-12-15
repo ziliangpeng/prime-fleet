@@ -1,3 +1,4 @@
+import AppKit
 import FleetCore
 import Observation
 import SwiftUI
@@ -26,7 +27,7 @@ struct QuickSearchOverlayView: View {
     let onSelect: (SidebarEntry) -> Void
     let onDismiss: () -> Void
 
-    @FocusState private var isQueryFocused: Bool
+    @State private var focusRequestID: UInt64 = 1
     @State private var highlightedEntryID: SidebarEntryID?
 
     private var allEntries: [SidebarEntry] {
@@ -87,7 +88,6 @@ struct QuickSearchOverlayView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Quick search bots and sessions")
         .onAppear {
-            isQueryFocused = true
             highlightedEntryID = results.indices.contains(highlightedIndex)
                 ? results[highlightedIndex].listID
                 : nil
@@ -114,17 +114,19 @@ struct QuickSearchOverlayView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(QuietInstrumentPalette.ink3)
 
-            TextField("Find bot or session…", text: queryBinding)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .foregroundStyle(QuietInstrumentPalette.ink)
-                .focused($isQueryFocused)
-                .accessibilityLabel("Search bots and sessions by name")
+            QuickSearchTextField(
+                text: queryBinding,
+                placeholder: "Find bot or session…",
+                textColor: NSColor(QuietInstrumentPalette.ink),
+                accessibilityLabel: "Search bots and sessions by name",
+                isActive: state.isPresented,
+                focusRequestID: focusRequestID
+            )
 
             if !state.query.isEmpty {
                 Button {
                     state.setQuery("")
-                    isQueryFocused = true
+                    focusRequestID &+= 1
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 12))
