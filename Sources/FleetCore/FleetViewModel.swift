@@ -900,7 +900,7 @@ public final class FleetViewModel {
             state.sidebarList = list
             persistState()
         }
-        activateSelection(selectedEntry)
+        activateSelection(selectedEntry, changedTab: true)
     }
 
     /// Cmd+E / Ctrl+Tab: cycle the sidebar tabs `B → S → L → C → B` (requirements/ui/sidebar.md).
@@ -982,12 +982,14 @@ public final class FleetViewModel {
         if isViewingSubagentChild, statusActionStateKey == targetEntry.listID {
             selectSubagentNode(nil)
         }
-        activateSelection(targetEntry)
+        activateSelection(targetEntry, changedTab: true)
         return true
     }
 
-    private func activateSelection(_ entry: SidebarEntry?) {
+    private func activateSelection(_ entry: SidebarEntry?, changedTab: Bool = false) {
         if let entry { markEntrySeen(entry.listID) }
+        // The new presentation gets a full dwell even if the canonical row is unchanged.
+        if changedTab { wakeCoordinator.cancelDwell() }
         wakeCoordinator.select(entry: entry)
         syncStatusActionState()
         syncVoiceClipsForSelection()
