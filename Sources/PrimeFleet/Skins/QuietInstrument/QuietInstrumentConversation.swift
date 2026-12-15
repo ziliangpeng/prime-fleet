@@ -255,7 +255,7 @@ struct QuietConversationHeaderView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
 
-            QuietPill(text: entry.kind == .bots ? "FleetOS bot" : "session")
+            QuietPill(text: entry.kind.isBotList ? "FleetOS bot" : "session")
 
             if viewModel.isSelectedEntryPinned {
                 QuietPill(text: "pinned", tone: .accent)
@@ -275,12 +275,14 @@ struct QuietConversationHeaderView: View {
                 QuietPill(text: "Fixtures Demo", tone: .accent)
             }
 
-            QuietIconButton(
-                systemImage: viewModel.isSelectedEntryPinned ? "star.fill" : "star",
-                action: { viewModel.togglePin(entry.key) },
-                isOn: viewModel.isSelectedEntryPinned,
-                help: "Pin / unpin (⌘⇧X)"
-            )
+            if viewModel.canPinSelectedEntry {
+                QuietIconButton(
+                    systemImage: viewModel.isSelectedEntryPinned ? "star.fill" : "star",
+                    action: { viewModel.togglePin(entry.key) },
+                    isOn: viewModel.isSelectedEntryPinned,
+                    help: "Pin / unpin (⌘⇧X)"
+                )
+            }
 
             QuietIconButton(
                 systemImage: "sidebar.right",

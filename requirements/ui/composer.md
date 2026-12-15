@@ -31,7 +31,7 @@ The multi-line message editor below the main transcript, with send controls, **O
 ```
 
 - **Editor**: multi-line input field keeping a per-row draft in memory while the app runs ([Identity](../system/identity.md)). Keeps the iris accent ([Visual design](visual-design.md)).
-- **OK quick reply**: one-click button that sends `OK` as steer without touching the unsent draft; hidden while recording ([Voice](voice.md)).
+- **OK quick reply**: one-click button that sends `OK` as steer without touching the unsent draft; hidden while recording ([Voice](voice.md)) and while inline Side Question mode is active ([Side questions](side-questions.md)); takes keyboard focus as the Tab cycle's stop right after the voice button ([Keyboard](keyboard.md)).
 - **Voice slot**: Mic button or Stop control ([Voice](voice.md)).
 - **Send button**: submits the current draft as steer.
 - **No key hint**: the composer does not display a steer/follow-up key hint.
@@ -56,7 +56,7 @@ The multi-line message editor below the main transcript, with send controls, **O
 | `Control+Return` | Editor focused | Inserts a line break (AppKit binding) |
 | `Command+Return` | Editor focused | Does nothing (AppKit binding) |
 | `Return` during IME composition | Input method (e.g. Chinese IME) has active marked text | Does not send; lets IME commit text |
-| Click **OK** | Root session selected, not recording | Sends `OK` as steer, automatically wakes an offline target if needed, and leaves the unsent draft untouched |
+| Click **OK** (or native button press while keyboard-focused) | Root session selected, not recording | Sends `OK` as steer, automatically wakes an offline target if needed, and leaves the unsent draft untouched; gaining focus alone never sends ([Keyboard](keyboard.md)) |
 | Edit › `Quote Selection` (`Cmd+'`) or floating `Quote` button | Transcript text is selected | Appends selection as a Markdown blockquote and moves focus to the end of the draft; repeatable to answer multiple quotes in one message |
 
 ## 5. Edge cases and invariants

@@ -59,6 +59,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [ui/sidebar/rows.md](ui/sidebar/rows.md) | Row anatomy, row state table, tint precedence, badges, context menu |
 | [ui/sidebar/new-session.md](ui/sidebar/new-session.md) | `+` button, quick create, options sheet, error states |
 | [ui/sidebar/lifecycle-actions.md](ui/sidebar/lifecycle-actions.md) | Row action button, retire dialog, archive and Undo banner, recovery footers |
+| [ui/sidebar/quick-search.md](ui/sidebar/quick-search.md) | Cross-tab bot/session quick-search overlay, live matching, overlay keys, focus restoration |
 | [ui/conversation.md](ui/conversation.md) | Main pane header, body states, follow-the-bottom, history window |
 | [ui/conversation/transcript.md](ui/conversation/transcript.md) | Transcript item types, pending bubbles, spawn line, timestamps, streaming indicator |
 | [ui/conversation/activity-trace.md](ui/conversation/activity-trace.md) | Collapsed activity groups, two disclosure levels, detail cards, accessibility |
@@ -69,7 +70,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [ui/voice.md](ui/voice.md) | Mic and Stop control, recording strip, clip bubble states |
 | [ui/side-questions.md](ui/side-questions.md) | BTW mode entry/exit, inline card, inspector tab, responsive layouts |
 | [ui/status-line.md](ui/status-line.md) | Status items and formats, menus, tooltips, heartbeat popover |
-| [ui/inspector.md](ui/inspector.md) | Trailing inspector column, tabs, resize, visibility rules |
+| [ui/inspector.md](ui/inspector.md) | Responsive inspector placement, top height bounds, tabs, resize, visibility |
 | [ui/inspector/subagent-tree.md](ui/inspector/subagent-tree.md) | Subagent tree rows, header counts, quiet-children disclosure, filter, tree keys |
 | [ui/keyboard.md](ui/keyboard.md) | Global shortcut registry, menus, focus cycle, Esc precedence |
 | [ui/visual-design.md](ui/visual-design.md) | Palette, status color language, tints, motion, media canvas, icon |

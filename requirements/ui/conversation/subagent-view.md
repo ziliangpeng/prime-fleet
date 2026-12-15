@@ -54,7 +54,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
 | Click root breadcrumb (or root row in tree) | Viewing any descendant | Returns directly to the root conversation |
 | Click ancestor breadcrumb | Viewing grandchild or deeper | Navigates to that ancestor |
 | `Cmd+[` (`Go to Parent Subagent`) | Viewing a descendant | Moves up one level per press ([Keyboard](../keyboard.md)) |
-| Click `sidebar.right` in child header or `⑂` in read-only footer | Child view active | Toggles the right-side inspector panel ([Inspector](../inspector.md)) |
+| Click `sidebar.right` in child header or `⑂` in read-only footer | Child view active | Toggles the inspector panel ([Inspector](../inspector.md)) |
 | Open a failed child | Child has unopened failure | Clears the red dot ([Subagents](../../system/subagents.md)) |
 
 ## 5. Edge cases and invariants

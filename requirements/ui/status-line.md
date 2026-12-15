@@ -56,7 +56,7 @@ Items that are false or empty are omitted.
 | Pick thinking level | Model has selectable thinking levels | Invokes thinking-level switch with no dialog ([Session controls](../system/session-controls.md)); displays refusal as an error line |
 | Pick Agent Effort tier | Any selected session (online or offline) | Saves tier (`⚡ Interactive`, `⚖️ Balanced`, or `🔬 Deep`); adjusts thinking level when online with confirmed selectable levels, without switching models ([Agent Effort](../system/agent-effort.md)) |
 | Hover `⑂` item | Subagent toggle visible | Tooltip lists running and idle totals with up to five names each, a `+M more` suffix if needed, the unopened failure notice when applicable, and the panel shortcut (`Cmd+Option+I`) |
-| Click `⑂` item | Root session selected | Toggles the right-side [Inspector](inspector.md) without stealing composer focus |
+| Click `⑂` item | Root session selected | Toggles the [Inspector](inspector.md) without stealing composer focus |
 | Click heartbeat item | Active heartbeats present | Opens read-only heartbeat popover and triggers refresh |
 
 ## 5. Edge cases and invariants

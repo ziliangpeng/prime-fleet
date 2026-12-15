@@ -2,8 +2,9 @@ import AppKit
 import FleetCore
 
 /// Intercepts plain Tab / Shift+Tab for the window's focus cycle
-/// (composer → mic → sidebar, issue #119), Space / Return and idle Escape
-/// on the mic button, and Escape anywhere while recording.
+/// (composer → mic → OK quick reply when available → sidebar, issues #119,
+/// #268), Space / Return and idle Escape on the mic button, and Escape
+/// anywhere while recording.
 ///
 /// A local `NSEvent` monitor for `.keyDown` sees each key event before
 /// `sendEvent` dispatches it, so the cycle works even while the composer
@@ -45,6 +46,7 @@ final class FocusCycleKeyMonitor {
         hasComposer: () -> Bool,
         hasSidebar: () -> Bool,
         hasSubagentTree: () -> Bool = { false },
+        hasQuickReply: () -> Bool = { false },
         activateVoiceButton: () -> Void,
         voiceInputState: () -> VoiceInputState,
         cancelVoiceRecordingIfActive: () -> Bool,
@@ -59,6 +61,8 @@ final class FocusCycleKeyMonitor {
             window.attachedSheet == nil,
             NSApp.modalWindow == nil
         else { return false }
+        // Quick search owns Tab, Esc, Up, Down, and Return while open.
+        guard !focusState.isQuickSearchOpen else { return false }
         // The effective current focus (issues #123, #131), derived from
         // live AppKit state plus the reference-backed `WindowFocusState` —
         // a captured `FocusState.Binding` reads back stale or `nil` inside
@@ -99,6 +103,9 @@ final class FocusCycleKeyMonitor {
             if focusState.appFocus == .voiceButton {
                 focusState.clearVoiceButtonFocus()
             }
+            if focusState.appFocus == .quickReplyButton, !hasQuickReply() {
+                focusState.appFocus = nil
+            }
             current = focusState.appFocus
         }
 
@@ -127,6 +134,7 @@ final class FocusCycleKeyMonitor {
             let sidebar = hasSidebar()
             let subagentTree = hasSubagentTree()
             let activityTrace = !focusState.activityTraceControls.isEmpty
+            let quickReply = composer && hasQuickReply()
             let isForward = tab == .plain
 
             // While focus is inside the transcript's activity trace, Tab /
@@ -149,14 +157,16 @@ final class FocusCycleKeyMonitor {
                     hasComposer: composer,
                     hasSidebar: sidebar,
                     hasSubagentTree: subagentTree,
-                    hasActivityTrace: activityTrace
+                    hasActivityTrace: activityTrace,
+                    hasQuickReply: quickReply
                 )
                 : AppFocusCycle.previous(
                     from: current,
                     hasComposer: composer,
                     hasSidebar: sidebar,
                     hasSubagentTree: subagentTree,
-                    hasActivityTrace: activityTrace
+                    hasActivityTrace: activityTrace,
+                    hasQuickReply: quickReply
                 )
             guard let target else { return false }
             if target == .activityTrace,
@@ -268,7 +278,7 @@ final class FocusCycleKeyMonitor {
             focusState.clearActivityTraceFocus()
             focusState.appFocus = target
         }
-        if target == .voiceButton || target == .activityTrace {
+        if target == .voiceButton || target == .quickReplyButton || target == .activityTrace {
             window.makeFirstResponder(nil)
         }
         // Activity trace controls live inside the transcript with
@@ -283,6 +293,7 @@ final class FocusCycleKeyMonitor {
         hasComposer: @escaping () -> Bool,
         hasSidebar: @escaping () -> Bool,
         hasSubagentTree: @escaping () -> Bool = { false },
+        hasQuickReply: @escaping () -> Bool = { false },
         activateVoiceButton: @escaping () -> Void,
         voiceInputState: @escaping () -> VoiceInputState,
         cancelVoiceRecordingIfActive: @escaping () -> Bool,
@@ -305,6 +316,7 @@ final class FocusCycleKeyMonitor {
                     hasComposer: hasComposer,
                     hasSidebar: hasSidebar,
                     hasSubagentTree: hasSubagentTree,
+                    hasQuickReply: hasQuickReply,
                     activateVoiceButton: activateVoiceButton,
                     voiceInputState: voiceInputState,
                     cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive,

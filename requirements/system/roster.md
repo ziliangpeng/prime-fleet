@@ -1,6 +1,6 @@
 # Roster
 
-Projects the Bots and Sessions lists from `fleet.json` and the daemon session list, including row
+Projects the sidebar bot tabs (Bots, Long Running, Cron) and Sessions list from `fleet.json` and the daemon session list, including row
 liveness, working state, activity timestamps, labels, and unread state.
 
 | | |
@@ -11,7 +11,7 @@ liveness, working state, activity timestamps, labels, and unread state.
 
 ## 1. Purpose and boundaries
 
-- Owns: Bots vs. Sessions membership rules, `fleet.json` label vocabulary and bot label fields,
+- Owns: canonical bot and session classification (Bots, Long Running, Cron, Sessions), `fleet.json` label vocabulary and bot label fields,
   online/working/last-activity projection, `cwd` propagation, session display-name fallback data,
   unread/seen state rules, refresh cadence, and daemon-error fallback.
 - Does not own: sidebar ordering, header layout, and `daemon unreachable` placement →
@@ -31,7 +31,7 @@ Projected row fields:
 
 | Field | Source | Notes |
 |---|---|---|
-| Membership | `fleet.json` + daemon list | Bots = `status == "active"` in `fleet.json`; Sessions = non-archived root sessions (`rlmDepth` 0) excluding active `fleet.json` entries. Subagents are never shown. |
+| Membership | `fleet.json` + daemon list | Active `fleet.json` bots (`status == "active"`) split by explicit label IDs: Cron (`cron`, takes precedence over `long-running`), Long Running (`long-running` without `cron`), Bots (neither). Sessions = non-archived root sessions (`rlmDepth` 0) excluding all active `fleet.json` entries. Subagents are never shown. |
 | Online | Daemon list `workerState` | Online when the daemon reports a live worker (`workerState` present). |
 | Working | Daemon list + subagent tree | True while the root or any subagent is running. |
 | Last activity (offline bot) | Daemon list → file `stat` | Use `lastActivityAt` first, then `modified` if `lastActivityAt` is missing or invalid; only if neither is usable, `stat` the session file for `mtime`. Never read session-file contents. |
@@ -56,12 +56,20 @@ Unread state (shipped):
 
 ### Classification
 
-- **Bots list:** shows exactly the entries of `~/.prime/agent/fleet/fleet.json` whose `status` is
-  `active`. Ordinary sessions and retired bots are not shown.
-- **Sessions list (shipped):** shows root sessions (`rlmDepth` 0) from the daemon session list
-  excluding active `fleet.json` entries and archived sessions (`archivedSessionKeys` in
-  [persistence](persistence.md)). Ordinary drafts and live/saved roots are shown; subagents are
-  never shown.
+Active entries of `~/.prime/agent/fleet/fleet.json` (`status == "active"`) are partitioned into three
+disjoint bot groups using explicit `labels` IDs only (the app never adds or modifies labels):
+
+- **Cron (`C`):** active bots whose `labels` array includes `"cron"`. When a bot carries both
+  `"cron"` and `"long-running"`, Cron takes precedence so the bot appears only in Cron with no
+  duplicates.
+- **Long Running (`L`):** active bots whose `labels` array includes `"long-running"` and does not
+  include `"cron"`.
+- **Bots (`B`):** active bots with neither `"cron"` nor `"long-running"`. This roster group excludes
+  ordinary sessions and retired bots.
+- **Sessions (`S`, shipped):** root sessions (`rlmDepth` 0) from the daemon session
+  list excluding all active `fleet.json` entries (across Bots, Long Running, and Cron) and archived
+  sessions (`archivedSessionKeys` in [persistence](persistence.md)). Ordinary drafts and live/saved
+  roots are shown; subagents are never shown. The [Sidebar](../ui/sidebar.md) owns any extra display of a Sessions row in Bots; it does not change roster classification.
 
 ### Refresh cadence
 
@@ -94,7 +102,7 @@ Unread state (shipped):
 
 ## 7. Related components
 
-- [ui/sidebar.md](../ui/sidebar.md) — renders the Bots and Sessions lists, ordering, and `daemon unreachable`.
+- [ui/sidebar.md](../ui/sidebar.md) — renders the B/S/L/C tabs, per-tab counts, ordering, and `daemon unreachable`.
 - [ui/sidebar/rows.md](../ui/sidebar/rows.md) — renders row status indicators, tints, unread dot, and label pills.
 - [identity](identity.md) — owns list keys, rebirth, and rename.
 - [persistence](persistence.md) — persists `archivedSessionKeys` and `lastSeenAt`.

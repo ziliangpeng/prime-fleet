@@ -1362,24 +1362,31 @@ private struct NoopSessionSender: SessionSender {
 
 // MARK: - Sidebar row status tints (issue #223)
 
+private func botLabelsJSON(for list: SidebarListKind) -> String {
+    switch list {
+    case .longRunning: return #", "labels": ["long-running"]"#
+    case .cron: return #", "labels": ["cron"]"#
+    case .bots, .sessions: return ""
+    }
+}
+
 @Test(arguments: SidebarListKind.allCases)
 @MainActor func sidebarRowTintsFollowWorkUnreadAndSelection(list: SidebarListKind) async throws {
     let dir = makeTempDir("pf-row-tint")
     defer { try? FileManager.default.removeItem(at: dir) }
-    let fleetFile = writeFleetJSON(dir, botsJSON: list == .bots ? #"""
-        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
-        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"},
-        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
-        """# : "")
+    let lbl = botLabelsJSON(for: list)
+    let fleetFile = writeFleetJSON(dir, botsJSON: list.isBotList ? """
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"\(lbl)},
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"\(lbl)},
+        {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"\(lbl)}
+        """ : "")
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
-    let alphaKey = list == .bots ? "bot-alpha" : "fake-session-alpha"
-    let betaKey = list == .bots ? "bot-beta" : "fake-session-beta"
-    let gammaKey = list == .bots ? "bot-gamma" : "fake-session-gamma"
-    try store.save(AppState(
-        selected: alphaKey,
-        sessionsList: SidebarListState(selected: alphaKey),
-        sidebarList: list
-    ))
+    let alphaKey = list.isBotList ? "bot-alpha" : "fake-session-alpha"
+    let betaKey = list.isBotList ? "bot-beta" : "fake-session-beta"
+    let gammaKey = list.isBotList ? "bot-gamma" : "fake-session-gamma"
+    var initial = AppState(sidebarList: list)
+    initial.updateList(list, with: SidebarListState(selected: alphaKey))
+    try store.save(initial)
     let baseline = isoDate("2026-01-01T00:00:00Z")
     let updated = baseline.addingTimeInterval(1)
     func rows(activity: String, betaActivityAt: Date, gammaActivityAt: Date) -> [DaemonSessionInfo] {
@@ -1441,8 +1448,9 @@ private struct NoopSessionSender: SessionSender {
 @MainActor func sidebarRowTintTracksRunningDescendantsWhileAttached(list: SidebarListKind) async throws {
     let dir = makeTempDir("pf-row-tint-child")
     defer { try? FileManager.default.removeItem(at: dir) }
-    let fleetFile = writeFleetJSON(dir, botsJSON: list == .bots
-        ? #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}"# : "")
+    let lbl = botLabelsJSON(for: list)
+    let fleetFile = writeFleetJSON(dir, botsJSON: list.isBotList
+        ? #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active""# + lbl + "}" : "")
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
     try store.save(AppState(sidebarList: list))
     let rootPath = dir.appendingPathComponent("fake-root.jsonl").path
@@ -1483,8 +1491,9 @@ private struct NoopSessionSender: SessionSender {
 @MainActor func sidebarRowTintReturnsDirectlyToIdleWhenSelectedRootFinishes(list: SidebarListKind) async throws {
     let dir = makeTempDir("pf-row-tint-finish")
     defer { try? FileManager.default.removeItem(at: dir) }
-    let fleetFile = writeFleetJSON(dir, botsJSON: list == .bots
-        ? #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}"# : "")
+    let lbl = botLabelsJSON(for: list)
+    let fleetFile = writeFleetJSON(dir, botsJSON: list.isBotList
+        ? #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active""# + lbl + "}" : "")
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
     try store.save(AppState(sidebarList: list))
     let workerID = "fake-worker-alpha"

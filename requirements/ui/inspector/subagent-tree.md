@@ -11,7 +11,7 @@ The hierarchical tree view inside the inspector's Subagents tab showing the sele
 ## 1. Purpose and boundaries
 
 - Owns: panel header counts (`N running · M idle`), tree row anatomy (status dot, middle-truncated name, short model, duration), indentation, always-visible node rules, per-parent quiet-children disclosure, > 20 quiet-descendants name filter, `No subagents` empty state, 1-second live ticking UI lifecycle, tree keyboard navigation (`Up`/`Down`/`Return`/`Esc`), and matching help/VoiceOver labels.
-- Does not own: inspector column visibility, tabs, and resize → [Inspector](../inspector.md).
+- Does not own: inspector visibility, placement, tabs, and resize → [Inspector](../inspector.md).
 - Does not own: child conversation/summary view rendered in the main pane → [Subagent view](../conversation/subagent-view.md).
 - Does not own: status color palette rules → [Visual design](../visual-design.md).
 - Does not own: roster-only tree construction, status-axis derivation, duration math, and failure-dot clearing → [Subagents](../../system/subagents.md).

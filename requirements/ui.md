@@ -21,8 +21,9 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
 
 - **One window, two primary panes:** a hideable left sidebar listing bots or other root sessions,
   and a right main pane showing the selected bot or session's conversation history and input box.
-- **Trailing inspector column:** optional third column for the subagent tree and side-question
-  panel ([ui/inspector.md](ui/inspector.md)).
+- **Responsive inspector:** panel for the subagent tree and side-question tab, open by default and closable — placed as a
+  trailing column on the right in wide landscape windows, or as a bounded top strip above the
+  conversation inside the main pane otherwise ([ui/inspector.md](ui/inspector.md)).
 - **Window shell:** owns application keyboard routing, window focus, and the New Session sheet. It
   renders one root interface and supplies the shared view model, voice playback, and relevant focus
   bindings. The UI uses a shared palette ([ui/visual-design.md](ui/visual-design.md)). No skin
@@ -36,6 +37,7 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
 | [ui/sidebar/rows.md](ui/sidebar/rows.md) | Row anatomy, row state table, tint precedence, badges, context menu |
 | [ui/sidebar/new-session.md](ui/sidebar/new-session.md) | `+` button, quick create, options sheet, error states |
 | [ui/sidebar/lifecycle-actions.md](ui/sidebar/lifecycle-actions.md) | Row action button, retire dialog, archive and Undo banner, recovery footers |
+| [ui/sidebar/quick-search.md](ui/sidebar/quick-search.md) | Cross-tab bot/session quick-search overlay, live matching, overlay keys, focus restoration |
 | [ui/conversation.md](ui/conversation.md) | Main pane header, body states, follow-the-bottom, history window |
 | [ui/conversation/transcript.md](ui/conversation/transcript.md) | Item types, pending bubbles, spawn line, timestamps, streaming indicator |
 | [ui/conversation/activity-trace.md](ui/conversation/activity-trace.md) | Collapsed activity groups, disclosure levels, detail cards, accessibility |
@@ -46,7 +48,7 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
 | [ui/voice.md](ui/voice.md) | Mic and Stop control, recording strip, clip bubble states |
 | [ui/side-questions.md](ui/side-questions.md) | BTW mode entry/exit, inline card, inspector tab, responsive layouts |
 | [ui/status-line.md](ui/status-line.md) | Status items and formats, menus, tooltips, heartbeat popover |
-| [ui/inspector.md](ui/inspector.md) | Trailing column, tabs, resize, hide rule |
+| [ui/inspector.md](ui/inspector.md) | Responsive placement, top height bounds, tabs, resize, visibility |
 | [ui/inspector/subagent-tree.md](ui/inspector/subagent-tree.md) | Tree rows, header counts, quiet-children disclosure, filter, tree keys |
 | [ui/keyboard.md](ui/keyboard.md) | Global shortcut registry, menus, focus cycle, Esc precedence |
 | [ui/visual-design.md](ui/visual-design.md) | Palette, status colors, tints, motion, media canvas, icon |

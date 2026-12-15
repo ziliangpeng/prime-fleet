@@ -23,32 +23,15 @@ struct QuietInstrumentSidebarView: View {
     /// The pinned row a drag currently hovers (the reorder target).
     @State private var dragOverKey: String?
 
-    /// The selected row's index in the visible list's ordered rows (pinned
-    /// first, then recent), for the arrow-key navigation; `-1` when the
-    /// selection is not in the visible list.
+    /// The selected row's index for arrow-key navigation, or `-1` if none.
     private var selectedRowIndex: Int {
         let key = viewModel.selectedKey
-        let ordered = viewModel.pinnedEntries + viewModel.recentEntries
+        let ordered = viewModel.visibleEntries
         return ordered.firstIndex { $0.key == key } ?? -1
     }
 
-    /// The Bots count for the switcher: every active bot row, even while the
-    /// Sessions list is visible.
-    private var botsCount: Int { viewModel.entryCount(for: .bots) }
-
-    /// The Sessions count for the switcher: every non-archived session row,
-    /// even while the Bots list is visible.
-    private var sessionsCount: Int { viewModel.entryCount(for: .sessions) }
-
     private var hasVisibleRows: Bool {
-        !viewModel.pinnedEntries.isEmpty || !viewModel.recentEntries.isEmpty
-    }
-
-    /// The footer rows of the visible list (issue #99).
-    private var hasFooterRows: Bool {
-        viewModel.visibleList == .bots
-            ? !viewModel.retiredBots.isEmpty
-            : !viewModel.archivedSessions.isEmpty
+        !viewModel.visibleEntries.isEmpty
     }
 
     var body: some View {
@@ -83,7 +66,7 @@ struct QuietInstrumentSidebarView: View {
             }
         } message: {
             Text(
-                "Stops any live worker, hides the bot from Bots, and keeps all files and history — 0 tokens."
+                "Stops any live worker, hides the bot from active bot tabs, and keeps all files and history — 0 tokens."
             )
         }
     }
@@ -101,10 +84,7 @@ struct QuietInstrumentSidebarView: View {
                     get: { viewModel.visibleList },
                     set: { viewModel.setVisibleList($0) }
                 ),
-                leftTitle: "Bots",
-                leftCount: botsCount,
-                rightTitle: "Sessions",
-                rightCount: sessionsCount
+                counts: { viewModel.tabCounts(for: $0) }
             )
             .frame(maxWidth: .infinity)
 
@@ -139,64 +119,73 @@ struct QuietInstrumentSidebarView: View {
 
     // MARK: - List
 
-    @ViewBuilder
     private var listBody: some View {
-        if viewModel.hasLoadedRoster && !hasVisibleRows && !hasFooterRows {
-            emptyState
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    TimelineView(.periodic(from: .now, by: 30)) { timeline in
-                        VStack(alignment: .leading, spacing: 0) {
-                            if !viewModel.pinnedEntries.isEmpty {
-                                sectionHeader("Pinned", isPinned: true)
-                                VStack(spacing: 0) {
-                                    ForEach(viewModel.pinnedEntries, id: \.key) { entry in
+        ZStack {
+            if viewModel.hasLoadedRoster && !hasVisibleRows {
+                emptyState
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                            VStack(alignment: .leading, spacing: 0) {
+                                if !viewModel.pinnedEntries.isEmpty {
+                                    sectionHeader("Pinned", isPinned: true)
+                                    VStack(spacing: 0) {
+                                        ForEach(viewModel.pinnedEntries, id: \.key) { entry in
+                                            row(entry, now: timeline.date)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .fill(QuietInstrumentPalette.pinWash)
+                                    )
+                                }
+
+                                if !viewModel.sessionsInBotsEntries.isEmpty {
+                                    sectionHeader("Sessions")
+                                    ForEach(viewModel.sessionsInBotsEntries, id: \.listID) { entry in
                                         row(entry, now: timeline.date)
                                     }
                                 }
-                                .padding(.vertical, 2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .fill(QuietInstrumentPalette.pinWash)
-                                )
-                            }
 
-                            sectionHeader("Recent")
-                            ForEach(viewModel.recentEntries, id: \.key) { entry in
-                                row(entry, now: timeline.date)
+                                sectionHeader("Recent")
+                                ForEach(viewModel.recentEntries, id: \.key) { entry in
+                                    row(entry, now: timeline.date)
+                                }
                             }
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 8)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .focusable(true)
-            .focused(context.sidebarFocus, equals: .sidebar)
-            .focusEffectDisabled()
-            // Left / Right switch the visible list while the sidebar owns
-            // keyboard focus (Classic's issue #26 rule); Up / Down move the
-            // row selection through the visible list's ordered rows.
-            .onKeyPress(.leftArrow) {
-                guard viewModel.visibleList != .bots else { return .ignored }
-                viewModel.setVisibleList(.bots)
-                return .handled
-            }
-            .onKeyPress(.rightArrow) {
-                guard viewModel.visibleList != .sessions else { return .ignored }
-                viewModel.setVisibleList(.sessions)
-                return .handled
-            }
-            .onKeyPress(.upArrow) {
-                moveSelection(-1)
-            }
-            .onKeyPress(.downArrow) {
-                moveSelection(1)
-            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusable(true)
+        .focused(context.sidebarFocus, equals: .sidebar)
+        .focusEffectDisabled()
+        // Left / Right switch the visible list while the sidebar owns
+        // keyboard focus (Classic's issue #26 rule); Up / Down move the
+        // row selection through the visible list's ordered rows.
+        .onKeyPress(.leftArrow) {
+            guard let target = viewModel.visibleList.leftNeighbor else { return .ignored }
+            viewModel.setVisibleList(target)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard let target = viewModel.visibleList.rightNeighbor else { return .ignored }
+            viewModel.setVisibleList(target)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            moveSelection(-1)
+        }
+        .onKeyPress(.downArrow) {
+            moveSelection(1)
         }
     }
 
@@ -229,7 +218,8 @@ struct QuietInstrumentSidebarView: View {
 
     /// One sidebar row (issue #149): the 7 pt status dot, the name (italic
     /// when derived, semibold while unread), the failure / unread badges,
-    /// the working spinner or the relative time, the hover-revealed retire
+    /// the passive `B` badge on Sessions rows also shown in Bots, the
+    /// working spinner or the relative time, the hover-revealed retire
     /// / archive action, and the Cmd+1…9 badge while Command is held.
     /// Pinned rows drag to reorder inside the Pinned wash (issue #159).
     private func row(_ entry: SidebarEntry, now: Date) -> some View {
@@ -241,19 +231,15 @@ struct QuietInstrumentSidebarView: View {
             isUnread: viewModel.isUnread(entry.key),
             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
             isPinned: viewModel.isPinned(entry.key),
+            showsBotsBadge: viewModel.showsBotsBadge(entry),
             lastActivityText: entry.lastActivityAt.map { RelativeTime.format($0, relativeTo: now) },
             shortcutNumber: context.commandKeyMonitor.isCommandHeld
                 ? viewModel.shortcutNumber(for: entry) : nil,
             onSelect: { viewModel.select(entry.key) },
-            onPinToggle: {
-                if viewModel.isPinned(entry.key) {
-                    viewModel.unpin(entry.key)
-                } else {
-                    viewModel.pin(entry.key)
-                }
-            },
+            onPinToggle: viewModel.canPin(entry) ? { viewModel.togglePin(entry.key) } : nil,
+            botsVisibilityAction: botsVisibilityAction(for: entry),
             onRetireOrArchive: {
-                if entry.kind == .bots {
+                if entry.kind.isBotList {
                     viewModel.requestRetireBot(entry.key)
                 } else {
                     Task { await viewModel.archiveSession(entry.key) }
@@ -278,6 +264,14 @@ struct QuietInstrumentSidebarView: View {
         }
     }
 
+    private func botsVisibilityAction(for entry: SidebarEntry) -> (title: String, run: () -> Void)? {
+        guard entry.kind == .sessions, entry.durableSessionId != nil else { return nil }
+        let shown = viewModel.isShownInBots(entry)
+        return (shown ? "Remove from Bots" : "Show in Bots", {
+            viewModel.setShownInBots(!shown, for: entry)
+        })
+    }
+
     @ViewBuilder
     private var emptyState: some View {
         switch viewModel.visibleList {
@@ -287,6 +281,14 @@ struct QuietInstrumentSidebarView: View {
                 .foregroundStyle(QuietInstrumentPalette.ink3)
         case .sessions:
             Text("No other sessions")
+                .font(.callout)
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+        case .longRunning:
+            Text("No long-running bots")
+                .font(.callout)
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+        case .cron:
+            Text("No cron bots")
                 .font(.callout)
                 .foregroundStyle(QuietInstrumentPalette.ink3)
         }
@@ -386,7 +388,7 @@ struct QuietInstrumentSidebarView: View {
     /// rows with their Reinstate / Restore mini buttons.
     @ViewBuilder
     private var footer: some View {
-        let isBots = viewModel.visibleList == .bots
+        let isBots = viewModel.visibleList.isBotList
         let entries = isBots ? viewModel.retiredBots : []
         let archived = isBots ? [] : viewModel.archivedSessions
         let count = isBots ? entries.count : archived.count
@@ -473,21 +475,20 @@ struct QuietInstrumentSidebarView: View {
     }
 }
 
-/// The design's segmented switcher (issue #149): a 7 pt corner-radius chip
-/// track with two equal segments; the active segment lifts onto the window
-/// surface with a hairline and a soft shadow, the inactive one stays ink-2
-/// on the chip. The live count rides each title in tabular digits.
+/// The design's segmented switcher: a 7 pt corner-radius chip track with four
+/// equal segments (`B`, `S`, `L`, `C`); the active segment lifts onto the window
+/// surface with a hairline and a soft shadow, inactive ones stay ink-2 on the chip.
+/// Each segment displays its single-letter code over `yellow/green/total` counts in
+/// tabular digits, with full names in tooltip and accessibility.
 struct QuietSegmentedSwitcher: View {
     @Binding var selection: SidebarListKind
-    let leftTitle: String
-    let leftCount: Int
-    let rightTitle: String
-    let rightCount: Int
+    let counts: (SidebarListKind) -> SidebarTabCounts
 
     var body: some View {
         HStack(spacing: 2) {
-            segment(.bots, title: leftTitle, count: leftCount)
-            segment(.sessions, title: rightTitle, count: rightCount)
+            ForEach(SidebarListKind.allCases, id: \.self) { kind in
+                segment(kind, tabCounts: counts(kind))
+            }
         }
         .padding(2)
         .background(
@@ -496,29 +497,45 @@ struct QuietSegmentedSwitcher: View {
         )
     }
 
-    private func segment(_ kind: SidebarListKind, title: String, count: Int) -> some View {
-        Button {
+    private func segment(_ kind: SidebarListKind, tabCounts: SidebarTabCounts) -> some View {
+        let isSelected = selection == kind
+        return Button {
             selection = kind
         } label: {
-            HStack(spacing: 3) {
-                Text(title)
-                    .font(.system(size: 12))
-                Text("\(count)")
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
+            VStack(spacing: 1) {
+                Text(kind.shortLabel)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? QuietInstrumentPalette.ink : QuietInstrumentPalette.ink2)
+                HStack(spacing: 0) {
+                    Text("\(tabCounts.attention)")
+                        .foregroundStyle(
+                            tabCounts.attention > 0 ? QuietInstrumentPalette.amber : QuietInstrumentPalette.ink4
+                        )
+                    Text("/")
+                        .foregroundStyle(QuietInstrumentPalette.ink4)
+                    Text("\(tabCounts.running)")
+                        .foregroundStyle(
+                            tabCounts.running > 0 ? QuietInstrumentPalette.green : QuietInstrumentPalette.ink4
+                        )
+                    Text("/")
+                        .foregroundStyle(QuietInstrumentPalette.ink4)
+                    Text("\(tabCounts.total)")
+                        .foregroundStyle(QuietInstrumentPalette.ink3)
+                }
+                .font(.system(size: 9.5))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 4)
+            .padding(.vertical, 3)
+            .padding(.horizontal, 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(
-            selection == kind ? QuietInstrumentPalette.ink : QuietInstrumentPalette.ink2
-        )
         .background(
             Group {
-                if selection == kind {
+                if isSelected {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
                         .fill(QuietInstrumentPalette.window)
                         .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
@@ -529,7 +546,10 @@ struct QuietSegmentedSwitcher: View {
                 }
             }
         )
-        .help(kind == .bots ? "Show bots (⌘⇧[)" : "Show sessions (⌘⇧])")
+        .help(kind.tooltip(counts: tabCounts))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(kind.accessibilityLabel(counts: tabCounts))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -600,6 +620,23 @@ private struct QuietInstrumentPinnedDragModifier: ViewModifier {
     }
 }
 
+/// Appends the `Shown in Bots` phrase to the name's accessibility label
+/// only when the passive `B` badge is shown (Sessions rows opted into
+/// Bots), so labeled bot rows keep their own accessibility summary from
+/// `sidebarBotLabels` (requirements/ui/sidebar/rows.md, issue #286).
+private struct BotsBadgeNameAccessibility: ViewModifier {
+    let showsBadge: Bool
+    let name: String
+
+    func body(content: Content) -> some View {
+        if showsBadge {
+            content.accessibilityLabel(Text(verbatim: "\(name), Shown in Bots"))
+        } else {
+            content
+        }
+    }
+}
+
 /// One Quiet Instrument sidebar row (issue #149): 30 pt tall, 7 pt corner
 /// radius, hover wash, accent-soft selection wash; contents per the design —
 /// dot, name, badges, spinner or time, hover-revealed archive action, and
@@ -612,10 +649,14 @@ struct QuietSidebarRow: View {
     let isUnread: Bool
     let hasSubagentFailure: Bool
     let isPinned: Bool
+    /// Whether the row shows the passive `B` badge: a Sessions-tab row
+    /// whose session is also shown in Bots (requirements/ui/sidebar/rows.md).
+    let showsBotsBadge: Bool
     let lastActivityText: String?
     let shortcutNumber: Int?
     let onSelect: () -> Void
-    let onPinToggle: () -> Void
+    let onPinToggle: (() -> Void)?
+    let botsVisibilityAction: (title: String, run: () -> Void)?
     let onRetireOrArchive: () -> Void
 
     @State private var isHovered = false
@@ -638,6 +679,27 @@ struct QuietSidebarRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .sidebarBotLabels(for: entry, cornerRadius: 5, selectionStyle: isSelectedRow ? .monochrome : .normal)
+                .modifier(BotsBadgeNameAccessibility(showsBadge: showsBotsBadge, name: entry.displayName))
+
+            if showsBotsBadge {
+                Text("B")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(QuietInstrumentPalette.chip)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(QuietInstrumentPalette.line, lineWidth: 1)
+                    )
+                    .foregroundStyle(QuietInstrumentPalette.ink2)
+                    .help("Shown in Bots")
+                    .accessibilityHidden(true)
+                    .fixedSize()
+                    .layoutPriority(2)
+            }
 
             Spacer(minLength: 0)
 
@@ -675,7 +737,7 @@ struct QuietSidebarRow: View {
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
                     .onTapGesture { onRetireOrArchive() }
-                    .help(entry.kind == .bots ? "Retire bot" : "Archive session")
+                    .help(entry.kind.isBotList ? "Retire bot" : "Archive session")
             }
 
             if let shortcutNumber {
@@ -714,12 +776,13 @@ struct QuietSidebarRow: View {
         .onTapGesture { onSelect() }
         .onHover { isHovered = $0 }
         .contextMenu {
-            if isPinned {
-                Button("Unpin", action: onPinToggle)
-            } else {
-                Button("Pin", action: onPinToggle)
+            if let onPinToggle {
+                Button(isPinned ? "Unpin" : "Pin", action: onPinToggle)
             }
-            if entry.kind == .bots {
+            if let botsVisibilityAction {
+                Button(botsVisibilityAction.title, action: botsVisibilityAction.run)
+            }
+            if entry.kind.isBotList {
                 Button("Retire Bot…", action: onRetireOrArchive)
             } else {
                 Button("Archive Session", action: onRetireOrArchive)

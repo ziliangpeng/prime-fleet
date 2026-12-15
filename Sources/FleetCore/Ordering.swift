@@ -175,6 +175,10 @@ public struct AppState: Equatable, Sendable {
     public var wakePrompt: String?
     /// Per-list state of the Sessions sidebar list (issue #24).
     public var sessionsList: SidebarListState
+    /// Per-list state of the Long Running bots sidebar list.
+    public var longRunningList: SidebarListState
+    /// Per-list state of the Cron bots sidebar list.
+    public var cronList: SidebarListState
     /// Which sidebar list is visible; persisted so the choice survives restarts (#24).
     public var sidebarList: SidebarListKind
     /// Whether the sidebar is shown. A missing preference means visible.
@@ -193,6 +197,8 @@ public struct AppState: Equatable, Sendable {
     /// most recent first. They stay out of the active list (Pinned/Recent)
     /// and feed the Archived footer until restored.
     public var archivedSessionKeys: [String]
+    /// Durable session IDs opted into the Sessions section of Bots.
+    public var botsSessions: Set<String>
     /// Voice input settings (issue #115); nil disables the mic button.
     public var voiceInput: VoiceInputConfig?
     /// Path to the folder storing voice clips (issue #169): `index.json`
@@ -224,11 +230,14 @@ public struct AppState: Equatable, Sendable {
         selected: String? = nil,
         wakePrompt: String? = nil,
         sessionsList: SidebarListState = SidebarListState(),
+        longRunningList: SidebarListState = SidebarListState(),
+        cronList: SidebarListState = SidebarListState(),
         sidebarList: SidebarListKind = .bots,
         subagentPanelOpenedAt: [String: Date] = [:],
         subagentPanelWidth: Double? = nil,
         sideQuestionLayoutMode: SideQuestionLayoutMode = .inline,
         archivedSessionKeys: [String] = [],
+        botsSessions: Set<String> = [],
         voiceInput: VoiceInputConfig? = nil,
         voiceClipsDirectory: String? = nil,
         voiceClipsMaxCount: Int? = nil,
@@ -241,11 +250,14 @@ public struct AppState: Equatable, Sendable {
         self.selected = selected
         self.wakePrompt = wakePrompt
         self.sessionsList = sessionsList
+        self.longRunningList = longRunningList
+        self.cronList = cronList
         self.sidebarList = sidebarList
         self.subagentPanelOpenedAt = subagentPanelOpenedAt
         self.subagentPanelWidth = subagentPanelWidth
         self.sideQuestionLayoutMode = sideQuestionLayoutMode
         self.archivedSessionKeys = archivedSessionKeys
+        self.botsSessions = botsSessions
         self.voiceInput = voiceInput
         self.voiceClipsDirectory = voiceClipsDirectory
         self.voiceClipsMaxCount = voiceClipsMaxCount
@@ -260,13 +272,15 @@ extension AppState: Codable {
         case wakePrompt
         case botsList = "bots"
         case sessionsList = "sessions"
+        case longRunningList = "longRunning"
+        case cronList = "cron"
         case sidebarList
         case sidebarVisible
         case subagentPanelOpenedAt
         case version
         case subagentPanelWidth
         case sideQuestionLayoutMode
-        case archivedSessionKeys
+        case archivedSessionKeys, botsSessions
         case voiceInput
         case voiceClipsDirectory
         case voiceClipsMaxCount
@@ -295,6 +309,10 @@ extension AppState: Codable {
         wakePrompt = try c.decodeIfPresent(String.self, forKey: .wakePrompt)
         sessionsList = try c.decodeIfPresent(SidebarListState.self, forKey: .sessionsList)
             ?? SidebarListState()
+        longRunningList = try c.decodeIfPresent(SidebarListState.self, forKey: .longRunningList)
+            ?? SidebarListState()
+        cronList = try c.decodeIfPresent(SidebarListState.self, forKey: .cronList)
+            ?? SidebarListState()
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
         sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible)
         subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
@@ -306,6 +324,7 @@ extension AppState: Codable {
         // Issue #99: tolerant like the rest — a missing or wrongly typed
         // key degrades to "nothing archived" instead of failing the state.
         archivedSessionKeys = (try? c.decodeIfPresent([String].self, forKey: .archivedSessionKeys)) ?? []
+        botsSessions = (try? c.decodeIfPresent(Set<String>.self, forKey: .botsSessions)) ?? []
         // Issue #115: tolerant like the rest — a missing or wrongly typed
         // key degrades to "voice input off" instead of failing the state.
         voiceInput = (try? c.decodeIfPresent(VoiceInputConfig.self, forKey: .voiceInput)) ?? nil
@@ -330,6 +349,12 @@ extension AppState: Codable {
             forKey: .botsList
         )
         try c.encode(sessionsList, forKey: .sessionsList)
+        if longRunningList != SidebarListState() {
+            try c.encode(longRunningList, forKey: .longRunningList)
+        }
+        if cronList != SidebarListState() {
+            try c.encode(cronList, forKey: .cronList)
+        }
         try c.encode(sidebarList, forKey: .sidebarList)
         try c.encodeIfPresent(sidebarVisible, forKey: .sidebarVisible)
         try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
@@ -337,6 +362,9 @@ extension AppState: Codable {
         try c.encode(sideQuestionLayoutMode, forKey: .sideQuestionLayoutMode)
         if !archivedSessionKeys.isEmpty {
             try c.encode(archivedSessionKeys, forKey: .archivedSessionKeys)
+        }
+        if !botsSessions.isEmpty {
+            try c.encode(botsSessions.sorted(), forKey: .botsSessions)
         }
         try c.encodeIfPresent(voiceInput, forKey: .voiceInput)
         try c.encodeIfPresent(voiceClipsDirectory, forKey: .voiceClipsDirectory)
@@ -408,6 +436,10 @@ public extension AppState {
             )
         case .sessions:
             return sessionsList
+        case .longRunning:
+            return longRunningList
+        case .cron:
+            return cronList
         }
     }
 
@@ -421,6 +453,10 @@ public extension AppState {
             selected = state.selected
         case .sessions:
             sessionsList = state
+        case .longRunning:
+            longRunningList = state
+        case .cron:
+            cronList = state
         }
     }
 
@@ -461,23 +497,12 @@ public extension AppState {
 
     /// Moves records from old names to new names after roster renames (requirements/system/identity.md).
     mutating func applyRenames(_ renames: [Rename]) {
-        for rename in renames {
-            if lastSentAt[rename.from] != nil && lastSentAt[rename.to] == nil {
-                lastSentAt[rename.to] = lastSentAt[rename.from]
+        for list in SidebarListKind.botLists {
+            var listState = listState(list)
+            for rename in renames {
+                listState.moveRecord(from: rename.from, to: rename.to)
             }
-            lastSentAt[rename.from] = nil
-            if lastSeenAt[rename.from] != nil && lastSeenAt[rename.to] == nil {
-                lastSeenAt[rename.to] = lastSeenAt[rename.from]
-            }
-            lastSeenAt[rename.from] = nil
-            if let i = pinned.firstIndex(of: rename.from), !pinned.contains(rename.to) {
-                pinned[i] = rename.to
-            } else {
-                pinned.removeAll { $0 == rename.from }
-            }
-            if selected == rename.from {
-                selected = rename.to
-            }
+            updateList(list, with: listState)
         }
     }
 }
@@ -508,7 +533,7 @@ private func sidebarEntriesByKey(_ entries: [SidebarEntry]) -> [String: SidebarE
     Dictionary(entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
 }
 
-private func hasNewerActivity(_ a: SidebarEntry, _ b: SidebarEntry) -> Bool {
+func hasNewerActivity(_ a: SidebarEntry, _ b: SidebarEntry) -> Bool {
     switch (a.lastActivityAt, b.lastActivityAt) {
     case let (aDate?, bDate?) where aDate != bDate: return aDate > bDate
     case (nil, _?): return false

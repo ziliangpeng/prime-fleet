@@ -809,13 +809,17 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
     vm.select("bot-alpha")
 
     // The failure is unseen: red dot on the row, red status-line readout.
+    // The inspector starts open at launch (issue #274), but the flag alone
+    // does not clear the dot.
     #expect(vm.hasUnopenedSubagentFailure("bot-alpha"))
     #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == true)
     #expect(vm.selectedSubagentLineInfo?.runningCount == 0)
-    #expect(vm.isSubagentPanelVisible == false)
+    #expect(vm.isSubagentPanelVisible == true)
 
     // Flipping the flag alone does not clear the dot: a window narrower than
     // the panel's minimum width never shows the panel (issue #61).
+    vm.setSubagentPanelVisible(false)
+    #expect(vm.isSubagentPanelVisible == false)
     vm.setSubagentPanelVisible(true)
     #expect(vm.isSubagentPanelVisible == true)
     #expect(vm.hasUnopenedSubagentFailure("bot-alpha"))
@@ -836,6 +840,42 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
     #expect(vm.isSubagentPanelVisible == false)
     #expect(vm.hasUnopenedSubagentFailure("bot-alpha") == false)
     vm.stop()
+}
+
+@Test @MainActor func inspectorStartsOpenAtLaunchAndACloseLastsOnlyForTheRun() async throws {
+    let dir = makeTempDir("pf-vm-launch-open")
+    let fleetFile = writeFleetJSON(
+        dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "root-1", "status": "active"}
+            """#
+    )
+    let storeURL = dir.appendingPathComponent("state.json")
+
+    // A fresh view model (app launch) starts with the inspector open
+    // (issue #274), in whatever placement the window size dictates.
+    let vm = FleetViewModel(
+        store: StateStore(url: storeURL),
+        rosterService: RosterService(fleetFile: fleetFile, lister: FakeTreeLister(sessions: [])),
+        attacher: FakeOfflineAttacher()
+    )
+    #expect(vm.isSubagentPanelVisible == true)
+    #expect(vm.rightInspectorTab == .subagents)
+
+    // Closing hides it for the current run only.
+    vm.setSubagentPanelVisible(false)
+    #expect(vm.isSubagentPanelVisible == false)
+
+    // Visibility is not persisted: a second fresh view model over the same
+    // state file starts open again, and the store gained no visibility key.
+    let reopened = FleetViewModel(
+        store: StateStore(url: storeURL),
+        rosterService: RosterService(fleetFile: fleetFile, lister: FakeTreeLister(sessions: [])),
+        attacher: FakeOfflineAttacher()
+    )
+    #expect(reopened.isSubagentPanelVisible == true)
+    vm.stop()
+    reopened.stop()
 }
 
 @Test @MainActor func treeSelectionResetsWhenTheRootChanges() async throws {

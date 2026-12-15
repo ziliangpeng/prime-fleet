@@ -4,25 +4,130 @@ import Foundation
 
 /// Which list the sidebar shows (requirements/ui/sidebar.md). Persisted in `state.json`.
 public enum SidebarListKind: String, Codable, Sendable, CaseIterable {
-    /// Active FleetOS bots from `fleet.json`, keyed by bot name.
+    /// Active FleetOS bots from `fleet.json` without `long-running` or `cron` labels, keyed by bot name.
     case bots
     /// Other root Prime Agent sessions from the daemon list, keyed by session id.
     case sessions
+    /// Active FleetOS bots from `fleet.json` labeled `long-running` (and not `cron`), keyed by bot name.
+    case longRunning
+    /// Active FleetOS bots from `fleet.json` labeled `cron` (takes precedence over `long-running`), keyed by bot name.
+    case cron
 
+    public static let longRunningLabelID = "long-running"
+    public static let cronLabelID = "cron"
+
+    /// All sidebar tabs backed by FleetOS bots from `fleet.json`.
+    public static let botLists: [SidebarListKind] = [.bots, .longRunning, .cron]
+
+    /// True for bot-backed lists (`B`, `L`, `C`); presentation in Bots does not change a session's kind.
+    public var isBotList: Bool {
+        self != .sessions
+    }
+
+    /// Single-letter tab label rendered in the sidebar switcher (`B`, `S`, `L`, `C`).
+    public var shortLabel: String {
+        switch self {
+        case .bots: return "B"
+        case .sessions: return "S"
+        case .longRunning: return "L"
+        case .cron: return "C"
+        }
+    }
+
+    /// Full human-readable name used in tooltips, accessibility labels, and menus.
     public var title: String {
         switch self {
         case .bots: return "Bots"
         case .sessions: return "Sessions"
+        case .longRunning: return "Long Running"
+        case .cron: return "Cron"
         }
     }
 
     /// Noun used in menu items and shortcut labels ("Go to Bot 2" / "Go to Session 2").
     public var rowNoun: String {
+        isBotList ? "Bot" : "Session"
+    }
+
+    /// Next tab in the `Cmd+E` / `Ctrl+Tab` cycle: `B → S → L → C → B`.
+    public var next: SidebarListKind {
         switch self {
-        case .bots: return "Bot"
-        case .sessions: return "Session"
+        case .bots: return .sessions
+        case .sessions: return .longRunning
+        case .longRunning: return .cron
+        case .cron: return .bots
         }
     }
+
+    /// Previous tab in the `Cmd+Shift+E` reverse cycle: `B → C → L → S → B`.
+    public var previous: SidebarListKind {
+        switch self {
+        case .bots: return .cron
+        case .sessions: return .bots
+        case .longRunning: return .sessions
+        case .cron: return .longRunning
+        }
+    }
+
+    /// Adjacent tab to the left in the switcher (`nil` at the leading edge).
+    public var leftNeighbor: SidebarListKind? {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self), idx > 0 else { return nil }
+        return all[idx - 1]
+    }
+
+    /// Adjacent tab to the right in the switcher (`nil` at the trailing edge).
+    public var rightNeighbor: SidebarListKind? {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self), idx + 1 < all.count else { return nil }
+        return all[idx + 1]
+    }
+
+    /// Classifies an active FleetOS bot into its sidebar tab from its explicit
+    /// `fleet.json` label IDs. `cron` takes precedence over `long-running` so a
+    /// dual-tagged bot appears only in Cron.
+    public static func botTab(for labels: [BotLabel]) -> SidebarListKind {
+        let ids = Set(labels.map(\.id))
+        if ids.contains(cronLabelID) { return .cron }
+        if ids.contains(longRunningLabelID) { return .longRunning }
+        return .bots
+    }
+
+    /// Tooltip string for the sidebar tab button, including full name, count breakdown, and shortcut.
+    public func tooltip(counts: SidebarTabCounts) -> String {
+        let shortcut: String
+        switch self {
+        case .bots: shortcut = "⌘⇧["
+        case .sessions: shortcut = "⌘⇧]"
+        case .longRunning, .cron: shortcut = "⌘E"
+        }
+        return "\(title): \(counts.attention) unread, \(counts.running) running, \(counts.total) total (\(shortcut))"
+    }
+
+    /// Accessibility label for the sidebar tab button, including full name and count breakdown.
+    public func accessibilityLabel(counts: SidebarTabCounts) -> String {
+        "\(title), \(counts.attention) unread, \(counts.running) running, \(counts.total) total"
+    }
+}
+
+/// Per-tab row counts displayed as `yellow / green / total` (requirements/ui/sidebar.md),
+/// following the same precedence as `SidebarRowStatusTint`: working (green) takes precedence
+/// over unread (yellow).
+public struct SidebarTabCounts: Equatable, Sendable {
+    /// Idle unread rows (yellow / amber tint).
+    public let attention: Int
+    /// Working rows (green tint; root or any subagent running, even if unread).
+    public let running: Int
+    /// Total visible rows in the tab.
+    public let total: Int
+
+    public init(attention: Int = 0, running: Int = 0, total: Int = 0) {
+        self.attention = attention
+        self.running = running
+        self.total = total
+    }
+
+    public static let zero = SidebarTabCounts()
 }
 
 /// The background tint for a row in either sidebar list (requirements/ui/sidebar/rows.md).
@@ -32,10 +137,8 @@ public enum SidebarRowStatusTint: Equatable, Sendable {
     case idle
 }
 
-/// Identity of one sidebar row: its list plus its key within that list
-/// (bot name for Bots, session id for Sessions). Bot names and session ids
-/// never mix, so per-row runtime state (drafts, pending messages, unread
-/// baselines) is keyed by this pair.
+/// Canonical identity of a sidebar row: its source list and its key in that
+/// list. Per-row runtime state uses this pair regardless of presentation.
 public struct SidebarEntryID: Hashable, Sendable {
     public let list: SidebarListKind
     public let key: String
@@ -123,6 +226,26 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
 
     public var listID: SidebarEntryID { SidebarEntryID(kind, key) }
 
+    /// A copy assigned to another sidebar list (used when normalizing bot-tab membership).
+    public func withKind(_ newKind: SidebarListKind) -> SidebarEntry {
+        SidebarEntry(
+            kind: newKind,
+            key: key,
+            displayName: displayName,
+            isDisplayNameDerived: isDisplayNameDerived,
+            sessionId: sessionId,
+            hasDurableSessionId: durableSessionId != nil,
+            activeSessionId: activeSessionId,
+            isOnline: isOnline,
+            isWorking: isWorking,
+            lastActivityAt: lastActivityAt,
+            savedSessionPath: savedSessionPath,
+            status: status,
+            workingDirectory: workingDirectory,
+            labels: labels
+        )
+    }
+
     /// A copy with new liveness, as reported right after waking the entry
     /// offline through the daemon.
     public func withLiveState(
@@ -166,9 +289,10 @@ public enum SessionDisplayName {
     }
 }
 
-/// Pure decision logic for the Ctrl+Tab sidebar-list toggle (issue #24, requirements/ui/keyboard.md):
-/// plain Control-Tab switches Bots ⇄ Sessions; any other modifier
-/// combination is left to AppKit's normal behavior.
+/// Pure decision logic for the sidebar-list keyboard switching (issue #24, #272,
+/// requirements/ui/keyboard.md): plain Control-Tab cycles forward
+/// `B → S → L → C → B`, exact Cmd+Shift+E cycles in reverse `B → C → L → S → B`;
+/// any other modifier combination is left to AppKit's normal behavior.
 public enum SidebarToggleKeyLogic {
     public static func shouldToggle(
         charactersIgnoringModifiers: String?,
@@ -179,5 +303,21 @@ public enum SidebarToggleKeyLogic {
     ) -> Bool {
         guard charactersIgnoringModifiers == "\t" else { return false }
         return controlPressed && !optionPressed && !commandPressed && !shiftPressed
+    }
+
+    /// Exact `Cmd+Shift+E` only: Command and Shift held, no Option or
+    /// Control, on the layout's E key (case-insensitive, so the shifted
+    /// uppercase `E` and an unshifted `e` both match). Every other
+    /// combination is left to AppKit (the `Cmd+E` menu item keeps owning
+    /// the forward cycle).
+    public static func shouldReverseCycle(
+        charactersIgnoringModifiers: String?,
+        controlPressed: Bool,
+        optionPressed: Bool,
+        commandPressed: Bool,
+        shiftPressed: Bool
+    ) -> Bool {
+        guard charactersIgnoringModifiers?.lowercased() == "e" else { return false }
+        return commandPressed && shiftPressed && !optionPressed && !controlPressed
     }
 }

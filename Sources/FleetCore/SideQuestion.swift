@@ -4,10 +4,8 @@ public enum SideQuestionLayoutMode: String, Codable, CaseIterable, Sendable {
     case inline
     case panel
 
-    public static let panelMinWindowWidth: CGFloat = 900
-
-    public func effectiveLayout(windowWidth: CGFloat) -> Self {
-        windowWidth < Self.panelMinWindowWidth ? .inline : self
+    public func effectiveLayout(placement: InspectorPlacement) -> Self {
+        placement == .trailing ? self : .inline
     }
 }
 

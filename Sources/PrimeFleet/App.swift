@@ -8,6 +8,7 @@ import SwiftUI
 final class AppRuntime {
     let viewModel: FleetViewModel?
     let newSessionFlow = NewSessionFlow()
+    let quickSearchFlow = QuickSearchFlow()
     /// Tracks the Command modifier for the sidebar's Cmd+1…9 badges. Owned
     /// here for the whole app lifetime, so the monitor is installed once,
     /// not on every sidebar view init (#62).
@@ -52,11 +53,20 @@ final class AppRuntime {
         }
 
         guard let vm = self.viewModel else { return }
-        // Ctrl+Tab toggles the sidebar list (issue #24); installed here so it
-        // works no matter which view has focus, the composer included.
-        self.listToggleMonitor = ListToggleKeyMonitor {
-            vm.toggleVisibleList()
-        }
+        // Ctrl+Tab cycles the sidebar list forward and Cmd+Shift+E cycles it
+        // in reverse (issues #24, #272); installed here so both work no matter
+        // which view has focus, the composer included. Both are inert while
+        // quick search is open so neither changes state behind the overlay.
+        self.listToggleMonitor = ListToggleKeyMonitor(
+            toggle: { [weak self] in
+                guard let self, !self.quickSearchFlow.isPresented else { return }
+                vm.toggleVisibleList()
+            },
+            reverseToggle: { [weak self] in
+                guard let self, !self.quickSearchFlow.isPresented else { return }
+                vm.toggleVisibleListBackward()
+            }
+        )
         // Cmd+N quick-creates and Cmd+Shift+N opens the options sheet
         // (issue #49); exact modifier matching, ahead of menu key equivalents.
         self.newSessionKeyMonitor = NewSessionKeyMonitor(
@@ -67,12 +77,15 @@ final class AppRuntime {
                 self?.newSessionFlow.present()
             },
             isOptionsSheetPresented: { [weak self] in
-                self?.newSessionFlow.isPresented ?? false
+                (self?.newSessionFlow.isPresented ?? false)
+                    || (self?.quickSearchFlow.isPresented ?? false)
             }
         )
         // Cmd+K focuses the composer and opens the slash popover on an empty
-        // draft (issue #94).
-        self.composerFocusMonitor = ComposerFocusKeyMonitor {
+        // draft (issue #94); inert while quick search is open so it cannot
+        // steal focus or insert `/` behind the overlay.
+        self.composerFocusMonitor = ComposerFocusKeyMonitor { [weak self] in
+            guard let self, !self.quickSearchFlow.isPresented else { return }
             vm.requestInputFocus()
             if vm.currentDraft.isEmpty {
                 vm.currentDraft = "/"
@@ -152,6 +165,7 @@ struct PrimeFleetApp: App {
                 MainWindowView(
                     viewModel: viewModel,
                     newSessionFlow: runtime.newSessionFlow,
+                    quickSearchFlow: runtime.quickSearchFlow,
                     commandKeyMonitor: runtime.commandKeyMonitor,
                     voiceClipPlayer: runtime.voiceClipPlayer
                 )
@@ -280,7 +294,11 @@ private struct SidebarCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Sidebar") {
-            SidebarMenuItems(viewModel: runtime.viewModel, newSessionFlow: runtime.newSessionFlow)
+            SidebarMenuItems(
+                viewModel: runtime.viewModel,
+                newSessionFlow: runtime.newSessionFlow,
+                quickSearchFlow: runtime.quickSearchFlow
+            )
         }
     }
 }
@@ -294,12 +312,31 @@ private struct SidebarMenuItems: View {
 
     let viewModel: FleetViewModel?
     let newSessionFlow: NewSessionFlow
+    let quickSearchFlow: QuickSearchFlow
 
     private var rowNoun: String {
         (viewModel?.visibleList ?? .bots).rowNoun
     }
 
     var body: some View {
+        // Routed through QuickSearchKeyMonitor (exact Cmd+F and bare F ahead
+        // of menu matching), so the item carries no key equivalent — AppKit's
+        // lenient menu matching would otherwise fire on Cmd+Option+F /
+        // Cmd+Shift+F or during modal sheets (same single-owner pattern as
+        // NewSessionKeyMonitor, issue #62) and would contend with macOS
+        // Ctrl+Cmd+F full screen.
+        Button("Find Bot or Session…") {
+            quickSearchFlow.requestOpen()
+        }
+        .disabled(
+            viewModel == nil
+                || newSessionFlow.isPresented
+                || viewModel?.pendingRetireBot != nil
+                || viewModel?.pendingModelSwitch != nil
+        )
+
+        Divider()
+
         // Issue #26: explicit list selectors next to the Ctrl+Tab toggle. Setting
         // the already-visible list is a no-op in `setVisibleList`.
         Button("Show Bots") {
@@ -312,6 +349,14 @@ private struct SidebarMenuItems: View {
         }
         .keyboardShortcut("]", modifiers: [.command, .shift])
 
+        Button("Show Long Running") {
+            viewModel?.setVisibleList(.longRunning)
+        }
+
+        Button("Show Cron") {
+            viewModel?.setVisibleList(.cron)
+        }
+
         // Issue #101: Cmd+E as a left-hand toggle between the two lists,
         // next to Ctrl+Tab and the Cmd+Shift+[ / ] selectors above. The
         // menu key equivalent alone is enough, also with the composer
@@ -322,6 +367,17 @@ private struct SidebarMenuItems: View {
             viewModel?.toggleVisibleList()
         }
         .keyboardShortcut("e", modifiers: .command)
+
+        // Issue #272: Cmd+Shift+E cycles the tabs in reverse (B → C → L → S → B).
+        // The keyboard event is owned by ListToggleKeyMonitor (exact modifier
+        // matching, ahead of menu matching), so the item carries no key
+        // equivalent — AppKit's lenient matching would otherwise fire the
+        // Cmd+E "Switch List" item on Cmd+Shift+E, and a displayed ⌘⇧E would
+        // never fire from the keyboard (same single-owner pattern as the New
+        // Session items, #62).
+        Button("Switch List Backward") {
+            viewModel?.toggleVisibleListBackward()
+        }
 
         Divider()
 
@@ -351,7 +407,7 @@ private struct SidebarMenuItems: View {
             viewModel?.togglePinSelected()
         }
         .keyboardShortcut("x", modifiers: [.command, .shift])
-        .disabled(viewModel?.selectedEntry == nil)
+        .disabled(viewModel?.canPinSelectedEntry != true)
 
         Divider()
 

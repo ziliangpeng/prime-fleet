@@ -1050,3 +1050,51 @@ private func makeMultiClipFixture(
     #expect(f.sender.calls.isEmpty)
     #expect(f.vm.unsentVoiceClips(for: "bot-alpha").map(\.deliveryState) == [.unsent])
 }
+
+@Test @MainActor func multiClipCanSendFromSessionProjectedInBotsWithoutDuplicatingAcrossTabs() async throws {
+    let sendGate = AsyncGate()
+    let sender = GatedVoiceSender()
+    sender.beforeSend = { await sendGate.wait() }
+    let session = DaemonSessionInfo(
+        activeSessionId: "live-notes",
+        sessionId: "session-notes",
+        name: "notes",
+        hasLiveWorker: true,
+        sessionFile: "/tmp/session-notes.jsonl"
+    )
+    let f = await makeMultiClipFixture(extraSessions: [session], sender: sender)
+    defer {
+        sendGate.release()
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+    let key = "session-notes"
+    f.vm.setVisibleList(.sessions)
+    let entry = try #require(f.vm.visibleEntries.first { $0.key == key })
+    f.vm.setShownInBots(true, for: entry)
+    f.vm.setVisibleList(.bots)
+    f.vm.select(key)
+    let projected = try #require(f.vm.selectedEntry)
+    #expect(projected.listID == entry.listID)
+
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: projected)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    try #require(f.vm.composerSubmitAction(for: key) == .sendUnsentVoiceClips)
+
+    let send = Task { await f.vm.submitComposer(for: key) }
+    await sendGate.waitUntilEntered()
+    #expect(f.vm.isSendingUnsentVoiceClips(for: key))
+    f.vm.setVisibleList(.sessions)
+    f.vm.select(key)
+    #expect(f.vm.isSendingUnsentVoiceClips(for: key))
+    #expect(!f.vm.canSendUnsentVoiceClips(for: key))
+    await f.vm.sendUnsentVoiceClips(for: key)
+    sendGate.release()
+    await send.value
+
+    #expect(sender.calls.count == 1)
+    #expect(sender.calls.first?.activeSessionId == "live-notes")
+    #expect(f.store.clips(forKey: key, sessionId: "session-notes").map(\.deliveryState) == [.sent])
+}

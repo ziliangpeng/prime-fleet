@@ -299,7 +299,9 @@ func makeVoiceViewModel(
 ) async -> FleetViewModel {
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
-        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"}
+        {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"},
+        {"name": "bot-long", "sessionId": "fake-session-long", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-cron", "sessionId": "fake-session-cron", "status": "active", "labels": ["cron"]}
     """#)
     let storeURL = dir.appendingPathComponent("state.json")
     if withVoiceInput {
@@ -867,10 +869,23 @@ func makeVoiceViewModel(
     let dir = makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let sender = FakeVoiceSender(wokenSessionID: "woken-offline")
-    let key = list == .bots ? "bot-alpha" : "fake-saved-session"
-    let savedPath = dir.appendingPathComponent(
-        list == .bots ? "fake-session-alpha.jsonl" : "fake-saved-session.jsonl"
-    ).path
+    let key: String
+    let sessionFileName: String
+    switch list {
+    case .bots:
+        key = "bot-alpha"
+        sessionFileName = "fake-session-alpha.jsonl"
+    case .sessions:
+        key = "fake-saved-session"
+        sessionFileName = "fake-saved-session.jsonl"
+    case .longRunning:
+        key = "bot-long"
+        sessionFileName = "fake-session-long.jsonl"
+    case .cron:
+        key = "bot-cron"
+        sessionFileName = "fake-session-cron.jsonl"
+    }
+    let savedPath = dir.appendingPathComponent(sessionFileName).path
     let lister = FakeVoiceLister(sessions: [
         DaemonSessionInfo(activeSessionId: "fake-saved-session", sessionFile: savedPath),
     ])
@@ -886,7 +901,7 @@ func makeVoiceViewModel(
     vm.select(key)
     let entry = try #require(vm.selectedEntry)
     #expect(!entry.isOnline)
-    #expect(vm.dwellRemainingSeconds(for: key) == 3)
+    #expect(vm.dwellRemainingSeconds(for: key) == Int(WakeCoordinator.dwellDuration))
     #expect(sender.recordedOpens().isEmpty)
 
     vm.startVoiceRecording(for: entry)

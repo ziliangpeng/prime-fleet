@@ -493,6 +493,10 @@ struct QuietInstrumentComposerView: View {
         .padding(.bottom, 6)
     }
 
+    /// The OK quick-reply button (issue #187): sends `OK` as steer without
+    /// touching the draft. It is the Tab cycle's `.quickReplyButton` stop
+    /// right after the mic button while shown and enabled (issue #268);
+    /// focusing it never sends — only a click or a native button press does.
     private var quickReplyButton: some View {
         let canReply = viewModel.canSendQuickReply(for: entry.key)
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -513,6 +517,17 @@ struct QuietInstrumentComposerView: View {
         .onHover { isQuickReplyHovered = $0 }
         .help("Send \"OK\"")
         .accessibilityLabel("Send OK")
+        .padding(1)
+        .contentShape(Rectangle())
+        .focusable(true)
+        .focused(context.composerFocus, equals: .quickReplyButton)
+        .overlay {
+            if context.composerFocus.wrappedValue == .quickReplyButton {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(QuietInstrumentPalette.accent, lineWidth: 2)
+                    .padding(-2)
+            }
+        }
     }
 
     /// The send button: the accent square with the up arrow.
@@ -682,7 +697,7 @@ struct QuietInstrumentComposerView: View {
         }
         guard !isRecording else { return }
         let bots = viewModel.activeBots
-            .filter { entry.kind != .bots || $0.key != entry.key }
+            .filter { !entry.kind.isBotList || $0.key != entry.key }
             .map { BotMentionCandidate(name: $0.key, isOnline: $0.isOnline) }
         mentionSession.update(
             text: viewModel.draft(for: entry.key),

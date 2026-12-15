@@ -6,12 +6,12 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 |---|---|
 | Parent | [UI architecture](../ui.md) |
 | Subpages | None |
-| Code | `PrimeFleet`: `CommandKeyMonitor`, `ComposerFocusKeyMonitor`, `FocusCycleKeyMonitor`, `ListToggleKeyMonitor`, `NewSessionKeyMonitor`, `App`; `FleetCore`: `FocusCycle`, `NewSessionKeyLogic` |
+| Code | `PrimeFleet`: `CommandKeyMonitor`, `ComposerFocusKeyMonitor`, `FocusCycleKeyMonitor`, `ListToggleKeyMonitor`, `NewSessionKeyMonitor`, `QuickSearchKeyMonitor`, `App`; `FleetCore`: `FocusCycle`, `NewSessionKeyLogic`, `QuickSearchKeyLogic` |
 
 ## 1. Purpose and boundaries
 
-- Owns: global shortcut registry, menu items bound to global shortcuts, list-scoped shortcut rule, exact-match key monitoring for `Cmd+N` / `Cmd+Shift+N`, window-wide `Tab` / `Shift+Tab` focus cycle, and `Esc` precedence order.
-- Does not own: component-local keys active only inside a focused control — composer Return/Shift+Return/Option+Return/Control+Return/Command+Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop `Space`/`Return` → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
+- Owns: global shortcut registry, menu items bound to global shortcuts, list-scoped shortcut rule, exact-match key monitoring for `Cmd+N` / `Cmd+Shift+N`, `F` / `Cmd+F`, and `Cmd+Shift+E`, window-wide `Tab` / `Shift+Tab` focus cycle, and `Esc` precedence order.
+- Does not own: component-local keys active only inside a focused control — quick search `Up`/`Down`/`Return`/`Tab` → [Quick search](sidebar/quick-search.md); composer Return/Shift+Return/Option+Return/Control+Return/Command+Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop `Space`/`Return` → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
 
 ## 2. Model
 
@@ -19,25 +19,30 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 | Shortcut | Menu item | Scope / condition | Action | Owning component |
 |---|---|---|---|---|
-| `Ctrl+Tab` | — | Anywhere, including while composer focused (inserts no tab, focus does not move) | Toggle between Bots and Sessions | [Sidebar](sidebar.md) |
-| `Cmd+E` | `Sidebar › Switch List` | Anywhere, including while composer focused (Edit menu has no Find items) | Toggle between Bots and Sessions | [Sidebar](sidebar.md) |
-| `Cmd+Shift+[` | `Sidebar › Show Bots` | Anywhere, including while composer focused; no-op if already on Bots | Switch to Bots list | [Sidebar](sidebar.md) |
-| `Cmd+Shift+]` | `Sidebar › Show Sessions` | Anywhere, including while composer focused; no-op if already on Sessions | Switch to Sessions list | [Sidebar](sidebar.md) |
+| `F` | — | Main window, exact bare `F` (no Command/Shift/Option/Control), only when focus is not inside an editable text control (including a temporarily disabled composer) and no modal sheet or dialog is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
+| `Cmd+F` | `Sidebar › Find Bot or Session…` | Main window, exact `Cmd+F` (including while composer or another editable field is focused); inert while a modal sheet or dialog is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
+| `Ctrl+Tab` | — | Anywhere, including while composer focused (inserts no tab, focus does not move) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
+| `Cmd+E` | `Sidebar › Switch List` | Anywhere, including while composer focused (Edit menu has no Find items) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
+| `Cmd+Shift+E` | `Sidebar › Switch List Backward` | Anywhere, including while composer focused; exact match only (intercepted ahead of menu matching so it never fires `Cmd+E`); inert while quick search is open | Cycle sidebar tabs in reverse `B → C → L → S → B` | [Sidebar](sidebar.md) |
+| `Cmd+Shift+[` | `Sidebar › Show Bots` | Anywhere, including while composer focused; no-op if already on Bots | Switch to Bots (`B`) tab | [Sidebar](sidebar.md) |
+| `Cmd+Shift+]` | `Sidebar › Show Sessions` | Anywhere, including while composer focused; no-op if already on Sessions | Switch to Sessions (`S`) tab | [Sidebar](sidebar.md) |
+| — | `Sidebar › Show Long Running` | Menu item | Switch to Long Running (`L`) tab | [Sidebar](sidebar.md) |
+| — | `Sidebar › Show Cron` | Menu item | Switch to Cron (`C`) tab | [Sidebar](sidebar.md) |
 | `Cmd+D` | `View › Hide Sidebar` / `Show Sidebar` | Anywhere | Toggle sidebar visibility without changing selection | [UI architecture](../ui.md) |
-| `Cmd+Shift+X` | `Sidebar › Pin / Unpin` | Visible list only | Toggle pin/unpin of selected row | [Sidebar](sidebar.md) |
-| `Cmd+1`…`Cmd+9` | `Sidebar › Go to Bot/Session 1…9` | Visible list only (Pinned first, then Recent); no-op beyond list length | Select N-th visible row | [Rows](sidebar/rows.md) |
+| `Cmd+Shift+X` | `Sidebar › Pin / Unpin` | Visible list only, when the selected row can be pinned (see [Sidebar](sidebar.md)) | Toggle pin/unpin of selected row | [Sidebar](sidebar.md) |
+| `Cmd+1`…`Cmd+9` | `Sidebar › Go to Bot/Session 1…9` | Visible list in [sidebar order](sidebar.md); no-op beyond list length | Select N-th visible row | [Rows](sidebar/rows.md) |
 | `Cmd+N` | `Sidebar › New Session` | Exact match only; inert while options sheet is open; no `File › New Window` | Quick-create new session (home dir, default model) | [New session](sidebar/new-session.md) |
 | `Cmd+Shift+N` | `Sidebar › New Session with Options…` | Exact match only; inert while options sheet is open | Open New Session options sheet | [New session](sidebar/new-session.md) |
 | `Cmd+K` | — | Main window | Focus composer; if draft is empty, insert `/` to open slash popover (never overwrites an existing draft) | [Composer](composer.md), [Popovers](composer/popovers.md) |
 | `Cmd+'` | `Edit › Quote Selection` | Transcript text selected (never editable fields) | Append selection as Markdown blockquote and move focus to end of draft | [Composer](composer.md) |
 | `Cmd+S` | `File › Start Voice Recording` / `Stop & Send Voice Recording` / `Stop & Save Voice Clip` (when `Multi` is active on a main recording; replaces Save) | Anywhere in main window when voice input is enabled | Toggle voice recording | [Voice](voice.md) |
 | `Cmd+B` | — | Main window (also works before or during `Cmd+S` recording) | Toggle Side Question (BTW) mode, or re-route active voice recording to/from BTW | [Side questions](side-questions.md), [Voice](voice.md) |
-| `Cmd+Option+I` | `View › Show Subagents` | Window >= ~900 pt | Toggle right-side inspector without stealing composer focus | [Inspector](inspector.md) |
+| `Cmd+Option+I` | `View › Show Subagents` | Anywhere in main window | Toggle inspector without stealing composer focus | [Inspector](inspector.md) |
 | `Cmd+[` | `Go to Parent Subagent` | Viewing a descendant in subagent view | Move up one level per press | [Subagent view](conversation/subagent-view.md) |
 
 ### Sidebar-focused directional keys
 
-- `Left` / `Right`: switch to Bots / Sessions **only** while the sidebar list has keyboard focus (in the composer, arrows keep moving the text cursor).
+- `Left` / `Right`: step to the adjacent tab in `B | S | L | C` order (clamped at edges) **only** while the sidebar list has keyboard focus (in the composer, arrows keep moving the text cursor).
 - `Up` / `Down`: normal row selection while the sidebar has keyboard focus.
 
 ### Tab focus cycle
@@ -46,11 +51,12 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 1. Composer
 2. Voice button
-3. Visible activity trace controls (when the transcript has activity groups: steps through each group header and each open group's expandable rows before exiting)
-4. Subagent tree (when visible with subagents)
-5. Sidebar (skipped when hidden)
+3. OK quick reply button (when shown and enabled; see below)
+4. Visible activity trace controls (when the transcript has activity groups: steps through each group header and each open group's expandable rows before exiting)
+5. Subagent tree (when visible with subagents)
+6. Sidebar (skipped when hidden)
 
-Only present targets participate. There is no Tab trap. Slash and mention popovers keep their own `Tab` completion behavior ([Popovers](composer/popovers.md)).
+Only present targets participate. The OK quick reply button participates only while it is shown and enabled ([Composer](composer.md)): a root session is selected, no recording is running, inline Side Question mode is off, and the target is not waking or sending. Otherwise the stop is skipped in both directions and the remaining order is unchanged. There is no Tab trap. Moving focus onto the OK button never sends anything; it activates only on click (or a native button press when Full Keyboard Access is on). Slash and mention popovers keep their own `Tab` completion behavior ([Popovers](composer/popovers.md)).
 
 ## 3. States and transitions
 
@@ -61,26 +67,28 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 | Priority | Condition | Result |
 |---|---|---|
 | 1 | Focused editor has active IME composition | Handled by IME (never intercepted) |
-| 2 | Slash or bot-mention popover is open | Closes popover (keeping typed text; mention dismisses for current token without unfocusing composer) |
-| 3 | Voice recording is active | Cancels and discards recording without transcribing, from anywhere in the main window |
-| 4 | Inline Side Question (BTW) mode is active | Exits Side Question mode |
-| 5 | Activity trace control has keyboard focus | Leaves trace focus without altering composer, voice, subagent tree, or sidebar shortcuts |
-| 6 | Subagent tree has keyboard focus | Leaves tree focus without closing the inspector panel |
-| 7 | Composer has focus (popovers closed) | Unfocuses composer and returns focus to the sidebar when visible, so arrow keys navigate the list again |
+| 2 | Quick search overlay is open | Dismisses quick search without changing active tab or selection, and restores prior focus |
+| 3 | Slash or bot-mention popover is open | Closes popover (keeping typed text; mention dismisses for current token without unfocusing composer) |
+| 4 | Voice recording is active | Cancels and discards recording without transcribing, from anywhere in the main window |
+| 5 | Inline Side Question (BTW) mode is active | Exits Side Question mode |
+| 6 | Activity trace control has keyboard focus | Leaves trace focus without altering composer, voice, subagent tree, or sidebar shortcuts |
+| 7 | Subagent tree has keyboard focus | Leaves tree focus without closing the inspector panel |
+| 8 | Composer has focus (popovers closed) | Unfocuses composer and returns focus to the sidebar when visible, so arrow keys navigate the list again |
 
 ## 4. Interactions and contracts
 
 | Trigger | Condition | Result |
 |---|---|---|
 | `N` + Command key event | Any modifier combination with Command + `N` | Local key monitor intercepts ahead of menu matching: exact `Cmd+N` triggers quick create, exact `Cmd+Shift+N` opens options sheet, and other combinations (such as `Cmd+Option+N`) do nothing; all do nothing while the options sheet is open |
+| `F` / `Cmd+F` key event | Main window key, no modal sheet or dialog open | Local key monitor intercepts ahead of menu matching: exact bare `F` (outside editable text controls, including a temporarily disabled composer) or exact `Cmd+F` opens quick search; other `F` modifier combinations (such as `Cmd+Option+F`, `Cmd+Shift+F`, or `⌃⌘F`) do not trigger `Sidebar › Find Bot or Session…` |
 | Hold Command key | Main window focused | Shows `1`…`9` badges on the first 9 visible rows of the visible list ([Rows](sidebar/rows.md)) |
 
 ## 5. Edge cases and invariants
 
 - **List-scoped shortcuts**: `Cmd+1`…`Cmd+9`, Command-held number badges, and `Cmd+Shift+X` act exclusively on the currently visible sidebar list.
 - **No `File › New Window`**: removed so `Cmd+N` belongs to New Session alone.
-- **No `Edit › Find` collision**: Edit menu has no Find items, leaving `Cmd+E` free for `Sidebar › Switch List`.
-- **No Esc-to-close inspector**: `Esc` never closes the inspector column.
+- **No `Edit › Find` collision**: Edit menu has no Find items, leaving `Cmd+E` free for `Sidebar › Switch List` and `Cmd+F` free for `Sidebar › Find Bot or Session…`.
+- **No Esc-to-close inspector**: `Esc` never closes the inspector.
 
 ## 6. Unshipped approved targets
 
@@ -90,6 +98,7 @@ None.
 
 - [UI architecture](../ui.md) — columns and single-interface rule.
 - [Sidebar](sidebar.md) — list switching, pinning, and `Cmd+1`…`Cmd+9`.
+- [Quick search](sidebar/quick-search.md) — cross-tab quick-search overlay, `F` / `Cmd+F` triggers, and overlay-local keys.
 - [New session](sidebar/new-session.md) — `Cmd+N` / `Cmd+Shift+N` flows.
 - [Composer](composer.md) — editor-local Return keys and Quote Selection.
 - [Popovers](composer/popovers.md) — popover-local `↑`/`↓`/`Tab`/`Enter`/`Esc`.

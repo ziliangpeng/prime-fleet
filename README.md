@@ -45,6 +45,9 @@ a small mode tag until the daemon delivers it.
   input bar; no tab is inserted and focus does not move).
 - `Cmd+E` — toggle the sidebar between **Bots** and **Sessions** as a left-hand alternative (also
   the **Sidebar** menu's "Switch List"); works while typing in the input bar too.
+- `Cmd+Shift+E` — cycle the sidebar tabs backwards (`B → C → L → S → B`; also the **Sidebar**
+  menu's "Switch List Backward"); works while typing in the input bar, and does nothing while
+  quick search is open.
 - `Cmd+Shift+[` / `Cmd+Shift+]` — show **Bots** / **Sessions** (also in the **Sidebar** menu; works
   while typing in the input bar; pressing the key for the list already shown does nothing).
 - `←` / `→` — show **Bots** / **Sessions** while the sidebar list has keyboard focus; in the input
@@ -70,8 +73,8 @@ a small mode tag until the daemon delivers it.
   the floating **Quote** button). Repeat to reply to multiple quotes in one draft.
 - Hold `Cmd` — the first 9 visible rows show their `Cmd+N` shortcut number.
 
-Offline rows (both lists) wake themselves: stay on a selected offline row for 3 seconds and the app
-starts its session worker through the daemon (the conversation area shows "Waking in 3 s…", then
+Offline rows (both lists) wake themselves: stay on a selected offline row for 1 second and the app
+starts its session worker through the daemon (the conversation area shows "Waking in 1 s…", then
 "Waking…" while it runs). Selecting another row or switching lists cancels, so quickly scanning
 rows wakes nothing; sending to an offline row still wakes it at once. A failed wake shows its error
 in the conversation area with a **Retry** button.
