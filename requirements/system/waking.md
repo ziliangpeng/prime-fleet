@@ -58,7 +58,11 @@ Outputs:
 ## 5. Edge cases and invariants
 
 - **No launch dwell**: a selection restored at app launch does not start a dwell by itself; the user must select a row or switch lists.
-- **Fast scanning wakes nothing**: selecting another row, switching sidebar tabs, or the row coming online cancels the dwell immediately so scanning with the mouse or arrow keys wakes nothing.
+- **Fast scanning wakes nothing**: selecting another row, switching sidebar tabs, or the row coming
+  online cancels the pending dwell immediately. A tab change, including via [Quick search](../ui/sidebar/quick-search.md),
+  starts a fresh dwell for the selected offline row if no wake is in flight, even when both tabs
+  show the same session. Switching presentations of that session does not cancel its in-flight
+  wake or reconnect it if already attached.
 - **No auto-retry on failure**: a failed wake never retries automatically, and a roster refresh must not restart the dwell. Reselecting the row later (selecting another row, then back) starts a fresh `1 s` dwell; Retry wakes immediately.
 - **Rebirth isolation**: a wake already in progress when a bot is reborn cannot attach the old transcript or display a wake error in the replacement session ([Identity](identity.md)).
 - **No manual wake controls**: there is no wake button, no `"Wake"` context-menu item, and no double-click wake.

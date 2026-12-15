@@ -49,7 +49,7 @@ Example version 2 document:
 | Key | Type | Default | Owner |
 |---|---|---|---|
 | `version` | integer | `2` | This page |
-| `bots` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Empty lists/maps, `selected: null` | This page; keyed by bot name ([identity](identity.md)) |
+| `bots` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Empty lists/maps, `selected: null` | This page; pins and timestamps use bot names. `selected` is a bot name or the durable ID of a session shown in Bots ([identity](identity.md), [Sidebar](../ui/sidebar.md)). |
 | `sessions` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Empty lists/maps, `selected: null` | This page; keyed by durable session ID ([identity](identity.md)) |
 | `longRunning` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`, optional) | Empty lists/maps, `selected: null` (omitted when empty) | This page; keyed by bot name ([identity](identity.md)) |
 | `cron` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`, optional) | Empty lists/maps, `selected: null` (omitted when empty) | This page; keyed by bot name ([identity](identity.md)) |
