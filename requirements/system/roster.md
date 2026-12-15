@@ -69,7 +69,7 @@ disjoint bot tabs using explicit `labels` IDs only (the app never adds or modifi
 - **Sessions (`S`, shipped):** unchanged — root sessions (`rlmDepth` 0) from the daemon session
   list excluding all active `fleet.json` entries (across Bots, Long Running, and Cron) and archived
   sessions (`archivedSessionKeys` in [persistence](persistence.md)). Ordinary drafts and live/saved
-  roots are shown; subagents are never shown.
+  roots are shown; subagents are never shown. The [Sidebar](../ui/sidebar.md) owns any extra display of a Sessions row in Bots; it does not change roster classification.
 
 ### Refresh cadence
 

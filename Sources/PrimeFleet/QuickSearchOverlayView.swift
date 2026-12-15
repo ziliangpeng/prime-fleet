@@ -24,7 +24,7 @@ final class QuickSearchFlow {
 struct QuickSearchOverlayView: View {
     let viewModel: FleetViewModel
     @Binding var state: QuickSearchState
-    let onSelect: (SidebarEntry) -> Void
+    let onSelect: (SidebarEntry, SidebarListKind) -> Void
     let onDismiss: () -> Void
 
     @State private var focusRequestID: UInt64 = 1
@@ -152,15 +152,17 @@ struct QuickSearchOverlayView: View {
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 2) {
                         ForEach(Array(results.enumerated()), id: \.element.listID) { index, entry in
+                            let tab = viewModel.quickSearchTab(for: entry)
                             QuickSearchResultRow(
                                 entry: entry,
+                                tab: tab,
                                 tint: viewModel.rowStatusTint(for: entry),
                                 isHighlighted: index == highlightedIndex
                             )
                             .id(entry.listID)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                onSelect(entry)
+                                onSelect(entry, tab)
                             }
                         }
                     }
@@ -204,6 +206,7 @@ struct QuickSearchOverlayView: View {
 
 private struct QuickSearchResultRow: View {
     let entry: SidebarEntry
+    let tab: SidebarListKind
     let tint: SidebarRowStatusTint
     let isHighlighted: Bool
 
@@ -243,7 +246,7 @@ private struct QuickSearchResultRow: View {
 
             Spacer(minLength: 8)
 
-            Text(entry.kind.shortLabel)
+            Text(tab.shortLabel)
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(isHighlighted ? QuietInstrumentPalette.accent : QuietInstrumentPalette.ink2)
                 .padding(.horizontal, 5)
@@ -252,7 +255,7 @@ private struct QuickSearchResultRow: View {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(isHighlighted ? QuietInstrumentPalette.accentSoft : QuietInstrumentPalette.chip)
                 )
-                .help(entry.kind.title)
+                .help(tab.title)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
@@ -261,6 +264,6 @@ private struct QuickSearchResultRow: View {
                 .fill(isHighlighted ? QuietInstrumentPalette.selection : .clear)
         )
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(entry.displayName), \(entry.kind.title)")
+        .accessibilityLabel("\(entry.displayName), \(tab.title)")
     }
 }

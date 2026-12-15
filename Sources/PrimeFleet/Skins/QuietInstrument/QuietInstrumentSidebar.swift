@@ -23,17 +23,15 @@ struct QuietInstrumentSidebarView: View {
     /// The pinned row a drag currently hovers (the reorder target).
     @State private var dragOverKey: String?
 
-    /// The selected row's index in the visible list's ordered rows (pinned
-    /// first, then recent), for the arrow-key navigation; `-1` when the
-    /// selection is not in the visible list.
+    /// The selected row's index for arrow-key navigation, or `-1` if none.
     private var selectedRowIndex: Int {
         let key = viewModel.selectedKey
-        let ordered = viewModel.pinnedEntries + viewModel.recentEntries
+        let ordered = viewModel.visibleEntries
         return ordered.firstIndex { $0.key == key } ?? -1
     }
 
     private var hasVisibleRows: Bool {
-        !viewModel.pinnedEntries.isEmpty || !viewModel.recentEntries.isEmpty
+        !viewModel.visibleEntries.isEmpty
     }
 
     var body: some View {
@@ -146,6 +144,13 @@ struct QuietInstrumentSidebarView: View {
                                     )
                                 }
 
+                                if !viewModel.sessionsInBotsEntries.isEmpty {
+                                    sectionHeader("Sessions")
+                                    ForEach(viewModel.sessionsInBotsEntries, id: \.listID) { entry in
+                                        row(entry, now: timeline.date)
+                                    }
+                                }
+
                                 sectionHeader("Recent")
                                 ForEach(viewModel.recentEntries, id: \.key) { entry in
                                     row(entry, now: timeline.date)
@@ -229,13 +234,8 @@ struct QuietInstrumentSidebarView: View {
             shortcutNumber: context.commandKeyMonitor.isCommandHeld
                 ? viewModel.shortcutNumber(for: entry) : nil,
             onSelect: { viewModel.select(entry.key) },
-            onPinToggle: {
-                if viewModel.isPinned(entry.key) {
-                    viewModel.unpin(entry.key)
-                } else {
-                    viewModel.pin(entry.key)
-                }
-            },
+            onPinToggle: viewModel.canPin(entry) ? { viewModel.togglePin(entry.key) } : nil,
+            botsVisibilityAction: botsVisibilityAction(for: entry),
             onRetireOrArchive: {
                 if entry.kind.isBotList {
                     viewModel.requestRetireBot(entry.key)
@@ -260,6 +260,14 @@ struct QuietInstrumentSidebarView: View {
                     .padding(.horizontal, 6)
             }
         }
+    }
+
+    private func botsVisibilityAction(for entry: SidebarEntry) -> (title: String, run: () -> Void)? {
+        guard entry.kind == .sessions, entry.durableSessionId != nil else { return nil }
+        let shown = viewModel.isShownInBots(entry)
+        return (shown ? "Remove from Bots" : "Show in Bots", {
+            viewModel.setShownInBots(!shown, for: entry)
+        })
     }
 
     @ViewBuilder
@@ -625,7 +633,8 @@ struct QuietSidebarRow: View {
     let lastActivityText: String?
     let shortcutNumber: Int?
     let onSelect: () -> Void
-    let onPinToggle: () -> Void
+    let onPinToggle: (() -> Void)?
+    let botsVisibilityAction: (title: String, run: () -> Void)?
     let onRetireOrArchive: () -> Void
 
     @State private var isHovered = false
@@ -724,10 +733,11 @@ struct QuietSidebarRow: View {
         .onTapGesture { onSelect() }
         .onHover { isHovered = $0 }
         .contextMenu {
-            if isPinned {
-                Button("Unpin", action: onPinToggle)
-            } else {
-                Button("Pin", action: onPinToggle)
+            if let onPinToggle {
+                Button(isPinned ? "Unpin" : "Pin", action: onPinToggle)
+            }
+            if let botsVisibilityAction {
+                Button(botsVisibilityAction.title, action: botsVisibilityAction.run)
             }
             if entry.kind.isBotList {
                 Button("Retire Bot…", action: onRetireOrArchive)

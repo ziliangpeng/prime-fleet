@@ -19,7 +19,7 @@ public enum SidebarListKind: String, Codable, Sendable, CaseIterable {
     /// All sidebar tabs backed by FleetOS bots from `fleet.json`.
     public static let botLists: [SidebarListKind] = [.bots, .longRunning, .cron]
 
-    /// True when this tab displays FleetOS bots (`B`, `L`, `C`), false for ordinary `Sessions` (`S`).
+    /// True for bot-backed lists (`B`, `L`, `C`); presentation in Bots does not change a session's kind.
     public var isBotList: Bool {
         self != .sessions
     }
@@ -137,10 +137,8 @@ public enum SidebarRowStatusTint: Equatable, Sendable {
     case idle
 }
 
-/// Identity of one sidebar row: its list plus its key within that list
-/// (bot name for Bots, session id for Sessions). Bot names and session ids
-/// never mix, so per-row runtime state (drafts, pending messages, unread
-/// baselines) is keyed by this pair.
+/// Canonical identity of a sidebar row: its source list and its key in that
+/// list. Per-row runtime state uses this pair regardless of presentation.
 public struct SidebarEntryID: Hashable, Sendable {
     public let list: SidebarListKind
     public let key: String

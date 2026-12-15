@@ -224,3 +224,18 @@ private func fullState() -> AppState {
     let store = StateStore(url: URL(fileURLWithPath: "/dev/null/prime-fleet/state.json"))
     #expect(throws: Error.self) { try store.save(fullState()) }
 }
+
+@Test func botsSessionsIsAnOptionalVersionTwoField() throws {
+    let store = StateStore(url: temporaryStateURL())
+    try store.save(AppState(pinned: ["bot-alpha"], botsSessions: ["session-beta", "session-alpha"]))
+    let json = try JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any]
+    #expect(json?["version"] as? Int == 2)
+    #expect(json?["botsSessions"] as? [String] == ["session-alpha", "session-beta"])
+    #expect(store.load().botsSessions == ["session-alpha", "session-beta"])
+    try Data(#"{"version":2,"bots":{"pinned":["bot-alpha"]}}"#.utf8).write(to: store.url)
+    #expect(store.load().botsSessions.isEmpty)
+    #expect(store.load().pinned == ["bot-alpha"])
+    try store.save(store.load())
+    let legacy = try JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any]
+    #expect(legacy?["botsSessions"] == nil)
+}

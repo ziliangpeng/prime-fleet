@@ -37,7 +37,7 @@ The main content pane displaying the selected root session's header, transcript 
 +----------------------------------------------------------+
 ```
 
-- **Header**: monochrome header with understated metadata ([Visual design](visual-design.md)). When the sidebar is hidden, the `sidebar.left` toggle button appears at the leading edge of the header, including when nothing is selected ([UI architecture](../ui.md)).
+- **Header**: monochrome header with understated metadata ([Visual design](visual-design.md)). When the sidebar is hidden, the `sidebar.left` toggle button appears at the leading edge of the header, including when nothing is selected ([UI architecture](../ui.md)). The pin button is shown only when the selected row can be pinned in its current tab ([Sidebar](sidebar.md)).
 - **History expander**: **Show earlier messages** expands the rendered history window, including history before context compactions.
 - **Body**: renders either the session's transcript ([Transcript](conversation/transcript.md)) or a wake note when offline with no loaded history.
 - **Follow control**: **New messages** appears when the user has scrolled up and new output arrives, returning to the bottom without forcing the user away from what they are reading.

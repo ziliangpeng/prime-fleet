@@ -197,6 +197,8 @@ public struct AppState: Equatable, Sendable {
     /// most recent first. They stay out of the active list (Pinned/Recent)
     /// and feed the Archived footer until restored.
     public var archivedSessionKeys: [String]
+    /// Durable session IDs opted into the Sessions section of Bots.
+    public var botsSessions: Set<String>
     /// Voice input settings (issue #115); nil disables the mic button.
     public var voiceInput: VoiceInputConfig?
     /// Path to the folder storing voice clips (issue #169): `index.json`
@@ -235,6 +237,7 @@ public struct AppState: Equatable, Sendable {
         subagentPanelWidth: Double? = nil,
         sideQuestionLayoutMode: SideQuestionLayoutMode = .inline,
         archivedSessionKeys: [String] = [],
+        botsSessions: Set<String> = [],
         voiceInput: VoiceInputConfig? = nil,
         voiceClipsDirectory: String? = nil,
         voiceClipsMaxCount: Int? = nil,
@@ -254,6 +257,7 @@ public struct AppState: Equatable, Sendable {
         self.subagentPanelWidth = subagentPanelWidth
         self.sideQuestionLayoutMode = sideQuestionLayoutMode
         self.archivedSessionKeys = archivedSessionKeys
+        self.botsSessions = botsSessions
         self.voiceInput = voiceInput
         self.voiceClipsDirectory = voiceClipsDirectory
         self.voiceClipsMaxCount = voiceClipsMaxCount
@@ -276,7 +280,7 @@ extension AppState: Codable {
         case version
         case subagentPanelWidth
         case sideQuestionLayoutMode
-        case archivedSessionKeys
+        case archivedSessionKeys, botsSessions
         case voiceInput
         case voiceClipsDirectory
         case voiceClipsMaxCount
@@ -320,6 +324,7 @@ extension AppState: Codable {
         // Issue #99: tolerant like the rest — a missing or wrongly typed
         // key degrades to "nothing archived" instead of failing the state.
         archivedSessionKeys = (try? c.decodeIfPresent([String].self, forKey: .archivedSessionKeys)) ?? []
+        botsSessions = (try? c.decodeIfPresent(Set<String>.self, forKey: .botsSessions)) ?? []
         // Issue #115: tolerant like the rest — a missing or wrongly typed
         // key degrades to "voice input off" instead of failing the state.
         voiceInput = (try? c.decodeIfPresent(VoiceInputConfig.self, forKey: .voiceInput)) ?? nil
@@ -357,6 +362,9 @@ extension AppState: Codable {
         try c.encode(sideQuestionLayoutMode, forKey: .sideQuestionLayoutMode)
         if !archivedSessionKeys.isEmpty {
             try c.encode(archivedSessionKeys, forKey: .archivedSessionKeys)
+        }
+        if !botsSessions.isEmpty {
+            try c.encode(botsSessions.sorted(), forKey: .botsSessions)
         }
         try c.encodeIfPresent(voiceInput, forKey: .voiceInput)
         try c.encodeIfPresent(voiceClipsDirectory, forKey: .voiceClipsDirectory)
@@ -525,7 +533,7 @@ private func sidebarEntriesByKey(_ entries: [SidebarEntry]) -> [String: SidebarE
     Dictionary(entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
 }
 
-private func hasNewerActivity(_ a: SidebarEntry, _ b: SidebarEntry) -> Bool {
+func hasNewerActivity(_ a: SidebarEntry, _ b: SidebarEntry) -> Bool {
     switch (a.lastActivityAt, b.lastActivityAt) {
     case let (aDate?, bDate?) where aDate != bDate: return aDate > bDate
     case (nil, _?): return false

@@ -37,6 +37,7 @@ Example version 2 document:
     "lastSeenAt": {},
     "selected": "session-42"
   },
+  "botsSessions": ["session-42"],
   "sidebarList": "bots",
   "sidebarVisible": true,
   "agentEffortBySession": { "session-42": "deep" }
@@ -52,6 +53,7 @@ Example version 2 document:
 | `sessions` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Empty lists/maps, `selected: null` | This page; keyed by durable session ID ([identity](identity.md)) |
 | `longRunning` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`, optional) | Empty lists/maps, `selected: null` (omitted when empty) | This page; keyed by bot name ([identity](identity.md)) |
 | `cron` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`, optional) | Empty lists/maps, `selected: null` (omitted when empty) | This page; keyed by bot name ([identity](identity.md)) |
+| `botsSessions` | array of durable session IDs (optional) | `[]` (omitted when empty) | This page; [Sidebar](../ui/sidebar.md) owns membership rules |
 | `sidebarList` | `"bots"` \| `"sessions"` \| `"longRunning"` \| `"cron"` | `"bots"` | This page ([ui/sidebar.md](../ui/sidebar.md)) |
 | `sidebarVisible` | boolean | `true` | This page ([ui](../ui.md)) |
 | `archivedSessionKeys` | array of durable session IDs | `[]` | This page; newest first ([session-lifecycle](session-lifecycle.md)) |

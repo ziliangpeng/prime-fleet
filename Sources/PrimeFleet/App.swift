@@ -404,7 +404,7 @@ private struct SidebarMenuItems: View {
             viewModel?.togglePinSelected()
         }
         .keyboardShortcut("x", modifiers: [.command, .shift])
-        .disabled(viewModel?.selectedEntry == nil)
+        .disabled(viewModel?.canPinSelectedEntry != true)
 
         Divider()
 

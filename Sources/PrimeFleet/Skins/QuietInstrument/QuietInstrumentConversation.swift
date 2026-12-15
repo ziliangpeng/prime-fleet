@@ -275,12 +275,14 @@ struct QuietConversationHeaderView: View {
                 QuietPill(text: "Fixtures Demo", tone: .accent)
             }
 
-            QuietIconButton(
-                systemImage: viewModel.isSelectedEntryPinned ? "star.fill" : "star",
-                action: { viewModel.togglePin(entry.key) },
-                isOn: viewModel.isSelectedEntryPinned,
-                help: "Pin / unpin (⌘⇧X)"
-            )
+            if viewModel.canPinSelectedEntry {
+                QuietIconButton(
+                    systemImage: viewModel.isSelectedEntryPinned ? "star.fill" : "star",
+                    action: { viewModel.togglePin(entry.key) },
+                    isOn: viewModel.isSelectedEntryPinned,
+                    help: "Pin / unpin (⌘⇧X)"
+                )
+            }
 
             QuietIconButton(
                 systemImage: "sidebar.right",
