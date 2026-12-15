@@ -84,6 +84,7 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
     public var isReadyToSend: Bool {
         deliveryState == .unsent
             && !isTranscribing
+            && transcriptionError == nil
             && !(transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 

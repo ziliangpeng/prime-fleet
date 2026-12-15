@@ -448,6 +448,8 @@ public final class FleetViewModel {
     private var inFlightVoiceBatchSends: [String: Set<String>] = [:]
     // Accepted clip IDs whose sent state has not been committed to disk yet.
     private var unpersistedAcceptedVoiceClipIDs: Set<String> = []
+    // Local transcript write failures that may not be recorded in the index.
+    private var unsavedVoiceTranscriptIDs: Set<String> = []
     private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
@@ -2006,6 +2008,7 @@ public final class FleetViewModel {
         if selectedEntry?.listID == target.listID, selectedEntry?.sessionId == target.sessionId {
             voiceInputError = nil
         }
+        unsavedVoiceTranscriptIDs.remove(clipID)
         var retry = clip
         retry.isTranscribing = true
         retry.transcriptionError = nil
@@ -2089,19 +2092,18 @@ public final class FleetViewModel {
             let duration = now().timeIntervalSince(startedAt)
             elapsed = duration
             if clip.deliveryState == .unsent {
-                // Multi-clip mode: keep each transcribed clip unsent in the
-                // conversation until an explicit Send is accepted by the daemon.
+                // Only offer a draft for Send once its transcript is durable.
+                guard voiceClipStore.updateUnsentTranscript(
+                    clipID: clip.id, transcript: text, duration: duration
+                ) else {
+                    unsavedVoiceTranscriptIDs.insert(clip.id)
+                    throw VoiceInputError.transcriptNotSaved
+                }
                 updateVoiceClip(clipID: clip.id) {
                     $0.transcript = text
                     $0.transcriptionDuration = duration
                     $0.transcriptionError = nil
-                    $0.deliveryState = .unsent
                 }
-                voiceClipStore.updateUnsentTranscript(
-                    clipID: clip.id,
-                    transcript: text,
-                    duration: duration
-                )
                 return
             }
             if let row = transcribingVoiceClips[clip.id]?.target.listID, let wake = activeWakeTasks[row] {
@@ -2204,6 +2206,8 @@ public final class FleetViewModel {
             if unpersistedAcceptedVoiceClipIDs.contains(clip.id) {
                 projected.deliveryState = .sent
                 projected.transcriptionError = nil
+            } else if unsavedVoiceTranscriptIDs.contains(clip.id) {
+                projected.transcriptionError = VoiceInputError.transcriptNotSaved.errorDescription
             }
             return projected
         }
@@ -2219,8 +2223,11 @@ public final class FleetViewModel {
         guard let entry else { return }
         persistAcceptedVoiceClips()
         loadVoiceClips(for: entry)
-        if voiceClipsByKey[entry.key]?.contains(where: { unpersistedAcceptedVoiceClipIDs.contains($0.id) }) == true {
+        let clips = voiceClipsByKey[entry.key] ?? []
+        if clips.contains(where: { unpersistedAcceptedVoiceClipIDs.contains($0.id) }) {
             setVoiceInputError(VoiceInputError.acceptedBatchNotSaved)
+        } else if clips.contains(where: { unsavedVoiceTranscriptIDs.contains($0.id) }) {
+            setVoiceInputError(VoiceInputError.transcriptNotSaved)
         }
     }
 

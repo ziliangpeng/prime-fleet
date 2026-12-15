@@ -50,7 +50,7 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
   - **Play/Pause** button.
   - **Clickable 24-bar waveform** supporting seek and play.
   - **Compact time readout**: `8.4s` or `1m 12s` at rest; `3.0s / 8.4s` while playing.
-  - **Transcription status / caption**: `Transcribing…` while transcribing (and delivering in single-clip mode), `transcribed 1.4s` after completion, or a `Retry` action on empty transcription / transcription failure / single-clip delivery failure.
+  - **Transcription status / caption**: `Transcribing…` while transcribing (and delivering in single-clip mode), `transcribed 1.4s` after completion, or a `Retry` action when the clip fails ([Voice system](../system/voice.md)).
   - **Unsent state (multi-clip drafts)**: soft accent fill with hairline accent border, `Unsent` badge, and selectable inline transcript text beneath the waveform row until the daemon accepts the explicit Send, at which point each clip bubble transitions to the standard sent appearance.
 
 ## 3. States and transitions
@@ -62,9 +62,9 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
 | Recording (multi-clip main) | Recording a main destination with `Multi` on, including after a mid-recording toggle | Composer slot swaps Mic for **Stop**; `Multi` stays visible and switchable; **OK** hidden; strip shows `Recording → Multi-clip (unsent)`; starts immediate wake if offline | Stop saves clip as unsent draft, starts background transcription without auto-sending, and returns composer to idle Mic immediately so another recording can start right away; toggling `Multi` mid-recording switches to single-clip main; `Cmd+B` switches to BTW; `Esc` cancels and discards |
 | Recording (BTW) | `Cmd+B` active before or toggled during recording | Recording strip shows `Recording → BTW`; `Multi` toggle hidden; recording continues uninterrupted | Stop sends transcription to BTW thread (no main clip bubble; see [Voice system](../system/voice.md)); `Cmd+B` toggles back to main; `Esc` cancels and discards |
 | Clip transcribing | Main recording stopped | Separate right-aligned playable clip bubble shows `Transcribing…` (and `Unsent` badge in multi-clip mode); composer immediately back to idle Mic; unsent-clips Send stays disabled while any unsent clip is transcribing | Transcription (and single-clip delivery) succeeds or fails |
-| Clip unsent (ready) | Multi-clip transcription succeeds | Playable clip bubble shows `Unsent` badge, `transcribed …` caption, and selectable inline transcript; unsent-clips bar enables explicit Send | User triggers explicit Send and daemon accepts (→ Clip delivered) |
+| Clip unsent (ready) | Multi-clip transcript is saved ([Voice system](../system/voice.md)) | Playable clip bubble shows `Unsent` badge, `transcribed …` caption, and selectable inline transcript; unsent-clips bar enables explicit Send | User triggers explicit Send and daemon accepts (→ Clip delivered) |
 | Clip delivered | Single-clip auto-send or multi-clip explicit Send accepted by daemon | Each playable clip bubble shows standard sent styling with `transcribed …` caption (no `Unsent` badge) | — |
-| Clip failed / empty | Empty transcription, transcription error, or single-clip delivery error | Playable clip bubble shows `Retry` action without requiring a new recording; displays inline composer error when surfaced by [Voice system](../system/voice.md) | User clicks `Retry` |
+| Clip failed / empty | Clip cannot finish transcription, local transcript save, or single-clip delivery | Playable clip bubble shows `Retry` without requiring a new recording. On a transcript save failure, the inline composer error says the recording was kept and directs the user to Retry ([Voice system](../system/voice.md)). | User clicks `Retry` |
 
 ## 4. Interactions and contracts
 
@@ -76,7 +76,7 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
 | `Cmd+B` during recording | Recording active | Toggles destination between main (single- or multi-clip) and BTW without interrupting recording; updates recording strip |
 | Click `Send clip` / `Send N clips` on unsent-clips bar | The session can send its ready unsent clips ([Voice system](../system/voice.md#4-interactions-and-contracts)) | Starts the batch send and leaves the typed draft visible and unchanged |
 | Click Play/Pause or click waveform bar | Voice clip bubble visible | Plays, pauses, or seeks and plays within the 24-bar waveform |
-| Click `Retry` | Clip has empty transcription or failed transcription/delivery | Retries transcription (and auto-send for single-clip only; multi-clip retries remain unsent) without a new recording |
+| Click `Retry` | Clip has a retryable failure | Starts another attempt without a new recording ([Voice system](../system/voice.md)) |
 
 ## 5. Edge cases and invariants
 

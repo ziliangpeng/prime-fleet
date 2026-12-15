@@ -390,6 +390,71 @@ private func makeMultiClipFixture(
     #expect(f.sender.calls.count == 1)
 }
 
+@Test @MainActor func failedVoiceTranscriptSaveKeepsRecordingRetryableAfterReselection() async throws {
+    let gate = AsyncGate()
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [.success("Not saved"), .success("Saved on retry")]
+    transcriber.onCall = { call in
+        if call == 0 { await gate.wait() }
+    }
+    let f = await makeMultiClipFixture(transcriber: transcriber)
+    let files = FileManager.default
+    let path = f.store.clipsDirectory.path
+    defer {
+        gate.release()
+        f.vm.stop()
+        try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+        try? files.removeItem(at: f.dir)
+    }
+
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: try #require(f.vm.selectedEntry))
+    await f.vm.stopAndSendVoiceRecording()
+    await gate.waitUntilEntered()
+    let clip = try #require(f.store.clips(forKey: "bot-alpha").first)
+    #expect(files.fileExists(atPath: clip.audioURL.path))
+
+    // After persisting the WAV and initial draft, deny index writes just
+    // before the fake transcription returns a non-empty transcript.
+    try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: path)
+    gate.release()
+    await f.vm.awaitPendingVoiceTranscriptions()
+
+    let saveError = VoiceInputError.transcriptNotSaved.errorDescription
+    let failed = try #require(f.vm.unsentVoiceClips(for: "bot-alpha").first)
+    #expect(failed.id == clip.id)
+    #expect(failed.transcript == nil)
+    #expect(failed.transcriptionError == saveError)
+    #expect(f.vm.voiceInputError == saveError)
+    #expect(failed.canRetryTranscription)
+    #expect(!f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+    #expect(f.store.clips(forKey: "bot-alpha").first?.transcript == nil)
+    #expect(files.fileExists(atPath: clip.audioURL.path))
+    await f.vm.sendUnsentVoiceClips()
+    #expect(f.sender.calls.isEmpty)
+
+    try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+    f.vm.select("bot-beta")
+    #expect(f.vm.voiceInputError == nil)
+    f.vm.select("bot-alpha")
+    let reloaded = try #require(f.vm.unsentVoiceClips(for: "bot-alpha").first)
+    #expect(reloaded.transcriptionError == saveError)
+    #expect(f.vm.voiceInputError == saveError)
+    #expect(reloaded.canRetryTranscription && !reloaded.isReadyToSend)
+
+    f.vm.retryVoiceClip(clip.id)
+    await f.vm.awaitPendingVoiceTranscriptions()
+    #expect(transcriber.callCount == 2)
+    #expect(f.vm.voiceInputError == nil)
+    #expect(f.vm.readyUnsentVoiceClips(for: "bot-alpha").map(\.id) == [clip.id])
+    #expect(f.store.clips(forKey: "bot-alpha").first?.transcript == "Saved on retry")
+    #expect(f.sender.calls.isEmpty)
+    f.vm.select("bot-beta")
+    f.vm.select("bot-alpha")
+    #expect(f.vm.readyUnsentVoiceClips(for: "bot-alpha").map(\.transcript) == ["Saved on retry"])
+    #expect(f.vm.voiceInputError == nil)
+}
+
 @Test @MainActor func voiceHistoryCapPreservesUnsentBatchAndRemovesEvictedCachedClips() async throws {
     let clock = makeTestClock()
     let f = await makeMultiClipFixture(clock: clock, maxClips: 1)
