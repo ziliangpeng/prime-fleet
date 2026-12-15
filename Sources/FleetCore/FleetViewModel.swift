@@ -266,8 +266,9 @@ public final class FleetViewModel {
 
     /// Whether the subagent tree panel is shown. Per window (this view model
     /// is per window): it survives sidebar switches and app restarts do not
-    /// persist it (issue #50).
-    public private(set) var isSubagentPanelVisible: Bool = false
+    /// persist it (issue #50). Starts open on every launch (issue #274);
+    /// closing hides it for the current window only.
+    public private(set) var isSubagentPanelVisible: Bool = true
     /// The subagent panel's width in points (issue #64): the user's chosen
     /// width, clamped into `SubagentPanelWidth`'s range; the default while
     /// the user never dragged the handle. Persisted in

@@ -10,7 +10,7 @@ The responsive inspector panel that hosts the Subagents tree (and the BTW tab in
 
 ## 1. Purpose and boundaries
 
-- Owns: inspector visibility, responsive placement (`trailing` vs `top`), top-placement height bounds and compact empty strip, tab hosting (`Subagents` and `BTW`), trailing leading-edge resize drag (default 260 pt, range 200–480 pt), view-state preservation across placement flips, focus non-stealing rule, visibility persistence across sidebar switches, and absence of Esc-to-close.
+- Owns: inspector visibility (open at every app launch, closable for the current window only), responsive placement (`trailing` vs `top`), top-placement height bounds and compact empty strip, tab hosting (`Subagents` and `BTW`), trailing leading-edge resize drag (default 260 pt, range 200–480 pt), view-state preservation across placement flips, focus non-stealing rule, visibility persistence across sidebar switches, and absence of Esc-to-close.
 - Does not own: subagent tree rows, disclosure, filter, and tree keyboard navigation → [Subagent tree](inspector/subagent-tree.md).
 - Does not own: BTW tab content, layout switching (`Promote to panel` / `Move inline`), and BTW inline fallback when not in trailing placement → [Side questions](side-questions.md).
 - Does not own: `Cmd+Option+I` shortcut registration → [Keyboard](keyboard.md).
@@ -45,7 +45,7 @@ Top placement (window width < 900 pt or width < height):
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Hidden | Closed by user | Inspector not shown; main pane uses full space | User opens inspector via any toggle |
+| Hidden | Closed by user (the inspector starts open at every launch) | Inspector not shown; main pane uses full space | User opens inspector via any toggle |
 | Open (`Subagents`, trailing) | Open and window width >= 900 pt and width >= height | Trailing column showing subagent tree without taking composer focus; leading-edge width drag active | User closes inspector, switches to `BTW` tab, or window enters top placement |
 | Open (`Subagents`, top) | Open and window width < 900 pt or width < height | Top strip above conversation inside main pane, content-adaptive up to height cap (44 pt when empty), with internal scroll | User closes inspector or window enters trailing placement |
 | Open (`BTW` tab, trailing) | User promotes side question to panel or selects `BTW` tab in trailing placement | Shows BTW thread, `Stop`/`Clear`, `Move inline`, and dedicated input | User clicks `Move inline`, switches to `Subagents` tab, closes inspector, or window enters top placement (BTW falls back inline) |
@@ -64,6 +64,7 @@ Top placement (window width < 900 pt or width < height):
 - **Never steals focus**: opening the inspector never removes keyboard focus from the composer.
 - **No Esc-to-close**: pressing `Esc` never closes the inspector (inside the tree, `Esc` only leaves tree focus; see [Keyboard](keyboard.md)).
 - **User-controlled visibility**: the inspector is never force-hidden by window size; it hides only when closed by the user.
+- **Open at launch**: the inspector starts open on every app launch, in whichever placement the window size dictates. A manual close lasts for the current window only: visibility is never persisted in `state.json` ([Persistence](../system/persistence.md)).
 - **Preserved view identity**: switching between trailing and top placement keeps the inspector's view identity so local tree state and focus survive live resizes, and cancels any in-progress width drag without modifying stored width.
 - **Trailing-only BTW**: when placement is `top`, BTW uses its inline fallback without rewriting `sideQuestionLayoutMode` ([Side questions](side-questions.md)).
 
