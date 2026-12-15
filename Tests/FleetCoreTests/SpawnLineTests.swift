@@ -455,7 +455,9 @@ private func makeViewModel(
     #expect(await waitUntil { vm.connectionState == .attached })
 
     // Open › on a running child's line: the same action as clicking its tree
-    // row — the child view opens, the panel stays hidden.
+    // row — the child view opens, the panel stays hidden. Start from a
+    // manually closed inspector (it opens by default at launch, issue #274).
+    vm.setSubagentPanelVisible(false)
     #expect(!vm.isSubagentPanelVisible)
     let line = SpawnLineItem(id: "spawn-sub-1", rlmChildId: "sub-1", name: "running-worker")
     vm.openSpawnLine(line)

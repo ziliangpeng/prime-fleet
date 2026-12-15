@@ -21,7 +21,7 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
 
 - **One window, two primary panes:** a hideable left sidebar listing bots or other root sessions,
   and a right main pane showing the selected bot or session's conversation history and input box.
-- **Responsive inspector:** optional panel for the subagent tree and side-question tab — placed as a
+- **Responsive inspector:** panel for the subagent tree and side-question tab, open by default and closable — placed as a
   trailing column on the right in wide landscape windows, or as a bounded top strip above the
   conversation inside the main pane otherwise ([ui/inspector.md](ui/inspector.md)).
 - **Window shell:** owns application keyboard routing, window focus, and the New Session sheet. It
