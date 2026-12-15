@@ -643,6 +643,39 @@ private func makeViewModel(
 
 // MARK: - Sessions projected into Bots
 
+@Test @MainActor func botsBadgeShowsOnlyOnOptedInSessionsTabRows() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let old = isoDate("2026-01-01T00:00:00Z")
+    let lister = FakeLister(sessions: [
+        listRow("live-notes", durableId: "session-notes", lastActivityAt: old),
+        listRow("live-plan", durableId: "session-plan", lastActivityAt: old),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.sessions)
+    let notes = try #require(vm.recentEntries.first { $0.key == "session-notes" })
+    let plan = try #require(vm.recentEntries.first { $0.key == "session-plan" })
+    #expect(!vm.showsBotsBadge(notes))
+    #expect(!vm.showsBotsBadge(plan))
+
+    vm.setShownInBots(true, for: notes)
+    #expect(vm.showsBotsBadge(notes))
+    #expect(!vm.showsBotsBadge(plan))
+
+    // The same session's projected row in Bots never carries the badge.
+    vm.setVisibleList(.bots)
+    let projected = try #require(vm.sessionsInBotsEntries.first { $0.key == "session-notes" })
+    #expect(!vm.showsBotsBadge(projected))
+    #expect(vm.visibleEntries.allSatisfy { !vm.showsBotsBadge($0) })
+
+    // Opt-out reflects immediately, without a restart.
+    vm.setVisibleList(.sessions)
+    vm.setShownInBots(false, for: notes)
+    #expect(!vm.showsBotsBadge(notes))
+}
+
 @Test @MainActor func sessionsInBotsFollowSidebarOrderAndKeepIndependentPinsAndSelections() async throws {
     let dir = makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }

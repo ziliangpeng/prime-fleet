@@ -1000,6 +1000,13 @@ public final class FleetViewModel {
         entry.kind == .sessions && entry.durableSessionId.map(state.botsSessions.contains) == true
     }
 
+    /// Whether the row currently shows the passive `B` badge
+    /// (requirements/ui/sidebar/rows.md): Sessions-tab rows only, for
+    /// durable sessions also shown in the Bots list.
+    public func showsBotsBadge(_ entry: SidebarEntry) -> Bool {
+        visibleList == .sessions && isShownInBots(entry)
+    }
+
     /// Changes only a durable session's presentation, never its roster kind or pin.
     public func setShownInBots(_ shown: Bool, for entry: SidebarEntry) {
         guard entry.kind == .sessions, let id = entry.durableSessionId,
