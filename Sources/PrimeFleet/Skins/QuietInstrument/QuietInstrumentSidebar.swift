@@ -218,7 +218,8 @@ struct QuietInstrumentSidebarView: View {
 
     /// One sidebar row (issue #149): the 7 pt status dot, the name (italic
     /// when derived, semibold while unread), the failure / unread badges,
-    /// the working spinner or the relative time, the hover-revealed retire
+    /// the passive `B` badge on Sessions rows also shown in Bots, the
+    /// working spinner or the relative time, the hover-revealed retire
     /// / archive action, and the Cmd+1…9 badge while Command is held.
     /// Pinned rows drag to reorder inside the Pinned wash (issue #159).
     private func row(_ entry: SidebarEntry, now: Date) -> some View {
@@ -230,6 +231,7 @@ struct QuietInstrumentSidebarView: View {
             isUnread: viewModel.isUnread(entry.key),
             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
             isPinned: viewModel.isPinned(entry.key),
+            showsBotsBadge: viewModel.showsBotsBadge(entry),
             lastActivityText: entry.lastActivityAt.map { RelativeTime.format($0, relativeTo: now) },
             shortcutNumber: context.commandKeyMonitor.isCommandHeld
                 ? viewModel.shortcutNumber(for: entry) : nil,
@@ -618,6 +620,23 @@ private struct QuietInstrumentPinnedDragModifier: ViewModifier {
     }
 }
 
+/// Appends the `Shown in Bots` phrase to the name's accessibility label
+/// only when the passive `B` badge is shown (Sessions rows opted into
+/// Bots), so labeled bot rows keep their own accessibility summary from
+/// `sidebarBotLabels` (requirements/ui/sidebar/rows.md, issue #286).
+private struct BotsBadgeNameAccessibility: ViewModifier {
+    let showsBadge: Bool
+    let name: String
+
+    func body(content: Content) -> some View {
+        if showsBadge {
+            content.accessibilityLabel(Text(verbatim: "\(name), Shown in Bots"))
+        } else {
+            content
+        }
+    }
+}
+
 /// One Quiet Instrument sidebar row (issue #149): 30 pt tall, 7 pt corner
 /// radius, hover wash, accent-soft selection wash; contents per the design —
 /// dot, name, badges, spinner or time, hover-revealed archive action, and
@@ -630,6 +649,9 @@ struct QuietSidebarRow: View {
     let isUnread: Bool
     let hasSubagentFailure: Bool
     let isPinned: Bool
+    /// Whether the row shows the passive `B` badge: a Sessions-tab row
+    /// whose session is also shown in Bots (requirements/ui/sidebar/rows.md).
+    let showsBotsBadge: Bool
     let lastActivityText: String?
     let shortcutNumber: Int?
     let onSelect: () -> Void
@@ -657,6 +679,27 @@ struct QuietSidebarRow: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .sidebarBotLabels(for: entry, cornerRadius: 5, selectionStyle: isSelectedRow ? .monochrome : .normal)
+                .modifier(BotsBadgeNameAccessibility(showsBadge: showsBotsBadge, name: entry.displayName))
+
+            if showsBotsBadge {
+                Text("B")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(QuietInstrumentPalette.chip)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(QuietInstrumentPalette.line, lineWidth: 1)
+                    )
+                    .foregroundStyle(QuietInstrumentPalette.ink2)
+                    .help("Shown in Bots")
+                    .accessibilityHidden(true)
+                    .fixedSize()
+                    .layoutPriority(2)
+            }
 
             Spacer(minLength: 0)
 
