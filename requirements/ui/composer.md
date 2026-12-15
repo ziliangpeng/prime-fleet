@@ -51,7 +51,7 @@ The multi-line message editor below the main transcript, with send controls, **O
 
 | Trigger | Condition | Result |
 |---|---|---|
-| `Return` / `Option+Return` / **Send** button | No active IME composition and no open popover intercepting `Enter` | Sends a non-empty draft as **steer** (delivered into the running turn); when the text draft is empty in main mode, falls back to ready unsent voice clips if any ([Voice](voice.md)) |
+| `Return` / `Option+Return` / **Send** button | No active IME composition and no open popover intercepting `Enter` | Submits the current draft as **steer** when allowed. Only in main mode, when the text draft is empty after trimming, can it fall back to sending ready unsent voice clips ([Voice](voice.md)). A non-empty draft never falls back, even when its own send is blocked. |
 | `Shift+Return` / `Shift+Option+Return` | Editor focused | Inserts a newline |
 | `Control+Return` | Editor focused | Inserts a line break (AppKit binding) |
 | `Command+Return` | Editor focused | Does nothing (AppKit binding) |
@@ -72,7 +72,7 @@ None.
 ## 7. Related components
 
 - [Popovers](composer/popovers.md) — slash-command and bot-mention popovers.
-- [Voice](voice.md) — `Multi` toggle, Mic / Stop slot, empty-draft unsent-clip submission, and voice clip bubbles.
+- [Voice](voice.md) — `Multi` toggle, Mic / Stop slot, unsent-clips bar, and voice clip bubbles.
 - [Side questions](side-questions.md) — inline BTW draft sharing and card above composer.
 - [Keyboard](keyboard.md) — `Cmd+K`, `Cmd+'`, `Esc`, and Tab cycle.
 - [Sending](../system/sending.md) — wire send pipeline and failure handling.

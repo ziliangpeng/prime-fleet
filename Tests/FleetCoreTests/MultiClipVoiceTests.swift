@@ -197,6 +197,7 @@ private func makeMultiClipFixture(
     ],
     extraSessions: [DaemonSessionInfo] = [],
     clock: MultiClipFakeClock = makeTestClock(),
+    maxClips: Int? = nil,
     transcriber: QueuedVoiceTranscriber = QueuedVoiceTranscriber(),
     sender: GatedVoiceSender = GatedVoiceSender(),
     creator: any SessionCreator = DaemonSessionCreator()
@@ -222,6 +223,7 @@ private func makeMultiClipFixture(
         endpointURL: "https://example.invalid/v1/audio/transcriptions",
         model: "whisper-fake"
     )
+    state.voiceClipsMaxCount = maxClips
     try! stateStore.save(state)
 
     let sessions = bots.map { bot in
@@ -235,7 +237,6 @@ private func makeMultiClipFixture(
     } + extraSessions
     let lister = FakeVoiceLister(sessions: sessions)
     let recorder = FakeVoiceRecorder()
-    let clipStore = VoiceClipStore(baseDirectory: tempDir)
 
     let vm = FleetViewModel(
         store: stateStore,
@@ -244,13 +245,12 @@ private func makeMultiClipFixture(
         sender: sender,
         voiceRecorder: recorder,
         voiceTranscriber: transcriber,
-        voiceClipStore: clipStore,
         creator: creator,
         now: { clock.now() }
     )
     await vm.refreshNow()
     _ = await waitUntilMain { vm.connectionState == .attached }
-    return (vm, recorder, transcriber, sender, lister, clipStore, tempDir)
+    return (vm, recorder, transcriber, sender, lister, vm.voiceClipStore, tempDir)
 }
 
 @Test @MainActor func defaultSingleClipModeAutoSendsAndMarksSent() async {
@@ -344,6 +344,99 @@ private func makeMultiClipFixture(
     let reloaded = f.store.clips(forKey: "bot-alpha", sessionId: "session-alpha")
     #expect(reloaded.count == 3)
     #expect(reloaded.allSatisfy { $0.deliveryState == .sent })
+}
+
+@Test @MainActor func acceptedVoiceBatchWithFailedIndexWriteCannotResendAfterReload() async throws {
+    let f = await makeMultiClipFixture()
+    let files = FileManager.default
+    let path = f.store.clipsDirectory.path
+    defer {
+        f.vm.stop()
+        try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+        try? files.removeItem(at: f.dir)
+    }
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: try #require(f.vm.selectedEntry))
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    try #require(f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+
+    // Index remains readable but an atomic replacement fails, even though
+    // the fake daemon accepts the prompt normally.
+    try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: path)
+    await f.vm.sendUnsentVoiceClips()
+    #expect(f.sender.calls.count == 1)
+    try #require(f.store.clips(forKey: "bot-alpha").map(\.deliveryState) == [.unsent])
+    #expect(f.vm.voiceInputError != nil)
+    #expect(f.vm.unsentVoiceClips(for: "bot-alpha").isEmpty)
+
+    f.vm.select("bot-beta")
+    #expect(f.vm.voiceInputError == nil)
+    f.vm.select("bot-alpha")
+    #expect(f.vm.voiceClipsByKey["bot-alpha"]?.map(\.deliveryState) == [.sent])
+    #expect(f.vm.voiceInputError != nil)
+    #expect(!f.vm.canSendUnsentVoiceClips(for: "bot-alpha"))
+    await f.vm.sendUnsentVoiceClips()
+    await f.vm.submitComposer()
+    #expect(f.sender.calls.count == 1)
+
+    // Reselecting after storage recovers commits the already-accepted IDs,
+    // without sending anything to the daemon again.
+    try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+    f.vm.select("bot-beta")
+    f.vm.select("bot-alpha")
+    #expect(f.store.clips(forKey: "bot-alpha").map(\.deliveryState) == [.sent])
+    #expect(f.vm.voiceInputError == nil)
+    #expect(f.sender.calls.count == 1)
+}
+
+@Test @MainActor func voiceHistoryCapPreservesUnsentBatchAndRemovesEvictedCachedClips() async throws {
+    let clock = makeTestClock()
+    let f = await makeMultiClipFixture(clock: clock, maxClips: 1)
+    defer {
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+
+    f.vm.select("bot-beta")
+    f.vm.startVoiceRecording(for: try #require(f.vm.selectedEntry))
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    let history = try #require(f.vm.voiceClipsByKey["bot-beta"]?.first)
+    #expect(history.deliveryState == .sent)
+
+    f.vm.select("bot-alpha")
+    f.vm.setMultiClipVoiceMode(true)
+    for _ in 0..<2 {
+        clock.advance(2)
+        f.vm.startVoiceRecording(for: try #require(f.vm.selectedEntry))
+        await f.vm.stopAndSendVoiceRecording()
+    }
+    await f.vm.awaitPendingVoiceTranscriptions()
+    let drafts = f.vm.unsentVoiceClips(for: "bot-alpha")
+    #expect(drafts.map(\.transcript) == ["Clip 2", "Clip 3"])
+    #expect(f.store.clips(forKey: "bot-alpha").map(\.id) == drafts.map(\.id))
+    #expect(drafts.allSatisfy { FileManager.default.fileExists(atPath: $0.audioURL.path) })
+    #expect(f.store.clips(forKey: "bot-beta").map(\.id) == [history.id])
+
+    f.vm.select("bot-beta")
+    f.vm.select("bot-alpha")
+    #expect(f.vm.unsentVoiceClips(for: "bot-alpha").map(\.id) == drafts.map(\.id))
+    await f.vm.sendUnsentVoiceClips()
+    #expect(f.sender.calls.count == 2)  // Initial auto-send, then one batch.
+    #expect(f.sender.calls.last.map { AgentEffortTag.strip(from: $0.message).text } == "Clip 2\n\nClip 3")
+
+    // The accepted clips become eligible on the next save. The cap applies
+    // globally, so an evicted clip must also disappear from an unselected cache.
+    clock.advance(2)
+    f.vm.startVoiceRecording(for: try #require(f.vm.selectedEntry))
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    #expect(f.vm.voiceClipsByKey["bot-beta"]?.isEmpty == true)
+    #expect(f.store.clips(forKey: "bot-beta").isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: history.audioURL.path))
+    #expect(f.vm.voiceClipsByKey["bot-alpha"]?.map(\.id) == f.store.clips(forKey: "bot-alpha").map(\.id))
+    #expect(f.vm.voiceClipsByKey["bot-alpha"]?.map(\.deliveryState) == [.sent, .unsent])
 }
 
 @Test @MainActor func multiClipToggleMidRecordingControlsDispositionAtStop() async {

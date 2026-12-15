@@ -2,8 +2,8 @@
 /// `.wav` files under `<baseDirectory>/voice-clips/` next to `state.json`,
 /// with lightweight metadata per clip in `voice-clips/index.json`. A pure
 /// Swift WAV reader derives each clip's duration and normalized waveform
-/// bars, and a pruning cap bounds the retained clips (and their files) on
-/// disk. The base directory is injectable so tests use a temp directory and
+/// bars, and a pruning cap bounds retained history without removing unsent
+/// drafts. The base directory is injectable so tests use a temp directory and
 /// never touch real application support.
 import Foundation
 
@@ -189,8 +189,8 @@ public struct VoiceClipStore: Sendable {
     /// base directory's `voice-clips` subdirectory (issue #127) or a
     /// directory given outright (issue #169).
     public let clipsDirectory: URL
-    /// The pruning cap: the `maxClips` most recent clips are retained
-    /// (across all rows), the rest are evicted with their `.wav` files.
+    /// The history cap across all rows, applied when saving a recording.
+    /// Unsent drafts and in-progress recordings are never evicted.
     public let maxClips: Int
 
     /// Default retention cap (issue #127).
@@ -281,8 +281,8 @@ public struct VoiceClipStore: Sendable {
     /// The clips for this session, oldest first. Legacy clips (or queries
     /// without a session id) match on the original sidebar key.
     public func clips(forKey targetKey: String, sessionId: String? = nil) -> [VoiceClipItem] {
-        loadIndex()
-            .clips
+        guard let index = try? loadIndex() else { return [] }
+        return index.clips
             .filter { clip in
                 if let sessionId, !sessionId.isEmpty, let owner = clip.sessionId, !owner.isEmpty {
                     return owner == sessionId
@@ -330,13 +330,24 @@ public struct VoiceClipStore: Sendable {
         timestamp: Date,
         deliveryState: VoiceClipDeliveryState = .autoSend
     ) throws -> VoiceClipItem {
+        try saveRecording(
+            wavData: wavData, targetKey: targetKey, sessionId: sessionId, timestamp: timestamp,
+            deliveryState: deliveryState, protecting: []
+        ).clip
+    }
+
+    /// Returns the IDs removed from the committed index so cached rows can drop them too.
+    func saveRecording(
+        wavData: Data, targetKey: String, sessionId: String?, timestamp: Date,
+        deliveryState: VoiceClipDeliveryState, protecting activeClipIDs: Set<String>
+    ) throws -> (clip: VoiceClipItem, evictedClipIDs: Set<String>) {
+        var index = try loadIndex()
         let id = UUID().uuidString
         try FileManager.default.createDirectory(at: clipsDirectory, withIntermediateDirectories: true)
         let fileURL = clipsFileURL(id: id)
         try wavData.write(to: fileURL, options: .atomic)
 
         let analysis = WAVAudio.analyze(wavData, barCount: VoiceClipStore.waveformBarCount)
-        var index = loadIndex()
         let stored = StoredClip(
             id: id,
             targetKey: targetKey,
@@ -348,14 +359,22 @@ public struct VoiceClipStore: Sendable {
             deliveryState: deliveryState == .autoSend ? nil : deliveryState
         )
         index.clips.append(stored)
-        prune(&index)
-        try saveIndex(index)
-        return item(stored)
+        let evicted = prune(&index, protecting: activeClipIDs.union([id]))
+        do {
+            try saveIndex(index)
+        } catch {
+            try? FileManager.default.removeItem(at: fileURL)
+            throw error
+        }
+        for id in evicted {
+            try? FileManager.default.removeItem(at: clipsFileURL(id: id))
+        }
+        return (item(stored), evicted)
     }
 
     /// Replace the temporary identity of a confirmed provisional Sessions row.
     func rekeyProvisionalSession(from oldID: String, to newID: String) throws {
-        var index = loadIndex()
+        var index = try loadIndex()
         var changed = false
         for i in index.clips.indices where index.clips[i].targetKey == oldID {
             if let owner = index.clips[i].sessionId, owner != oldID { continue }
@@ -396,14 +415,13 @@ public struct VoiceClipStore: Sendable {
     @discardableResult
     public func markClipsSent(clipIDs: Set<String>) -> Bool {
         guard !clipIDs.isEmpty else { return true }
-        var index = loadIndex()
-        var changed = false
+        guard var index = try? loadIndex(), clipIDs.isSubset(of: Set(index.clips.map(\.id))) else {
+            return false
+        }
         for i in index.clips.indices where clipIDs.contains(index.clips[i].id) {
             index.clips[i].deliveryState = .sent
             index.clips[i].transcriptionError = nil
-            changed = true
         }
-        guard changed else { return false }
         do {
             try saveIndex(index)
             return true
@@ -426,8 +444,7 @@ public struct VoiceClipStore: Sendable {
     }
 
     private func updateClip(clipID: String, mutate: (inout StoredClip) -> Void) -> Bool {
-        var index = loadIndex()
-        guard let position = index.clips.firstIndex(where: { $0.id == clipID }) else {
+        guard var index = try? loadIndex(), let position = index.clips.firstIndex(where: { $0.id == clipID }) else {
             return false
         }
         mutate(&index.clips[position])
@@ -441,12 +458,16 @@ public struct VoiceClipStore: Sendable {
 
     // MARK: - Index file
 
-    private func loadIndex() -> IndexFile {
-        guard let data = try? Data(contentsOf: indexURL) else { return IndexFile() }
+    private func loadIndex() throws -> IndexFile {
+        let data: Data
+        do {
+            data = try Data(contentsOf: indexURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            return IndexFile()
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let index = try? decoder.decode(IndexFile.self, from: data) else { return IndexFile() }
-        return index
+        return try decoder.decode(IndexFile.self, from: data)
     }
 
     private func saveIndex(_ index: IndexFile) throws {
@@ -457,17 +478,17 @@ public struct VoiceClipStore: Sendable {
         try encoder.encode(index).write(to: indexURL, options: .atomic)
     }
 
-    /// Keeps the `maxClips` most recent clips (issue #127) and deletes the
-    /// evicted clips' `.wav` files, so the store's disk footprint stays
-    /// bounded.
-    private func prune(_ index: inout IndexFile) {
-        guard index.clips.count > maxClips else { return }
-        let ordered = index.clips.sorted { $0.timestamp > $1.timestamp }
-        let evicted = ordered[maxClips...]
-        for clip in evicted {
-            try? FileManager.default.removeItem(at: clipsFileURL(id: clip.id))
-        }
-        let kept = Set(ordered[..<maxClips].map(\.id))
-        index.clips.removeAll { !kept.contains($0.id) }
+    /// Removes the oldest eligible history entries; their WAV files are
+    /// removed only after the updated index is committed.
+    private func prune(_ index: inout IndexFile, protecting activeClipIDs: Set<String>) -> Set<String> {
+        let history = index.clips.filter { $0.deliveryState != .unsent }
+        let excess = history.count - maxClips
+        guard excess > 0 else { return [] }
+        let evicted = Set(history.filter { !activeClipIDs.contains($0.id) }
+            .sorted { $0.timestamp < $1.timestamp }
+            .prefix(excess)
+            .map(\.id))
+        index.clips.removeAll { evicted.contains($0.id) }
+        return evicted
     }
 }
