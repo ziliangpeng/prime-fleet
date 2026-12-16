@@ -193,8 +193,7 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
     public let startTimeUnixNano: UInt64
     public private(set) var exporter: OTLPMetricsExporter?
 
-    private static let sidebarFreshnessSeconds: TimeInterval = 180
-    private static let sidebarFreshnessNanoseconds = UInt64(sidebarFreshnessSeconds * 1_000_000_000)
+    private static let sidebarFreshness: Duration = .seconds(180)
 
     private let now: @Sendable () -> Date
     private let monotonicNow: @Sendable () -> ContinuousClock.Instant
@@ -378,12 +377,8 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
             rpcPoints.sort(by: sortOrder)
             phasePoints.sort(by: sortOrder)
 
-            let sidebarSample = latestSidebarSample.flatMap { latest -> SidebarSample? in
-                let wallAge = rawNow - min(rawNow, latest.sample.timeUnixNano)
-                guard wallAge < Self.sidebarFreshnessNanoseconds,
-                    Self.elapsedSeconds(from: latest.observedAt, to: monotonicNow()) < Self.sidebarFreshnessSeconds
-                else { return nil }
-                return latest.sample
+            let sidebarSample = latestSidebarSample.flatMap { latest in
+                latest.observedAt.duration(to: monotonicNow()) < Self.sidebarFreshness ? latest.sample : nil
             }
             return Snapshot(
                 serviceVersion: serviceVersion,

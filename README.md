@@ -46,7 +46,7 @@ defaults write local.prime-fleet otlpMetricsEndpoint -string 'http://127.0.0.1:4
 To turn export off, quit the app, run `defaults delete local.prime-fleet otlpMetricsEndpoint`,
 and relaunch. The receiver must accept OTLP/HTTP protobuf. Demo mode never exports.
 A loopback collector is not a privacy boundary: it can store or forward the aggregate metrics.
-See [Diagnostics](requirements/system/diagnostics.md) for the endpoint restrictions and exported fields.
+See [OTLP app metrics](requirements/system/diagnostics/otlp-metrics.md) for the endpoint restrictions and exported fields.
 
 ## Shortcuts
 

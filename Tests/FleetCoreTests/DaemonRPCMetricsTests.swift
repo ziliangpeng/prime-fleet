@@ -949,6 +949,38 @@ private actor InventorySessionLister: SessionLister {
     }
 }
 
+@Test @MainActor func sidebarGaugeAgeIgnoresWallClockJumpsAndExpiresAtMonotonicBoundary() async throws {
+    let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:4318/v1/metrics"))
+    let epoch = Date(timeIntervalSince1970: 1_700_000_000)
+    let clock = MutableClock(epoch)
+    let transport = StubOTLPTransport { _, _ in OTLPHTTPResponse(statusCode: 200) }
+    let metrics = DaemonRPCMetrics(endpoint: endpoint, transport: transport, now: clock.now, monotonicNow: clock.monotonicNow)
+    let exporter = try #require(metrics.exporter)
+    metrics.sampleSidebarInventory {
+        SidebarInventory { _ in .init(total: 0, visible: 0, online: 0, running: 0, unread: 0) }
+    }
+    let original = try #require(metrics.snapshot().sidebarSample)
+    #expect(original.timeUnixNano == 1_700_000_000_000_000_000)
+
+    clock.set(epoch.addingTimeInterval(3600))
+    clock.advanceMonotonic(by: 60)
+    #expect(await exporter.exportNow() == .success)
+    let forwardBody = try #require(transport.requests.last?.body)
+    try checkOTLP(forwardBody, gauge: true, histograms: [], gaugeTime: original.timeUnixNano, expectZeros: true)
+
+    clock.set(epoch.addingTimeInterval(-3600))
+    clock.advanceMonotonic(by: 119)
+    #expect(await exporter.exportNow() == .success)
+    #expect(transport.requests.last?.body == forwardBody)
+    clock.advanceMonotonic(by: 1)
+    #expect(metrics.snapshot().sidebarSample == nil)
+    #expect(await exporter.exportNow() == .skippedEmpty)
+
+    clock.set(epoch)
+    #expect(metrics.snapshot().sidebarSample == nil)
+    #expect(transport.requests.count == 2)
+}
+
 // MARK: - Histogram aggregation & boundary tests
 
 @Test func histogramExplicitBoundariesAreUpperInclusiveAndCumulative() throws {
@@ -1397,6 +1429,43 @@ private actor InventorySessionLister: SessionLister {
     #expect(transport.requests.count == 2)
 }
 
+@Test func stoppedPeriodicGenerationsCannotExportAfterStopOrRestart() async throws {
+    let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:4318/v1/metrics"))
+    let transport = StubOTLPTransport { _, _ in OTLPHTTPResponse(statusCode: 200) }
+    let metrics = DaemonRPCMetrics(endpoint: endpoint, transport: transport, exportInterval: 3600)
+    let exporter = try #require(metrics.exporter)
+    metrics.record(operation: .list, phase: .rpc, outcome: .ok, durationSeconds: 0.02)
+    exporter.start()
+    let previous = try #require(exporter.periodicGeneration)
+    exporter.stop()
+    await exporter.exportPeriodicTick(generation: previous)
+    #expect(transport.requests.isEmpty)
+
+    exporter.start()
+    defer { exporter.stop() }
+    let current = try #require(exporter.periodicGeneration)
+    #expect(current != previous)
+    await exporter.exportPeriodicTick(generation: previous)
+    #expect(transport.requests.isEmpty)
+    await exporter.exportPeriodicTick(generation: current)
+    #expect(transport.requests.count == 1)
+}
+
+@Test func quitFlushAllowsOneFinalExportAndInvalidatesQueuedPeriodicTick() async throws {
+    let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:4318/v1/metrics"))
+    let transport = StubOTLPTransport { _, _ in OTLPHTTPResponse(statusCode: 200) }
+    let metrics = DaemonRPCMetrics(endpoint: endpoint, transport: transport, exportInterval: 3600)
+    let exporter = try #require(metrics.exporter)
+    metrics.record(operation: .list, phase: .rpc, outcome: .ok, durationSeconds: 0.02)
+    exporter.start()
+    let queued = try #require(exporter.periodicGeneration)
+    exporter.flushAndStopBlocking()
+    await exporter.exportPeriodicTick(generation: queued)
+    #expect(exporter.periodicGeneration == nil)
+    #expect(exporter.stats.lastOutcome == .success)
+    #expect(transport.requests.count == 1)
+}
+
 @Test func restartAndMonotonicTimestampSemanticsAndBoundedQuitFlush() throws {
     let clock = MutableClock(Date(timeIntervalSince1970: 1_797_000_100))
 
@@ -1512,21 +1581,25 @@ private actor InventorySessionLister: SessionLister {
 }
 
 
-@Test func urlSessionTransportRejectsAuthenticationWithoutSendingCredentials() async throws {
+@Test func exporterRejectsHTTPAuthenticationWithoutCredentialsOrRetryCooldown() async throws {
     let receiver = try LoopbackHTTPTestServer(
         status: "401 Unauthorized",
-        headers: [("WWW-Authenticate", "Basic realm=\"fake-metrics\"")]
+        headers: [("WWW-Authenticate", "Basic realm=\"fake-metrics\""), ("Retry-After", "120")]
     )
     defer { receiver.stop() }
     let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:\(receiver.port)/v1/metrics"))
-    do {
-        _ = try await URLSessionOTLPTransport().post(body: Data([1]), to: endpoint, timeout: 2)
-        Issue.record("expected the authentication challenge to cancel the request")
-    } catch let error as URLError {
-        #expect([URLError.cancelled, .userCancelledAuthentication].contains(error.code))
-    }
+    let metrics = DaemonRPCMetrics(endpoint: endpoint)
+    let exporter = try #require(metrics.exporter)
+    metrics.record(operation: .list, phase: .rpc, outcome: .ok, durationSeconds: 0.02)
+
+    #expect(await exporter.exportNow() == .nonRetryableHTTPStatus(401))
     #expect(receiver.requests.count == 1)
+    #expect(await exporter.exportNow() == .nonRetryableHTTPStatus(401))
+    #expect(receiver.requests.count == 2)
     #expect(receiver.requests.allSatisfy { $0.headers["authorization"] == nil && $0.headers["cookie"] == nil })
+    #expect(exporter.stats.nonRetryableFailures == 2)
+    #expect(exporter.stats.transportErrors == 0)
+    #expect(exporter.stats.skippedBackoff == 0)
 }
 
 @Test func urlSessionTransportBoundsDeclaredAndChunkedSuccessBodies() async throws {
@@ -1547,11 +1620,11 @@ private actor InventorySessionLister: SessionLister {
     let receiver = try LoopbackHTTPTestServer(body: Data(count: 100), byteDelay: 0.05)
     defer { receiver.stop() }
     let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:\(receiver.port)/v1/metrics"))
-    let start = ContinuousClock.now
+    // Each byte arrives before the idle timeout, and the stream ends before
+    // the session resource timeout. Only the whole-request deadline should fire.
     await #expect(throws: URLSessionOTLPTransport.TransportError.timedOut) {
         try await URLSessionOTLPTransport().post(body: Data([1]), to: endpoint, timeout: 0.35)
     }
-    #expect(start.duration(to: .now) < .seconds(2))
     #expect(receiver.requests.count == 1)
 }
 

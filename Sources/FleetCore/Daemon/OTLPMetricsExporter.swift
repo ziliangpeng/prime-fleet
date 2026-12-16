@@ -75,7 +75,12 @@ public final class URLSessionOTLPTransport: OTLPMetricsTransport, @unchecked Sen
         case responseTooLarge
     }
 
-    private final class RestrictedHTTPDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    private final class RestrictedHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var deniedStatus: Int?
+
+        var authenticationDenial: Int? { lock.withLock { deniedStatus } }
+
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -101,6 +106,11 @@ public final class URLSessionOTLPTransport: OTLPMetricsTransport, @unchecked Sen
             didReceive challenge: URLAuthenticationChallenge,
             completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
         ) {
+            // Rejection lets URLSession replay the unauthenticated POST. Cancel
+            // instead and retain only the status of the response that caused it.
+            if let response = challenge.failureResponse as? HTTPURLResponse {
+                lock.withLock { deniedStatus = response.statusCode }
+            }
             completionHandler(.cancelAuthenticationChallenge, nil)
         }
     }
@@ -167,7 +177,14 @@ public final class URLSessionOTLPTransport: OTLPMetricsTransport, @unchecked Sen
     }
 
     private func readResponse(for request: URLRequest) async throws -> OTLPHTTPResponse {
-        let (bytes, response) = try await session.bytes(for: request)
+        let delegate = RestrictedHTTPDelegate()
+        let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+        do {
+            (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+        } catch let error as URLError where error.code == .cancelled || error.code == .userCancelledAuthentication {
+            guard let status = delegate.authenticationDenial else { throw error }
+            return OTLPHTTPResponse(statusCode: status)
+        }
         defer { bytes.task.cancel() }
         return try await withTaskCancellationHandler {
             guard let http = response as? HTTPURLResponse else { throw TransportError.nonHTTPResponse }
@@ -253,7 +270,11 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "PrimeFleet.otlp-metrics-exporter", qos: .utility)
 
     private let lock = NSLock()
-    private var timer: DispatchSourceTimer?
+    private var periodicTimer: (generation: UUID, source: DispatchSourceTimer)?
+
+    var periodicGeneration: UUID? {
+        lock.withLock { periodicTimer?.generation }
+    }
     private var inFlight = false
     private var inFlightWaiters: [DispatchSemaphore] = []
     private var consecutiveRetryableFailures = 0
@@ -295,7 +316,8 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
     /// Starts periodic exports on a background utility queue. Idempotent.
     public func start() {
         lock.withLock {
-            guard timer == nil else { return }
+            guard periodicTimer == nil else { return }
+            let generation = UUID()
             let source = DispatchSource.makeTimerSource(queue: queue)
             let intervalNanos = UInt64(exportInterval * 1_000_000_000)
             let leewayNanos = min(intervalNanos / 10, 1_000_000_000)
@@ -305,69 +327,80 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
                 leeway: .nanoseconds(Int(clamping: leewayNanos))
             )
             source.setEventHandler { [weak self] in
-                guard let self else { return }
                 Task.detached(priority: .utility) { [weak self] in
-                    _ = await self?.exportNow()
+                    await self?.exportPeriodicTick(generation: generation)
                 }
             }
+            periodicTimer = (generation, source)
             source.resume()
-            timer = source
         }
     }
 
-    /// Stops periodic exports. Idempotent.
+    /// Stops periodic exports. A request already admitted may finish.
     public func stop() {
-        let existing: DispatchSourceTimer? = lock.withLock {
-            let current = timer
-            timer = nil
-            return current
+        lock.withLock { stopPeriodicLocked() }
+    }
+
+    private func stopPeriodicLocked() {
+        periodicTimer?.source.cancel()
+        periodicTimer = nil
+    }
+
+    func exportPeriodicTick(generation: UUID) async {
+        let decision: StartDecision? = lock.withLock {
+            guard periodicTimer?.generation == generation else { return nil }
+            return reserveExportLocked()
         }
-        existing?.cancel()
+        if case let .proceed(snapshot) = decision {
+            _ = await sendReserved(snapshot, timeout: exportTimeout)
+        }
+    }
+
+    private enum StartDecision {
+        case proceed(DaemonRPCMetrics.Snapshot)
+        case skip(OTLPExportOutcome)
+    }
+
+    /// The caller holds `lock`, including when checking a periodic generation.
+    private func reserveExportLocked() -> StartDecision {
+        if inFlight {
+            _stats.skippedInFlight += 1
+            _stats.lastOutcome = .skippedInFlight
+            return .skip(.skippedInFlight)
+        }
+        if isCoolingDownLocked {
+            _stats.skippedBackoff += 1
+            _stats.lastOutcome = .skippedBackoff
+            return .skip(.skippedBackoff)
+        }
+        let snapshot = snapshotProvider()
+        if snapshot.isEmpty {
+            _stats.skippedEmpty += 1
+            _stats.lastOutcome = .skippedEmpty
+            return .skip(.skippedEmpty)
+        }
+        inFlight = true
+        _stats.attempts += 1
+        return .proceed(snapshot)
     }
 
     /// Performs a single non-overlapping export attempt of the current
     /// cumulative snapshot.
     @discardableResult
     public func exportNow(timeout: TimeInterval? = nil) async -> OTLPExportOutcome {
-        enum StartDecision {
-            case proceed(DaemonRPCMetrics.Snapshot)
-            case skip(OTLPExportOutcome)
+        switch lock.withLock({ reserveExportLocked() }) {
+        case let .proceed(snapshot): await sendReserved(snapshot, timeout: timeout ?? exportTimeout)
+        case let .skip(outcome): outcome
         }
+    }
 
-        let decision: StartDecision = lock.withLock {
-            if inFlight {
-                _stats.skippedInFlight += 1
-                _stats.lastOutcome = .skippedInFlight
-                return .skip(.skippedInFlight)
-            }
-            if isCoolingDownLocked {
-                _stats.skippedBackoff += 1
-                _stats.lastOutcome = .skippedBackoff
-                return .skip(.skippedBackoff)
-            }
-            let snap = snapshotProvider()
-            if snap.isEmpty {
-                _stats.skippedEmpty += 1
-                _stats.lastOutcome = .skippedEmpty
-                return .skip(.skippedEmpty)
-            }
-            inFlight = true
-            _stats.attempts += 1
-            return .proceed(snap)
-        }
-
-        guard case let .proceed(snapshot) = decision else {
-            if case let .skip(outcome) = decision {
-                return outcome
-            }
-            return .skippedEmpty
-        }
-
+    private func sendReserved(_ snapshot: DaemonRPCMetrics.Snapshot, timeout: TimeInterval) async -> OTLPExportOutcome {
         let payload = OTLPMetricsEncoder.encode(snapshot)
-        let effectiveTimeout = max(0.05, timeout ?? exportTimeout)
+        let effectiveTimeout = max(0.05, timeout)
 
         let outcome: OTLPExportOutcome
         do {
+            try Task.checkCancellation()
             let response = try await transport.post(
                 body: payload,
                 to: endpoint,
@@ -399,28 +432,23 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
     public func flushAndStopBlocking(
         timeout: TimeInterval = OTLPMetricsExporter.defaultQuitFlushTimeout
     ) {
-        stop()
         let bound = max(0.01, timeout)
 
         enum FlushAction {
             case noop
             case waitInFlight(DispatchSemaphore)
-            case sendNow
+            case sendNow(DaemonRPCMetrics.Snapshot)
         }
 
         let action: FlushAction = lock.withLock {
+            stopPeriodicLocked()
             if inFlight {
                 let sem = DispatchSemaphore(value: 0)
                 inFlightWaiters.append(sem)
                 return .waitInFlight(sem)
             }
-            if isCoolingDownLocked {
-                return .noop
-            }
-            if snapshotProvider().isEmpty {
-                return .noop
-            }
-            return .sendNow
+            guard case let .proceed(snapshot) = reserveExportLocked() else { return .noop }
+            return .sendNow(snapshot)
         }
 
         switch action {
@@ -428,10 +456,10 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
             return
         case let .waitInFlight(sem):
             _ = sem.wait(timeout: .now() + bound)
-        case .sendNow:
+        case let .sendNow(snapshot):
             let sem = DispatchSemaphore(value: 0)
             let task = Task.detached(priority: .utility) { [weak self] in
-                _ = await self?.exportNow(timeout: bound)
+                _ = await self?.sendReserved(snapshot, timeout: bound)
                 sem.signal()
             }
             if sem.wait(timeout: .now() + bound) == .timedOut {
