@@ -565,7 +565,8 @@ private func layoutTree() -> SubagentNode {
         "created": "2026-01-02T03:04:05Z",
         "taskState": "error",
         "statusLabel": "failed",
-        "model": {"id": "glm-5.3", "name": "glm-5.3"}
+        "model": {"id": "glm-5.3", "name": "glm-5.3"},
+        "thinkingLevel": "high"
     }
     """#
     let value = try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))
@@ -577,6 +578,7 @@ private func layoutTree() -> SubagentNode {
     #expect(row?.taskState == "error")
     #expect(row?.statusLabel == "failed")
     #expect(row?.status?.modelName == "glm-5.3")
+    #expect(row?.status?.thinkingLevel == "high")
 
     // Older daemons: the fields are simply absent.
     let plain = DaemonSessionInfo(value: try JSONDecoder().decode(JSONValue.self, from: Data(#"{"activeSessionId": "r"}"#.utf8)))
@@ -584,20 +586,39 @@ private func layoutTree() -> SubagentNode {
     #expect(plain?.rlmChildId == nil)
     #expect(plain?.createdAt == nil)
     #expect(plain?.taskState == nil)
+    #expect(plain?.status == nil)
+}
+
+@Test(arguments: [nil, .string(""), .string("   "), .string("future-level"), .int(3)] as [JSONValue?])
+func subagentTreeOmitsMissingAndUnsupportedThinkingLevels(level: JSONValue?) throws {
+    var fields: [String: JSONValue] = ["activeSessionId": .string("fake-root")]
+    fields["thinkingLevel"] = level
+    let row = try #require(DaemonSessionInfo(value: .object(fields)))
+    let tree = try #require(SubagentForest.build(rows: [row]).trees["fake-root"])
+    #expect(tree.thinkingLevel == nil)
 }
 
 @Test func demoDaemonListRowsCarryTreeFields() async throws {
     let server = try DemoDaemonServer(
         sessions: [
-            DemoSession(activeSessionId: "fake-root-1", sessionName: "bot-alpha"),
+            DemoSession(
+                activeSessionId: "fake-root-1", sessionName: "bot-alpha",
+                status: SessionStatus(modelName: "demo-root-model", thinkingLevel: "off")
+            ),
             DemoSession(
                 activeSessionId: "fake-sub-1",
                 sessionName: "research-worker",
                 rlmDepth: 1,
+                status: SessionStatus(modelName: "demo-child-model", thinkingLevel: "high"),
                 parentSessionPath: "/tmp/pf-demo-sessions/fake-root-1.jsonl",
                 rlmChildId: "sub-1",
                 createdAt: Date(timeIntervalSince1970: 1_700_000_000),
                 taskState: "error"
+            ),
+            DemoSession(
+                activeSessionId: "fake-grand-1", sessionName: "notes-worker", rlmDepth: 2, online: false,
+                status: SessionStatus(thinkingLevel: "xhigh"),
+                parentSessionPath: "/tmp/pf-demo-sessions/fake-sub-1.jsonl"
             ),
         ]
     )
@@ -613,7 +634,17 @@ private func layoutTree() -> SubagentNode {
 
     // The fake socket rows link into a tree.
     let forest = SubagentForest.build(rows: rows)
-    #expect(forest.trees["fake-root-1"]?.childNodes.first?.outcome == .error)
+    let root = try #require(forest.trees["fake-root-1"])
+    let child = try #require(root.childNodes.first)
+    let grandchild = try #require(child.childNodes.first)
+    #expect(root.thinkingLevel == .off)
+    #expect(child.outcome == .error)
+    #expect(child.workerLoaded)
+    #expect(child.modelName == "demo-child-model")
+    #expect(child.thinkingLevel == .high)
+    #expect(!grandchild.workerLoaded)
+    #expect(grandchild.modelName == nil)
+    #expect(grandchild.thinkingLevel == .xhigh)
 }
 
 @Test func demoFixturesIncludeAFakeSubagentTree() {
@@ -621,11 +652,14 @@ private func layoutTree() -> SubagentNode {
     let forest = SubagentForest.build(rows: sessions.map { info($0) })
     let alpha = forest.trees["fake-session-alpha"]
     #expect(alpha?.childNodes.count == 3)
-    // Running child with an idle grandchild, a finished child and a failed one.
+    // Running child with a finished grandchild, a finished child and a failed one.
     #expect(alpha?.runningDescendants.count == 1)
-    #expect(alpha?.childNodes.first?.id == "fake-sub-research")
-    #expect(alpha?.childNodes.first?.childNodes.first?.id == "fake-sub-notes")
-    #expect(alpha?.finishedDescendants.count == 1)
+    let research = alpha?.childNodes.first { $0.id == "fake-sub-research" }
+    let notes = research?.childNodes.first
+    #expect(research?.thinkingLevel == .high)
+    #expect(notes?.id == "fake-sub-notes")
+    #expect(notes?.durationDisplay(at: .distantFuture)?.text == "23h 59m 59s")
+    #expect(alpha?.finishedDescendants.count == 2)
     #expect(alpha?.errorDescendants.count == 1)
 }
 
@@ -697,6 +731,7 @@ private func info(_ session: DemoSession) -> DaemonSessionInfo {
         "sessionName": .string(session.sessionName),
         "lifecycle": .string(session.lifecycle),
         "activity": .string(session.activity),
+        "lastActivityAt": .string(ISO8601DateFormatter().string(from: session.lastActivityAt)),
         "rlmDepth": .int(Int64(session.rlmDepth)),
         "sessionFile": .string(session.sessionFile),
     ]
@@ -715,8 +750,11 @@ private func info(_ session: DemoSession) -> DaemonSessionInfo {
     if let taskState = session.taskState {
         row["taskState"] = .string(taskState)
     }
-    if let status = session.status {
-        row["model"] = .object(["id": .string(status.modelId ?? "demo"), "name": .string(status.modelName ?? "demo")])
+    if let model = session.status?.modelName {
+        row["model"] = .object(["id": .string(session.status?.modelId ?? model), "name": .string(model)])
+    }
+    if let level = session.status?.thinkingLevel {
+        row["thinkingLevel"] = .string(level)
     }
     return DaemonSessionInfo(value: .object(row))!
 }
@@ -1057,6 +1095,10 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
         #expect(d1.isLive)
         #expect(d1.text == "1h 05m 09s")
         #expect(d2.text == "1h 05m 10s")
+        #expect(node.durationDisplay(at: date(86_399))?.text == "23h 59m 59s")
+        let day = try #require(node.durationDisplay(at: date(86_400)))
+        #expect(day.text == "1d 0h")
+        #expect(day.accessibilityLabel == d1.accessibilityLabel)
         #expect(d1.helpText.localizedCaseInsensitiveContains("creation"))
         #expect(d1.helpText.localizedCaseInsensitiveContains("not work time"))
         // Clock skew (now before createdAt) clamps at zero.
@@ -1068,8 +1110,8 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
 
 @Test func terminalDurationsFreezeCreationToLastActivityAndOmitMissingDates() throws {
     let created = date(100)
-    let lastActivity = date(225) // 2m 05s
-    let later = date(10_000)
+    let lastActivity = date(100 + 53 * 3_600 + 125)
+    let later = date(72 * 3_600)
 
     let done = SubagentNode(
         id: "done-1", name: "done", depth: 1, outcome: .done, workerLoaded: false,
@@ -1087,11 +1129,11 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
 
     for node in [done, cancelled, failedLoaded] {
         #expect(!node.hasLiveDuration)
-        let d1 = try #require(node.durationDisplay(at: date(300)))
+        let d1 = try #require(node.durationDisplay(at: lastActivity))
         let d2 = try #require(node.durationDisplay(at: later))
         #expect(d1.kind == .terminalCreationToLastActivity)
         #expect(!d1.isLive)
-        #expect(d1.text == "2m 05s")
+        #expect(d1.text == "2d 5h")
         #expect(d2 == d1)
         #expect(d1.helpText.localizedCaseInsensitiveContains("approximate"))
         #expect(d1.helpText.localizedCaseInsensitiveContains("last activity"))

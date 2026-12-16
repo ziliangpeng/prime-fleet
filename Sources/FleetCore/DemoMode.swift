@@ -1865,7 +1865,7 @@ public enum DemoFixtures {
                 stats: ContextStats(contextTokens: 90_000, contextWindow: 300_000)
             ),
             // Fake subagent tree under bot-alpha (issue #50): a running
-            // child with an idle grandchild, a finished child (folded into
+            // child with a finished grandchild, a finished child (folded into
             // "+ N finished") and a failed one (red, red dot on the row
             // until the panel is opened).
             DemoSession(
@@ -1896,24 +1896,25 @@ public enum DemoFixtures {
                         "timestamp": .string(iso(now.addingTimeInterval(-120))),
                     ]),
                 ],
-                status: SessionStatus(modelName: "demo-glm-5.3"),
+                status: SessionStatus(modelName: "demo-glm-5.3", thinkingLevel: "high"),
                 parentSessionPath: "/tmp/pf-demo-sessions/fake-session-alpha.jsonl",
                 rlmChildId: "sub-1",
-                createdAt: now.addingTimeInterval(-600),
+                createdAt: now.addingTimeInterval(-27 * 3_600),
                 stats: ContextStats(contextTokens: 61_000, contextWindow: 300_000)
             ),
             DemoSession(
                 activeSessionId: "fake-sub-notes",
-                sessionName: "notes-worker",
+                sessionName: "release-notes-synthesis-worker",
                 activity: "idle",
                 rlmDepth: 2,
-                lastActivityAt: now.addingTimeInterval(-45),
+                online: false,
+                lastActivityAt: t8,
                 firstMessage: "Draft the fake release-notes bullet points.",
-                status: SessionStatus(modelName: "demo-glm-5.3"),
+                status: SessionStatus(modelName: "demo-glm-5.3", thinkingLevel: "medium"),
                 parentSessionPath: "/tmp/pf-demo-sessions/fake-sub-research.jsonl",
                 rlmChildId: "sub-1-1",
-                createdAt: now.addingTimeInterval(-120),
-                stats: ContextStats(contextTokens: 12_000, contextWindow: 300_000)
+                createdAt: t8.addingTimeInterval(-86_399),
+                taskState: "completed"
             ),
             DemoSession(
                 activeSessionId: "fake-sub-audit",
@@ -1926,10 +1927,10 @@ public enum DemoFixtures {
                 // no wake, no load button). Its final answer preview comes
                 // from the parent's terminal notice above.
                 firstMessage: "Run the synthetic audit and report the fake findings.",
-                status: SessionStatus(modelName: "demo-neon-4"),
+                status: SessionStatus(thinkingLevel: "xhigh"),
                 parentSessionPath: "/tmp/pf-demo-sessions/fake-session-alpha.jsonl",
                 rlmChildId: "sub-2",
-                createdAt: now.addingTimeInterval(-500),
+                createdAt: now.addingTimeInterval(-420 - 53 * 3_600),
                 taskState: "completed"
             ),
             DemoSession(
@@ -1942,7 +1943,7 @@ public enum DemoFixtures {
                 // Issue #51: the failed child — its summary page shows the
                 // task and no captured answer.
                 firstMessage: "Clean up the fake scratch files and report.",
-                status: SessionStatus(modelName: "demo-neon-4"),
+                status: SessionStatus(modelName: "demo-neon-4", thinkingLevel: "demo-unknown"),
                 parentSessionPath: "/tmp/pf-demo-sessions/fake-session-alpha.jsonl",
                 rlmChildId: "sub-3",
                 createdAt: now.addingTimeInterval(-300),

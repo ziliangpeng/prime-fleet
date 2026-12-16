@@ -50,9 +50,9 @@ public enum DurationFormat {
     }
 }
 
-/// Compact subagent elapsed/span formatting that retains seconds at every
-/// duration (`0s`, `42s`, `1m 05s`, `1h 05m 09s`) for tabular-digit ticking
-/// in the subagent tree and child header (issue #244, requirements/ui/inspector/subagent-tree.md).
+/// Compact subagent elapsed/span formatting for the tree and child header
+/// (requirements/ui/inspector/subagent-tree.md). Seconds are shown below a day;
+/// longer spans show whole days and remaining hours.
 /// Kept separate from `DurationFormat` so activity-trace durations stay unchanged.
 public enum SubagentDurationFormat {
     public static func format(_ seconds: TimeInterval) -> String {
@@ -67,6 +67,9 @@ public enum SubagentDurationFormat {
             return String(format: "%dm %02ds", minutes, remSeconds)
         }
         let hours = minutes / 60
+        if hours >= 24 {
+            return "\(hours / 24)d \(hours % 24)h"
+        }
         let remMinutes = minutes % 60
         return String(format: "%dh %02dm %02ds", hours, remMinutes, remSeconds)
     }

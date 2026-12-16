@@ -34,7 +34,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
 
 - **Tinted header strip**:
   - Clickable breadcrumb (`root › child › grandchild`): clicking the root breadcrumb returns directly to the root (there is no separate return-to-root button); clicking an intermediate ancestor navigates to that node.
-  - Metadata: status (matching help and VoiceOver descriptions with the tree row; see [Subagent tree](../inspector/subagent-tree.md)), model, duration (live-ticking or frozen span with matching help/accessibility labels), `ctx`, and a `sidebar.right` tree-panel toggle.
+  - Metadata: status (matching help and VoiceOver descriptions with the tree row; see [Subagent tree](../inspector/subagent-tree.md)), model, duration (same [format and help/accessibility labels as the tree](../inspector/subagent-tree.md)), `ctx`, and a `sidebar.right` tree-panel toggle.
 - **Collapsible task card**: shown above the live transcript when loaded, or shown in full on the summary page when unloaded (task text prepared by [Subagents](../../system/subagents.md)).
 - **Read-only footer** (loaded child): replaces the composer with `Read-only — talk to the parent` and the counted `⑂` button.
 - **Summary page** (unloaded child): full task card plus the final answer preview from [Subagents](../../system/subagents.md); no wake and no load button.

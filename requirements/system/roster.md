@@ -36,6 +36,7 @@ Projected row fields:
 | Working | Daemon list + subagent tree | True while the root or any subagent is running. |
 | Last activity (offline bot) | Daemon list → file `stat` | Use `lastActivityAt` first, then `modified` if `lastActivityAt` is missing or invalid; only if neither is usable, `stat` the session file for `mtime`. Never read session-file contents. |
 | `cwd` | Daemon list (optional) | Used to resolve relative Markdown image paths against the viewed root or subagent's own directory ([ui/conversation/markdown-and-media.md](../ui/conversation/markdown-and-media.md)). Never guessed; never read from a session file; no extra daemon request. |
+| Thinking level | Daemon `list` row `thinkingLevel` (optional string) | Reported independently of `model` and `workerState`. Used by [Subagents](subagents.md#tree-construction). |
 | Session display name | Daemon `sessionName` | Unnamed sessions fall back to the first characters of their first message (single line, truncated), omitting a valid leading Agent Effort tag. |
 | Bot labels | `fleet.json` | Ordered by the bot's `labels` array. Optional top-level `labels` vocabulary maps IDs to `displayName`, `color`, and optional `description`. Allowed colors: `blue`, `amber`, `green`, `purple`, `gray`, `red`; missing or unknown color uses `gray`; missing `displayName` uses the ID. Read-only; session rows have none. |
 
