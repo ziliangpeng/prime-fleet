@@ -56,14 +56,23 @@ public struct OTLPHTTPResponse: Equatable, Sendable {
     }
 }
 
-/// Pluggable HTTP transport for OTLP/HTTP protobuf exports (production uses
-/// `URLSessionOTLPTransport`; tests inject stubs or a loopback server).
+/// Pluggable HTTP transport for OTLP/HTTP protobuf exports.
 public protocol OTLPMetricsTransport: Sendable {
-    func post(
+    /// Start the POST before returning, without waiting for the response.
+    /// The returned operation waits for the result and handles cancellation.
+    func startPost(
         body: Data,
         to endpoint: OTLPMetricsEndpoint,
         timeout: TimeInterval
-    ) async throws -> OTLPHTTPResponse
+    ) -> @Sendable () async throws -> OTLPHTTPResponse
+}
+
+public extension OTLPMetricsTransport {
+    func post(body: Data, to endpoint: OTLPMetricsEndpoint, timeout: TimeInterval) async throws -> OTLPHTTPResponse {
+        try Task.checkCancellation()
+        let result = startPost(body: body, to: endpoint, timeout: timeout)
+        return try await result()
+    }
 }
 
 /// Hardened ephemeral `URLSession` transport: no cookies, no cache, no
@@ -75,11 +84,26 @@ public final class URLSessionOTLPTransport: OTLPMetricsTransport, @unchecked Sen
         case responseTooLarge
     }
 
-    private final class RestrictedHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        private let lock = NSLock()
-        private var deniedStatus: Int?
+    private final class SessionDelegate: NSObject, URLSessionDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+    }
 
-        var authenticationDenial: Int? { lock.withLock { deniedStatus } }
+    // All callbacks for a request run on the session's serial delegate queue.
+    private final class RequestDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let result: AsyncThrowingStream<OTLPHTTPResponse, any Error>.Continuation
+        private var response: HTTPURLResponse?
+        private var body = Data()
+        private var earlyResult: Result<OTLPHTTPResponse, any Error>?
+
+        init(result: AsyncThrowingStream<OTLPHTTPResponse, any Error>.Continuation) {
+            self.result = result
+        }
 
         func urlSession(
             _ session: URLSession,
@@ -88,16 +112,7 @@ public final class URLSessionOTLPTransport: OTLPMetricsTransport, @unchecked Sen
             newRequest request: URLRequest,
             completionHandler: @escaping @Sendable (URLRequest?) -> Void
         ) {
-            // Never follow HTTP redirects (prevents off-loopback redirection).
             completionHandler(nil)
-        }
-
-        func urlSession(
-            _ session: URLSession,
-            didReceive challenge: URLAuthenticationChallenge,
-            completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-        ) {
-            completionHandler(.cancelAuthenticationChallenge, nil)
         }
 
         func urlSession(
@@ -108,10 +123,70 @@ public final class URLSessionOTLPTransport: OTLPMetricsTransport, @unchecked Sen
         ) {
             // Rejection lets URLSession replay the unauthenticated POST. Cancel
             // instead and retain only the status of the response that caused it.
-            if let response = challenge.failureResponse as? HTTPURLResponse {
-                lock.withLock { deniedStatus = response.statusCode }
+            if let status = (challenge.failureResponse as? HTTPURLResponse)?.statusCode {
+                earlyResult = .success(OTLPHTTPResponse(statusCode: status))
             }
             completionHandler(.cancelAuthenticationChallenge, nil)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                earlyResult = .failure(TransportError.nonHTTPResponse)
+                completionHandler(.cancel)
+                return
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                earlyResult = .success(OTLPHTTPResponse(
+                    statusCode: http.statusCode, retryAfter: http.value(forHTTPHeaderField: "Retry-After")
+                ))
+                completionHandler(.cancel)
+                return
+            }
+            guard http.expectedContentLength <= Int64(OTLPMetricsEncoder.maxResponseBytes) else {
+                earlyResult = .failure(TransportError.responseTooLarge)
+                completionHandler(.cancel)
+                return
+            }
+            self.response = http
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard data.count <= OTLPMetricsEncoder.maxResponseBytes - body.count else {
+                earlyResult = .failure(TransportError.responseTooLarge)
+                dataTask.cancel()
+                return
+            }
+            body.append(data)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            if let earlyResult {
+                switch earlyResult {
+                case let .success(response): finish(response)
+                case let .failure(error): result.finish(throwing: error)
+                }
+            } else if let error {
+                result.finish(throwing: error)
+            } else if let response {
+                finish(OTLPHTTPResponse(
+                    statusCode: response.statusCode,
+                    contentType: response.value(forHTTPHeaderField: "Content-Type"),
+                    body: body
+                ))
+            } else {
+                result.finish(throwing: TransportError.nonHTTPResponse)
+            }
+        }
+
+        private func finish(_ response: OTLPHTTPResponse) {
+            result.yield(response)
+            result.finish()
         }
     }
 
@@ -140,18 +215,18 @@ public final class URLSessionOTLPTransport: OTLPMetricsTransport, @unchecked Sen
         config.waitsForConnectivity = false
         config.timeoutIntervalForResource = OTLPMetricsExporter.defaultExportTimeout
 
-        self.session = URLSession(configuration: config, delegate: RestrictedHTTPDelegate(), delegateQueue: nil)
+        self.session = URLSession(configuration: config, delegate: SessionDelegate(), delegateQueue: nil)
     }
 
     deinit {
         session.invalidateAndCancel()
     }
 
-    public func post(
+    public func startPost(
         body: Data,
         to endpoint: OTLPMetricsEndpoint,
         timeout: TimeInterval
-    ) async throws -> OTLPHTTPResponse {
+    ) -> @Sendable () async throws -> OTLPHTTPResponse {
         var request = URLRequest(url: endpoint.url)
         request.httpMethod = "POST"
         request.timeoutInterval = timeout
@@ -161,51 +236,28 @@ public final class URLSessionOTLPTransport: OTLPMetricsTransport, @unchecked Sen
         request.setValue("application/x-protobuf", forHTTPHeaderField: "Accept")
         request.httpBody = body
 
-        // Resource timeout caps the whole request. The clock also enforces any
-        // shorter caller deadline, including a quit flush, across headers and body.
         let deadline = ContinuousClock.now.advanced(by: .seconds(min(timeout, OTLPMetricsExporter.defaultExportTimeout)))
-        return try await withThrowingTaskGroup(of: OTLPHTTPResponse.self) { group in
-            group.addTask { [request] in try await self.readResponse(for: request) }
-            group.addTask {
-                try await ContinuousClock().sleep(until: deadline)
-                throw TransportError.timedOut
-            }
-            defer { group.cancelAll() }
-            guard let response = try await group.next() else { throw CancellationError() }
-            return response
-        }
-    }
+        let (responses, result) = AsyncThrowingStream<OTLPHTTPResponse, any Error>.makeStream()
+        let task = session.dataTask(with: request)
+        task.delegate = RequestDelegate(result: result)
+        task.resume()
 
-    private func readResponse(for request: URLRequest) async throws -> OTLPHTTPResponse {
-        let delegate = RestrictedHTTPDelegate()
-        let (bytes, response): (URLSession.AsyncBytes, URLResponse)
-        do {
-            (bytes, response) = try await session.bytes(for: request, delegate: delegate)
-        } catch let error as URLError where error.code == .cancelled || error.code == .userCancelledAuthentication {
-            guard let status = delegate.authenticationDenial else { throw error }
-            return OTLPHTTPResponse(statusCode: status)
-        }
-        defer { bytes.task.cancel() }
-        return try await withTaskCancellationHandler {
-            guard let http = response as? HTTPURLResponse else { throw TransportError.nonHTTPResponse }
-            let status = http.statusCode
-            guard (200..<300).contains(status) else {
-                return OTLPHTTPResponse(statusCode: status, retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+        return {
+            defer { task.cancel() }
+            return try await withThrowingTaskGroup(of: OTLPHTTPResponse.self) { group in
+                group.addTask {
+                    var iterator = responses.makeAsyncIterator()
+                    guard let response = try await iterator.next() else { throw CancellationError() }
+                    return response
+                }
+                group.addTask {
+                    try await ContinuousClock().sleep(until: deadline)
+                    throw TransportError.timedOut
+                }
+                defer { group.cancelAll() }
+                guard let response = try await group.next() else { throw CancellationError() }
+                return response
             }
-            let limit = OTLPMetricsEncoder.maxResponseBytes
-            guard http.expectedContentLength <= Int64(limit) else { throw TransportError.responseTooLarge }
-            var data = Data()
-            for try await byte in bytes {
-                guard data.count < limit else { throw TransportError.responseTooLarge }
-                data.append(byte)
-            }
-            return OTLPHTTPResponse(
-                statusCode: status,
-                contentType: http.value(forHTTPHeaderField: "Content-Type"),
-                body: data
-            )
-        } onCancel: {
-            bytes.task.cancel()
         }
     }
 }
@@ -215,6 +267,7 @@ public enum OTLPExportOutcome: Equatable, Sendable {
     case skippedEmpty
     case skippedInFlight
     case skippedBackoff
+    case skippedCancelled
     case success
     case partialSuccess(rejectedDataPoints: Int64)
     case malformedSuccessResponse
@@ -275,7 +328,17 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
     var periodicGeneration: UUID? {
         lock.withLock { periodicTimer?.generation }
     }
-    private var inFlight = false
+    private struct Reservation: Equatable, Sendable {
+        let id = UUID()
+        let generation: UUID?
+    }
+
+    private enum Attempt {
+        case preparing(Reservation)
+        case posting
+    }
+
+    private var attempt: Attempt?
     private var inFlightWaiters: [DispatchSemaphore] = []
     private var consecutiveRetryableFailures = 0
     private var nextAllowedExportAt: ContinuousClock.Instant?
@@ -336,7 +399,7 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
         }
     }
 
-    /// Stops periodic exports. A request already admitted may finish.
+    /// Stops periodic exports. A POST already started may finish.
     public func stop() {
         lock.withLock { stopPeriodicLocked() }
     }
@@ -344,26 +407,28 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
     private func stopPeriodicLocked() {
         periodicTimer?.source.cancel()
         periodicTimer = nil
+        if case let .preparing(reservation) = attempt, reservation.generation != nil {
+            attempt = nil
+        }
     }
 
     func exportPeriodicTick(generation: UUID) async {
         let decision: StartDecision? = lock.withLock {
             guard periodicTimer?.generation == generation else { return nil }
-            return reserveExportLocked()
+            return reserveExportLocked(generation: generation)
         }
-        if case let .proceed(snapshot) = decision {
-            _ = await sendReserved(snapshot, timeout: exportTimeout)
+        if case let .proceed(reservation) = decision {
+            _ = await sendReserved(reservation, timeout: exportTimeout)
         }
     }
 
     private enum StartDecision {
-        case proceed(DaemonRPCMetrics.Snapshot)
+        case proceed(Reservation)
         case skip(OTLPExportOutcome)
     }
 
-    /// The caller holds `lock`, including when checking a periodic generation.
-    private func reserveExportLocked() -> StartDecision {
-        if inFlight {
+    private func reserveExportLocked(generation: UUID? = nil) -> StartDecision {
+        if attempt != nil {
             _stats.skippedInFlight += 1
             _stats.lastOutcome = .skippedInFlight
             return .skip(.skippedInFlight)
@@ -373,96 +438,113 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
             _stats.lastOutcome = .skippedBackoff
             return .skip(.skippedBackoff)
         }
-        let snapshot = snapshotProvider()
-        if snapshot.isEmpty {
-            _stats.skippedEmpty += 1
-            _stats.lastOutcome = .skippedEmpty
-            return .skip(.skippedEmpty)
-        }
-        inFlight = true
-        _stats.attempts += 1
-        return .proceed(snapshot)
+        let reservation = Reservation(generation: generation)
+        attempt = .preparing(reservation)
+        return .proceed(reservation)
     }
 
-    /// Performs a single non-overlapping export attempt of the current
-    /// cumulative snapshot.
+    /// Performs a single non-overlapping export attempt of the current snapshot.
     @discardableResult
     public func exportNow(timeout: TimeInterval? = nil) async -> OTLPExportOutcome {
         switch lock.withLock({ reserveExportLocked() }) {
-        case let .proceed(snapshot): await sendReserved(snapshot, timeout: timeout ?? exportTimeout)
+        case let .proceed(reservation): await sendReserved(reservation, timeout: timeout ?? exportTimeout)
         case let .skip(outcome): outcome
         }
     }
 
-    private func sendReserved(_ snapshot: DaemonRPCMetrics.Snapshot, timeout: TimeInterval) async -> OTLPExportOutcome {
-        let payload = OTLPMetricsEncoder.encode(snapshot)
-        let effectiveTimeout = max(0.05, timeout)
-
-        let outcome: OTLPExportOutcome
-        do {
-            try Task.checkCancellation()
-            let response = try await transport.post(
-                body: payload,
-                to: endpoint,
-                timeout: effectiveTimeout
-            )
-            outcome = classifyResponse(response)
-        } catch URLSessionOTLPTransport.TransportError.responseTooLarge {
-            outcome = .malformedSuccessResponse
-        } catch {
-            outcome = .transportError
-        }
-
-        let waiters: [DispatchSemaphore] = lock.withLock {
-            applyOutcomeLocked(outcome)
-            inFlight = false
-            let pending = inFlightWaiters
-            inFlightWaiters.removeAll()
-            return pending
-        }
-        for waiter in waiters {
-            waiter.signal()
-        }
-        return outcome
+    private enum Handoff {
+        case start(@Sendable () async throws -> OTLPHTTPResponse)
+        case empty
+        case cancelled
     }
 
-    /// Quit-path bounded best-effort flush: stops periodic ticks, waits for an
-    /// in-flight export or sends one final cumulative export, never blocking
-    /// beyond `timeout`.
+    private func sendReserved(_ reservation: Reservation, timeout: TimeInterval) async -> OTLPExportOutcome {
+        let snapshot = snapshotProvider()
+        let payload = snapshot.isEmpty ? nil : OTLPMetricsEncoder.encode(snapshot)
+        let handoff: Handoff = lock.withLock {
+            guard case let .preparing(current) = attempt, current == reservation else { return .cancelled }
+            guard !Task.isCancelled,
+                  reservation.generation == nil || reservation.generation == periodicTimer?.generation
+            else {
+                finishAttemptLocked()
+                return .cancelled
+            }
+            guard let payload else {
+                _stats.skippedEmpty += 1
+                _stats.lastOutcome = .skippedEmpty
+                finishAttemptLocked()
+                return .empty
+            }
+            // Validation and starting the POST are one operation relative to stop().
+            let result = transport.startPost(body: payload, to: endpoint, timeout: max(0.05, timeout))
+            attempt = .posting
+            _stats.attempts += 1
+            return .start(result)
+        }
+        switch handoff {
+        case .cancelled:
+            return .skippedCancelled
+        case .empty:
+            return .skippedEmpty
+        case let .start(result):
+            let outcome: OTLPExportOutcome
+            do {
+                outcome = classifyResponse(try await result())
+            } catch URLSessionOTLPTransport.TransportError.responseTooLarge {
+                outcome = .malformedSuccessResponse
+            } catch {
+                outcome = .transportError
+            }
+            lock.withLock {
+                applyOutcomeLocked(outcome)
+                finishAttemptLocked()
+            }
+            return outcome
+        }
+    }
+
+    private func finishAttemptLocked() {
+        attempt = nil
+        for waiter in inFlightWaiters { waiter.signal() }
+        inFlightWaiters.removeAll()
+    }
+
+    /// Invalidate periodic ticks and wait for an active POST or one final export.
     public func flushAndStopBlocking(
         timeout: TimeInterval = OTLPMetricsExporter.defaultQuitFlushTimeout
     ) {
         let bound = max(0.01, timeout)
+        let deadline = DispatchTime.now() + bound
 
         enum FlushAction {
             case noop
             case waitInFlight(DispatchSemaphore)
-            case sendNow(DaemonRPCMetrics.Snapshot)
+            case sendNow(Reservation)
         }
 
         let action: FlushAction = lock.withLock {
             stopPeriodicLocked()
-            if inFlight {
+            if attempt != nil {
                 let sem = DispatchSemaphore(value: 0)
                 inFlightWaiters.append(sem)
                 return .waitInFlight(sem)
             }
-            guard case let .proceed(snapshot) = reserveExportLocked() else { return .noop }
-            return .sendNow(snapshot)
+            guard case let .proceed(reservation) = reserveExportLocked() else { return .noop }
+            return .sendNow(reservation)
         }
 
         switch action {
         case .noop:
             return
         case let .waitInFlight(sem):
-            _ = sem.wait(timeout: .now() + bound)
-        case let .sendNow(snapshot):
+            _ = sem.wait(timeout: deadline)
+        case let .sendNow(reservation):
             let sem = DispatchSemaphore(value: 0)
             let task = Task.detached(priority: .utility) { [weak self] in
-                _ = await self?.sendReserved(snapshot, timeout: bound)
+                _ = await self?.sendReserved(reservation, timeout: bound)
                 sem.signal()
             }
-            if sem.wait(timeout: .now() + bound) == .timedOut {
+            if sem.wait(timeout: deadline) == .timedOut {
                 task.cancel()
             }
         }
@@ -529,7 +611,7 @@ public final class OTLPMetricsExporter: @unchecked Sendable {
             // enter Retry-After retry backoff; the next regular tick sends fresh state.
             consecutiveRetryableFailures = 0
             nextAllowedExportAt = nil
-        case .skippedEmpty, .skippedInFlight, .skippedBackoff:
+        case .skippedEmpty, .skippedInFlight, .skippedBackoff, .skippedCancelled:
             break
         }
     }

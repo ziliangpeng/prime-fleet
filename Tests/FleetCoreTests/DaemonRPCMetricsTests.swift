@@ -1,5 +1,6 @@
 import CFNetwork
 import Foundation
+import os
 import Testing
 @testable import FleetCore
 
@@ -147,7 +148,9 @@ private final class StubOTLPTransport: OTLPMetricsTransport, @unchecked Sendable
     var requests: [CapturedRequest] { lock.withLock { _requests } }
     var maxConcurrent: Int { lock.withLock { _maxConcurrent } }
 
-    func post(body: Data, to endpoint: OTLPMetricsEndpoint, timeout: TimeInterval) async throws -> OTLPHTTPResponse {
+    func startPost(
+        body: Data, to endpoint: OTLPMetricsEndpoint, timeout: TimeInterval
+    ) -> @Sendable () async throws -> OTLPHTTPResponse {
         let req = CapturedRequest(body: body, endpoint: endpoint.url, timeout: timeout)
         let attemptIndex: Int = lock.withLock {
             _requests.append(req)
@@ -155,10 +158,10 @@ private final class StubOTLPTransport: OTLPMetricsTransport, @unchecked Sendable
             if _activeCount > _maxConcurrent { _maxConcurrent = _activeCount }
             return _requests.count - 1
         }
-        defer {
-            lock.withLock { _activeCount -= 1 }
+        return { [self] in
+            defer { lock.withLock { _activeCount -= 1 } }
+            return try await handler(attemptIndex, req)
         }
-        return try await handler(attemptIndex, req)
     }
 }
 
@@ -1449,6 +1452,42 @@ private actor InventorySessionLister: SessionLister {
     #expect(transport.requests.isEmpty)
     await exporter.exportPeriodicTick(generation: current)
     #expect(transport.requests.count == 1)
+}
+
+@Test(arguments: [false, true]) func stoppingInvalidatesTickWhileItPreparesSnapshot(quit: Bool) async throws {
+    let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:4318/v1/metrics"))
+    let transport = StubOTLPTransport { _, _ in OTLPHTTPResponse(statusCode: 200) }
+    let metrics = DaemonRPCMetrics()
+    metrics.record(operation: .list, phase: .rpc, outcome: .ok, durationSeconds: 0.02)
+    let snapshot = metrics.snapshot()
+    let (started, entrance) = AsyncStream<Void>.makeStream()
+    let release = DispatchSemaphore(value: 0)
+    let onlyFirstSnapshot = OSAllocatedUnfairLock(initialState: true)
+    let exporter = OTLPMetricsExporter(endpoint: endpoint, transport: transport, exportInterval: 3600) {
+        if onlyFirstSnapshot.withLock({ first in defer { first = false }; return first }) {
+            entrance.yield(())
+            release.wait()
+        }
+        return snapshot
+    }
+    exporter.start()
+    let generation = try #require(exporter.periodicGeneration)
+    let oldTick = Task.detached { await exporter.exportPeriodicTick(generation: generation) }
+    defer { entrance.finish(); release.signal(); exporter.stop() }
+    var iterator = started.makeAsyncIterator()
+    _ = await iterator.next()
+
+    // The old tick has a reservation but is blocked before encoding and transport handoff.
+    if quit {
+        exporter.flushAndStopBlocking()
+    } else {
+        exporter.stop()
+    }
+    #expect(transport.requests.count == (quit ? 1 : 0))
+    release.signal()
+    await oldTick.value
+    #expect(transport.requests.count == (quit ? 1 : 0))
+    #expect(exporter.stats.attempts == (quit ? 1 : 0))
 }
 
 @Test func quitFlushAllowsOneFinalExportAndInvalidatesQueuedPeriodicTick() async throws {
