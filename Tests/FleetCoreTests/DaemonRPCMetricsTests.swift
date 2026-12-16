@@ -1659,12 +1659,21 @@ private actor InventorySessionLister: SessionLister {
     let receiver = try LoopbackHTTPTestServer(body: Data(count: 100), byteDelay: 0.05)
     defer { receiver.stop() }
     let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:\(receiver.port)/v1/metrics"))
-    // Each byte arrives before the idle timeout, and the stream ends before
-    // the session resource timeout. Only the whole-request deadline should fire.
+    // HTTP idle timeout and the whole-request deadline may race under load.
+    // Both must produce the same timeout classification.
     await #expect(throws: URLSessionOTLPTransport.TransportError.timedOut) {
         try await URLSessionOTLPTransport().post(body: Data([1]), to: endpoint, timeout: 0.35)
     }
     #expect(receiver.requests.count == 1)
+}
+
+@Test func urlSessionTransportReportsIdleTimeoutAsDeadlineTimeout() async throws {
+    let receiver = try LoopbackHTTPTestServer(body: Data([1, 2]), byteDelay: 0.5)
+    defer { receiver.stop() }
+    let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:\(receiver.port)/v1/metrics"))
+    await #expect(throws: URLSessionOTLPTransport.TransportError.timedOut) {
+        try await URLSessionOTLPTransport().post(body: Data([1]), to: endpoint, timeout: 0.12)
+    }
 }
 
 @Test func repeatedMaximumPartialRejectionsDoNotAccumulateOrRetainWarningText() async throws {

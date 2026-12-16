@@ -172,7 +172,7 @@ public final class URLSessionOTLPTransport: OTLPMetricsTransport, @unchecked Sen
                 case let .failure(error): result.finish(throwing: error)
                 }
             } else if let error {
-                result.finish(throwing: error)
+                result.finish(throwing: (error as? URLError)?.code == .timedOut ? TransportError.timedOut : error)
             } else if let response {
                 finish(OTLPHTTPResponse(
                     statusCode: response.statusCode,
