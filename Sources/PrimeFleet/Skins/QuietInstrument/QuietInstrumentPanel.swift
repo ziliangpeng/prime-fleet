@@ -1,3 +1,4 @@
+import AppKit
 import FleetCore
 import SwiftUI
 
@@ -16,7 +17,7 @@ struct QuietInstrumentInspectorView: View {
     @State private var filter = ""
     /// The row currently highlighted by keyboard cursor navigation (requirements/ui/inspector/subagent-tree.md).
     @State private var focusedRowID: String?
-    /// Measured panel width for responsive row indentation and narrow-width model deferral.
+    /// Measured panel width for responsive row indentation and narrow-width chip deferral.
     @State private var panelWidth: CGFloat = 260
     /// Measured intrinsic height of the tree rows inside the scroll view for content-adaptive top placement.
     @State private var rowsContentHeight: CGFloat = 0
@@ -143,7 +144,7 @@ struct QuietInstrumentInspectorView: View {
                                 .id(row.id)
                         }
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, QuietTreeNodeRowLayout.scrollInset)
                     .padding(.vertical, 8)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
                         rowsContentHeight = newHeight
@@ -322,7 +323,89 @@ struct QuietInstrumentInspectorView: View {
     }
 }
 
-/// One tree node row with its outcome, name, model and duration.
+struct QuietTreeNodeRowLayout {
+    struct Chip {
+        let title: String
+        let value: String
+        let width: CGFloat
+
+        var help: String { "\(title): \(value)" }
+        var accessibilityLabel: String { "\(title) \(value)" }
+
+        func limited(to availableWidth: CGFloat) -> Chip {
+            Chip(title: title, value: value, width: min(width, availableWidth))
+        }
+    }
+
+    static let scrollInset: CGFloat = 6
+    static let rowInset: CGFloat = 8
+    static let spacing: CGFloat = 5
+    static let statusWidth: CGFloat = 14
+    static let spacerMinimum: CGFloat = 2
+    static let chipInset: CGFloat = 5
+    static let chipFontSize: CGFloat = 10
+    static let durationFontSize: CGFloat = 11
+
+    // Leave room for the widest pre-day label without depending on live ticks.
+    static let durationReserve: CGFloat = 72
+    static let nameReserve: CGFloat = 29
+    static let minimumModelWidth: CGFloat = 28
+
+    let indentWidth: CGFloat
+    let visibleChips: [Chip]
+    let nameAccessibilityLabel: String
+    let nameHelp: String
+
+    init(node: SubagentNode, depth: Int, panelWidth: CGFloat) {
+        indentWidth = Self.indent(depth: depth, panelWidth: panelWidth)
+        let model = Self.chip("Model", value: node.modelName)
+        let thinking = Self.chip("Thinking level", value: node.thinkingLevel?.rawValue)
+        // The base row has four items: status, name, spacer and duration.
+        let baseWidth = 2 * (Self.scrollInset + Self.rowInset) + indentWidth + Self.statusWidth
+            + Self.spacerMinimum + 3 * Self.spacing + Self.durationReserve + Self.nameReserve
+        let chipSpace = panelWidth - baseWidth
+        let modelMinimum = model.map { Self.spacing + min($0.width, Self.minimumModelWidth) } ?? 0
+        let showsModel = model != nil && chipSpace >= modelMinimum
+        let thinkingWidth = thinking.map { Self.spacing + $0.width } ?? 0
+        let showsThinking = thinking != nil && (model == nil || showsModel)
+            && chipSpace >= modelMinimum + thinkingWidth
+
+        var visible: [Chip] = []
+        var deferred: [Chip] = []
+        if let model {
+            if showsModel {
+                let width = chipSpace - Self.spacing - (showsThinking ? thinkingWidth : 0)
+                visible.append(model.limited(to: width))
+            } else {
+                deferred.append(model)
+            }
+        }
+        if let thinking {
+            if showsThinking {
+                visible.append(thinking)
+            } else {
+                deferred.append(thinking)
+            }
+        }
+
+        visibleChips = visible
+        nameAccessibilityLabel = ([node.name] + deferred.map(\.accessibilityLabel)).joined(separator: ", ")
+        nameHelp = ([node.name, node.outcome.statusDescription] + deferred.map(\.help)).joined(separator: " — ")
+    }
+
+    static func indent(depth: Int, panelWidth: CGFloat) -> CGFloat {
+        CGFloat(min(depth, 4)) * (panelWidth < 230 ? 10 : 14)
+    }
+
+    private static func chip(_ title: String, value: String?) -> Chip? {
+        guard let value, !value.isEmpty else { return nil }
+        let font = NSFont.systemFont(ofSize: chipFontSize)
+        let textWidth = (value as NSString).size(withAttributes: [.font: font]).width
+        return Chip(title: title, value: value, width: ceil(textWidth) + 2 * chipInset)
+    }
+}
+
+/// One tree node row with its outcome, name, metadata and duration.
 private struct QuietTreeNodeRow: View {
     let node: SubagentNode
     let depth: Int
@@ -333,39 +416,26 @@ private struct QuietTreeNodeRow: View {
 
     @State private var isHovered = false
 
-    private var indentWidth: CGFloat {
-        let step: CGFloat = panelWidth < 230 ? 10 : 14
-        return CGFloat(min(depth, 4)) * step
-    }
-
-    /// Defer the visual model chip only when remaining horizontal space after
-    /// indent, padding, status mark and an unbroken >1h duration is genuinely
-    /// insufficient to show both a readable name and a model chip.
-    private var showsModelChip: Bool {
-        guard let model = node.modelName, !model.isEmpty else { return false }
-        let reserved: CGFloat = 12 + 16 + indentWidth + 14 + 66 + 15
-        return (panelWidth - reserved) >= 68
-    }
-
     var body: some View {
-        HStack(spacing: 5) {
+        let layout = QuietTreeNodeRowLayout(node: node, depth: depth, panelWidth: panelWidth)
+        HStack(spacing: QuietTreeNodeRowLayout.spacing) {
             statusMark
 
-            nameText
+            nameText(layout)
                 .frame(minWidth: 0, alignment: .leading)
 
-            Spacer(minLength: 2)
+            Spacer(minLength: QuietTreeNodeRowLayout.spacerMinimum)
 
-            if showsModelChip, let model = node.modelName, !model.isEmpty {
-                modelChip(model)
+            ForEach(layout.visibleChips, id: \.title) { chip in
+                metadataChip(chip)
             }
 
-            SubagentDurationLabel(node: node, fontSize: 11)
+            SubagentDurationLabel(node: node, fontSize: QuietTreeNodeRowLayout.durationFontSize)
                 .layoutPriority(2)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, QuietTreeNodeRowLayout.rowInset)
         .padding(.vertical, 5)
-        .padding(.leading, indentWidth)
+        .padding(.leading, layout.indentWidth)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .background(
@@ -383,14 +453,8 @@ private struct QuietTreeNodeRow: View {
         .onHover { isHovered = $0 }
     }
 
-    private var nameText: some View {
-        let modelSuffix: String
-        if !showsModelChip, let model = node.modelName, !model.isEmpty {
-            modelSuffix = " (\(model))"
-        } else {
-            modelSuffix = ""
-        }
-        return Text(node.name)
+    private func nameText(_ layout: QuietTreeNodeRowLayout) -> some View {
+        Text(node.name)
             .font(.system(size: 12.5))
             .lineLimit(1)
             .truncationMode(.middle)
@@ -399,22 +463,24 @@ private struct QuietTreeNodeRow: View {
                     ? QuietInstrumentPalette.red
                     : QuietInstrumentPalette.ink
             )
-            .help("\(node.name)\(modelSuffix) — \(node.outcome.statusDescription)")
+            .help(layout.nameHelp)
+            .accessibilityLabel(layout.nameAccessibilityLabel)
     }
 
-    private func modelChip(_ model: String) -> some View {
-        Text(model)
-            .font(.system(size: 10))
+    private func metadataChip(_ chip: QuietTreeNodeRowLayout.Chip) -> some View {
+        Text(chip.value)
+            .font(.system(size: QuietTreeNodeRowLayout.chipFontSize))
             .lineLimit(1)
             .truncationMode(.tail)
-            .padding(.horizontal, 5)
+            .padding(.horizontal, QuietTreeNodeRowLayout.chipInset)
+            .frame(width: chip.width, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(QuietInstrumentPalette.chip)
             )
             .foregroundStyle(QuietInstrumentPalette.ink3)
-            .help("Model: \(model)")
-            .accessibilityLabel("Model \(model)")
+            .help(chip.help)
+            .accessibilityLabel(chip.accessibilityLabel)
     }
 
     private var rowBackground: Color {
@@ -439,7 +505,7 @@ private struct QuietTreeNodeRow: View {
             }
         }
         .font(.system(size: 10))
-        .frame(width: 14)
+        .frame(width: QuietTreeNodeRowLayout.statusWidth)
         .help(node.outcome.statusDescription)
         .accessibilityLabel(node.outcome.statusAccessibilityLabel)
     }
@@ -473,7 +539,7 @@ private struct QuietFoldRow: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .padding(.leading, CGFloat(min(depth, 4)) * (panelWidth < 230 ? 10 : 14))
+            .padding(.leading, QuietTreeNodeRowLayout.indent(depth: depth, panelWidth: panelWidth))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -22,7 +22,7 @@ import Testing
     #expect(DurationFormat.format(3720) == "1h 2m")
 }
 
-@Test func subagentDurationFormatsWithSecondsAtEveryDuration() {
+@Test func subagentDurationKeepsSecondsBelowADayAndUsesDaysAndHoursAfterward() {
     #expect(SubagentDurationFormat.format(-15) == "0s")
     #expect(SubagentDurationFormat.format(0) == "0s")
     #expect(SubagentDurationFormat.format(0.9) == "0s")
@@ -33,6 +33,13 @@ import Testing
     #expect(SubagentDurationFormat.format(3599) == "59m 59s")
     #expect(SubagentDurationFormat.format(3600) == "1h 00m 00s")
     #expect(SubagentDurationFormat.format(3909) == "1h 05m 09s")
+    #expect(SubagentDurationFormat.format(86_340) == "23h 59m 00s")
+    #expect(SubagentDurationFormat.format(86_399) == "23h 59m 59s")
+    #expect(SubagentDurationFormat.format(86_399.9) == "23h 59m 59s")
+    #expect(SubagentDurationFormat.format(86_400) == "1d 0h")
+    #expect(SubagentDurationFormat.format(27 * 3_600 + 3_599) == "1d 3h")
+    #expect(SubagentDurationFormat.format(48 * 3_600) == "2d 0h")
+    #expect(SubagentDurationFormat.format(53 * 3_600 + 17) == "2d 5h")
     #expect(SubagentDurationFormat.format(.nan) == "0s")
 }
 

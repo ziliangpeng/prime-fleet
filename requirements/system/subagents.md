@@ -23,6 +23,7 @@ Roster-derived subagent tree model, worker status and duration semantics, failed
 
 - Built from the daemon roster only (`list --all`); no session files are read.
 - Works while the root and children are offline.
+- Project each node's own optional thinking level from the [roster](roster.md#2-model), including updates or removal on roster refresh. Do not infer it from the model, worker state, or another node. For display, see [Subagent tree](../ui/inspector/subagent-tree.md).
 - Linkage: a child row attaches to a parent when `parentSessionPath` matches the parent row's `sessionFile` and its `rlmDepth` is exactly one level deeper (`parent.rlmDepth + 1`); `rlmChildId` rides along on the node.
 - Orphans: rows whose `parentSessionPath` matches no parent stay out of the tree.
 

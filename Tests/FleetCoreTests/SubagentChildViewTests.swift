@@ -202,7 +202,8 @@ private func childRow(
     depth: Int,
     online: Bool,
     firstMessage: String? = nil,
-    taskState: String? = nil
+    taskState: String? = nil,
+    thinkingLevel: String? = nil
 ) -> DaemonSessionInfo {
     DaemonSessionInfo(
         activeSessionId: id,
@@ -218,7 +219,7 @@ private func childRow(
         rlmChildId: id,
         createdAt: date(10),
         taskState: taskState,
-        status: SessionStatus(modelName: "demo-glm-5.3")
+        status: SessionStatus(modelName: "demo-glm-5.3", thinkingLevel: thinkingLevel)
     )
 }
 
@@ -618,6 +619,42 @@ private func makeViewModel(
 }
 
 // MARK: - Deletion fallback and stable selection
+
+@Test @MainActor func rosterRefreshUpdatesAndRemovesThinkingLevelWithoutReattaching() async throws {
+    func rows(level: String?) -> [DaemonSessionInfo] {
+        [rootRow(), childRow(
+            id: "sub-1", parentFile: "/tmp/pf-child/root-1.jsonl", depth: 1, online: true,
+            thinkingLevel: level
+        )]
+    }
+
+    let lister = FakeChildLister(sessions: rows(level: "low"))
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: makeTempDir(), lister: lister, attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    #expect(vm.selectedSubagentNode?.thinkingLevel == .low)
+    let originalAttachments = attacher.recordedAttachedIds()
+
+    lister.setSessions(rows(level: "max"))
+    await vm.refreshNow()
+    #expect(vm.selectedSubagentNode?.id == "sub-1")
+    #expect(vm.selectedSubagentNode?.thinkingLevel == .max)
+
+    lister.setSessions(rows(level: nil))
+    await vm.refreshNow()
+    #expect(vm.selectedSubagentNode?.id == "sub-1")
+    #expect(vm.selectedSubagentNode?.thinkingLevel == nil)
+    #expect(vm.childConnectionState == .attached)
+    #expect(attacher.recordedAttachedIds() == originalAttachments)
+}
 
 @Test @MainActor func deletedViewedChildFallsBackToItsParentWithANotice() async throws {
     let dir = makeTempDir()
