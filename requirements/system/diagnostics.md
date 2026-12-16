@@ -1,11 +1,11 @@
 # Diagnostics
 
-Headless, content-free local turn-latency tracer that records timing spans for production sends without adding UI controls.
+Headless, content-free diagnostics for production sends and app metrics. This page defines the local turn-latency trace; the [OTLP app metrics](diagnostics/otlp-metrics.md) subpage owns network export.
 
 | | |
 |---|---|
 | Parent | [System architecture](../system.md) |
-| Subpages | None |
+| Subpages | [OTLP app metrics](diagnostics/otlp-metrics.md) |
 | Code | `FleetCore`: `TurnLatencyTracer` |
 
 ## 1. Purpose and boundaries

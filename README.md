@@ -34,6 +34,20 @@ are installed.
 only `swift` and `iconutil` from the Command Line Tools). The icns is committed, so a normal build
 does not need to re-render the icon.
 
+## Optional app metrics
+
+Prime Fleet does not export metrics by default. To send aggregate daemon RPC timings and sidebar
+counts to your own local OTLP/HTTP receiver, quit the app, set the endpoint, and relaunch:
+
+```sh
+defaults write local.prime-fleet otlpMetricsEndpoint -string 'http://127.0.0.1:4318/v1/metrics'
+```
+
+To turn export off, quit the app, run `defaults delete local.prime-fleet otlpMetricsEndpoint`,
+and relaunch. The receiver must accept OTLP/HTTP protobuf. Demo mode never exports.
+A loopback collector is not a privacy boundary: it can store or forward the aggregate metrics.
+See [OTLP app metrics](requirements/system/diagnostics/otlp-metrics.md) for the endpoint restrictions and exported fields.
+
 ## Shortcuts
 
 In the input bar, `Return` and `Option+Return` both send the message as **steer** (delivered into

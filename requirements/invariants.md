@@ -27,5 +27,5 @@ These invariants belong to a single component and are defined there:
 
 - Passive Markdown media (no scripts, no remote fetches) → [ui/conversation/markdown-and-media.md](ui/conversation/markdown-and-media.md)
 - Voice transcription credentials and audio handling → [system/voice.md](system/voice.md)
-- Content-free turn latency diagnostics → [system/diagnostics.md](system/diagnostics.md)
+- Content-free app diagnostics → [local trace](system/diagnostics.md) and [OTLP metrics](system/diagnostics/otlp-metrics.md)
 - Atomic `fleet.json` Retire / Reinstate write → [system/session-lifecycle.md](system/session-lifecycle.md)

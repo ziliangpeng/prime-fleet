@@ -307,4 +307,60 @@ struct DaemonSocketCacheTests {
         #expect(cliInvocationCount(fixture.countFile) == 1)
         removeFile(atPath: stale)
     }
+
+    @Test func rpcMetricsSkipsDiscoveryCacheHitsAndRecordsStaleRetry() async throws {
+        DaemonDiscovery.clearSocketPathCache()
+        let fixture = try makeFixture()
+        let home = fixture.cli.deletingLastPathComponent()
+        let environment = guiEnvironment(home: home)
+
+        let metrics = DaemonRPCMetrics()
+
+        let stale = try makeStaleSocketFile()
+        defer { removeFile(atPath: stale) }
+        try reportSocketPath(stale, to: fixture.socketFile)
+
+        // Cold miss records one discovery subprocess; warm hit records none.
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path,
+            homeDirectory: home,
+            environment: environment,
+            metrics: metrics
+        )
+        _ = try DaemonDiscovery.cachedSocketPath(
+            cliPath: fixture.cli.path,
+            homeDirectory: home,
+            environment: environment,
+            metrics: metrics
+        )
+
+        // Move daemon to live server and connect: stale socket fails connect,
+        // re-discovers, and succeeds on retry.
+        let server = try FakeSocketDaemon(pathPrefix: "pf-sockcache-metrics")
+        defer { server.stop() }
+        try reportSocketPath(server.socketPath, to: fixture.socketFile)
+
+        let client = try DaemonDiscovery.connect(
+            cliPath: fixture.cli.path,
+            clientId: "test-cache-metrics",
+            timeout: 5,
+            homeDirectory: home,
+            environment: environment,
+            metrics: metrics
+        )
+        client.disconnect()
+
+        let snap = metrics.snapshot()
+        #expect(snap.rpcDataPoints.isEmpty)
+        #expect(snap.dataPoint(operation: .discover, phase: .discovery, outcome: .ok)?.count == 2)
+        #expect(snap.dataPoint(operation: .connect, phase: .socketConnect, outcome: .connectFailed)?.count == 1)
+        #expect(snap.dataPoint(operation: .connect, phase: .socketConnect, outcome: .ok)?.count == 1)
+        #expect(snap.dataPoint(operation: .connect, phase: .helloHandshake, outcome: .ok)?.count == 1)
+        #expect(snap.phaseDataPoints.count == 4)
+
+        let encoded = OTLPMetricsEncoder.encode(snap)
+        #expect(!encoded.isEmpty)
+        #expect(encoded.range(of: Data(stale.utf8)) == nil)
+        #expect(encoded.range(of: Data(server.socketPath.utf8)) == nil)
+    }
 }

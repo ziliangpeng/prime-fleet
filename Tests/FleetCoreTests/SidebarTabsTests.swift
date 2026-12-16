@@ -294,6 +294,82 @@ private struct NoopAttacher: SessionAttacher {
     #expect(vm.tabCounts(for: .cron) == SidebarTabCounts(attention: 0, running: 1, total: 2))
 }
 
+@Test @MainActor func sidebarInventoryCountsTheShippedTabsAndOnlyRetainedKnownRecords() async throws {
+    let dir = makeTempDir("pf-inventory")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let t0 = isoDate("2026-01-01T00:00:00Z")
+    let t1 = t0.addingTimeInterval(60)
+    let rootPath = dir.appendingPathComponent("fake-offline-root.jsonl").path
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-idle", "sessionId": "s-idle", "status": "active"},
+        {"name": "bot-working", "sessionId": "s-working", "status": "active"},
+        {"name": "bot-unread", "sessionId": "s-unread", "status": "active"},
+        {"name": "bot-current", "sessionId": "s-current", "status": "active", "labels": ["cron", "long-running"],
+         "previousNames": ["bot-old-name"], "previousSessionIds": ["s-superseded"]},
+        {"name": "bot-archived-root", "sessionId": "w-archived-bot", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-retired", "sessionId": "s-retired", "status": "retired"},
+        {"name": "bot-retired-dual", "sessionId": "s-retired-dual", "status": "retired", "labels": ["long-running", "cron"]},
+        {"name": "bot-retired-dual", "sessionId": "s-retired-dual", "status": "retired"},
+        {"name": "bot-current", "sessionId": "s-other", "status": "retired", "labels": ["long-running"]},
+        {"name": "bot-unknown", "sessionId": "s-unknown", "status": "unknown"}
+    """#)
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    var initial = AppState(sidebarList: .bots)
+    initial.selected = "bot-idle"
+    initial.pinned = ["bot-idle"]
+    initial.lastSeenAt = ["bot-working": t0, "bot-unread": t0]
+    initial.archivedSessionKeys = ["w-archive", "s-archive", "s-orphan", "w-visible", "s-local-only"]
+    initial.botsSessions = ["s-superseded", "s-shown-unread", "s-archive", "s-idle"]
+    initial.sessionsList.lastSeenAt = ["s-shown-unread": t0]
+    try store.save(initial)
+    let lister = StaticSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "w-idle", sessionId: "s-idle", activity: "idle", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "w-working", sessionId: "s-working", activity: "working", hasLiveWorker: true, lastActivityAt: t1),
+        DaemonSessionInfo(activeSessionId: "w-unread", sessionId: "s-unread", lastActivityAt: t1),
+        DaemonSessionInfo(activeSessionId: "w-current", sessionId: "s-current", lifecycle: "archived"),
+        DaemonSessionInfo(activeSessionId: "w-archived-bot", sessionId: "s-archived-bot", lifecycle: "archived"),
+        DaemonSessionInfo(activeSessionId: "s-retired", sessionId: "s-retired"),
+        DaemonSessionInfo(activeSessionId: "s-superseded", sessionId: "s-superseded", sessionFile: rootPath),
+        DaemonSessionInfo(activeSessionId: "w-child", activity: "working", hasLiveWorker: true, rlmDepth: 1, parentSessionPath: rootPath),
+        DaemonSessionInfo(activeSessionId: "w-shown-unread", sessionId: "s-shown-unread", hasLiveWorker: true, lastActivityAt: t1),
+        DaemonSessionInfo(activeSessionId: "w-archive", sessionId: "s-archive", lifecycle: "archived"),
+        DaemonSessionInfo(activeSessionId: "s-daemon-only", sessionId: "s-daemon-only", lifecycle: "archived"),
+        DaemonSessionInfo(activeSessionId: "w-visible", sessionId: "s-visible", lifecycle: "archived"),
+        DaemonSessionInfo(activeSessionId: "w-visible", sessionId: "s-visible", lifecycle: "draft"),
+        DaemonSessionInfo(activeSessionId: "s-local-only", sessionId: "s-local-only"),
+        DaemonSessionInfo(activeSessionId: "w-archived-child", lifecycle: "archived", rlmDepth: 1),
+    ])
+    let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:4318/v1/metrics"))
+    let metrics = DaemonRPCMetrics(endpoint: endpoint, now: { t1 })
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: NoopAttacher(),
+        sender: NoopSender(),
+        now: { t0 },
+        rpcMetrics: metrics
+    )
+    defer { vm.stop() }
+    let snapshot = await vm.refreshNow()
+    #expect(snapshot.failure == nil)
+    #expect(vm.isUnread("bot-working"))
+    #expect(Set(snapshot.sessions.map(\.key)).isSuperset(of: ["s-retired", "s-superseded"]))
+    #expect(Set(vm.sessionsInBotsEntries.map(\.key)) == ["s-superseded", "s-shown-unread"])
+
+    let sample = try #require(metrics.snapshot().sidebarSample)
+    let inventory = sample.inventory
+    #expect(inventory[.bots] == .init(total: 6, visible: 5, online: 3, running: 2, unread: 2))
+    #expect(inventory[.sessions] == .init(total: 8, visible: 4, online: 1, running: 1, unread: 1))
+    #expect(inventory[.longRunning] == .init(total: 1, visible: 1, online: 0, running: 0, unread: 0))
+    #expect(inventory[.cron] == .init(total: 2, visible: 1, online: 0, running: 0, unread: 0))
+    for tab in SidebarListKind.allCases {
+        let ui = vm.tabCounts(for: tab)
+        #expect(inventory[tab].visible == ui.total)
+        #expect(inventory[tab].running == ui.running)
+        #expect(inventory[tab].unread == ui.attention)
+    }
+}
+
 // MARK: - Labels, tooltips, accessibility, persistence & lifecycle
 
 @Test func tabsExposeShortLettersAndFullNamesInTooltipAndAccessibility() {

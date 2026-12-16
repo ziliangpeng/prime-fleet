@@ -108,23 +108,41 @@ public enum DaemonDiscovery {
     public static func socketPath(
         cliPath: String = DaemonDiscovery.cliPath,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        metrics: DaemonRPCMetrics? = nil
     ) throws -> String {
-        let report = try statusReport(
-            cliPath: cliPath,
-            homeDirectory: homeDirectory,
-            environment: environment
-        )
-        guard let first = report.first else {
-            throw DiscoveryError.noDaemon
+        let started = ContinuousClock.now
+        do {
+            let report = try runStatusReport(
+                cliPath: cliPath,
+                homeDirectory: homeDirectory,
+                environment: environment
+            )
+            guard let first = report.first else {
+                throw DiscoveryError.noDaemon
+            }
+            let preferred = report.first { entry in
+                entry["isDefault"]?.boolValue == true
+            } ?? first
+            guard let path = preferred["socketPath"]?.stringValue, !path.isEmpty else {
+                throw DiscoveryError.badReport("entry without socketPath")
+            }
+            metrics?.record(
+                operation: .discover,
+                phase: .discovery,
+                outcome: .ok,
+                started: started
+            )
+            return path
+        } catch let error as DiscoveryError {
+            metrics?.record(
+                operation: .discover,
+                phase: .discovery,
+                outcome: outcome(for: error),
+                started: started
+            )
+            throw error
         }
-        let preferred = report.first { entry in
-            entry["isDefault"]?.boolValue == true
-        } ?? first
-        guard let path = preferred["socketPath"]?.stringValue, !path.isEmpty else {
-            throw DiscoveryError.badReport("entry without socketPath")
-        }
-        return path
     }
 
     // MARK: - Socket path cache (issue #183)
@@ -151,13 +169,26 @@ public enum DaemonDiscovery {
     public static func cachedSocketPath(
         cliPath: String = DaemonDiscovery.cliPath,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        metrics: DaemonRPCMetrics? = nil
     ) throws -> String {
-        let key = try cacheKey(
-            cliPath: cliPath,
-            homeDirectory: homeDirectory,
-            environment: environment
-        )
+        let keyStarted = ContinuousClock.now
+        let key: String
+        do {
+            key = try cacheKey(
+                cliPath: cliPath,
+                homeDirectory: homeDirectory,
+                environment: environment
+            )
+        } catch let error as DiscoveryError {
+            metrics?.record(
+                operation: .discover,
+                phase: .discovery,
+                outcome: outcome(for: error),
+                started: keyStarted
+            )
+            throw error
+        }
         if let cached = socketPathCache.path(forKey: key),
             FileManager.default.fileExists(atPath: cached)
         {
@@ -166,7 +197,8 @@ public enum DaemonDiscovery {
         let fresh = try socketPath(
             cliPath: cliPath,
             homeDirectory: homeDirectory,
-            environment: environment
+            environment: environment,
+            metrics: metrics
         )
         socketPathCache.setPath(fresh, forKey: key)
         return fresh
@@ -236,21 +268,31 @@ public enum DaemonDiscovery {
         timeout: TimeInterval = DaemonClient.handshakeTimeout,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment,
+        metrics: DaemonRPCMetrics? = nil,
         onEvent: ((DaemonEventFrame) -> Void)? = nil,
         onDisconnect: (() -> Void)? = nil
     ) throws -> DaemonClient {
         if let explicitSocketPath {
-            let client = DaemonClient(socketPath: explicitSocketPath, clientId: clientId)
+            let client = DaemonClient(
+                socketPath: explicitSocketPath,
+                clientId: clientId,
+                metrics: metrics
+            )
             try client.connect(timeout: timeout, onEvent: onEvent, onDisconnect: onDisconnect)
             return client
         }
         let stalePath = try cachedSocketPath(
             cliPath: cliPath,
             homeDirectory: homeDirectory,
-            environment: environment
+            environment: environment,
+            metrics: metrics
         )
         do {
-            let client = DaemonClient(socketPath: stalePath, clientId: clientId)
+            let client = DaemonClient(
+                socketPath: stalePath,
+                clientId: clientId,
+                metrics: metrics
+            )
             try client.connect(timeout: timeout, onEvent: onEvent, onDisconnect: onDisconnect)
             return client
         } catch {
@@ -262,10 +304,15 @@ public enum DaemonDiscovery {
             let freshPath = try cachedSocketPath(
                 cliPath: cliPath,
                 homeDirectory: homeDirectory,
-                environment: environment
+                environment: environment,
+                metrics: metrics
             )
             guard freshPath != stalePath else { throw error }
-            let client = DaemonClient(socketPath: freshPath, clientId: clientId)
+            let client = DaemonClient(
+                socketPath: freshPath,
+                clientId: clientId,
+                metrics: metrics
+            )
             try client.connect(timeout: timeout, onEvent: onEvent, onDisconnect: onDisconnect)
             return client
         }
@@ -278,7 +325,47 @@ public enum DaemonDiscovery {
     public static func statusReport(
         cliPath: String = DaemonDiscovery.cliPath,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        metrics: DaemonRPCMetrics? = nil
+    ) throws -> [JSONValue] {
+        let started = ContinuousClock.now
+        do {
+            let report = try runStatusReport(
+                cliPath: cliPath,
+                homeDirectory: homeDirectory,
+                environment: environment
+            )
+            metrics?.record(
+                operation: .discover,
+                phase: .discovery,
+                outcome: .ok,
+                started: started
+            )
+            return report
+        } catch let error as DiscoveryError {
+            metrics?.record(
+                operation: .discover,
+                phase: .discovery,
+                outcome: outcome(for: error),
+                started: started
+            )
+            throw error
+        }
+    }
+
+    private static func outcome(for error: DiscoveryError) -> DaemonRPCMetrics.Outcome {
+        switch error {
+        case .cliNotFound: return .cliNotFound
+        case .cliFailed: return .cliFailed
+        case .noDaemon: return .noDaemon
+        case .badReport: return .badReport
+        }
+    }
+
+    private static func runStatusReport(
+        cliPath: String,
+        homeDirectory: URL,
+        environment: [String: String]
     ) throws -> [JSONValue] {
         guard let executable = resolveCLI(
             cliPath: cliPath,

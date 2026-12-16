@@ -365,6 +365,7 @@ public final class FleetViewModel {
     @ObservationIgnored private var activeWakeTasks: [SidebarEntryID: (token: UUID, task: Task<Void, Never>)] = [:]
     private let now: @Sendable () -> Date
     private let turnLatencyTracer: TurnLatencyTracer?
+    @ObservationIgnored let rpcMetrics: DaemonRPCMetrics?
     @ObservationIgnored private var waitingTurnTraces: [WaitingTurnTrace] = []
     @ObservationIgnored private var activeTurnTrace: ActiveTurnTrace?
     @ObservationIgnored private var finishedTracedTurnInAgentRun = false
@@ -490,13 +491,15 @@ public final class FleetViewModel {
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         },
-        turnLatencyTracer: TurnLatencyTracer? = nil
+        turnLatencyTracer: TurnLatencyTracer? = nil,
+        rpcMetrics: DaemonRPCMetrics? = nil
     ) {
         self.store = store
         self.rosterService = rosterService
         self.attacher = attacher
         self.sender = sender
         self.turnLatencyTracer = turnLatencyTracer
+        self.rpcMetrics = rpcMetrics
         self.voiceRecorder = voiceRecorder
         self.voiceTranscriber = voiceTranscriber
         // The clip store follows the loaded state's voice clip settings
@@ -546,10 +549,19 @@ public final class FleetViewModel {
         stateStore: StateStore = StateStore(),
         cliPath: String = DaemonDiscovery.cliPath,
         socketPath: String? = nil,
-        isDemoMode: Bool = false
+        isDemoMode: Bool = false,
+        rpcMetrics: DaemonRPCMetrics? = nil,
+        userDefaults: UserDefaults = .standard
     ) -> FleetViewModel {
         let fleetFile = FleetFile(agentDirectory: agentDirectory)
-        let lister = DaemonSessionLister(cliPath: cliPath, socketPath: socketPath)
+        let resolvedRPCMetrics = isDemoMode
+            ? nil
+            : (rpcMetrics ?? DaemonRPCMetrics.makeFromUserDefaults(userDefaults))
+        let lister = DaemonSessionLister(
+            cliPath: cliPath,
+            socketPath: socketPath,
+            metrics: resolvedRPCMetrics
+        )
         let offlineLastActivity: @Sendable (String) -> Date? = { sessionId in
             let url = AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: agentDirectory)
             let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
@@ -560,11 +572,31 @@ public final class FleetViewModel {
             lister: lister,
             offlineLastActivity: offlineLastActivity
         )
-        let attacher = DaemonSessionAttacher(cliPath: cliPath, socketPath: socketPath)
-        let sender = DaemonSessionSender(cliPath: cliPath, socketPath: socketPath)
-        let creator = DaemonSessionCreator(cliPath: cliPath, socketPath: socketPath)
-        let statusController = DaemonStatusController(cliPath: cliPath, socketPath: socketPath)
-        let killer = DaemonSessionKiller(cliPath: cliPath, socketPath: socketPath)
+        let attacher = DaemonSessionAttacher(
+            cliPath: cliPath,
+            socketPath: socketPath,
+            metrics: resolvedRPCMetrics
+        )
+        let sender = DaemonSessionSender(
+            cliPath: cliPath,
+            socketPath: socketPath,
+            metrics: resolvedRPCMetrics
+        )
+        let creator = DaemonSessionCreator(
+            cliPath: cliPath,
+            socketPath: socketPath,
+            metrics: resolvedRPCMetrics
+        )
+        let statusController = DaemonStatusController(
+            cliPath: cliPath,
+            socketPath: socketPath,
+            metrics: resolvedRPCMetrics
+        )
+        let killer = DaemonSessionKiller(
+            cliPath: cliPath,
+            socketPath: socketPath,
+            metrics: resolvedRPCMetrics
+        )
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: agentDirectory).path
         }
@@ -579,7 +611,8 @@ public final class FleetViewModel {
             killer: killer,
             sessionPath: resolveSessionPath,
             isDemoMode: isDemoMode,
-            turnLatencyTracer: isDemoMode ? nil : TurnLatencyTracer()
+            turnLatencyTracer: isDemoMode ? nil : TurnLatencyTracer(),
+            rpcMetrics: resolvedRPCMetrics
         )
     }
 
@@ -665,10 +698,16 @@ public final class FleetViewModel {
     /// row counts for `list`, independent of which list is currently selected.
     /// Uses the same precedence as `rowStatusTint(for:)` (working overrides unread).
     public func tabCounts(for list: SidebarListKind) -> SidebarTabCounts {
+        tabTally(for: list, countOnline: false).switcher
+    }
+
+    private func tabTally(for list: SidebarListKind, countOnline: Bool) -> (switcher: SidebarTabCounts, online: Int) {
         let entries = presentedEntries(in: list)
         var attention = 0
         var running = 0
+        var online = 0
         for entry in entries {
+            if countOnline && entry.isOnline { online += 1 }
             switch rowStatusTint(for: entry) {
             case .running:
                 running += 1
@@ -678,7 +717,7 @@ public final class FleetViewModel {
                 break
             }
         }
-        return SidebarTabCounts(attention: attention, running: running, total: entries.count)
+        return (SidebarTabCounts(attention: attention, running: running, total: entries.count), online)
     }
 
     /// The visible list's selected row key (requirements/ui/sidebar.md).
@@ -851,6 +890,7 @@ public final class FleetViewModel {
         )
         self.refresher = refresher
         refresher.start()
+        rpcMetrics?.startExporting()
     }
 
     /// Stop periodic refreshes and detach from any attached session cleanly.
@@ -860,6 +900,7 @@ public final class FleetViewModel {
         refresher = nil
         teardownChildAttachment(resetConversation: false)
         teardownAttachment(resetConversation: false)
+        rpcMetrics?.stopExporting()
     }
 
     /// Quit path (#170): like `stop()`, but detaches both the viewed child
@@ -867,12 +908,16 @@ public final class FleetViewModel {
     /// polite `detach` frames are flushed to the daemon sockets before the
     /// process exits. `willTerminateNotification` has no time to run a
     /// scheduled `Task { await handle.detach() }`.
-    public func stopBlocking(detachTimeout: TimeInterval = 0.5) {
+    public func stopBlocking(
+        detachTimeout: TimeInterval = 0.5,
+        metricsFlushTimeout: TimeInterval = OTLPMetricsExporter.defaultQuitFlushTimeout
+    ) {
         isStarted = false
         refresher?.stop()
         refresher = nil
         teardownChildAttachment(resetConversation: false, detachTimeout: detachTimeout)
         teardownAttachment(resetConversation: false, detachTimeout: detachTimeout)
+        rpcMetrics?.flushAndStopBlocking(timeout: metricsFlushTimeout)
     }
 
     /// Trigger an immediate roster refresh outside the periodic timer.
@@ -4185,6 +4230,29 @@ public final class FleetViewModel {
 
         syncStatusActionState()
         syncAttachmentForSelection(forceReconnect: false)
+
+        // A failed refresh can project an unseen last-good row set above, but
+        // isn't a new observation. The metrics sink only builds counts when due.
+        if snapshot.failure == nil {
+            rpcMetrics?.sampleSidebarInventory {
+                let retained = SidebarInventory.retainedCounts(
+                    snapshot: snapshot,
+                    archivedKeys: state.archivedSessionKeys,
+                    visibleBots: activeBots,
+                    visibleSessions: presentedEntries(in: .sessions)
+                )
+                return SidebarInventory { list in
+                    let (counts, online) = tabTally(for: list, countOnline: true)
+                    return SidebarInventory.Counts(
+                        total: counts.total + retained[list, default: 0],
+                        visible: counts.total,
+                        online: online,
+                        running: counts.running,
+                        unread: counts.attention
+                    )
+                }
+            }
+        }
     }
 
     /// Recognize the same durable session across lists, never a bot name or a

@@ -340,17 +340,20 @@ public struct DaemonStatusController: SessionStatusController {
     public let socketPath: String?
     public let handshakeTimeout: TimeInterval
     public let requestTimeout: TimeInterval
+    public let metrics: DaemonRPCMetrics?
 
     public init(
         cliPath: String = DaemonDiscovery.cliPath,
         socketPath: String? = nil,
         handshakeTimeout: TimeInterval = DaemonClient.handshakeTimeout,
-        requestTimeout: TimeInterval = DaemonClient.requestTimeout
+        requestTimeout: TimeInterval = DaemonClient.requestTimeout,
+        metrics: DaemonRPCMetrics? = nil
     ) {
         self.cliPath = cliPath
         self.socketPath = socketPath
         self.handshakeTimeout = handshakeTimeout
         self.requestTimeout = requestTimeout
+        self.metrics = metrics
     }
 
     public func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
@@ -435,6 +438,7 @@ public struct DaemonStatusController: SessionStatusController {
         let cliPath = self.cliPath
         let explicitSocketPath = self.socketPath
         let handshakeTimeout = self.handshakeTimeout
+        let metrics = self.metrics
 
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -445,7 +449,8 @@ public struct DaemonStatusController: SessionStatusController {
                         cliPath: cliPath,
                         explicitSocketPath: explicitSocketPath,
                         clientId: "prime-fleet-status",
-                        timeout: handshakeTimeout
+                        timeout: handshakeTimeout,
+                        metrics: metrics
                     )
                     continuation.resume(returning: client)
                 } catch {
