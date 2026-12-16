@@ -177,18 +177,21 @@ public struct DaemonSessionSender: SessionSender {
     public let socketPath: String?
     public let handshakeTimeout: TimeInterval
     public let requestTimeout: TimeInterval
+    public let metrics: DaemonRPCMetrics?
     private let sideQuestionRuns = SideQuestionConnections()
 
     public init(
         cliPath: String = DaemonDiscovery.cliPath,
         socketPath: String? = nil,
         handshakeTimeout: TimeInterval = DaemonClient.handshakeTimeout,
-        requestTimeout: TimeInterval = DaemonClient.requestTimeout
+        requestTimeout: TimeInterval = DaemonClient.requestTimeout,
+        metrics: DaemonRPCMetrics? = nil
     ) {
         self.cliPath = cliPath
         self.socketPath = socketPath
         self.handshakeTimeout = handshakeTimeout
         self.requestTimeout = requestTimeout
+        self.metrics = metrics
     }
 
     public func send(activeSessionId: String, message: String, mode: SendMode) async throws {
@@ -322,6 +325,7 @@ public struct DaemonSessionSender: SessionSender {
         let cliPath = self.cliPath
         let explicitSocketPath = self.socketPath
         let handshakeTimeout = self.handshakeTimeout
+        let metrics = self.metrics
 
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -333,6 +337,7 @@ public struct DaemonSessionSender: SessionSender {
                         explicitSocketPath: explicitSocketPath,
                         clientId: "prime-fleet-send",
                         timeout: handshakeTimeout,
+                        metrics: metrics,
                         onEvent: onEvent,
                         onDisconnect: onDisconnect
                     )

@@ -186,15 +186,18 @@ public struct DaemonSessionLister: SessionLister {
     /// Skip discovery and use this socket path directly (tests).
     public let socketPath: String?
     public let listTimeout: TimeInterval
+    public let metrics: DaemonRPCMetrics?
 
     public init(
         cliPath: String = DaemonDiscovery.cliPath,
         socketPath: String? = nil,
-        listTimeout: TimeInterval = DaemonClient.requestTimeout
+        listTimeout: TimeInterval = DaemonClient.requestTimeout,
+        metrics: DaemonRPCMetrics? = nil
     ) {
         self.cliPath = cliPath
         self.socketPath = socketPath
         self.listTimeout = listTimeout
+        self.metrics = metrics
     }
 
     public func listSessions() async throws -> [DaemonSessionInfo] {
@@ -206,6 +209,7 @@ public struct DaemonSessionLister: SessionLister {
         let cliPath = self.cliPath
         let explicitSocketPath = self.socketPath
         let listTimeout = self.listTimeout
+        let metrics = self.metrics
         let client: DaemonClient = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -219,7 +223,8 @@ public struct DaemonSessionLister: SessionLister {
                         cliPath: cliPath,
                         explicitSocketPath: explicitSocketPath,
                         clientId: "prime-fleet-roster",
-                        timeout: min(listTimeout, DaemonClient.handshakeTimeout)
+                        timeout: min(listTimeout, DaemonClient.handshakeTimeout),
+                        metrics: metrics
                     )
                     continuation.resume(returning: client)
                 } catch {

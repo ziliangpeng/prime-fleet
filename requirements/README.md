@@ -93,7 +93,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [system/subagents.md](system/subagents.md) | Tree model, status axes, durations, attention rule, child attach |
 | [system/voice.md](system/voice.md) | Audio capture, clip store, transcription, delivery, retention, credentials |
 | [system/side-questions.md](system/side-questions.md) | Side-question wire protocol, thread state, isolation from main transcript |
-| [system/diagnostics.md](system/diagnostics.md) | Turn latency trace log, matching, allowed fields |
+| [system/diagnostics.md](system/diagnostics.md) | Turn latency trace log, opt-in app metrics, allowed fields |
 
 ### History (`history/`)
 

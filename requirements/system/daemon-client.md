@@ -77,3 +77,4 @@ None.
 - [sending](sending.md) — dispatches `prompt` commands over `DaemonClient`.
 - [conversation-model](conversation-model.md) — projects attach snapshots and live events.
 - [subagents](subagents.md) — attaches a viewed child only while viewed and detaches on leaving.
+- [diagnostics](diagnostics.md) — defines the content-free cumulative OTLP/HTTP RPC phase metrics recorded by `DaemonClient` and `DaemonDiscovery`.

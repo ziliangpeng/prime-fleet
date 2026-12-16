@@ -60,17 +60,20 @@ public struct DaemonSessionAttacher: SessionAttacher {
     public let socketPath: String?
     public let handshakeTimeout: TimeInterval
     public let attachTimeout: TimeInterval
+    public let metrics: DaemonRPCMetrics?
 
     public init(
         cliPath: String = DaemonDiscovery.cliPath,
         socketPath: String? = nil,
         handshakeTimeout: TimeInterval = DaemonClient.handshakeTimeout,
-        attachTimeout: TimeInterval = DaemonClient.requestTimeout
+        attachTimeout: TimeInterval = DaemonClient.requestTimeout,
+        metrics: DaemonRPCMetrics? = nil
     ) {
         self.cliPath = cliPath
         self.socketPath = socketPath
         self.handshakeTimeout = handshakeTimeout
         self.attachTimeout = attachTimeout
+        self.metrics = metrics
     }
 
     public func attach(
@@ -83,6 +86,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
         let cliPath = self.cliPath
         let explicitSocketPath = self.socketPath
         let handshakeTimeout = self.handshakeTimeout
+        let metrics = self.metrics
 
         let client: DaemonClient = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -94,6 +98,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
                         explicitSocketPath: explicitSocketPath,
                         clientId: "prime-fleet-view",
                         timeout: handshakeTimeout,
+                        metrics: metrics,
                         onEvent: { frame in
                             guard !frame.type.hasPrefix("session_snapshot_") else { return }
                             gate.receiveEvent(frame)

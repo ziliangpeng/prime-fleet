@@ -58,6 +58,7 @@ public final class DaemonClient: @unchecked Sendable {
     public let socketPath: String
 
     private let clientId: String
+    private let metrics: DaemonRPCMetrics?
     private var nextRequestId = 0
     private let queue = DispatchQueue(label: "fleet.daemon-client")
     /// Serializes `writeAll` calls only. The main queue must never host a
@@ -88,10 +89,12 @@ public final class DaemonClient: @unchecked Sendable {
 
     public init(
         socketPath: String,
-        clientId: String = "prime-fleet"
+        clientId: String = "prime-fleet",
+        metrics: DaemonRPCMetrics? = nil
     ) {
         self.socketPath = socketPath
         self.clientId = clientId + ":" + UUID().uuidString
+        self.metrics = metrics
     }
 
     deinit {
@@ -111,11 +114,24 @@ public final class DaemonClient: @unchecked Sendable {
         onEvent: ((DaemonEventFrame) -> Void)? = nil,
         onDisconnect: (() -> Void)? = nil
     ) throws {
+        let socketConnectStarted = ContinuousClock.now
         if queue.sync(execute: { readerStarted }) {
+            metrics?.record(
+                operation: .connect,
+                phase: .socketConnect,
+                outcome: .protocolError,
+                started: socketConnectStarted
+            )
             throw ClientError.reusedClient
         }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
+            metrics?.record(
+                operation: .connect,
+                phase: .socketConnect,
+                outcome: .connectFailed,
+                started: socketConnectStarted
+            )
             throw ClientError.connectFailed(socketPath)
         }
         #if canImport(Darwin)
@@ -128,6 +144,12 @@ public final class DaemonClient: @unchecked Sendable {
         let pathBytes = Array(socketPath.utf8)
         guard pathBytes.count < MemoryLayout.size(ofValue: address.sun_path) else {
             close(fd)
+            metrics?.record(
+                operation: .connect,
+                phase: .socketConnect,
+                outcome: .connectFailed,
+                started: socketConnectStarted
+            )
             throw ClientError.connectFailed(socketPath)
         }
         withUnsafeMutableBytes(of: &address.sun_path) { buffer in
@@ -143,8 +165,22 @@ public final class DaemonClient: @unchecked Sendable {
         }
         guard connected == 0 else {
             close(fd)
+            metrics?.record(
+                operation: .connect,
+                phase: .socketConnect,
+                outcome: .connectFailed,
+                started: socketConnectStarted
+            )
             throw ClientError.connectFailed(socketPath)
         }
+        let handshakeStarted = ContinuousClock.now
+        metrics?.record(
+            operation: .connect,
+            phase: .socketConnect,
+            outcome: .ok,
+            started: socketConnectStarted,
+            ended: handshakeStarted
+        )
 
         queue.sync {
             closed = false
@@ -160,20 +196,44 @@ public final class DaemonClient: @unchecked Sendable {
         do {
             helloFrame = try readLine(timeout: timeout)
         } catch ReadError.timeout {
+            metrics?.record(
+                operation: .connect,
+                phase: .helloHandshake,
+                outcome: .timeout,
+                started: handshakeStarted
+            )
             disconnect()
             throw ClientError.handshakeTimeout
         } catch {
+            metrics?.record(
+                operation: .connect,
+                phase: .helloHandshake,
+                outcome: .connectionClosed,
+                started: handshakeStarted
+            )
             disconnect()
             throw ClientError.connectionClosed
         }
         guard let line = DaemonLine.decode(line: helloFrame),
             case let .hello(value) = line
         else {
+            metrics?.record(
+                operation: .connect,
+                phase: .helloHandshake,
+                outcome: .protocolError,
+                started: handshakeStarted
+            )
             disconnect()
             throw ClientError.handshakeTimeout
         }
         let name = value["protocol"]?["name"]?.stringValue ?? ""
         guard name == daemonProtocolName else {
+            metrics?.record(
+                operation: .connect,
+                phase: .helloHandshake,
+                outcome: .protocolError,
+                started: handshakeStarted
+            )
             disconnect()
             throw ClientError.unknownProtocol(name)
         }
@@ -194,6 +254,12 @@ public final class DaemonClient: @unchecked Sendable {
             return true
         }
         guard spawnReader else {
+            metrics?.record(
+                operation: .connect,
+                phase: .helloHandshake,
+                outcome: .protocolError,
+                started: handshakeStarted
+            )
             disconnect()
             throw ClientError.reusedClient
         }
@@ -202,6 +268,12 @@ public final class DaemonClient: @unchecked Sendable {
         }
         thread.name = "fleet-daemon-reader"
         thread.start()
+        metrics?.record(
+            operation: .connect,
+            phase: .helloHandshake,
+            outcome: .ok,
+            started: handshakeStarted
+        )
     }
 
     /// Register an additional event observer. Returns a token for `removeEventObserver`.
@@ -260,6 +332,7 @@ public final class DaemonClient: @unchecked Sendable {
             ),
             timeout: timeout
         )
+        let snapshotStarted = ContinuousClock.now
         lock.withLock {
             latestState = assembler.applyAttachResponse(data)
         }
@@ -269,17 +342,51 @@ public final class DaemonClient: @unchecked Sendable {
             let state = lock.withLock { latestState }
             switch state {
             case let .completed(snapshot):
+                metrics?.record(
+                    operation: .attach,
+                    phase: .attachSnapshot,
+                    outcome: .ok,
+                    started: snapshotStarted
+                )
                 return snapshot
             case let .failed(reason):
+                metrics?.record(
+                    operation: .attach,
+                    phase: .attachSnapshot,
+                    outcome: .snapshotFailed,
+                    started: snapshotStarted
+                )
                 throw ClientError.snapshotFailed(reason)
             case .waitingForStream:
                 if isClosed {
+                    metrics?.record(
+                        operation: .attach,
+                        phase: .attachSnapshot,
+                        outcome: .connectionClosed,
+                        started: snapshotStarted
+                    )
                     throw ClientError.connectionClosed
                 }
                 if Date() >= deadline {
+                    metrics?.record(
+                        operation: .attach,
+                        phase: .attachSnapshot,
+                        outcome: .timeout,
+                        started: snapshotStarted
+                    )
                     throw ClientError.requestTimeout("attach_snapshot")
                 }
-                try await Task.sleep(nanoseconds: 10_000_000)
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                } catch {
+                    metrics?.record(
+                        operation: .attach,
+                        phase: .attachSnapshot,
+                        outcome: .cancelled,
+                        started: snapshotStarted
+                    )
+                    throw error
+                }
             }
         }
     }
@@ -453,6 +560,8 @@ public final class DaemonClient: @unchecked Sendable {
         _ command: DaemonCommand,
         timeout: TimeInterval = DaemonClient.requestTimeout
     ) async throws -> DaemonResponse {
+        let operation = DaemonRPCMetrics.Operation(command: command)
+        let started = ContinuousClock.now
         let id: String
         let envelopeLine: String
         do {
@@ -468,6 +577,12 @@ public final class DaemonClient: @unchecked Sendable {
                 return (envelope.id, String(decoding: data, as: UTF8.self))
             }
         } catch {
+            metrics?.record(
+                operation: operation,
+                phase: .rpc,
+                outcome: .protocolError,
+                started: started
+            )
             throw ClientError.connectionClosed
         }
         var frame = Data(envelopeLine.utf8)
@@ -479,12 +594,23 @@ public final class DaemonClient: @unchecked Sendable {
         // socket whose buffer is full) cannot also block event dispatch and
         // every other caller of the queue, while whole lines still reach the
         // socket one at a time (#60).
-        let fd = try queue.sync { () -> Int32 in
-            guard !closed, socketFD >= 0 else {
-                throw ClientError.connectionClosed
+        let fd: Int32
+        do {
+            fd = try queue.sync { () -> Int32 in
+                guard !closed, socketFD >= 0 else {
+                    throw ClientError.connectionClosed
+                }
+                pending[id] = slot
+                return socketFD
             }
-            pending[id] = slot
-            return socketFD
+        } catch {
+            metrics?.record(
+                operation: operation,
+                phase: .rpc,
+                outcome: .connectionClosed,
+                started: started
+            )
+            throw error
         }
         if !writeQueue.sync(execute: { writeAll(fd: fd, data: frame) }) {
             _ = queue.sync { () -> Bool in
@@ -494,6 +620,12 @@ public final class DaemonClient: @unchecked Sendable {
                 }
                 return false
             }
+            metrics?.record(
+                operation: operation,
+                phase: .rpc,
+                outcome: .writeFailed,
+                started: started
+            )
             throw ClientError.connectionClosed
         }
 
@@ -501,8 +633,22 @@ public final class DaemonClient: @unchecked Sendable {
         while true {
             if let result = slot.take() {
                 switch result {
-                case let .success(response): return response
-                case let .failure(error): throw error
+                case let .success(response):
+                    metrics?.record(
+                        operation: operation,
+                        phase: .rpc,
+                        outcome: response.success ? .ok : .daemonRefusal,
+                        started: started
+                    )
+                    return response
+                case let .failure(error):
+                    metrics?.record(
+                        operation: operation,
+                        phase: .rpc,
+                        outcome: .connectionClosed,
+                        started: started
+                    )
+                    throw error
                 }
             }
             if Date() >= deadline {
@@ -514,12 +660,28 @@ public final class DaemonClient: @unchecked Sendable {
                     return false
                 }
                 if dropped {
+                    metrics?.record(
+                        operation: operation,
+                        phase: .rpc,
+                        outcome: .timeout,
+                        started: started
+                    )
                     throw ClientError.requestTimeout(command.type)
                 }
                 // The slot was resolved concurrently; loop once more.
                 continue
             }
-            try await Task.sleep(nanoseconds: 10_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            } catch {
+                metrics?.record(
+                    operation: operation,
+                    phase: .rpc,
+                    outcome: .cancelled,
+                    started: started
+                )
+                throw error
+            }
         }
     }
 
