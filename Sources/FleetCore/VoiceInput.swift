@@ -56,6 +56,10 @@ public enum VoiceInputError: LocalizedError, Equatable {
     case targetMissing
     /// The row was mid-send or mid-wake when the transcript was ready.
     case sendBusy
+    /// The daemon accepted the batch, but the local index update failed.
+    case acceptedBatchNotSaved
+    /// The recording was saved, but its transcript could not be saved.
+    case transcriptNotSaved
     /// The endpoint errored, returned a bad status, or an unparseable body.
     case transcriptionFailed(String)
     /// The endpoint transcribed the clip to blank text.
@@ -75,6 +79,11 @@ public enum VoiceInputError: LocalizedError, Equatable {
             return "The row this recording was made for is gone."
         case .sendBusy:
             return "The row was busy sending or waking — the transcript was not delivered."
+        case .acceptedBatchNotSaved:
+            return "Voice clips were sent, but their sent status could not be saved. "
+                + "If they appear unsent after restarting, check the conversation before sending again."
+        case .transcriptNotSaved:
+            return "Could not save the voice transcript. The recording was kept; use Retry to transcribe it again."
         case .transcriptionFailed(let why):
             return "Transcription failed: \(why)"
         case .emptyTranscription:

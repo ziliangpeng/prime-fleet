@@ -31,6 +31,8 @@ struct QuietInstrumentComposerView: View {
     @State private var liveWave: [CGFloat] = []
     /// Whether the mic button is hovered (its hover wash).
     @State private var isMicHovered = false
+    /// Whether the multi-clip voice toggle is hovered.
+    @State private var isMultiClipHovered = false
 
     private var draftBinding: Binding<String> {
         Binding(
@@ -41,11 +43,28 @@ struct QuietInstrumentComposerView: View {
 
     private var isWaking: Bool { viewModel.isWaking(entry.key) }
     private var isSending: Bool { viewModel.isSending(entry.key) }
-    private var canSend: Bool { viewModel.canSendDraft(for: entry.key) }
+    private var unsentVoiceClips: [VoiceClipItem] {
+        guard !viewModel.isInlineSideQuestionComposerActive else { return [] }
+        return viewModel.unsentVoiceClips(for: entry.key)
+    }
+    private var canSendUnsentVoiceClips: Bool {
+        !viewModel.isInlineSideQuestionComposerActive
+            && viewModel.canSendUnsentVoiceClips(for: entry.key)
+    }
+    private var composerSubmitAction: ComposerSubmitAction {
+        viewModel.composerSubmitAction(for: entry.key)
+    }
+    private var canSubmitComposer: Bool { composerSubmitAction != .none }
 
     private var isRecording: Bool {
         if case .recording = viewModel.voiceInputState { return true }
         return false
+    }
+
+    /// Whether a recording is running for a main destination (not BTW);
+    /// the Multi toggle decides that recording's disposition at Stop.
+    private var isRecordingMainVoice: Bool {
+        isRecording && !viewModel.isRecordingSideQuestion
     }
 
     private var recordingStartedAt: Date? {
@@ -86,6 +105,9 @@ struct QuietInstrumentComposerView: View {
 
             SideQuestionInlineCard(viewModel: viewModel)
             SideQuestionComposerContext(viewModel: viewModel)
+            if !unsentVoiceClips.isEmpty {
+                unsentVoiceClipsBar
+            }
             composerCard
 
             QuietInstrumentStatusLine(context: context, entry: entry)
@@ -216,9 +238,18 @@ struct QuietInstrumentComposerView: View {
                 .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
             }
 
+            // The Multi toggle stays visible and usable during a main
+            // recording: switching it mid-recording decides whether the
+            // clip in flight is kept as an unsent draft or auto-sent when
+            // Stop is pressed. It stays hidden while recording to BTW and
+            // in the inline BTW composer, which never produce main clips.
+            if !viewModel.isInlineSideQuestionComposerActive && !viewModel.isRecordingSideQuestion {
+                multiClipToggleButton
+            }
+
             // The mic / stop button keeps this trailing slot in both states
             // (issue #155): while a recording runs it stays visible as the
-            // red stop-and-send control right next to the recording row.
+            // red stop control right next to the recording row.
             micButton
 
             if !isRecording {
@@ -321,11 +352,7 @@ struct QuietInstrumentComposerView: View {
         )
         .foregroundStyle(isRecording ? Color.white : QuietInstrumentPalette.ink2)
         .disabled(!isRecording && (isWaking || isSending))
-        .help(
-            isRecording
-                ? "Stop recording, keep the clip, and send its transcript"
-                : "Record a voice message, transcribe it, and send it (Tab, then Space)"
-        )
+        .help(micHelpText)
         .onHover { isMicHovered = $0 }
         .padding(1)
         .contentShape(Rectangle())
@@ -342,10 +369,128 @@ struct QuietInstrumentComposerView: View {
         }
     }
 
+    private var micHelpText: String {
+        if isRecording {
+            if viewModel.isRecordingSideQuestion {
+                return "Stop recording and send to side question"
+            }
+            if viewModel.isMultiClipVoiceMode {
+                return "Stop recording and keep clip as an unsent draft"
+            }
+            return "Stop recording, keep the clip, and send its transcript"
+        }
+        if viewModel.isMultiClipVoiceMode {
+            return "Record a voice clip to add to unsent drafts (Tab, then Space)"
+        }
+        return "Record a voice message, transcribe it, and send it (Tab, then Space)"
+    }
+
     private var micBackground: Color {
         if isRecording { return QuietInstrumentPalette.red }
         if isMicHovered { return QuietInstrumentPalette.hover }
         return .clear
+    }
+
+    private var multiClipHelpText: String {
+        let isOn = viewModel.isMultiClipVoiceMode
+        if isRecordingMainVoice {
+            return isOn
+                ? "Multi-clip voice mode on: this recording will be kept as an unsent draft when stopped"
+                : "Multi-clip voice mode off: turn on to keep this recording as an unsent draft instead of auto-sending it"
+        }
+        return isOn
+            ? "Multi-clip voice mode on: record multiple clips as unsent drafts, then click Send"
+            : "Multi-clip voice mode off: click to record multiple clips before sending"
+    }
+
+    private var multiClipToggleButton: some View {
+        let isOn = viewModel.isMultiClipVoiceMode
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Button {
+            viewModel.toggleMultiClipVoiceMode()
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "square.stack")
+                    .font(.system(size: 10.5, weight: .medium))
+                Text("Multi")
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .foregroundStyle(isOn ? QuietInstrumentPalette.accent : QuietInstrumentPalette.ink3)
+            .padding(.horizontal, 7)
+            .frame(height: 30)
+            .background(
+                isOn
+                    ? QuietInstrumentPalette.accentSoft
+                    : (isMultiClipHovered ? QuietInstrumentPalette.hover : Color.clear),
+                in: shape
+            )
+            .overlay(
+                shape.strokeBorder(
+                    isOn ? QuietInstrumentPalette.accentLine : QuietInstrumentPalette.line,
+                    lineWidth: 1
+                )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isMultiClipHovered = $0 }
+        .help(multiClipHelpText)
+        .accessibilityLabel(isOn ? "Disable multi-clip voice mode" : "Enable multi-clip voice mode")
+    }
+
+    private var unsentVoiceClipsBar: some View {
+        let total = unsentVoiceClips.count
+        let readyCount = unsentVoiceClips.filter(\.isReadyToSend).count
+        let hasTranscribing = unsentVoiceClips.contains(where: \.isTranscribing)
+        let clipNoun = total == 1 ? "clip" : "clips"
+        let statusText: String = {
+            if hasTranscribing {
+                return "\(total) unsent voice \(clipNoun) · transcribing…"
+            }
+            if readyCount > 0 {
+                return "\(readyCount) unsent voice \(readyCount == 1 ? "clip" : "clips") ready"
+            }
+            return "\(total) unsent voice \(clipNoun) · retry failed clip"
+        }()
+        return HStack(spacing: 8) {
+            QuietPill(text: "Multi-clip", tone: .accent)
+            Text(statusText)
+                .font(.system(size: 11.5))
+                .foregroundStyle(QuietInstrumentPalette.ink2)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Button {
+                let targetKey = entry.key
+                Task { await viewModel.sendUnsentVoiceClips(for: targetKey) }
+            } label: {
+                Text(readyCount > 1 ? "Send \(readyCount) clips" : "Send clip")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(QuietInstrumentPalette.accent)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(canSendUnsentVoiceClips ? 1 : 0.4)
+            .disabled(!canSendUnsentVoiceClips)
+            .help("Join unsent voice transcripts in recording order and send as one message")
+            .accessibilityLabel("Send unsent voice clips")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(QuietInstrumentPalette.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(QuietInstrumentPalette.cardLine, lineWidth: 1)
+        )
+        .padding(.bottom, 6)
     }
 
     /// The OK quick-reply button (issue #187): sends `OK` as steer without
@@ -401,9 +546,13 @@ struct QuietInstrumentComposerView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(viewModel.isInlineSideQuestionComposerActive ? SideQuestionPalette.accent : QuietInstrumentPalette.accent)
         )
-        .opacity(canSend ? 1 : 0.4)
-        .disabled(!canSend)
-        .help(isWaking ? "Waking…" : "Send (↩)")
+        .opacity(canSubmitComposer ? 1 : 0.4)
+        .disabled(!canSubmitComposer)
+        .help(
+            isWaking
+                ? "Waking…"
+                : (composerSubmitAction == .sendUnsentVoiceClips ? "Send unsent voice clips (↩)" : "Send (↩)")
+        )
     }
 
     // MARK: - Recording row
@@ -593,10 +742,10 @@ struct QuietInstrumentComposerView: View {
     }
 
     private func submit(_ mode: SendMode) {
-        guard canSend else { return }
         let targetKey = entry.key
+        guard viewModel.composerSubmitAction(for: targetKey) != .none else { return }
         Task {
-            await viewModel.sendMessage(for: targetKey, mode: mode)
+            await viewModel.submitComposer(for: targetKey, mode: mode)
         }
     }
 

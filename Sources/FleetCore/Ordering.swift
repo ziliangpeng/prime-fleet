@@ -206,8 +206,8 @@ public struct AppState: Equatable, Sendable {
     /// `<state-dir>/voice-clips` directory. A leading `~/` expands against
     /// the current user's home directory.
     public var voiceClipsDirectory: String?
-    /// Optional voice clip retention cap (issue #169), `>= 1`. `nil` means
-    /// `VoiceClipStore.defaultMaxClips` (200).
+    /// Optional voice clip history cap (issue #169), `>= 1`. Unsent drafts
+    /// are exempt. `nil` means `VoiceClipStore.defaultMaxClips`.
     public var voiceClipsMaxCount: Int?
     /// Agent Effort keyed by durable session id (sidebar key when unavailable).
     public var agentEffortBySession: [String: AgentEffort]

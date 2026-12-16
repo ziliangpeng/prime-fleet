@@ -1048,64 +1048,111 @@ private struct QuietVoiceClipBubble: View {
         return min(1, max(0, player.currentTime / player.duration))
     }
 
+    private var bubbleShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 18,
+            bottomLeadingRadius: 18,
+            bottomTrailingRadius: 5,
+            topTrailingRadius: 18
+        )
+    }
+
     var body: some View {
         HStack {
             Spacer(minLength: 60)
-            HStack(spacing: 10) {
-                Button {
-                    player.toggle(clip: clip)
-                } label: {
-                    Image(systemName: isThisClipPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(QuietInstrumentPalette.accent)
-                        .frame(width: 30, height: 30)
-                        .background(
-                            Circle().fill(Color.white.opacity(0.95))
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(isThisClipPlaying ? "Pause the clip" : "Play the clip")
-
-                waveform
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(durationLabel)
-                        .font(.system(size: 11))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    if clip.isTranscribing || clip.canRetryTranscription {
-                        VoiceClipTranscriptionStatus(clip: clip, retryColor: Color.white, onRetry: onRetryVoiceClip)
-                            .font(.system(size: 10))
-                            .foregroundStyle(Color.white.opacity(0.7))
-                    } else if let transcription = clip.transcriptionDuration {
-                        Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
-                            .font(.system(size: 10))
-                            .opacity(0.7)
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Button {
+                        player.toggle(clip: clip)
+                    } label: {
+                        Image(systemName: isThisClipPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(clip.isUnsent ? Color.white : QuietInstrumentPalette.accent)
+                            .frame(width: 30, height: 30)
+                            .background(
+                                Circle().fill(
+                                    clip.isUnsent
+                                        ? QuietInstrumentPalette.accent
+                                        : Color.white.opacity(0.95)
+                                )
+                            )
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .help(isThisClipPlaying ? "Pause the clip" : "Play the clip")
+
+                    waveform
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(durationLabel)
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .foregroundStyle(clip.isUnsent ? QuietInstrumentPalette.ink : .white)
+                                .lineLimit(1)
+                            if clip.isUnsent {
+                                Text("Unsent")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(QuietInstrumentPalette.amber)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(QuietInstrumentPalette.amberSoft))
+                                    .lineLimit(1)
+                            }
+                        }
+                        if clip.isTranscribing || clip.canRetryTranscription {
+                            VoiceClipTranscriptionStatus(
+                                clip: clip,
+                                retryColor: clip.isUnsent ? QuietInstrumentPalette.accent : Color.white,
+                                onRetry: onRetryVoiceClip
+                            )
+                            .font(.system(size: 10))
+                            .foregroundStyle(
+                                clip.isUnsent ? QuietInstrumentPalette.ink2 : Color.white.opacity(0.7)
+                            )
+                        } else if let transcription = clip.transcriptionDuration {
+                            Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
+                                .font(.system(size: 10))
+                                .foregroundStyle(
+                                    clip.isUnsent ? QuietInstrumentPalette.ink2 : Color.white.opacity(0.7)
+                                )
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
+                if clip.isUnsent,
+                    let transcript = clip.transcript?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !transcript.isEmpty
+                {
+                    Text(transcript)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(QuietInstrumentPalette.ink)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 4)
                 }
             }
             .padding(.leading, 8)
             .padding(.trailing, 14)
             .padding(.vertical, 8)
             .background(
-                UnevenRoundedRectangle(
-                    topLeadingRadius: 18,
-                    bottomLeadingRadius: 18,
-                    bottomTrailingRadius: 5,
-                    topTrailingRadius: 18
+                bubbleShape.fill(
+                    clip.isUnsent ? QuietInstrumentPalette.accentSoft : QuietInstrumentPalette.accent
                 )
-                .fill(QuietInstrumentPalette.accent)
+            )
+            .overlay(
+                bubbleShape.strokeBorder(
+                    clip.isUnsent ? QuietInstrumentPalette.accentLine : Color.clear,
+                    lineWidth: 1
+                )
             )
             .frame(minWidth: 280)
             .frame(maxWidth: bubbleMaxWidth, alignment: .trailing)
         }
     }
 
-    /// The 24-bar waveform: played bars solid white, the rest white at 40%;
+    /// The 24-bar waveform: played bars solid, the rest dimmed;
     /// a click or short drag seeks to that fraction of the clip.
     private var waveform: some View {
         let width = CGFloat(clip.waveform.count)
@@ -1129,9 +1176,11 @@ private struct QuietVoiceClipBubble: View {
     }
 
     private func barColor(at index: Int) -> Color {
-        guard !clip.waveform.isEmpty else { return Color.white.opacity(0.4) }
+        let played = clip.isUnsent ? QuietInstrumentPalette.accent : Color.white
+        let unplayed = clip.isUnsent ? QuietInstrumentPalette.accent.opacity(0.35) : Color.white.opacity(0.4)
+        guard !clip.waveform.isEmpty else { return unplayed }
         let progress = playbackFraction * Double(clip.waveform.count)
-        return Double(index) < progress ? Color.white : Color.white.opacity(0.4)
+        return Double(index) < progress ? played : unplayed
     }
 
     private var durationLabel: String {

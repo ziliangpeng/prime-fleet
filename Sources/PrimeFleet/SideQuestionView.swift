@@ -53,7 +53,11 @@ struct SideQuestionComposerContext: View {
 
     var body: some View {
         if case .recording = viewModel.voiceInputState {
-            Text(viewModel.isRecordingSideQuestion ? "Recording → BTW" : "Recording → Main")
+            Text(
+                viewModel.isRecordingSideQuestion
+                    ? "Recording → BTW"
+                    : (viewModel.isMultiClipVoiceMode ? "Recording → Multi-clip (unsent)" : "Recording → Main")
+            )
                 .font(.caption)
                 .foregroundStyle(viewModel.isRecordingSideQuestion ? SideQuestionPalette.ink : .secondary)
                 .padding(.horizontal, 7)

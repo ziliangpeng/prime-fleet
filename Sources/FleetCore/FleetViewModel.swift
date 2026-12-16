@@ -53,7 +53,7 @@
 /// pressed on — never touching the user's unsent draft.
 ///
 /// Issue #127 turns each recording into a playable voice clip bubble: the
-/// WAV is saved into a `VoiceClipStore` (bounded, restart-surviving), the
+/// WAV is saved into a `VoiceClipStore` with retained clip history, the
 /// clip appears in the chat at once with duration and waveform, the input
 /// bar returns to idle immediately, and transcription runs silently in the
 /// background — recording the elapsed time on the clip and delivering the
@@ -91,6 +91,14 @@ public enum ConversationConnectionState: Equatable, Sendable {
     case attached
     case reconnecting(String)
     case error(String)
+}
+
+/// Shared composer submission action for the Send button, its tooltip, and
+/// Return / Option+Return key submission.
+public enum ComposerSubmitAction: Equatable, Sendable {
+    case none
+    case sendDraft
+    case sendUnsentVoiceClips
 }
 
 @MainActor
@@ -196,8 +204,11 @@ public final class FleetViewModel {
     /// at start, so the clip and its transcript go to the row the mic was
     /// pressed on even if the user switches rows while speaking.
     public private(set) var voiceInputState: VoiceInputState = .idle
-    /// Error of the last voice input (missing config, recording failure,
-    /// empty transcript, transcription or auto-send failure); shown inline
+    /// When true, main-conversation voice recordings transcribe into unsent
+    /// clips held for an explicit batch Send; when false (default), each
+    /// single clip transcribes and auto-sends as before.
+    public private(set) var isMultiClipVoiceMode: Bool = false
+    /// Error of the last voice input or its local persistence; shown inline
     /// under the composer with a dismiss button (issue #115).
     public private(set) var voiceInputError: String?
     /// Recording engine behind the mic button (issue #115); injected so
@@ -433,6 +444,12 @@ public final class FleetViewModel {
 
     // Even a legacy clip's active retry belongs to the session that started it.
     private var transcribingVoiceClips: [String: VoiceTranscriptionAttempt] = [:]
+    /// In-flight multi-clip batch sends keyed by durable session ID -> clip IDs being sent.
+    private var inFlightVoiceBatchSends: [String: Set<String>] = [:]
+    // Accepted clip IDs whose sent state has not been committed to disk yet.
+    private var unpersistedAcceptedVoiceClipIDs: Set<String> = []
+    // Local transcript write failures that may not be recorded in the index.
+    private var unsavedVoiceTranscriptIDs: Set<String> = []
     private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
@@ -1253,6 +1270,46 @@ public final class FleetViewModel {
         return canSendDraft(for: key)
     }
 
+    /// Single source of truth for the composer Send button, its tooltip, and
+    /// Return / Option+Return submission. Falling back to unsent multi-clip
+    /// voice drafts requires an empty (trimmed) text draft in main-composer
+    /// mode — never inline BTW mode and never a non-empty draft whose own send
+    /// is currently blocked (for example `/btw <question>` while a side
+    /// question is already running).
+    public func composerSubmitAction(for key: String) -> ComposerSubmitAction {
+        guard !isViewingSubagentChild else { return .none }
+        if canSendDraft(for: key) {
+            return .sendDraft
+        }
+        guard !(key == selectedKey && isInlineSideQuestionComposerActive) else {
+            return .none
+        }
+        let isDraftEmpty = draft(for: key)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+        guard isDraftEmpty, canSendUnsentVoiceClips(for: key) else {
+            return .none
+        }
+        return .sendUnsentVoiceClips
+    }
+
+    /// Dispatch a composer submission (Return, Option+Return, or composer Send
+    /// button) through `composerSubmitAction(for:)`.
+    public func submitComposer(
+        for targetKey: String? = nil,
+        mode: SendMode = .steer
+    ) async {
+        guard let key = targetKey ?? selectedKey else { return }
+        switch composerSubmitAction(for: key) {
+        case .none:
+            return
+        case .sendDraft:
+            await sendMessage(for: key, mode: mode)
+        case .sendUnsentVoiceClips:
+            await sendUnsentVoiceClips(for: key, mode: mode)
+        }
+    }
+
     /// Submit the selected row's current draft through the daemon.
     public func sendMessage(mode: SendMode = .steer) async {
         guard let key = selectedKey else { return }
@@ -1656,6 +1713,130 @@ public final class FleetViewModel {
 
     // MARK: - Voice input actions (issue #115)
 
+    public func toggleMultiClipVoiceMode() {
+        isMultiClipVoiceMode.toggle()
+    }
+
+    public func setMultiClipVoiceMode(_ enabled: Bool) {
+        isMultiClipVoiceMode = enabled
+    }
+
+    /// Unsent multi-clip voice drafts belonging strictly to the row's current
+    /// durable session, in recording order.
+    public func unsentVoiceClips(for key: String) -> [VoiceClipItem] {
+        guard let entry = presentedEntry(forKey: key, in: visibleList) else { return [] }
+        return unsentVoiceClips(for: entry)
+    }
+
+    private func unsentVoiceClips(for entry: SidebarEntry) -> [VoiceClipItem] {
+        let clips = voiceClipsByKey[entry.key] ?? storedVoiceClips(for: entry)
+        return clips
+            .filter { $0.deliveryState == .unsent && $0.sessionId == entry.sessionId }
+            .sorted { $0.timestamp < $1.timestamp }
+    }
+
+    public func readyUnsentVoiceClips(for key: String) -> [VoiceClipItem] {
+        unsentVoiceClips(for: key).filter(\.isReadyToSend)
+    }
+
+    public func hasTranscribingUnsentVoiceClips(for key: String) -> Bool {
+        unsentVoiceClips(for: key).contains(where: \.isTranscribing)
+    }
+
+    public func isSendingUnsentVoiceClips(for key: String) -> Bool {
+        guard let entry = presentedEntry(forKey: key, in: visibleList) else { return false }
+        return inFlightVoiceBatchSends[entry.sessionId] != nil
+    }
+
+    public func canSendUnsentVoiceClips(for key: String) -> Bool {
+        guard !isViewingSubagentChild,
+            let entry = presentedEntry(forKey: key, in: visibleList)
+        else { return false }
+        guard inFlightVoiceBatchSends[entry.sessionId] == nil,
+            !isSending(key),
+            !isWaking(key)
+        else { return false }
+        let unsent = unsentVoiceClips(for: entry)
+        guard !unsent.contains(where: \.isTranscribing) else { return false }
+        return unsent.contains(where: \.isReadyToSend)
+    }
+
+    /// Explicitly sends all ready unsent multi-clip voice transcripts for the
+    /// target session in recording order joined by blank lines (`\n\n`), issuing
+    /// exactly one daemon `prompt`. Clips are marked `.sent` only when the
+    /// daemon accepts the prompt; errors preserve all unsent clips and drafts.
+    public func sendUnsentVoiceClips(
+        for targetKey: String? = nil,
+        mode: SendMode = .steer
+    ) async {
+        guard !isViewingSubagentChild else { return }
+        guard let key = targetKey ?? selectedKey else { return }
+        guard let target = presentedEntry(forKey: key, in: visibleList) else { return }
+        let initialSessionId = target.sessionId
+
+        guard inFlightVoiceBatchSends[initialSessionId] == nil,
+            !isSending(key),
+            !isWaking(key)
+        else { return }
+
+        let sessionUnsent = unsentVoiceClips(for: target)
+        guard !sessionUnsent.contains(where: \.isTranscribing) else { return }
+
+        let readyClips = sessionUnsent.filter(\.isReadyToSend)
+        guard !readyClips.isEmpty else { return }
+
+        let clipIDs = Set(readyClips.map(\.id))
+        let joinedTranscript = readyClips
+            .compactMap { $0.transcript?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+        guard !joinedTranscript.isEmpty else { return }
+
+        inFlightVoiceBatchSends[initialSessionId] = clipIDs
+        if selectedEntry?.listID == target.listID, selectedEntry?.sessionId == initialSessionId {
+            voiceInputError = nil
+        }
+        defer {
+            for (sessionKey, ids) in inFlightVoiceBatchSends where ids == clipIDs {
+                inFlightVoiceBatchSends.removeValue(forKey: sessionKey)
+            }
+        }
+
+        switch await deliverMessage(
+            joinedTranscript,
+            mode: mode,
+            list: target.kind,
+            key: target.key,
+            draftToRestoreOnFailure: nil,
+            publishSendError: true
+        ) {
+        case .sent:
+            for clipID in clipIDs {
+                updateVoiceClip(clipID: clipID) {
+                    $0.deliveryState = .sent
+                    $0.transcriptionError = nil
+                }
+            }
+            unpersistedAcceptedVoiceClipIDs.formUnion(clipIDs)
+            persistAcceptedVoiceClips()
+            if let selectedEntry, inFlightVoiceBatchSends[selectedEntry.sessionId] == clipIDs,
+                !unpersistedAcceptedVoiceClipIDs.isDisjoint(with: clipIDs)
+            {
+                setVoiceInputError(VoiceInputError.acceptedBatchNotSaved)
+            }
+        case .busy:
+            if selectedEntry?.sessionId == initialSessionId {
+                voiceInputError = VoiceInputError.sendBusy.errorDescription
+            }
+        case .targetMissing:
+            if selectedEntry?.sessionId == initialSessionId {
+                voiceInputError = VoiceInputError.targetMissing.errorDescription
+            }
+        case .failed:
+            break
+        }
+    }
+
     public var canToggleVoiceRecording: Bool {
         if case .recording = voiceInputState { return true }
         guard let entry = selectedEntry, !isViewingSubagentChild else { return false }
@@ -1745,17 +1926,18 @@ public final class FleetViewModel {
             return
         }
 
-        // Save the clip (issue #127): the WAV moves from the temporary
-        // location into the store, where it survives restarts and eviction
-        // only at the store's own cap. The temporary file is deleted on
-        // every path past the recorder stop.
-        var clip: VoiceClipItem
+        // Persist the WAV before exposing the playable clip. Protections
+        // keep unfinished recordings available while applying the history cap.
+        let deliveryState: VoiceClipDeliveryState = isMultiClipVoiceMode ? .unsent : .autoSend
+        let saved: (clip: VoiceClipItem, evictedClipIDs: Set<String>)
         do {
-            clip = try voiceClipStore.save(
+            saved = try voiceClipStore.saveRecording(
                 wavData: try Data(contentsOf: audioURL),
                 targetKey: target.key,
                 sessionId: target.sessionId,
-                timestamp: now()
+                timestamp: now(),
+                deliveryState: deliveryState,
+                protecting: Set(transcribingVoiceClips.keys)
             )
         } catch {
             try? FileManager.default.removeItem(at: audioURL)
@@ -1773,11 +1955,17 @@ public final class FleetViewModel {
         voiceTarget = nil
         voiceAudioURL = nil
         voiceInputState = .idle
+        removeEvictedVoiceClips(saved.evictedClipIDs)
+        var clip = saved.clip
         clip.isTranscribing = true
         launchVoiceTranscription(clip: clip, target: target)
         if entriesByList[target.kind]?[target.key]?.sessionId == target.sessionId {
-            voiceClipsByKey[target.key, default: []].append(clip)
-            voiceClipsRevision &+= 1
+            if voiceClipsByKey[target.key] != nil {
+                voiceClipsByKey[target.key]?.append(clip)
+                voiceClipsRevision &+= 1
+            } else {
+                loadVoiceClips(for: target)
+            }
         }
         // If the recorded session is now open under another sidebar key,
         // reload that projection so it gets the newly saved clip as well.
@@ -1820,6 +2008,7 @@ public final class FleetViewModel {
         if selectedEntry?.listID == target.listID, selectedEntry?.sessionId == target.sessionId {
             voiceInputError = nil
         }
+        unsavedVoiceTranscriptIDs.remove(clipID)
         var retry = clip
         retry.isTranscribing = true
         retry.transcriptionError = nil
@@ -1902,6 +2091,21 @@ public final class FleetViewModel {
             }
             let duration = now().timeIntervalSince(startedAt)
             elapsed = duration
+            if clip.deliveryState == .unsent {
+                // Only offer a draft for Send once its transcript is durable.
+                guard voiceClipStore.updateUnsentTranscript(
+                    clipID: clip.id, transcript: text, duration: duration
+                ) else {
+                    unsavedVoiceTranscriptIDs.insert(clip.id)
+                    throw VoiceInputError.transcriptNotSaved
+                }
+                updateVoiceClip(clipID: clip.id) {
+                    $0.transcript = text
+                    $0.transcriptionDuration = duration
+                    $0.transcriptionError = nil
+                }
+                return
+            }
             if let row = transcribingVoiceClips[clip.id]?.target.listID, let wake = activeWakeTasks[row] {
                 await wake.task.value
             }
@@ -1925,6 +2129,7 @@ public final class FleetViewModel {
                 updateVoiceClip(clipID: clip.id) {
                     $0.transcriptionDuration = duration
                     $0.transcriptionError = nil
+                    $0.deliveryState = .sent
                 }
                 voiceClipStore.updateTranscriptionDuration(clipID: clip.id, duration: duration)
             case .busy:
@@ -1975,6 +2180,39 @@ public final class FleetViewModel {
         }
     }
 
+    private func removeEvictedVoiceClips(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        for key in Array(voiceClipsByKey.keys) {
+            voiceClipsByKey[key]?.removeAll { ids.contains($0.id) }
+        }
+        voiceClipsRevision &+= 1
+    }
+
+    /// Retry only the local index write. A clip that the daemon accepted
+    /// must not become eligible for another prompt in this process.
+    private func persistAcceptedVoiceClips() {
+        guard !unpersistedAcceptedVoiceClipIDs.isEmpty,
+            voiceClipStore.markClipsSent(clipIDs: unpersistedAcceptedVoiceClipIDs)
+        else { return }
+        unpersistedAcceptedVoiceClipIDs.removeAll()
+    }
+
+    private func storedVoiceClips(for entry: SidebarEntry) -> [VoiceClipItem] {
+        voiceClipStore.clips(forKey: entry.key, sessionId: entry.sessionId).map { clip in
+            var projected = clip
+            if let active = transcribingVoiceClips[clip.id], active.target.sessionId == entry.sessionId {
+                projected = active.clip
+            }
+            if unpersistedAcceptedVoiceClipIDs.contains(clip.id) {
+                projected.deliveryState = .sent
+                projected.transcriptionError = nil
+            } else if unsavedVoiceTranscriptIDs.contains(clip.id) {
+                projected.transcriptionError = VoiceInputError.transcriptNotSaved.errorDescription
+            }
+            return projected
+        }
+    }
+
     /// Loads the selected row's clips when its row or durable session changes.
     private func syncVoiceClipsForSelection() {
         let entry = selectedEntry
@@ -1983,17 +2221,18 @@ public final class FleetViewModel {
         voiceInputError = nil
         loadedVoiceClipSelection = selection
         guard let entry else { return }
+        persistAcceptedVoiceClips()
         loadVoiceClips(for: entry)
+        let clips = voiceClipsByKey[entry.key] ?? []
+        if clips.contains(where: { unpersistedAcceptedVoiceClipIDs.contains($0.id) }) {
+            setVoiceInputError(VoiceInputError.acceptedBatchNotSaved)
+        } else if clips.contains(where: { unsavedVoiceTranscriptIDs.contains($0.id) }) {
+            setVoiceInputError(VoiceInputError.transcriptNotSaved)
+        }
     }
 
     private func loadVoiceClips(for entry: SidebarEntry) {
-        voiceClipsByKey[entry.key] = voiceClipStore.clips(forKey: entry.key, sessionId: entry.sessionId)
-            .map { clip in
-                guard let active = transcribingVoiceClips[clip.id], active.target.sessionId == entry.sessionId else {
-                    return clip
-                }
-                return active.clip
-            }
+        voiceClipsByKey[entry.key] = storedVoiceClips(for: entry)
         voiceClipsRevision &+= 1
     }
 
@@ -2010,6 +2249,9 @@ public final class FleetViewModel {
             attempt.target = confirmed
             attempt.clip.sessionId = confirmed.sessionId
             transcribingVoiceClips[id] = attempt
+        }
+        if let batch = inFlightVoiceBatchSends.removeValue(forKey: old.sessionId) {
+            inFlightVoiceBatchSends[confirmed.sessionId] = batch
         }
         try? voiceClipStore.rekeyProvisionalSession(from: old.key, to: confirmed.sessionId)
         if voiceClipsByKey.removeValue(forKey: old.key) != nil,

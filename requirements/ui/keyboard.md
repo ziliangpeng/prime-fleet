@@ -35,7 +35,7 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 | `Cmd+Shift+N` | `Sidebar › New Session with Options…` | Exact match only; inert while options sheet is open | Open New Session options sheet | [New session](sidebar/new-session.md) |
 | `Cmd+K` | — | Main window | Focus composer; if draft is empty, insert `/` to open slash popover (never overwrites an existing draft) | [Composer](composer.md), [Popovers](composer/popovers.md) |
 | `Cmd+'` | `Edit › Quote Selection` | Transcript text selected (never editable fields) | Append selection as Markdown blockquote and move focus to end of draft | [Composer](composer.md) |
-| `Cmd+S` | `File › Start Voice Recording` / `Stop & Send Voice Recording` (replaces Save) | Anywhere in main window when voice input is enabled | Toggle voice recording | [Voice](voice.md) |
+| `Cmd+S` | `File › Start Voice Recording` / `Stop & Send Voice Recording` / `Stop & Save Voice Clip` (when `Multi` is active on a main recording; replaces Save) | Anywhere in main window when voice input is enabled | Toggle voice recording | [Voice](voice.md) |
 | `Cmd+B` | — | Main window (also works before or during `Cmd+S` recording) | Toggle Side Question (BTW) mode, or re-route active voice recording to/from BTW | [Side questions](side-questions.md), [Voice](voice.md) |
 | `Cmd+Option+I` | `View › Show Subagents` | Anywhere in main window | Toggle inspector without stealing composer focus | [Inspector](inspector.md) |
 | `Cmd+[` | `Go to Parent Subagent` | Viewing a descendant in subagent view | Move up one level per press | [Subagent view](conversation/subagent-view.md) |

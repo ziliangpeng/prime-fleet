@@ -41,6 +41,18 @@ public struct UserMessageItem: Equatable, Sendable, Identifiable {
     }
 }
 
+/// Delivery lifecycle of a saved voice clip (requirements/system/voice.md).
+public enum VoiceClipDeliveryState: String, Codable, Equatable, Sendable {
+    /// Default single-clip mode: transcribe and auto-send immediately (also
+    /// the implicit state of legacy `index.json` entries).
+    case autoSend
+    /// Multi-clip draft: transcribed and held unsent in the conversation until
+    /// an explicit Send is accepted by the daemon.
+    case unsent
+    /// Accepted by the daemon.
+    case sent
+}
+
 /// One recorded voice message (issue #127): a playable clip bubble with its
 /// duration and normalized waveform bars, persisted by `VoiceClipStore` and
 /// merged into the transcript by `FleetViewModel`.
@@ -58,11 +70,31 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
     /// Elapsed transcription wall time, `nil` until transcription succeeds.
     public var transcriptionDuration: TimeInterval?
     public var transcriptionError: String?
+    /// Transcribed text retained for multi-clip unsent drafts.
+    public var transcript: String?
+    /// Delivery state of the clip (`autoSend`, `unsent`, or `sent`).
+    public var deliveryState: VoiceClipDeliveryState
     /// In-memory state only; an interrupted clip can be retried after a restart.
     public var isTranscribing: Bool
 
+    public var isUnsent: Bool {
+        deliveryState == .unsent
+    }
+
+    public var isReadyToSend: Bool {
+        deliveryState == .unsent
+            && !isTranscribing
+            && transcriptionError == nil
+            && !(transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
     public var canRetryTranscription: Bool {
-        !isTranscribing && (transcriptionError != nil || transcriptionDuration == nil)
+        guard !isTranscribing, deliveryState != .sent else { return false }
+        if transcriptionError != nil || transcriptionDuration == nil { return true }
+        if deliveryState == .unsent {
+            return transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+        }
+        return false
     }
 
     public init(
@@ -74,6 +106,8 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
         sessionId: String? = nil,
         transcriptionDuration: TimeInterval? = nil,
         transcriptionError: String? = nil,
+        transcript: String? = nil,
+        deliveryState: VoiceClipDeliveryState = .autoSend,
         isTranscribing: Bool = false
     ) {
         self.id = id
@@ -84,6 +118,8 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
         self.sessionId = sessionId
         self.transcriptionDuration = transcriptionDuration
         self.transcriptionError = transcriptionError
+        self.transcript = transcript
+        self.deliveryState = deliveryState
         self.isTranscribing = isTranscribing
     }
 }
