@@ -54,9 +54,7 @@ Outputs:
 - A dwell wake never sends a message; on success the selected row attaches to the live session as after a send-wake ([Sending](sending.md)).
 - Sending to an offline row or starting a voice recording for an offline row cancels any active dwell and starts the wake immediately.
 - Voice transcription may run in parallel while a wake is in flight, but delivery waits for the in-flight wake to finish rather than racing it ([Voice](voice.md)).
-- A confirmed Rebirth request is the one explicit online-only exception: it never wakes an offline
-  target and never falls back to wake-then-send ([Sending](sending.md)); the ordinary
-  wake-then-send path above is unchanged.
+- For the Rebirth exception to wake-then-send, see [Sending](sending.md#4-interactions-and-contracts).
 
 ## 5. Edge cases and invariants
 

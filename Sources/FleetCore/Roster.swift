@@ -385,8 +385,32 @@ struct RebirthEvidence: Equatable, Sendable {
         let ids: Set<String> = [sessionId, activeSessionId]
         var root: ListedSession?
         var childrenByPath: [String: [ListedSession]] = [:]
+        var malformedChildrenByParent: Set<String> = []
         for value in daemonRows {
-            guard let row = ListedSession(value) else { return nil }
+            guard let row = ListedSession(value) else {
+                // An incomplete unrelated row is not evidence against this root.
+                // Check raw IDs for collisions and use the name only as a veto.
+                let rawIDs = ["activeSessionId", "sessionId"].compactMap { value[$0] }
+                guard rawIDs.contains(where: { Self.nonblank($0) != nil }),
+                    !rawIDs.contains(where: { id in
+                        id.stringValue.map { ids.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) } == true
+                    }),
+                    value["sessionName"] != .string(name)
+                else { return nil }
+
+                if let parent = Self.nonblank(value["parentSessionPath"]) {
+                    malformedChildrenByParent.insert(parent)
+                } else {
+                    // Without a usable parent link, a malformed row must still
+                    // be distinguishable as a root to rule out hidden descendants.
+                    let kind = value["runtimeKind"]
+                    guard value["rlmDepth"] == .int(0),
+                        ["parentSessionPath", "rlmChildId"].allSatisfy({ value[$0] == nil || value[$0] == .null }),
+                        kind == nil || kind == .null || kind == .string("top-level")
+                    else { return nil }
+                }
+                continue
+            }
             if let parent = row.parent { childrenByPath[parent, default: []].append(row) }
             guard row.activeId.map(ids.contains) == true || row.durableId.map(ids.contains) == true else { continue }
             // A distinct saved root may share the durable ID. A colliding child,
@@ -394,7 +418,8 @@ struct RebirthEvidence: Equatable, Sendable {
             if !row.live, row.isRoot, row.durableId == sessionId, row.activeId != activeSessionId {
                 continue
             }
-            guard root == nil, row.live, row.isRoot, row.activeId == activeSessionId, row.durableId == sessionId
+            guard root == nil, row.live, row.isRoot, row.raw["lifecycle"] == .string("live"),
+                row.activeId == activeSessionId, row.durableId == sessionId
             else { return nil }
             root = row
         }
@@ -402,7 +427,8 @@ struct RebirthEvidence: Equatable, Sendable {
         var pending = [(path: rootFile, depth: Int64(0))]
         var visitedFiles: Set<String> = []
         while let parent = pending.popLast() {
-            guard visitedFiles.insert(parent.path).inserted else { return nil }
+            guard !malformedChildrenByParent.contains(parent.path), visitedFiles.insert(parent.path).inserted
+            else { return nil }
             for child in childrenByPath[parent.path] ?? [] {
                 guard child.depth > parent.depth, child.depth - parent.depth == 1,
                     child.isIdle, let childFile = child.file
@@ -449,8 +475,7 @@ struct RebirthEvidence: Equatable, Sendable {
             let live = RebirthEvidence.nonblank(raw["workerState"]) != nil
             guard activeId != nil || durableId != nil else { return nil }
             if live {
-                guard activeId != nil, durableId != nil, file != nil, raw["lifecycle"] == .string("live")
-                else { return nil }
+                guard activeId != nil, durableId != nil, file != nil else { return nil }
             }
             if depth == 0 {
                 guard parent == nil, childId == nil, runtimeKind == nil || runtimeKind == "top-level"

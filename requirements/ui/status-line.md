@@ -67,7 +67,7 @@ Items that are false or empty are omitted.
 | Click `⑂` item | Root session selected | Toggles the [Inspector](inspector.md) without stealing composer focus |
 | Click heartbeat item | Active heartbeats present | Opens read-only heartbeat popover and triggers refresh |
 | Click Rebirth item | Item shown | Opens the rebirth confirmation dialog; sends nothing |
-| Activate `Ask to Rebirth` | Dialog open; explicit click or focused native keyboard / VoiceOver activation | Claims the request and dispatches it through [Sending](../system/sending.md). `Return` on initial presentation cancels or does nothing and never dispatches; `Esc` cancels with zero prompts; focus alone never dispatches |
+| Activate `Ask to Rebirth` | Dialog open; what counts as activation and how `Esc` / `Return` / focus behave are owned by [Keyboard](keyboard.md) | Claims the request and dispatches it through [Sending](../system/sending.md) |
 
 ## 5. Edge cases and invariants
 
@@ -79,7 +79,7 @@ Items that are false or empty are omitted.
 - **Rebirth warning color**: the item shares the `ctx` warning threshold (the displayed, rounded whole percent, `>= 80%`); at or above it the button and `ctx` both use palette amber, never red. Missing stats hide only `ctx` and keep the native totals fallback tooltip; an otherwise eligible button stays quiet in that trailing group.
 - **Rebirth stats binding**: the warning color follows the current attachment's context stats; stale results are cleared or ignored when the attachment or session is replaced, including under the same row key.
 - **Rebirth narrow layout**: `Rebirth` and `ctx` stay unbroken, untruncated, and accessible. When the trailing group no longer fits at roughly 300 pt of actual composer width (measured after sidebar, inspector, and padding), the pair moves to a compact second control line ahead of any metadata that would squeeze their width. No whole-window breakpoint, no icon-only fallback, no larger window minimum, and no change to today's layout when there is no Rebirth item; existing controls and the `ctx` tooltip are preserved.
-- **Rebirth accessibility and keys**: no global shortcut and no custom Tab stop; native Full Keyboard Access and VoiceOver reach the button and both dialog actions ([Keyboard](keyboard.md)). The dialog is a native modal (alert or sheet), scoped to the originating bot: global shortcuts and local key monitors stay inert behind it, any monitor path not natively blocked is covered by the shared modal guard (including quick search and composer activation), a selection or identity change closes it without dispatching, and focus is restored on dismissal without triggering any action.
+- **Rebirth dialog scope**: a selection or identity change closes the originating bot's dialog without dispatching. Dismissal restores focus without triggering an action. [Keyboard](keyboard.md) owns focus traversal, activation and modal key handling.
 
 ## 6. Unshipped approved targets
 

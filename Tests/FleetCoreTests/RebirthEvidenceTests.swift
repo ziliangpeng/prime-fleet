@@ -57,6 +57,39 @@ import Testing
         #expect(DaemonSessionInfo(value: permissive)?.rlmDepth == 0)
     }
 
+    @Test func unrelatedLoadedDraftAndDistinguishableMalformedRowsDoNotVetoRoot() {
+        let draft = wireRoot([
+            "activeSessionId": .string("fake-draft-live"), "sessionId": .string("fake-draft-saved"),
+            "sessionName": nil, "sessionFile": .string("/tmp/fake-draft.jsonl"), "lifecycle": .string("draft"),
+        ])
+        #expect(idleRoot(evidence([draft, wireRoot()])) != nil)
+        let otherRoot = wireRoot([
+            "activeSessionId": .string("fake-other-live"), "sessionId": .string("fake-other-saved"),
+            "sessionName": .string("bot-other"), "workerState": .bool(false),
+        ])
+        let unrelatedChild = child("fake-child", depth: 1, parent: "/tmp/fake-other-root.jsonl", [
+            "sessionName": .string("fake-child"), "sessionFile": nil,
+        ])
+        #expect(idleRoot(evidence([otherRoot, unrelatedChild, wireRoot()])) != nil)
+    }
+
+    @Test func malformedRowsThatMayIdentifyTheRootOrHideDescendantWorkVetoRoot() {
+        let conflicts: [JSONValue] = [
+            wireRoot([
+                "activeSessionId": .string("fake-other-live"), "sessionId": .string("fake-other-saved"),
+                "workerState": .bool(false),
+            ]), // same name, malformed, with nonmatching IDs
+            .object(["sessionName": .string(wireBotName)]), // same name, no IDs
+            wireRoot([
+                "activeSessionId": .string(" \(wireLiveID) "), "sessionId": .string("fake-other-saved"),
+                "sessionName": .string("bot-other"),
+            ]),
+            child("fake-child", depth: 1, parent: wireRootFile, ["sessionFile": nil]),
+            child("fake-child", depth: 1, parent: wireRootFile, ["parentSessionPath": nil]),
+        ]
+        for row in conflicts { #expect(idleRoot(evidence([wireRoot(), row])) == nil) }
+    }
+
     @Test func workAndUnknownIdleEvidenceFailClosed() {
         let flags = ["isStreaming", "isRunningTools", "isBashRunning", "isCompacting", "isQuotaParked",
                      "hasRunningSubagents"]

@@ -92,6 +92,35 @@ import Testing
         #expect(rig.vm.selectedRebirthItem != .requesting)
     }
 
+    @Test func reconnectReplayCapturesNewBusyHeaderWithoutReplacingTranscript() async throws {
+        let rig = try RebirthRig(reconnectReplay: true)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        let transcript = rig.vm.conversation.items
+        #expect(!transcript.isEmpty)
+        #expect(!rig.vm.conversation.isWorking)
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await rig.sender.arrived.wait()
+
+        await rig.attacher.disconnect()
+        await rig.attacher.replayArrived.wait()
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.attacher.releaseReplay.open()
+        await rig.waitForAttachment()
+        #expect(rig.vm.conversation.items == transcript)
+        #expect(!rig.vm.conversation.isWorking) // The projection still has the previous idle bit.
+        #expect(rig.vm.stageRebirth() == nil) // Fresh replay header reports work.
+        await rig.sender.admit.open()
+        await request.value
+        #expect(await rig.sender.dispatchCount == 0)
+
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+        #expect(rig.vm.stageRebirth() != nil)
+    }
+
     @Test func effortPreflightRechecksAfterItsModelCatalogWait() async throws {
         let rig = try RebirthRig(pendingAutomaticEffort: true)
         defer { rig.close() }
@@ -199,8 +228,10 @@ import Testing
     @Test func rebirthConfirmUsesOneUserPromptAndNeverMutatesLifecycle() async throws {
         let root = try RebirthRig.directory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let demo = try DemoEnvironment(agentDirectory: root, resetFleetFile: true, enablePeriodicDemoEvents: false,
-                                       includeRebirthFixture: true)
+        let unrelatedDraft = DemoSession(activeSessionId: "fake-live-draft", sessionId: "fake-saved-draft",
+            sessionName: "Unrelated loaded draft", lifecycle: "draft", online: true, status: SessionStatus())
+        let demo = try DemoEnvironment(agentDirectory: root, sessions: DemoFixtures.defaultSessions() + [unrelatedDraft],
+            resetFleetFile: true, enablePeriodicDemoEvents: false, includeRebirthFixture: true)
         let vm = demo.makeViewModel()
         defer { vm.stop(); demo.server.stop() }
         await vm.refreshNow()
@@ -308,18 +339,41 @@ private final class RebirthAttachHandle: AttachedSessionHandle, Sendable {
 }
 
 private actor RebirthAttacher: SessionAttacher {
+    let replayArrived = RebirthLatch()
+    let releaseReplay = RebirthLatch()
     private var deliver: (@Sendable (DaemonEventFrame) -> Void)?
+    private var notifyDisconnect: (@Sendable () -> Void)?
     private var sequence: UInt64 = 0
     private let initiallyBusy: Bool
-    init(initiallyBusy: Bool) { self.initiallyBusy = initiallyBusy }
+    private let reconnectReplay: Bool
+
+    init(initiallyBusy: Bool, reconnectReplay: Bool) {
+        self.initiallyBusy = initiallyBusy
+        self.reconnectReplay = reconnectReplay
+    }
+
+    func disconnect() { notifyDisconnect?() }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
         deliver = onEvent
+        notifyDisconnect = onDisconnect
+        let isReplay = reconnectReplay && resumeCursor != nil
+        if isReplay {
+            await replayArrived.open()
+            await releaseReplay.wait()
+        }
+        let state: [String: JSONValue] = isReplay ? [
+            "isStreaming": .bool(false), "isCompacting": .bool(true),
+            "sessionActions": .object(["queuedCount": .int(1)]),
+        ] : ["isStreaming": .bool(initiallyBusy)]
+        let messages: [JSONValue] = reconnectReplay && !isReplay
+            ? [.object(["role": .string("user"), "content": .string("Fixture history")])] : []
         return AttachResult(snapshot: DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: nil,
-            snapshot: .object(["state": .object(["isStreaming": .bool(initiallyBusy)])]), messages: [],
-            lastEventSequence: nil, lastEventGeneration: nil, chunkCount: 0), handle: RebirthAttachHandle())
+            snapshot: .object(["state": .object(state)]), messages: messages,
+            lastEventSequence: reconnectReplay ? 1 : nil, lastEventGeneration: nil, chunkCount: 0),
+            handle: RebirthAttachHandle())
     }
 
     func push(_ type: String, activeID: String) -> UInt64 {
@@ -384,10 +438,11 @@ private final class RebirthRig {
         "sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]),
     ])
 
-    init(fixtureEnabled: Bool = true, attachBusy: Bool = false, pendingAutomaticEffort: Bool = false) throws {
+    init(fixtureEnabled: Bool = true, attachBusy: Bool = false, pendingAutomaticEffort: Bool = false,
+         reconnectReplay: Bool = false) throws {
         folder = try Self.directory()
         sender = HeldRebirthSender(evidence: Self.evidence())
-        attacher = RebirthAttacher(initiallyBusy: attachBusy)
+        attacher = RebirthAttacher(initiallyBusy: attachBusy, reconnectReplay: reconnectReplay)
         status = RebirthStatusFixture(holdCatalog: pendingAutomaticEffort)
         let store = StateStore(url: folder.appendingPathComponent("state.json"))
         if pendingAutomaticEffort {
@@ -397,7 +452,7 @@ private final class RebirthRig {
         }
         vm = FleetViewModel(store: store,
             rosterService: RosterService(fleetFile: FleetFile(agentDirectory: folder), lister: EmptyRebirthLister()),
-            attacher: attacher, sender: sender, statusController: status, isDemoMode: fixtureEnabled)
+            attacher: attacher, sender: sender, statusController: status, isDemoMode: fixtureEnabled, reconnectDelay: 0)
         if fixtureEnabled { vm.enableFixtureRebirth() }
     }
 

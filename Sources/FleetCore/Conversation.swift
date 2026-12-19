@@ -525,7 +525,7 @@ public struct ConversationModel: Equatable, Sendable {
         nextIdCounter = 0
         lastEventSequence = snapshot.lastEventSequence
         lastEventGeneration = snapshot.lastEventGeneration
-        isWorking = snapshotIndicatesWorking(snapshot.snapshot)
+        isWorking = Self.snapshotIndicatesWorking(snapshot.snapshot)
 
         for message in snapshot.messages {
             appendTranscriptMessage(message)
@@ -1797,7 +1797,7 @@ public struct ConversationModel: Equatable, Sendable {
         "refinement_notice",
     ]
 
-    private func snapshotIndicatesWorking(_ snapshotHeader: JSONValue) -> Bool {
+    static func snapshotIndicatesWorking(_ snapshotHeader: JSONValue) -> Bool {
         if snapshotHeader["state"]?["isStreaming"]?.boolValue == true {
             return true
         }

@@ -4829,7 +4829,7 @@ public final class FleetViewModel {
                 // (issue #38); absent in older snapshots.
                 self.reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
                 self.attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
-                if !keepExistingOnReplay { self.captureRebirthAttachHint() }
+                self.captureRebirthAttachHint(from: result.snapshot)
                 self.connectionState = .attached
                 self.reconnectAttempts = 0
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
@@ -5051,10 +5051,12 @@ public final class FleetViewModel {
         }
     }
 
-    private func captureRebirthAttachHint() {
+    private func captureRebirthAttachHint(from snapshot: DaemonSnapshot) {
         guard fixtureRebirthEnabled else { return }
         let status = attachedStatus
-        let busy = conversation.isWorking || status.map {
+        // A reconnect can retain the projected transcript, including its old
+        // working bit. The new attach header is independent of that projection.
+        let busy = ConversationModel.snapshotIndicatesWorking(snapshot.snapshot) || status.map {
             $0.isStreaming || $0.isRunningTools || $0.isBashRunning || $0.isCompacting || $0.isQuotaParked
                 || $0.hasRunningSubagents || $0.queuedCount > 0 || $0.steeringCount > 0 || $0.followUpCount > 0
         } == true
@@ -5164,7 +5166,7 @@ public final class FleetViewModel {
             }
             reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
             attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
-            captureRebirthAttachHint()
+            captureRebirthAttachHint(from: result.snapshot)
             connectionState = .attached
             reconcilePendingMessages(for: id)
             markEntrySeen(id)
