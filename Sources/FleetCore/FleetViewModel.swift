@@ -5195,8 +5195,13 @@ public final class FleetViewModel {
 
         if frame.type == "session_closed" {
             if frame.activeSessionId == target.activeSessionId {
-                pendingSendEvidence.removeAll { $0.identity.liveID == target.activeSessionId }
-                consumedPendingEchoes = consumedPendingEchoes.filter { $0.key.identity.liveID != target.activeSessionId }
+                // Rust's explicit kill clears the lane before this notice.
+                // A shutdown/recovery close is not a delivery/cancel receipt.
+                if frame.value["reason"] == .string("killed") {
+                    pendingSendEvidence.removeAll {
+                        $0.identity.liveID == target.activeSessionId && inFlightSends[$0.token] == nil
+                    }
+                }
                 attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.key.identity.liveID != target.activeSessionId }
                 sideQuestionRunTargets = sideQuestionRunTargets.filter {
                     sideQuestionStartsInFlight[$0.key] != nil || $0.value.identity.liveID != target.activeSessionId
@@ -5440,7 +5445,8 @@ public final class FleetViewModel {
             $0.identity.liveID == target.activeSessionId
                 && ($0.identity.durableID == nil || $0.identity.durableID == durableID)
                 && Self.wireMilliseconds(timestamp) >= Self.wireMilliseconds($0.dispatchedAt)
-                && ($0.workerInstanceID == nil || $0.workerInstanceID == rebirthAttachedInstanceID)
+                && ($0.workerInstanceID == nil || $0.workerInstanceID == rebirthAttachedInstanceID
+                    || inFlightSends[$0.token] != nil)
                 && (slash == nil || $0.isSlashPrompt)
                 && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == text
         }) else { return witness }

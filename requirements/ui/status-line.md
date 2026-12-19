@@ -93,8 +93,9 @@ Items that are false or empty are omitted.
   [Sending](../system/sending.md) and [Side questions](../system/side-questions.md).
 - **Unadvertised work**: the daemon does not report detached kernel background Bash handles as
   user Bash work. It also does not advertise restored next-turn prefixes; they cannot start a
-  turn alone but can be included with the next prompt. Local idle does not prove either is absent;
-  these release limitations are separate from the [production gate](#5-edge-cases-and-invariants).
+  turn alone but can be included with the next prompt. Background auto-refine after a compaction
+  can also run outside the advertised turn state without a start or end frame. Local idle does not
+  prove any of this work is absent; these limitations are separate from the production gate above.
 - **Rebirth dialog scope**: the originating bot's dialog closes without dispatching when its
   [confirmation token is invalidated](../system/identity.md#rebirth-request-identity), including
   when the selected identity changes or the attachment is lost or replaced. Dismissal restores

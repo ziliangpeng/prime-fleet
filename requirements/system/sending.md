@@ -143,8 +143,11 @@ identity plus its own single-request guard (see Interactions).
   identical same-millisecond live rows can each count once if they have distinct cursors. A
   snapshot has no stable entry IDs; only after it actually contains indistinguishable duplicate
   rows may the affected ACKed send also retire on a strictly idle list started after the ACK
-  and that observation. Positive stopped-worker evidence from a list started after dispatch or
-  proven non-admission can also retire a record; detached bubble heuristics and generic connection
+  and that observation. A verified successor can supply a matching echo before the local RPC
+  finishes; the outstanding RPC remains a separate veto. Positive stopped-worker evidence from a
+  list started after dispatch, a matching explicit killed notice after the RPC settled, or proven
+  non-admission can retire a record. Other close notices and open RPCs do not prove cancellation;
+  detached bubble heuristics and generic connection
   errors cannot. Ordinary and Rebirth prompts use the same definitive non-admission classification;
   the ordinary send error and draft recovery are unchanged. A slash command can echo its original text in
   `session_slash_command` and a skill

@@ -719,8 +719,8 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
-    @Test(arguments: [false, true])
-    func sameLiveIDWorkerRecoveryRequiresNewAttachmentAndReapsPredecessorBTW(local: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func sameLiveIDWorkerRecoveryRequiresNewAttachmentAndReapsPredecessorBTW(local: Bool, withPathlessNeighbour: Bool) async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
@@ -735,7 +735,12 @@ import Testing
         #expect(rig.vm.stageRebirth() == nil)
         await rig.attacher.setInstanceID("fake-instance-2")
         let root = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
-        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        let neighbour = wireRoot([
+            "id": .string("pathless-live"), "activeSessionId": .string("pathless-live"),
+            "sessionId": .string("pathless-session"), "sessionName": nil,
+            "sessionFile": .string(""), "runtimeKind": .string("top-level"),
+        ])
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root, otherRows: withPathlessNeighbour ? [neighbour] : []))
         #expect(rig.vm.stageRebirth() == nil) // The predecessor attachment cannot authorize.
         try await waitUntil { rig.vm.connectionState == .attached }
         #expect(await rig.attacher.attachCount == 2)
@@ -783,7 +788,8 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == (reply == .unknownError ? nil : .available(name: "bot-alpha")))
     }
 
-    @Test func ordinaryPromptRPCAndPendingProofSurviveSameIDRecovery() async throws {
+    @Test(arguments: [false, true])
+    func ordinaryPromptRPCAndPendingProofSurviveSameIDRecovery(echoBeforeAck: Bool) async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
@@ -795,13 +801,45 @@ import Testing
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
         try await waitUntil { rig.vm.connectionState == .attached }
         #expect(rig.vm.stageRebirth() == nil)
+        let wire = try #require(await rig.sender.lastNormalWireMessage)
+        let echo = userPromptFixture(wire, timestamp: try await nextWireMillisecond())
+        if echoBeforeAck {
+            await rig.push("message_end", details: ["message": echo])
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+            #expect(rig.vm.stageRebirth() == nil) // The local RPC is still open.
+        }
         await rig.sender.releaseNormalSend.open()
         await send.value
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        if !echoBeforeAck {
+            #expect(rig.vm.stageRebirth() == nil)
+            await rig.push("message_end", details: ["message": echo])
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func pendingPromptSurvivesCloseWhileRPCCouldStillArrive() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let send = Task { await rig.vm.sendQuickReply("Fixture prompt while worker closes") }
+        await rig.sender.normalSendArrived.wait()
+        await rig.attacher.setInstanceID("fake-instance-2")
+        let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
+        await rig.attacher.pushClosed(activeID: "live-alpha", reason: "killed")
+        try await waitUntil { rig.vm.selectedEntry == nil }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.sender.releaseNormalSend.open()
+        await send.value
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
         #expect(rig.vm.stageRebirth() == nil)
         let wire = try #require(await rig.sender.lastNormalWireMessage)
         await rig.push("message_end", details: ["message": userPromptFixture(wire, timestamp: try await nextWireMillisecond())])
-        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -1535,6 +1573,12 @@ private actor RebirthAttacher: SessionAttacher {
         return AttachResult(snapshot: snapshot, handle: RebirthAttachHandle())
     }
 
+    func pushClosed(activeID: String, reason: String) {
+        deliver?(DaemonEventFrame(type: "session_closed", value: .object([
+            "type": .string("session_closed"), "activeSessionId": .string(activeID), "reason": .string(reason),
+        ])))
+    }
+
     func pushBinding(previousID: String, successorID: String) {
         deliver?(DaemonEventFrame(type: "session_binding", value: .object([
             "type": .string("session_binding"), "previousActiveSessionId": .string(previousID),
@@ -1771,13 +1815,14 @@ private final class RebirthRig {
     }
 
     static func snapshot(kind: SidebarListKind = .bots, name: String = "bot-alpha", root: JSONValue = root,
-                         renames: [Rename] = []) -> RosterSnapshot {
+                         renames: [Rename] = [], otherRows: [JSONValue] = []) -> RosterSnapshot {
         let row = DaemonSessionInfo(value: edit(root, "sessionName", .string(name)))!
         let bot = SidebarEntry(kind: kind, key: name, displayName: name, sessionId: row.sessionId!,
                                activeSessionId: row.activeSessionId, isOnline: row.hasLiveWorker, isWorking: row.activity == "working",
                                status: row.status)
         var snapshot = RosterSnapshot(bots: [bot], rawSessions: [row], renames: renames, fetchedAt: .now)
-        snapshot.rebirthEvidence = evidence(name: name, root: root)
+        let proof = evidence(name: name, root: root)
+        snapshot.rebirthEvidence = RebirthEvidence(fleetRows: proof.fleetRows, daemonRows: proof.daemonRows + otherRows)
         snapshot.rebirthListStartedAt = .now
         return snapshot
     }

@@ -384,12 +384,25 @@ struct RebirthEvidence: Equatable, Sendable {
     /// Missing or ambiguous proof is not a reason to release pending work.
     func provesWorkerStopped(durableID: String?, liveID: String?, instanceID: String? = nil) -> Bool {
         guard let liveID else { return false }
-        let rows = daemonRows.compactMap(ListedSession.init)
-        guard rows.count == daemonRows.count else { return false }
+        let ids = Set([durableID, liveID].compactMap { $0 })
+        var rows: [ListedSession] = []
+        for value in daemonRows {
+            let rawIDs = ["activeSessionId", "sessionId"].compactMap { value[$0] }
+            let targetCollision = rawIDs.contains {
+                $0.stringValue.map { ids.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) } == true
+            }
+            if let row = ListedSession(value) {
+                if targetCollision { rows.append(row) }
+            } else if targetCollision || !rawIDs.contains(where: { Self.nonblank($0) != nil }) {
+                // Only a distinguishable unrelated row can lack schema proof.
+                return false
+            }
+        }
         let sameLive = rows.filter { $0.live && $0.activeId == liveID }
         if !sameLive.isEmpty {
             guard sameLive.count == 1, let worker = sameLive.first, worker.isRoot,
                   worker.raw["lifecycle"] == .string("live"), durableID == nil || worker.durableId == durableID,
+                  rows.filter(\.live).count == 1,
                   let instanceID, let successor = Self.workerInstanceID(worker.raw) else { return false }
             return successor != instanceID
         }
