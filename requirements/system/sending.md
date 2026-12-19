@@ -93,6 +93,9 @@ identity plus its own single-request guard (see Interactions).
   override roster working flags here, and the helper omits the sources above), and an attach-time
   activity snapshot is not a perpetual busy veto — busy is re-evaluated from current evidence. An
   idle registered heartbeat, an unsent text draft, and saved unsent voice clips are not busy.
+  A cursor-accepted attached `rlm_child_update` reporting a running child vetoes admission even
+  if the final list already reported idle. For that attachment, only a later authoritative list
+  started after the update and proving the root and descendants idle clears the veto.
 - **Atomic claim.** On explicit confirmation, a single-use request token (bot name, durable ID,
   live ID) is consumed and the in-memory request guard for the durable ID is claimed in one
   main-actor transaction before the dialog dismisses or any task launches. A second activation or

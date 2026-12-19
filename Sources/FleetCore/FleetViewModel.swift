@@ -129,6 +129,7 @@ public final class FleetViewModel {
     private var rebirthAttachBusyRevision: UInt64?
     private var rebirthObservedLiveTurn = false
     private var rebirthObservedCompaction = false
+    private var rebirthObservedChildWorkAt: ContinuousClock.Instant?
     private var stagedRebirth: RebirthConfirmation?
     private var rebirthOperations: [String: RebirthOperation] = [:]
     private var explicitSettingsWrites: [String: Int] = [:]
@@ -1286,7 +1287,7 @@ public final class FleetViewModel {
               currentTarget == AttachTarget(list: entry.kind, key: entry.key, sessionId: entry.sessionId,
                                             activeSessionId: activeID), conversation.activeSessionId == activeID,
               rebirthAttachBusyRevision != rebirthRosterRevision, !rebirthObservedLiveTurn,
-              !rebirthObservedCompaction,
+              !rebirthObservedCompaction, rebirthObservedChildWorkAt == nil,
               !wakeCoordinator.isWaking(entry.listID),
               !inFlightSends.contains(where: { $0.key != token && $0.value.sessionId == entry.sessionId }),
               !(pendingMessagesByEntry[entry.listID]?.contains(where: { $0.id != token }) ?? false),
@@ -4265,6 +4266,12 @@ public final class FleetViewModel {
         let hasAuthoritativeRows = snapshot.rowOrder != nil || snapshot.failure == nil
         if fixtureRebirthEnabled {
             rebirthEvidence = snapshot.rebirthEvidence
+            if let observedAt = rebirthObservedChildWorkAt, let listStartedAt = snapshot.rebirthListStartedAt,
+               listStartedAt > observedAt, let target = currentTarget,
+               snapshot.rebirthEvidence?.idleRoot(name: target.key, sessionId: target.sessionId,
+                                                  activeSessionId: target.activeSessionId) != nil {
+                rebirthObservedChildWorkAt = nil
+            }
             if hasAuthoritativeRows, let activeIDs = snapshot.rebirthEvidence?.activeDurableIDs {
                 rebirthRosterRevision &+= 1
                 for (sessionID, operation) in rebirthOperations where !activeIDs.contains(sessionID) {
@@ -4931,6 +4938,12 @@ public final class FleetViewModel {
                 let event = frame.value["event"]
                 let message = event?["message"] ?? event?["assistantMessageEvent"]?["partial"]
                 if message?["role"]?.stringValue == "assistant" { rebirthObservedLiveTurn = true }
+            case "rlm_child_update":
+                if frame.value["event"]?["child"]?["status"] == .string("running") {
+                    // An older idle list cannot overrule work learned from this
+                    // attachment while the final read/admission was suspended.
+                    rebirthObservedChildWorkAt = .now
+                }
             case "compaction_start": rebirthObservedCompaction = true
             case "compaction_end": rebirthObservedCompaction = false
             default: break
@@ -5072,6 +5085,7 @@ public final class FleetViewModel {
         rebirthAttachBusyRevision = nil
         rebirthObservedLiveTurn = false
         rebirthObservedCompaction = false
+        rebirthObservedChildWorkAt = nil
         contextStatsRefreshTask?.cancel()
         contextStatsGeneration &+= 1
         contextStats = nil

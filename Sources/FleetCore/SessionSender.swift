@@ -196,6 +196,7 @@ public struct DaemonSessionSender: RebirthSessionSender {
     public let requestTimeout: TimeInterval
     public let metrics: DaemonRPCMetrics?
     private let sideQuestionRuns = SideQuestionConnections()
+    private var readRebirthFleetRows: @Sendable (FleetFile) async throws -> [JSONValue]? = { try $0.readRosterRows() }
 
     public init(
         cliPath: String = DaemonDiscovery.cliPath,
@@ -209,6 +210,12 @@ public struct DaemonSessionSender: RebirthSessionSender {
         self.handshakeTimeout = handshakeTimeout
         self.requestTimeout = requestTimeout
         self.metrics = metrics
+    }
+
+    /// Test injection for holding the final FleetFile read independently of the socket.
+    init(socketPath: String, readRebirthFleetRows: @escaping @Sendable (FleetFile) async throws -> [JSONValue]?) {
+        self.init(socketPath: socketPath)
+        self.readRebirthFleetRows = readRebirthFleetRows
     }
 
     public func send(activeSessionId: String, message: String, mode: SendMode) async throws {
@@ -238,7 +245,7 @@ public struct DaemonSessionSender: RebirthSessionSender {
         do {
             try Task.checkCancellation()
             guard let daemonRows = try await client.listResponse(timeout: requestTimeout).strictSessionRows,
-                let fleetRows = try await Task.detached(operation: { try fleetFile.readRosterRows() }).value
+                let fleetRows = try await Task.detached(operation: { try await readRebirthFleetRows(fleetFile) }).value
             else { return .preAdmission }
             evidence = RebirthEvidence(fleetRows: fleetRows, daemonRows: daemonRows)
         } catch {

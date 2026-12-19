@@ -121,6 +121,40 @@ import Testing
         #expect(rig.vm.stageRebirth() != nil)
     }
 
+    @Test func liveChildWorkAfterFinalListPreventsWireHandoff() async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [RebirthRig.root])
+        defer { daemon.stop() }
+        let readArrived = RebirthLatch()
+        let releaseRead = RebirthLatch()
+        let sender = DaemonSessionSender(socketPath: daemon.socketPath) { _ in
+            await readArrived.open()
+            await releaseRead.wait()
+            return [RebirthRig.fleetRow]
+        }
+        let rig = try RebirthRig(wireSender: sender)
+        defer { rig.close() }
+        let olderIdleList = RebirthRig.snapshot()
+        rig.vm.applyRosterSnapshot(olderIdleList)
+        await rig.waitForAttachment()
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await readArrived.wait() // The connected sender already read and decoded the idle final list.
+        #expect(daemon.commandTypes == ["list"])
+        await rig.push("rlm_child_update", details: ["child": .object([
+            "id": .string("fake-child"), "sessionName": .string("Fixture child"), "status": .string("running"),
+        ])])
+        #expect(!rig.vm.conversation.isWorking) // Child work is independent of the root's turn.
+        rig.vm.applyRosterSnapshot(olderIdleList) // A poll started before the live event cannot clear it.
+        await releaseRead.open()
+        await request.value
+        #expect(daemon.commandTypes == ["list"])
+        #expect(rig.vm.stageRebirth() == nil)
+
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+        #expect(rig.vm.stageRebirth() != nil)
+    }
+
     @Test func effortPreflightRechecksAfterItsModelCatalogWait() async throws {
         let rig = try RebirthRig(pendingAutomaticEffort: true)
         defer { rig.close() }
@@ -376,11 +410,13 @@ private actor RebirthAttacher: SessionAttacher {
             handle: RebirthAttachHandle())
     }
 
-    func push(_ type: String, activeID: String) -> UInt64 {
+    func push(_ type: String, activeID: String, details: [String: JSONValue]) -> UInt64 {
         sequence += 1
+        var event = details
+        event["type"] = .string(type)
         deliver?(DaemonEventFrame(type: "session_event", value: .object([
             "type": .string("session_event"), "activeSessionId": .string(activeID),
-            "event": .object(["type": .string(type)]), "meta": .object(["sequence": .int(Int64(sequence))]),
+            "event": .object(event), "meta": .object(["sequence": .int(Int64(sequence))]),
         ])))
         return sequence
     }
@@ -438,8 +474,12 @@ private final class RebirthRig {
         "sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]),
     ])
 
+    nonisolated static let fleetRow: JSONValue = .object([
+        "name": .string("bot-alpha"), "status": .string("active"), "sessionId": .string("fixture-alpha"),
+    ])
+
     init(fixtureEnabled: Bool = true, attachBusy: Bool = false, pendingAutomaticEffort: Bool = false,
-         reconnectReplay: Bool = false) throws {
+         reconnectReplay: Bool = false, wireSender: DaemonSessionSender? = nil) throws {
         folder = try Self.directory()
         sender = HeldRebirthSender(evidence: Self.evidence())
         attacher = RebirthAttacher(initiallyBusy: attachBusy, reconnectReplay: reconnectReplay)
@@ -452,7 +492,8 @@ private final class RebirthRig {
         }
         vm = FleetViewModel(store: store,
             rosterService: RosterService(fleetFile: FleetFile(agentDirectory: folder), lister: EmptyRebirthLister()),
-            attacher: attacher, sender: sender, statusController: status, isDemoMode: fixtureEnabled, reconnectDelay: 0)
+            attacher: attacher, sender: wireSender.map { $0 as any RebirthSessionSender } ?? sender,
+            statusController: status, isDemoMode: fixtureEnabled, reconnectDelay: 0)
         if fixtureEnabled { vm.enableFixtureRebirth() }
     }
 
@@ -471,9 +512,9 @@ private final class RebirthRig {
         try? await waitUntil { vm.connectionState == .attached }
     }
 
-    func push(_ type: String) async {
+    func push(_ type: String, details: [String: JSONValue] = [:]) async {
         guard let activeID = vm.selectedEntry?.activeSessionId else { return }
-        let sequence = await attacher.push(type, activeID: activeID)
+        let sequence = await attacher.push(type, activeID: activeID, details: details)
         try? await waitUntil { vm.conversation.lastEventSequence == sequence }
     }
 
@@ -503,6 +544,7 @@ private final class RebirthRig {
                                status: row.status)
         var snapshot = RosterSnapshot(bots: [bot], rawSessions: [row], renames: renames, fetchedAt: .now)
         snapshot.rebirthEvidence = evidence(name: name, root: root)
+        snapshot.rebirthListStartedAt = .now
         return snapshot
     }
 }
