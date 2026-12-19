@@ -81,6 +81,13 @@ disjoint bot groups using explicit `labels` IDs only (the app never adds or modi
 
 - **Request ordering:** roster requests are ordered at start so a delayed result or fallback cannot
   replace newer rows.
+- **Fleet file missing or unreadable:** try to read `fleet.json` directly. Only Cocoa's
+  file-read-no-such-file result means the file is missing; in that case, use an empty fleet
+  roster and still list daemon sessions. If a parent directory cannot be traversed, a
+  permission error (Cocoa 257) can occur even though the old existence check said the file
+  was absent. Report `fleet.json unreadable`, skip the daemon list for that refresh, and
+  keep the last good sidebar rows. Invalid JSON or a missing `bots` array still produces
+  the same unreadable result as before.
 - **Daemon failure:** on daemon errors, keep the last good roster and report `daemon unreachable`
   (displayed in [ui/sidebar.md](../ui/sidebar.md)).
 - **No session-file content reads:** fallback `mtime` lookup uses `stat` only; unknown `cwd` never
