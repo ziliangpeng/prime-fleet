@@ -11,8 +11,11 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 ## 1. Purpose and boundaries
 
-- Owns: list identity keys, bot rebirth and rename semantics, and the cross-feature state identity
-  and lifetime table.
+- Owns: list identity keys, bot rebirth and rename semantics, the cross-feature state identity
+  and lifetime table, and strict Rebirth request identity proof (active roster identity plus a
+  unique exact live root whose present canonical name is the captured Fleet name) with the
+  durable-ID lifetime of a captured Rebirth confirmation, request, and error, and the alias
+  lifetime around that proof (saved-row aliases and the captured live alias).
 - Does not own: `state.json` serialization → [persistence](persistence.md); send-completion
   tracking and provisional-to-durable send rekey mechanics → [sending](sending.md); Agent Effort
   provenance and conversion mechanics → [agent-effort](agent-effort.md); voice clip rekey →
@@ -53,11 +56,45 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
   manual pinned order, and send times ([persistence](persistence.md)).
 - Main composer per-row drafts are kept in memory while the app runs ([ui/composer.md](../ui/composer.md)).
 
+### Rebirth request identity
+
+- A Rebirth request targets only a selected active bot with exactly one active roster entry for
+  the bot name and durable ID and exactly one live daemon root whose durable and live IDs both
+  match exactly and whose present canonical `sessionName` is exactly the captured Fleet name.
+  Its nonblank `workerInstanceId` must match the attached summary and both raw lists. A verified
+  successor instance invalidates the old attachment and retires predecessor-only observations,
+  even when the durable and live IDs did not change. The list request must have started after
+  the attachment or work observation it replaces. Admission still requires fresh attached
+  and raw-list proof of the successor; a process change does not prove what happened to queued work.
+  Identity is checked from the raw roster and daemon-list evidence before either the roster or
+  the list projection is built; a permissive decoder's defaults for a missing `activeSessionId`
+  or depth are never identity evidence.
+- Rejected: blank or missing IDs; alias, name, or path-only matches; a candidate whose present
+  canonical `sessionName` is missing, non-canonical, or differs from the captured Fleet name (a
+  rename that landed before the roster published the name vetoes); duplicate or conflicting rows
+  under either the live or the durable ID (including a colliding child); absent or malformed root
+  proof; child markers (`parentSessionPath`, `rlmChildId`); and a plain session projected into a
+  bot tab. A separate saved row for the same durable session is an alias, never another live
+  candidate: it neither blocks nor extends the proof and is no longer tolerated once its IDs
+  collide with the live candidate. The displayed tab never implies bot status. Malformed or
+  ambiguous proof fails closed: no request is made ([sending](sending.md)).
+- The staged confirmation and any request not yet handed to the writer are valid only for the
+  original selection and attachment generation. Changing selection or replacing or losing that
+  attachment invalidates them; returning to the same row does not revive them. A cursor-accepted
+  attached `session_info_changed` invalidates a staged, undispatched confirmation the same way.
+  A `session_binding` naming the previous attached live ID, or an attached-session replace,
+  resync, attach or detach notice, also invalidates the attachment proof itself. New eligibility
+  needs a verified attachment and later exact list; neither can revive the invalidated token.
+- A handed-off request and its status stay with the original durable ID across relabels,
+  renames and tab moves and never transfer to a same-name replacement (see §3). A roster
+  transition releases the durable guard only on authoritative removal or replacement, not a
+  rename alone. [Sending](sending.md) owns the other outcomes that release the guard.
+
 ## 5. Edge cases and invariants
 
 - Records of retired bots are kept so reinstatement or history preserves prior metadata.
-- Completion of session-scoped operations (sends, wakes) is never applied to a reborn replacement
-  that happens to reuse the same bot row key.
+- Completion of session-scoped operations (sends, wakes, Rebirth requests) is never applied to a
+  reborn replacement that happens to reuse the same bot row key.
 
 ## 6. Unshipped approved targets
 
@@ -74,3 +111,4 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 - [agent-effort](agent-effort.md) — owns session Effort provenance, conversion, and Target T4.
 - [voice](voice.md) — owns durable-session-ID clip storage and provisional rekey.
 - [side-questions](side-questions.md) — enforces run-time-only, no-cross-rebirth thread lifetime.
+- [ui/status-line.md](../ui/status-line.md) — Rebirth item visibility that consumes this proof.

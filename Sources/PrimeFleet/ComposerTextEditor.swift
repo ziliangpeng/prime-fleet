@@ -41,6 +41,7 @@ struct ComposerTextEditor: NSViewRepresentable {
     var isDisabled: Bool
     var focusToken: UInt64?
     var consumeFocusToken: (UInt64) -> Bool
+    var canActivate: () -> Bool = { true }
     /// The composer's typography: font size and weight, text color and
     /// text-container inset. Applied in `makeNSView` and again in
     /// `updateNSView` only when a value changes, so a normal update pass
@@ -160,6 +161,7 @@ struct ComposerTextEditor: NSViewRepresentable {
         if let focusToken {
             DispatchQueue.main.async { [weak textView] in
                 guard let textView, let window = textView.window,
+                    context.coordinator.parent.canActivate(),
                     consumeFocusToken(focusToken)
                 else { return }
                 window.makeFirstResponder(textView)
@@ -227,6 +229,7 @@ struct ComposerTextEditor: NSViewRepresentable {
         }
 
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard parent.canActivate() else { return false }
             let composerView = textView as? ComposerTextView
             let modifiers = composerView?.lastKeyEventModifiers
                 ?? NSApp.currentEvent?.modifierFlags.intersection(.deviceIndependentFlagsMask)

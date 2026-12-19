@@ -17,6 +17,7 @@ Zero-token lifecycle operations for creating plain sessions, retiring and reinst
 - Does not own: `archivedSessionKeys` schema → [Persistence](persistence.md).
 - Does not own: new-session Agent Effort initialization → [Agent effort](agent-effort.md).
 - Does not own: voice clip retention → [Voice](voice.md).
+- Does not own: rebirth requests → [Sending](sending.md).
 
 ## 2. Model
 
@@ -49,7 +50,15 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 
 ### Retiring and reinstating a bot
 
-- Retire stops any live worker with daemon `kill` (best-effort: an already-stopped worker is not an error).
+- Confirmation claims the original bot's durable session ID before the dialog closes. A second
+  Retire for that ID cannot compete. The claim lasts through the kill, roster write and refresh.
+  A Rebirth already handed to the writer blocks Retire until the [Sending](sending.md) guard is
+  released.
+- Before calling `kill`, Retire checks that the original name and durable ID still identify one
+  active Fleet roster entry. This is a FleetFile check, not independent verification of the live
+  ID in the sidebar projection. The roster mutation checks the same Fleet identity again; a
+  removed, ambiguous, or replaced entry is left untouched. These checks are not a transaction
+  with an external roster writer or the daemon.
 - The app never writes session files; all session changes go through the daemon ([Invariants](../invariants.md)). The one roster write is Retire / Reinstate: an atomic `fleet.json` edit (`.prev` backup + `.tmp` + rename, preserving all unknown keys) that touches only `status` and `retired` of the named bot:
   - Retire sets `status = "retired"` and `retired` to an ISO 8601 timestamp.
   - Reinstate sets `status = "active"` and removes `retired`.
@@ -57,6 +66,10 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 
 ### Archiving and restoring a session
 
+- Before attempting to stop the worker, Archive claims the known durable session ID and the
+  exact live worker ID, when present. The claims last through persistence and roster refresh.
+  Another Archive for the same session or worker is ignored. See [Sending](sending.md#rebirth-requests)
+  for how Rebirth admission uses these claims.
 - Archive stops any live root worker with daemon `kill` (best-effort: an already-stopped worker is not an error), appends/records the session key in `archivedSessionKeys` (newest first), hides the row from active lists, and exposes a 5-second Undo window ([Lifecycle actions](../ui/sidebar/lifecycle-actions.md)).
 - Restore and Undo remove the key from `archivedSessionKeys`.
 
@@ -66,6 +79,9 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 - **No deletion**: retiring a bot or archiving a session never deletes session files, bot files, or transcripts. Voice clip retention is managed separately ([Voice](voice.md)).
 - **Visibility-only recovery**: Reinstate, Restore, and Archive Undo restore list visibility only; they do not restart stopped workers or recover discarded pending UI state.
 - **Plain session boundary**: a newly created session is a normal non-bot session and is never added to `fleet.json`.
+- **Rebirth boundary**: the [Rebirth request](sending.md#rebirth-requests) does not perform the
+  bot's lifecycle operations. Prime Fleet does not create, rename or stop a session for Rebirth,
+  nor edit bot state, pointers, session files or the roster to perform it.
 - **Best-effort `kill`**: an already-stopped worker during retire or archive is never treated as an error.
 
 ## 6. Unshipped approved targets
@@ -80,3 +96,4 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 - [Persistence](persistence.md) — `archivedSessionKeys` storage in `state.json`.
 - [Agent effort](agent-effort.md) — automatic `Interactive` default on new plain sessions.
 - [Invariants](../invariants.md) — session-file non-mutation invariant.
+- [Sending](sending.md) — the user-prompt rebirth request path (not an app-owned lifecycle operation).

@@ -266,19 +266,26 @@ public struct DaemonResponse: Equatable, Sendable {
     public var success: Bool
     public var data: JSONValue?
     public var error: String?
+    public var errorInfo: JSONValue?
+    public var errorInfoCode: String? { errorInfo?["code"]?.stringValue }
+    // The ordinary decoder supports old typeless responses; they are not
+    // valid evidence at the guarded admission boundary.
+    var isExplicitResponse = true
 
     public init(
         id: String? = nil,
         command: String,
         success: Bool,
         data: JSONValue? = nil,
-        error: String? = nil
+        error: String? = nil,
+        errorInfo: JSONValue? = nil
     ) {
         self.id = id
         self.command = command
         self.success = success
         self.data = data
         self.error = error
+        self.errorInfo = errorInfo
     }
 
     public static func decode(from value: JSONValue) -> DaemonResponse? {
@@ -286,13 +293,24 @@ public struct DaemonResponse: Equatable, Sendable {
             let command = value["command"]?.stringValue,
             let success = value["success"]?.boolValue
         else { return nil }
-        return DaemonResponse(
+        var response = DaemonResponse(
             id: value["id"]?.stringValue,
             command: command,
             success: success,
             data: value["data"],
-            error: value["error"]?.stringValue
+            error: value["error"]?.stringValue,
+            errorInfo: value["errorInfo"]
         )
+        let error = value["error"]
+        response.isExplicitResponse = value["type"] == .string("response")
+            && (error == nil || error == .null || (!success && error?.stringValue != nil))
+        return response
+    }
+
+    /// Correlation by envelope ID is already enforced by `DaemonClient`.
+    var strictSessionRows: [JSONValue]? {
+        guard isExplicitResponse, command == "list", success else { return nil }
+        return data?["sessions"]?.arrayValue
     }
 }
 
@@ -384,6 +402,8 @@ public struct DaemonSnapshot: Equatable, Sendable {
     public var lastEventSequence: UInt64?
     public var lastEventGeneration: String?
     public var chunkCount: Int
+    // The ordinary activeSessionId may be synthesized from the request.
+    var hasVerifiedAttachIdentity = false
 
     public init(
         activeSessionId: String,
@@ -437,6 +457,7 @@ public struct SnapshotAssembler: Sendable {
     /// could collide with an explicitly indexed chunk.
     private var unindexedChunks: [[JSONValue]] = []
     private var beginHeader: JSONValue?
+    private var beginFrame: DaemonEventFrame?
     private var endFrame: DaemonEventFrame?
     private var failureReason: String?
 
@@ -483,6 +504,7 @@ public struct SnapshotAssembler: Sendable {
         switch frame.type {
         case "session_snapshot_begin":
             beginHeader = frame.value["snapshot"]
+            beginFrame = frame
         case "session_snapshot_chunk":
             let messages = frame.value["messages"]?.arrayValue ?? []
             if let rawIndex = frame.value["index"]?.intValue {
@@ -528,17 +550,15 @@ public struct SnapshotAssembler: Sendable {
                 end.value["chunkCount"]?.intValue
                     ?? Int64(chunksByIndex.count + unindexedChunks.count)
             )
-            return .completed(
-                DaemonSnapshot(
-                    activeSessionId: sessionId,
-                    sessionFile: sessionFile,
-                    snapshot: snapshotHeader,
-                    messages: orderedMessages,
-                    lastEventSequence: lastSeq,
-                    lastEventGeneration: lastGen,
-                    chunkCount: chunkCount
-                )
+            var snapshot = DaemonSnapshot(
+                activeSessionId: sessionId, sessionFile: sessionFile, snapshot: snapshotHeader,
+                messages: orderedMessages, lastEventSequence: lastSeq, lastEventGeneration: lastGen,
+                chunkCount: chunkCount
             )
+            snapshot.hasVerifiedAttachIdentity = data["activeSessionId"] == .string(requestedSessionId)
+                && beginFrame?.activeSessionId == requestedSessionId && beginFrame?.snapshotId == expectedSnapshotId
+                && end.activeSessionId == requestedSessionId && end.snapshotId == expectedSnapshotId
+            return .completed(snapshot)
         }
 
         // Inline (non-chunked) snapshot.
@@ -547,17 +567,12 @@ public struct SnapshotAssembler: Sendable {
             ?? []
         let lastSeq = data["lastEventSequence"]?.intValue.map(UInt64.init)
         let lastGen = data["lastEventCursor"]?["generation"]?.stringValue
-        return .completed(
-            DaemonSnapshot(
-                activeSessionId: sessionId,
-                sessionFile: sessionFile,
-                snapshot: snapshotHeader,
-                messages: inlineMessages,
-                lastEventSequence: lastSeq,
-                lastEventGeneration: lastGen,
-                chunkCount: 0
-            )
+        var snapshot = DaemonSnapshot(
+            activeSessionId: sessionId, sessionFile: sessionFile, snapshot: snapshotHeader,
+            messages: inlineMessages, lastEventSequence: lastSeq, lastEventGeneration: lastGen, chunkCount: 0
         )
+        snapshot.hasVerifiedAttachIdentity = data["activeSessionId"] == .string(requestedSessionId)
+        return .completed(snapshot)
     }
 }
 

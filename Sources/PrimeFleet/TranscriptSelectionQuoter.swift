@@ -105,6 +105,7 @@ struct TranscriptSelectionQuoter {
 
 struct TranscriptQuoteOverlay: View {
     let viewModel: FleetViewModel
+    let rebirthDialog: RebirthDialog
     @State private var controller = TranscriptQuoteFloatingController()
 
     var body: some View {
@@ -112,7 +113,7 @@ struct TranscriptQuoteOverlay: View {
             if let pill = controller.pill {
                 Button {
                     controller.dismiss()
-                    guard !viewModel.isViewingSubagentChild else { return }
+                    guard !rebirthDialog.blocksMainWindow, !viewModel.isViewingSubagentChild else { return }
                     viewModel.quoteSelection(pill.text)
                 } label: {
                     HStack(spacing: 6) {
@@ -136,7 +137,7 @@ struct TranscriptQuoteOverlay: View {
             }
         }
         .background {
-            TranscriptQuoteMonitorAnchor(controller: controller, viewModel: viewModel)
+            TranscriptQuoteMonitorAnchor(controller: controller, viewModel: viewModel, rebirthDialog: rebirthDialog)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
@@ -150,11 +151,12 @@ struct TranscriptQuoteOverlay: View {
 private struct TranscriptQuoteMonitorAnchor: NSViewRepresentable {
     let controller: TranscriptQuoteFloatingController
     let viewModel: FleetViewModel
+    let rebirthDialog: RebirthDialog
 
     func makeNSView(context: Context) -> AnchorView {
         let anchor = AnchorView()
         anchor.onWindowChange = { [weak controller, weak viewModel] view in
-            controller?.start(at: view) {
+            controller?.start(at: view, rebirthDialog: rebirthDialog) {
                 viewModel?.selectedEntry != nil && viewModel?.isViewingSubagentChild == false
             }
         }
@@ -199,13 +201,15 @@ private final class TranscriptQuoteFloatingController {
     private var isMultiClick = false
     private var canQuote: () -> Bool = { false }
 
-    func start(at anchor: NSView, canQuote: @escaping () -> Bool) {
+    func start(at anchor: NSView, rebirthDialog: RebirthDialog, canQuote: @escaping () -> Bool) {
         stop()
         guard let window = anchor.window else { return }
         self.anchor = anchor
         self.canQuote = canQuote
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .scrollWheel, .keyDown]) { [weak self] event in
-            MainActor.assumeIsolated { self?.handle(event) }
+            MainActor.assumeIsolated {
+                if !rebirthDialog.blocksMainWindow { self?.handle(event) }
+            }
             return event
         }
         selectionObserver = NotificationCenter.default.addObserver(

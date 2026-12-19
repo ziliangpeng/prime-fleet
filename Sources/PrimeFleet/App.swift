@@ -9,6 +9,7 @@ final class AppRuntime {
     let viewModel: FleetViewModel?
     let newSessionFlow = NewSessionFlow()
     let quickSearchFlow = QuickSearchFlow()
+    let rebirthDialog = RebirthDialog()
     /// Tracks the Command modifier for the sidebar's Cmd+1…9 badges. Owned
     /// here for the whole app lifetime, so the monitor is installed once,
     /// not on every sidebar view init (#62).
@@ -35,7 +36,8 @@ final class AppRuntime {
         if useDemo {
             do {
                 let demo = try DemoEnvironment(
-                    resetFleetFile: args.contains("--reset-demo")
+                    resetFleetFile: args.contains("--reset-demo"),
+                    includeRebirthFixture: true
                 )
                 self.demoEnvironment = demo
                 self.viewModel = demo.makeViewModel()
@@ -58,6 +60,7 @@ final class AppRuntime {
         // which view has focus, the composer included. Both are inert while
         // quick search is open so neither changes state behind the overlay.
         self.listToggleMonitor = ListToggleKeyMonitor(
+            rebirthDialog: rebirthDialog,
             toggle: { [weak self] in
                 guard let self, !self.quickSearchFlow.isPresented else { return }
                 vm.toggleVisibleList()
@@ -70,6 +73,7 @@ final class AppRuntime {
         // Cmd+N quick-creates and Cmd+Shift+N opens the options sheet
         // (issue #49); exact modifier matching, ahead of menu key equivalents.
         self.newSessionKeyMonitor = NewSessionKeyMonitor(
+            rebirthDialog: rebirthDialog,
             quickCreate: { [weak self] in
                 self?.quickCreateNewSession()
             },
@@ -84,7 +88,7 @@ final class AppRuntime {
         // Cmd+K focuses the composer and opens the slash popover on an empty
         // draft (issue #94); inert while quick search is open so it cannot
         // steal focus or insert `/` behind the overlay.
-        self.composerFocusMonitor = ComposerFocusKeyMonitor { [weak self] in
+        self.composerFocusMonitor = ComposerFocusKeyMonitor(rebirthDialog: rebirthDialog) { [weak self] in
             guard let self, !self.quickSearchFlow.isPresented else { return }
             vm.requestInputFocus()
             if vm.currentDraft.isEmpty {
@@ -133,7 +137,8 @@ final class AppRuntime {
     }
 
     func quoteSelectedTranscriptText() {
-        guard let viewModel, viewModel.selectedEntry != nil, !viewModel.isViewingSubagentChild,
+        guard !rebirthDialog.blocksMainWindow,
+            let viewModel, viewModel.selectedEntry != nil, !viewModel.isViewingSubagentChild,
             let window = NSApp.keyWindow,
             let text = TranscriptSelectionQuoter.explicitSelection(in: window)
         else { return }
@@ -150,7 +155,7 @@ final class AppRuntime {
     /// away in the home directory with the daemon default model; on failure
     /// the options sheet opens with the error inline (requirements/ui/sidebar/new-session.md).
     func quickCreateNewSession() {
-        guard let viewModel else { return }
+        guard !rebirthDialog.blocksMainWindow, let viewModel else { return }
         newSessionFlow.quickCreate(viewModel: viewModel)
     }
 }
@@ -166,6 +171,7 @@ struct PrimeFleetApp: App {
                     viewModel: viewModel,
                     newSessionFlow: runtime.newSessionFlow,
                     quickSearchFlow: runtime.quickSearchFlow,
+                    rebirthDialog: runtime.rebirthDialog,
                     commandKeyMonitor: runtime.commandKeyMonitor,
                     voiceClipPlayer: runtime.voiceClipPlayer
                 )
@@ -190,13 +196,15 @@ struct PrimeFleetApp: App {
             // Session.
             CommandGroup(replacing: .newItem) {}
             CommandGroup(replacing: .saveItem) {
-                VoiceToggleMenuItem(viewModel: runtime.viewModel)
+                VoiceToggleMenuItem(viewModel: runtime.viewModel, rebirthDialog: runtime.rebirthDialog)
+                    .disabled(runtime.rebirthDialog.blocksMainWindow)
             }
             CommandGroup(after: .pasteboard) {
                 QuoteSelectionMenuItem(runtime: runtime)
+                    .disabled(runtime.rebirthDialog.blocksMainWindow)
             }
             SidebarCommands(runtime: runtime)
-            ViewCommands(viewModel: runtime.viewModel)
+            ViewCommands(viewModel: runtime.viewModel, rebirthDialog: runtime.rebirthDialog)
         }
     }
 }
@@ -208,34 +216,39 @@ struct PrimeFleetApp: App {
 /// one level up; a safe no-op at the root.
 private struct ViewCommands: Commands {
     let viewModel: FleetViewModel?
+    let rebirthDialog: RebirthDialog
 
     var body: some Commands {
         CommandMenu("View") {
-            SidebarVisibilityMenuItem(viewModel: viewModel)
-            SideQuestionMenuItem(viewModel: viewModel)
+            Group {
+                SidebarVisibilityMenuItem(viewModel: viewModel, rebirthDialog: rebirthDialog)
+                SideQuestionMenuItem(viewModel: viewModel, rebirthDialog: rebirthDialog)
 
-            Button("Show Subagents") {
-                viewModel?.toggleSubagentPanel()
-            }
-            .keyboardShortcut("i", modifiers: [.command, .option])
+                Button("Show Subagents") {
+                    guard !rebirthDialog.blocksMainWindow else { return }
+                    viewModel?.toggleSubagentPanel()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
 
-            // Always enabled: the action is a safe no-op at the root, and a
-            // disabled-at-root item would leave the key equivalent stale in
-            // some states (the probe caught exactly that). Cmd+[ always
-            // walks one level up when a child is viewed.
-            Button("Go to Parent Subagent") {
-                viewModel?.goToParentSubagentNode()
+                // Keep enabled at the root so Cmd+[ does not become stale.
+                Button("Go to Parent Subagent") {
+                    guard !rebirthDialog.blocksMainWindow else { return }
+                    viewModel?.goToParentSubagentNode()
+                }
+                .keyboardShortcut("[", modifiers: [.command])
             }
-            .keyboardShortcut("[", modifiers: [.command])
+            .disabled(rebirthDialog.blocksMainWindow)
         }
     }
 }
 
 private struct SidebarVisibilityMenuItem: View {
     let viewModel: FleetViewModel?
+    let rebirthDialog: RebirthDialog
 
     var body: some View {
         Button(viewModel?.isSidebarVisible == false ? "Show Sidebar" : "Hide Sidebar") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             viewModel?.toggleSidebar()
         }
         .keyboardShortcut("d", modifiers: .command)
@@ -245,9 +258,11 @@ private struct SidebarVisibilityMenuItem: View {
 
 private struct SideQuestionMenuItem: View {
     let viewModel: FleetViewModel?
+    let rebirthDialog: RebirthDialog
 
     var body: some View {
         Button("Toggle Side Question (/btw)") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             viewModel?.toggleSideQuestionMode()
         }
         .keyboardShortcut("b", modifiers: .command)
@@ -259,6 +274,7 @@ private struct SideQuestionMenuItem: View {
 
 private struct VoiceToggleMenuItem: View {
     let viewModel: FleetViewModel?
+    let rebirthDialog: RebirthDialog
 
     private var title: String {
         if case .recording? = viewModel?.voiceInputState {
@@ -272,6 +288,7 @@ private struct VoiceToggleMenuItem: View {
 
     var body: some View {
         Button(title) {
+            guard !rebirthDialog.blocksMainWindow else { return }
             Task { await viewModel?.toggleVoiceRecording() }
         }
         .keyboardShortcut("s", modifiers: .command)
@@ -297,8 +314,10 @@ private struct SidebarCommands: Commands {
             SidebarMenuItems(
                 viewModel: runtime.viewModel,
                 newSessionFlow: runtime.newSessionFlow,
-                quickSearchFlow: runtime.quickSearchFlow
+                quickSearchFlow: runtime.quickSearchFlow,
+                rebirthDialog: runtime.rebirthDialog
             )
+            .disabled(runtime.rebirthDialog.blocksMainWindow)
         }
     }
 }
@@ -313,6 +332,7 @@ private struct SidebarMenuItems: View {
     let viewModel: FleetViewModel?
     let newSessionFlow: NewSessionFlow
     let quickSearchFlow: QuickSearchFlow
+    let rebirthDialog: RebirthDialog
 
     private var rowNoun: String {
         (viewModel?.visibleList ?? .bots).rowNoun
@@ -326,6 +346,7 @@ private struct SidebarMenuItems: View {
         // NewSessionKeyMonitor, issue #62) and would contend with macOS
         // Ctrl+Cmd+F full screen.
         Button("Find Bot or Session…") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             quickSearchFlow.requestOpen()
         }
         .disabled(
@@ -340,20 +361,24 @@ private struct SidebarMenuItems: View {
         // Issue #26: explicit list selectors next to the Ctrl+Tab toggle. Setting
         // the already-visible list is a no-op in `setVisibleList`.
         Button("Show Bots") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             viewModel?.setVisibleList(.bots)
         }
         .keyboardShortcut("[", modifiers: [.command, .shift])
 
         Button("Show Sessions") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             viewModel?.setVisibleList(.sessions)
         }
         .keyboardShortcut("]", modifiers: [.command, .shift])
 
         Button("Show Long Running") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             viewModel?.setVisibleList(.longRunning)
         }
 
         Button("Show Cron") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             viewModel?.setVisibleList(.cron)
         }
 
@@ -364,6 +389,7 @@ private struct SidebarMenuItems: View {
         // Find item that could claim Cmd+E, verified with an in-process
         // event probe.
         Button("Switch List") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             viewModel?.toggleVisibleList()
         }
         .keyboardShortcut("e", modifiers: .command)
@@ -376,6 +402,7 @@ private struct SidebarMenuItems: View {
         // never fire from the keyboard (same single-owner pattern as the New
         // Session items, #62).
         Button("Switch List Backward") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             viewModel?.toggleVisibleListBackward()
         }
 
@@ -390,6 +417,7 @@ private struct SidebarMenuItems: View {
         // menu is the mouse fallback; without a view model (startup error)
         // the items are disabled instead of dead clicks (#62).
         Button("New Session") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             if let viewModel {
                 newSessionFlow.quickCreate(viewModel: viewModel)
             }
@@ -397,6 +425,7 @@ private struct SidebarMenuItems: View {
         .disabled(viewModel == nil)
 
         Button("New Session with Options…") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             newSessionFlow.present()
         }
         .disabled(viewModel == nil)
@@ -404,6 +433,7 @@ private struct SidebarMenuItems: View {
         Divider()
 
         Button(viewModel?.isSelectedEntryPinned == true ? "Unpin" : "Pin") {
+            guard !rebirthDialog.blocksMainWindow else { return }
             viewModel?.togglePinSelected()
         }
         .keyboardShortcut("x", modifiers: [.command, .shift])
@@ -415,6 +445,7 @@ private struct SidebarMenuItems: View {
         // shortcuts) say what "Go to Bot 2" actually goes to.
         ForEach(Self.sidebarSlots, id: \.position) { slot in
             Button(viewModel?.goToMenuTitle(position: slot.position) ?? "Go to \(rowNoun) \(slot.position)") {
+                guard !rebirthDialog.blocksMainWindow else { return }
                 viewModel?.select(atSidebarIndex: slot.position - 1)
             }
             .keyboardShortcut(slot.key, modifiers: .command)

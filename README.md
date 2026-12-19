@@ -27,6 +27,19 @@ and demos; it never contains real session data. Run the app against an in-proces
 swift run PrimeFleet --fixtures     # or PRIME_FLEET_DEMO=1
 ```
 
+Demo mode also serves a fixture-only Rebirth request flow on `bot-delta` (hard-disabled in
+production; see `requirements/ui/status-line.md`). The demo workspace reuses the `fleet.json`
+roster already present in its root and never resets it implicitly, so a fresh `bot-delta` demo
+needs an explicitly isolated, fresh fixtures root:
+
+```
+fixture_root=$(mktemp -d) && PRIME_FLEET_ROOT="$fixture_root" \
+  PRIME_FLEET_STATE="$fixture_root/state.json" swift run PrimeFleet --fixtures
+```
+
+Select `bot-delta` in Bots. `--reset-demo` rewrites the roster at the given demo root in place;
+only use it with a known fixture directory.
+
 `scripts/test.sh` adds the framework paths that Swift Testing needs when only Command Line Tools
 are installed.
 

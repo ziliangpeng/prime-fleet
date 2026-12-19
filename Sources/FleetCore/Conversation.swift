@@ -525,7 +525,7 @@ public struct ConversationModel: Equatable, Sendable {
         nextIdCounter = 0
         lastEventSequence = snapshot.lastEventSequence
         lastEventGeneration = snapshot.lastEventGeneration
-        isWorking = snapshotIndicatesWorking(snapshot.snapshot)
+        isWorking = Self.snapshotIndicatesWorking(snapshot.snapshot)
 
         for message in snapshot.messages {
             appendTranscriptMessage(message)
@@ -650,8 +650,7 @@ public struct ConversationModel: Equatable, Sendable {
         if frame.sessionEventType == "message_end", pendingNonAssistantEnds["user", default: 0] > 0 {
             return nil  // The matching message_start already supplied this echo.
         }
-        guard let text = extractUserDisplayText(message)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty else { return nil }
+        guard let text = Self.userEchoText(message) else { return nil }
         let filtered = text.hasPrefix("[harness-digest]") || classifyBracketedUserActivity(text) != nil
         return (text, filtered)
     }
@@ -1797,7 +1796,7 @@ public struct ConversationModel: Equatable, Sendable {
         "refinement_notice",
     ]
 
-    private func snapshotIndicatesWorking(_ snapshotHeader: JSONValue) -> Bool {
+    static func snapshotIndicatesWorking(_ snapshotHeader: JSONValue) -> Bool {
         if snapshotHeader["state"]?["isStreaming"]?.boolValue == true {
             return true
         }
@@ -1862,8 +1861,19 @@ public struct ConversationModel: Equatable, Sendable {
         }
     }
 
+    static func userEchoText(_ message: JSONValue) -> String? {
+        guard message["role"] == .string("user"),
+              let text = Self.extractUserDisplayText(message)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        return text
+    }
+
     private func extractUserDisplayText(_ message: JSONValue) -> String? {
-        let text = extractContentText(message["content"])
+        Self.extractUserDisplayText(message)
+    }
+
+    private static func extractUserDisplayText(_ message: JSONValue) -> String? {
+        let text = extractPlainContentText(message["content"])
         if !text.isEmpty {
             return text
         }
@@ -1874,6 +1884,10 @@ public struct ConversationModel: Equatable, Sendable {
     }
 
     private func extractContentText(_ content: JSONValue?) -> String {
+        Self.extractPlainContentText(content)
+    }
+
+    private static func extractPlainContentText(_ content: JSONValue?) -> String {
         guard let content else { return "" }
         if let plain = content.stringValue {
             return plain
@@ -1954,6 +1968,10 @@ public struct ConversationModel: Equatable, Sendable {
     }
 
     private func parseTimestamp(_ value: JSONValue?) -> Date? {
+        Self.messageTimestamp(value)
+    }
+
+    static func messageTimestamp(_ value: JSONValue?) -> Date? {
         guard let value else { return nil }
         if let iso = value.stringValue {
             if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(iso) {

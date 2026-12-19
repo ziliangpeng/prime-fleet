@@ -146,12 +146,41 @@ public protocol SessionSender: Sendable {
 public extension SessionSender {
     func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
                            previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
-        throw SideQuestionTransportError.unsupported
+        throw SideQuestionNotStarted(underlying: SideQuestionTransportError.unsupported)
     }
 
     func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws {
         throw SideQuestionTransportError.unsupported
     }
+}
+
+enum RebirthDeliveryOutcome: Equatable, Sendable {
+    case preHandshake
+    case preAdmission
+    case daemonRefusal
+    case postDispatchUnknown
+    case accepted
+}
+
+/// The callback may submit the prompt once, synchronously in its MainActor
+/// validation closure. It cannot retain the dispatch closure for later.
+typealias RebirthAdmission = @MainActor @Sendable (RebirthEvidence, _ dispatch: () -> Bool) -> Bool
+
+protocol RebirthSessionSender: SessionSender {
+    func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,
+                     admit: RebirthAdmission) async -> RebirthDeliveryOutcome
+}
+
+struct MainPromptNotStarted: Error, CustomStringConvertible {
+    let underlying: any Error
+    var description: String { String(describing: underlying) }
+}
+
+/// The caller can retire its work marker only when no start could have
+/// reached daemon admission. Keep the original user-visible error text.
+struct SideQuestionNotStarted: Error, CustomStringConvertible {
+    let underlying: any Error
+    var description: String { String(describing: underlying) }
 }
 
 private enum SideQuestionTransportError: Error, CustomStringConvertible {
@@ -172,13 +201,14 @@ private enum SideQuestionTransportError: Error, CustomStringConvertible {
 /// `socketPath` is given), opens a short-lived `DaemonClient`, and sends
 /// `prompt` (`streamingBehavior: followUp | steer`, `queueIfBusy: true`) or
 /// `create` (`sessionPath`) — matching the terminal UI.
-public struct DaemonSessionSender: SessionSender {
+public struct DaemonSessionSender: RebirthSessionSender {
     public let cliPath: String
     public let socketPath: String?
     public let handshakeTimeout: TimeInterval
     public let requestTimeout: TimeInterval
     public let metrics: DaemonRPCMetrics?
     private let sideQuestionRuns = SideQuestionConnections()
+    private var readRebirthFleetRows: @Sendable (FleetFile) async throws -> [JSONValue]? = { try $0.readRosterRows() }
 
     public init(
         cliPath: String = DaemonDiscovery.cliPath,
@@ -194,17 +224,87 @@ public struct DaemonSessionSender: SessionSender {
         self.metrics = metrics
     }
 
+    /// Test injection for holding the final FleetFile read independently of the socket.
+    init(socketPath: String, readRebirthFleetRows: @escaping @Sendable (FleetFile) async throws -> [JSONValue]?) {
+        self.init(socketPath: socketPath)
+        self.readRebirthFleetRows = readRebirthFleetRows
+    }
+
     public func send(activeSessionId: String, message: String, mode: SendMode) async throws {
-        let client = try await connectClient()
+        let client: DaemonClient
+        do {
+            client = try await connectClient()
+        } catch {
+            throw MainPromptNotStarted(underlying: error)
+        }
         defer { client.disconnect() }
         let behavior: StreamingBehavior = (mode == .steer) ? .steer : .followUp
-        _ = try await client.prompt(
-            activeSessionId: activeSessionId,
-            message: message,
-            behavior: behavior,
-            queueIfBusy: true,
+        let response = try await client.rawRequest(
+            .prompt(activeSessionId: activeSessionId, message: message, behavior: behavior, queueIfBusy: true),
             timeout: requestTimeout
         )
+        if !response.success {
+            let error = DaemonClient.ClientError.daemonRefusal(response.command, response.error)
+            if Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId) {
+                throw MainPromptNotStarted(underlying: error)
+            }
+            throw error
+        }
+    }
+
+    private static func isUnadmittedPrompt(_ response: DaemonResponse, activeSessionId: String) -> Bool {
+        guard response.isExplicitResponse, response.command == "prompt", !response.success,
+              response.data == nil || response.data == .null else { return false }
+        if response.errorInfoCode == "update_restarting" || response.errorInfoCode == "worker_overloaded" {
+            return true
+        }
+        guard response.errorInfo == nil || response.errorInfo == .null else { return false }
+        return response.error == "Unknown active session: \(activeSessionId)"
+            || response.error == "no such session" || response.error == "no such session: \(activeSessionId)"
+    }
+
+    func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,
+                     admit: RebirthAdmission) async -> RebirthDeliveryOutcome {
+        let client: DaemonClient
+        do {
+            try Task.checkCancellation()
+            client = try await connectClient()
+        } catch {
+            return .preHandshake
+        }
+        defer { client.disconnect() }
+        let evidence: RebirthEvidence
+        do {
+            try Task.checkCancellation()
+            guard let daemonRows = try await client.listResponse(timeout: requestTimeout).strictSessionRows,
+                let fleetRows = try await Task.detached(operation: { try await readRebirthFleetRows(fleetFile) }).value
+            else { return .preAdmission }
+            evidence = RebirthEvidence(fleetRows: fleetRows, daemonRows: daemonRows)
+        } catch {
+            return .preAdmission
+        }
+
+        let receipt = await MainActor.run {
+            guard !Task.isCancelled else { return nil as DaemonClient.RequestReceipt? }
+            var receipt: DaemonClient.RequestReceipt?
+            var dispatchStarted = false
+            _ = admit(evidence) {
+                guard !dispatchStarted else { return false }
+                dispatchStarted = true
+                receipt = try? client.dispatchRebirthPrompt(activeSessionId: activeSessionId, message: message)
+                return receipt != nil
+            }
+            // Only the actual handoff determines whether a prompt might have
+            // reached the daemon, not the gate's own return value.
+            return receipt
+        }
+        guard let receipt else { return .preAdmission }
+        guard let response = try? await client.waitForResponse(receipt, timeout: requestTimeout),
+            response.isExplicitResponse, response.command == "prompt"
+        else { return .postDispatchUnknown }
+        if response.success { return .accepted }
+        return Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId)
+            ? .daemonRefusal : .postDispatchUnknown
     }
 
     public func openSavedSession(sessionPath: String) async throws -> String {
@@ -220,7 +320,12 @@ public struct DaemonSessionSender: SessionSender {
                                   previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
         let (stream, continuation) = AsyncThrowingStream<SideQuestionTurn, Error>.makeStream()
         let runs = sideQuestionRuns
-        let run = try runs.reserve(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+        let run: SideQuestionConnections.Run
+        do {
+            run = try runs.reserve(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+        } catch {
+            throw SideQuestionNotStarted(underlying: error)
+        }
         let abortCommand = DaemonCommand.abortSideQuestion(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
         let timeout = requestTimeout
         continuation.onTermination = { [weak runs, weak run] reason in
@@ -235,6 +340,7 @@ public struct DaemonSessionSender: SessionSender {
 
         var client: DaemonClient?
         var startSent = false
+        var provenNotStarted = true
         do {
             try Task.checkCancellation()
             let pinned = try await connectClient(
@@ -277,6 +383,7 @@ public struct DaemonSessionSender: SessionSender {
                                                           sideQuestionId: sideQuestionId, question: question,
                                                           previousTurns: previousTurns)
             startSent = true
+            provenNotStarted = false
             let response = try await pinned.rawRequest(command, timeout: timeout)
             defer {
                 if !runs.isLive(run) { pinned.disconnect() }
@@ -285,7 +392,10 @@ public struct DaemonSessionSender: SessionSender {
                 throw DaemonClient.ClientError.unexpectedResponse(response.command)
             }
             guard response.success else {
+                // Preserve ordinary transport behavior for every correlated
+                // refusal. Only its explicit wire form proves non-admission.
                 startSent = false
+                provenNotStarted = response.isExplicitResponse
                 throw DaemonClient.ClientError.daemonRefusal(response.command, response.error)
             }
             try Task.checkCancellation()
@@ -301,6 +411,7 @@ public struct DaemonSessionSender: SessionSender {
             continuation.finish(throwing: error)
             runs.finish(run)
             client?.disconnect()
+            if provenNotStarted { throw SideQuestionNotStarted(underlying: error) }
             throw error
         }
     }

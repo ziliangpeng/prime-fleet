@@ -110,7 +110,8 @@ struct QuietInstrumentMainPaneView: View {
             onRetryVoiceClip: { viewModel.retryVoiceClip($0.id) },
             spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
             onOpenSpawnLine: viewModel.openSpawnLine,
-            focusState: context.focusState
+            focusState: context.focusState,
+            rebirthDialog: context.rebirthDialog
         )
     }
 
@@ -350,6 +351,7 @@ struct QuietInstrumentTranscriptView: View {
     /// Shared window focus state (issue #242) so the Tab cycle can step
     /// through activity trace controls; `nil` in standalone fixtures.
     var focusState: WindowFocusState? = nil
+    var rebirthDialog: RebirthDialog? = nil
 
     /// Pure follow/at-bottom state (issue #35).
     @State private var follow = ConversationFollowState()
@@ -483,7 +485,8 @@ struct QuietInstrumentTranscriptView: View {
                                     bottomScroller.scheduleScrollToMeasuredBottom()
                                 }
                             },
-                            bottomScroller: bottomScroller
+                            bottomScroller: bottomScroller,
+                            rebirthDialog: rebirthDialog
                         )
                     )
                 }
