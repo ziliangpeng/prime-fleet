@@ -190,12 +190,34 @@ func wireRoot(_ overrides: [String: JSONValue?] = [:]) -> JSONValue {
         "activeSessionId": .string(wireLiveID), "sessionId": .string(wireDurableID), "sessionName": .string(wireBotName),
         "rlmDepth": .int(0), "sessionFile": .string(wireRootFile), "lifecycle": .string("live"),
         "activity": .string("idle"), "workerState": .string("ready"),
-        "isStreaming": .bool(false), "isRunningTools": .bool(false), "isBashRunning": .bool(false),
+        "isSessionActive": .bool(false), "isStreaming": .bool(false), "isRunningTools": .bool(false), "isBashRunning": .bool(false),
         "isCompacting": .bool(false), "isQuotaParked": .bool(false), "hasRunningSubagents": .bool(false),
         "sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]),
     ]
     for (key, value) in overrides { row[key] = value }
     return .object(row)
+}
+
+// Fields consumed by the guard, in the AgentConnectionState / SessionSummary
+// envelopes used by the Rust attach producer. State deliberately has no status.
+func realRebirthAttachHeader(activeID: String, durableID: String, name: String,
+                             working: Bool = false, replayBusy: Bool = false) -> JSONValue {
+    let actions = JSONValue.object([
+        "queuedCount": .int(replayBusy ? 1 : 0), "steering": .array([]),
+        "followUps": .array(replayBusy ? [.string("Fixture queued reply")] : []),
+    ])
+    let state: [String: JSONValue] = [
+        "activeSessionId": .string(activeID), "sessionId": .string(durableID),
+        "sessionName": .string(name), "sessionFile": .string("/tmp/fake-alpha.jsonl"),
+        "isStreaming": .bool(working), "isCompacting": .bool(replayBusy),
+        "isBashRunning": .bool(false), "sessionActions": actions,
+    ]
+    let summary = wireRoot([
+        "activeSessionId": .string(activeID), "sessionId": .string(durableID), "sessionName": .string(name),
+        "activity": .string(working ? "working" : "idle"), "isSessionActive": .bool(working || replayBusy),
+        "isStreaming": .bool(working), "isCompacting": .bool(replayBusy), "sessionActions": actions,
+    ])
+    return .object(["activeSessionId": .string(activeID), "state": .object(state), "summary": summary])
 }
 
 final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {

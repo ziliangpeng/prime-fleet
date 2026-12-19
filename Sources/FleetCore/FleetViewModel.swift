@@ -128,7 +128,8 @@ public final class FleetViewModel {
     private var rebirthHasMatchingAttach = false
     private var rebirthAttachedWorkAt: ContinuousClock.Instant?
     private var rebirthIdentityChangedAt: ContinuousClock.Instant?
-    private var rebirthObservedLiveTurn = false
+    private var rebirthObservedLiveTurnAt: ContinuousClock.Instant?
+    private var rebirthRetryAt: ContinuousClock.Instant?
     private var rebirthObservedCompaction = false
     private var stagedRebirth: RebirthConfirmation?
     private var rebirthOperations: [String: RebirthOperation] = [:]
@@ -186,6 +187,7 @@ public final class FleetViewModel {
     }
     private var sideQuestionRunTargets: [String: LocalWorkIdentity] = [:]
     private var attachedSideQuestionRuns: [LocalWorkIdentity: Set<String>] = [:]
+    private var detachedSideQuestionRunsAt: [LocalWorkIdentity: ContinuousClock.Instant] = [:]
 
     private struct SideQuestionSessionKey: Hashable {
         let row: SidebarEntryID
@@ -1332,12 +1334,11 @@ public final class FleetViewModel {
                                             activeSessionId: activeID, durableSessionId: entry.durableSessionId),
               conversation.activeSessionId == activeID,
               rebirthAttachedWorkAt == nil, rebirthIdentityChangedAt == nil,
-              !rebirthObservedLiveTurn, !rebirthObservedCompaction,
+              rebirthObservedLiveTurnAt == nil, rebirthRetryAt == nil, !rebirthObservedCompaction,
               !wakeCoordinator.isWaking(entry.listID),
               !standaloneWakeTargets.values.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !inFlightSends.contains(where: { $0.key != token && $0.value.identity.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !pendingSendEvidence.contains(where: { $0.identity.matches(durableID: entry.sessionId, liveID: activeID) }),
-              !(pendingMessagesByEntry[entry.listID]?.contains(where: { $0.id != token }) ?? false),
               pendingModelSwitch == nil, !switchingModels.contains(activeID),
               modelSwitchEvidence[activeID]?.awaitingRosterConfirmation == nil,
               (duringOwnPreflight || automaticThinkingWrites[activeID] == nil), explicitSettingsWrites[activeID] == nil,
@@ -1643,6 +1644,9 @@ public final class FleetViewModel {
         let wireText: String
         let dispatchedAt: Date
         let dispatchedUptime: ContinuousClock.Instant
+        var acknowledgedAt: ContinuousClock.Instant?
+
+        var isSlashPrompt: Bool { wireText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") }
     }
     // Rebirth needs stronger evidence than the detached-row bubble heuristic.
     // Preserve this across ACKs, row replacement and ordinary UI reconciliation.
@@ -1831,6 +1835,9 @@ public final class FleetViewModel {
                 }
                 willDispatch()
                 try await sender.send(activeSessionId: activeSessionId, message: wireMessage, mode: mode)
+                if let index = pendingSendEvidence.firstIndex(where: { $0.token == pending.id }) {
+                    pendingSendEvidence[index].acknowledgedAt = .now
+                }
             }
             trace?.accepted()
 
@@ -2041,6 +2048,7 @@ public final class FleetViewModel {
         if status == .running {
             let owner = LocalWorkIdentity(durableID: target.durableSessionId, liveID: target.activeSessionId)
             attachedSideQuestionRuns[owner, default: []].insert(runID)
+            detachedSideQuestionRunsAt.removeValue(forKey: owner)
         } else {
             clearSideQuestionWork(runID: runID, liveID: target.activeSessionId)
         }
@@ -2051,6 +2059,7 @@ public final class FleetViewModel {
         for (owner, var runs) in attachedSideQuestionRuns where owner.liveID == liveID {
             runs.remove(runID)
             attachedSideQuestionRuns[owner] = runs.isEmpty ? nil : runs
+            if runs.isEmpty { detachedSideQuestionRunsAt.removeValue(forKey: owner) }
         }
     }
 
@@ -4426,18 +4435,40 @@ public final class FleetViewModel {
             rebirthEvidence = snapshot.rebirthEvidence
             if snapshot.failure == nil, let evidence = snapshot.rebirthEvidence,
                let listStartedAt = snapshot.rebirthListStartedAt {
+                for owner in attachedSideQuestionRuns.keys {
+                    if evidence.provesWorkerStopped(durableID: owner.durableID, liveID: owner.liveID) {
+                        attachedSideQuestionRuns.removeValue(forKey: owner)
+                        detachedSideQuestionRunsAt.removeValue(forKey: owner)
+                    } else if let detachedAt = detachedSideQuestionRunsAt[owner], detachedAt < listStartedAt,
+                              let liveID = owner.liveID, snapshot.bots.contains(where: { bot in
+                                  (owner.durableID == nil || owner.durableID == bot.durableSessionId)
+                                      && evidence.idleRoot(name: bot.key, sessionId: bot.sessionId, activeSessionId: liveID) != nil
+                              }) {
+                        attachedSideQuestionRuns.removeValue(forKey: owner)
+                        detachedSideQuestionRunsAt.removeValue(forKey: owner)
+                    }
+                }
                 pendingSendEvidence.removeAll { work in
-                    work.dispatchedUptime < listStartedAt && evidence.provesWorkerStopped(
+                    if work.dispatchedUptime < listStartedAt && evidence.provesWorkerStopped(
                         durableID: work.identity.durableID, liveID: work.identity.liveID
-                    )
+                    ) { return true }
+                    guard work.isSlashPrompt, let ack = work.acknowledgedAt, ack < listStartedAt,
+                          let liveID = work.identity.liveID else { return false }
+                    return snapshot.bots.contains { bot in
+                        bot.activeSessionId == liveID && bot.durableSessionId == bot.sessionId
+                            && (work.identity.durableID == nil || work.identity.durableID == bot.sessionId)
+                            && evidence.idleRoot(name: bot.key, sessionId: bot.sessionId, activeSessionId: liveID) != nil
+                    }
                 }
             }
-            if rebirthAttachedWorkAt != nil || rebirthIdentityChangedAt != nil,
+            if rebirthAttachedWorkAt != nil || rebirthIdentityChangedAt != nil || rebirthObservedLiveTurnAt != nil || rebirthRetryAt != nil,
                let listStartedAt = snapshot.rebirthListStartedAt, let target = currentTarget,
                snapshot.rebirthEvidence?.idleRoot(name: target.key, sessionId: target.sessionId,
                                                   activeSessionId: target.activeSessionId) != nil {
                 if let observedAt = rebirthAttachedWorkAt, listStartedAt > observedAt { rebirthAttachedWorkAt = nil }
                 if let changedAt = rebirthIdentityChangedAt, listStartedAt > changedAt { rebirthIdentityChangedAt = nil }
+                if let turnAt = rebirthObservedLiveTurnAt, listStartedAt > turnAt { rebirthObservedLiveTurnAt = nil }
+                if let retryAt = rebirthRetryAt, listStartedAt > retryAt { rebirthRetryAt = nil }
             }
             if hasAuthoritativeRows, let activeIDs = snapshot.rebirthEvidence?.activeDurableIDs {
                 for (sessionID, operation) in rebirthOperations where !activeIDs.contains(sessionID) {
@@ -5077,6 +5108,7 @@ public final class FleetViewModel {
             if frame.activeSessionId == target.activeSessionId {
                 pendingSendEvidence.removeAll { $0.identity.liveID == target.activeSessionId }
                 attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.key.liveID != target.activeSessionId }
+                detachedSideQuestionRunsAt = detachedSideQuestionRunsAt.filter { $0.key.liveID != target.activeSessionId }
                 sideQuestionRunTargets = sideQuestionRunTargets.filter { $0.value.liveID != target.activeSessionId }
             }
             _ = conversation.apply(frame)
@@ -5108,22 +5140,26 @@ public final class FleetViewModel {
             ? conversation.traceUserEcho(in: frame) : nil
         var accepted = false
         let changed = conversation.apply(frame, accepted: &accepted)
-        if accepted, frame.activeSessionId == target.activeSessionId, let userEcho,
-           let index = pendingSendEvidence.firstIndex(where: {
-               $0.identity.liveID == target.activeSessionId
-                   && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == userEcho.text
-           }) {
-            pendingSendEvidence.remove(at: index)
+        if accepted, frame.activeSessionId == target.activeSessionId,
+           let eventType = frame.sessionEventType, eventType == "message_start" || eventType == "message_end" {
+            let slashEcho = Self.slashCommandEcho(frame.value["event"]?["message"])
+            if let echo = userEcho?.text ?? slashEcho,
+               let index = pendingSendEvidence.firstIndex(where: {
+                   $0.identity.liveID == target.activeSessionId && (slashEcho == nil || $0.isSlashPrompt)
+                       && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == echo
+               }) {
+                pendingSendEvidence.remove(at: index)
+            }
         }
         if fixtureRebirthEnabled, accepted, let type = frame.sessionEventType {
             switch type {
-            case "agent_end": rebirthObservedLiveTurn = false
-            case "agent_start", "turn_start", "tool_execution_start": rebirthObservedLiveTurn = true
+            case "agent_end": rebirthObservedLiveTurnAt = nil
+            case "agent_start", "turn_start", "tool_execution_start": rebirthObservedLiveTurnAt = .now
             case "message_start", "message_update", "message_end":
                 let event = frame.value["event"]
                 let message = event?["message"] ?? event?["assistantMessageEvent"]?["partial"]
                 let role = message?["role"]?.stringValue
-                if role == "assistant", type != "message_end" { rebirthObservedLiveTurn = true }
+                if role == "assistant", type != "message_end" { rebirthObservedLiveTurnAt = .now }
                 if type != "message_update" {
                     let customType = message?["customType"]?.stringValue
                     if role == "user" || (role == "custom" && (customType == "heartbeat_prompt" || customType == "heartbeat")) {
@@ -5131,6 +5167,10 @@ public final class FleetViewModel {
                         rebirthAttachedWorkAt = .now
                     }
                 }
+            case "auto_retry_start":
+                rebirthRetryAt = .now
+            case "auto_retry_end":
+                rebirthRetryAt = nil
             case "bash_start":
                 rebirthAttachedWorkAt = .now
             case "session_action_update":
@@ -5268,10 +5308,17 @@ public final class FleetViewModel {
         }
     }
 
+    private static func slashCommandEcho(_ message: JSONValue?) -> String? {
+        guard message?["role"] == .string("custom"), message?["customType"] == .string("session_slash_command"),
+              let text = message?["details"]?["command"]?["text"]?.stringValue,
+              message?["content"] == .string(text) else { return nil }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func reconcilePendingSendEvidence(from snapshot: DaemonSnapshot, target: AttachTarget) {
         guard rebirthHasMatchingAttach, !pendingSendEvidence.isEmpty else { return }
         for message in snapshot.messages {
-            guard let echo = ConversationModel.userEchoText(message),
+            guard let echo = ConversationModel.userEchoText(message) ?? Self.slashCommandEcho(message),
                   let timestamp = ConversationModel.messageTimestamp(message["timestamp"]),
                   let index = pendingSendEvidence.firstIndex(where: {
                       $0.identity.liveID == target.activeSessionId && timestamp > $0.dispatchedAt
@@ -5283,31 +5330,48 @@ public final class FleetViewModel {
 
     private func captureRebirthAttachHint(from snapshot: DaemonSnapshot) {
         guard fixtureRebirthEnabled else { return }
-        let state = snapshot.snapshot["state"]
-        let activity = state?["status"]?.stringValue
-        rebirthHasMatchingAttach = snapshot.hasVerifiedAttachIdentity && snapshot.activeSessionId == currentTarget?.activeSessionId
-            && (activity == "idle" || activity == "working")
-            && (state?["isStreaming"] == nil || state?["isStreaming"]?.boolValue != nil)
-        let status = attachedStatus
-        // A reconnect can retain the projected transcript, including its old
-        // working bit. The new attach header is independent of that projection.
-        let busy = activity == "working" || ConversationModel.snapshotIndicatesWorking(snapshot.snapshot) || status.map {
-            $0.isStreaming || $0.isRunningTools || $0.isBashRunning || $0.isCompacting || $0.isQuotaParked
-                || $0.hasRunningSubagents || $0.queuedCount > 0 || $0.steeringCount > 0 || $0.followUpCount > 0
-        } == true
-        // Only a positively idle list started after this observation can supersede it.
-        rebirthAttachedWorkAt = busy ? .now : nil
-        rebirthObservedLiveTurn = false
+        rebirthHasMatchingAttach = false
+        rebirthAttachedWorkAt = nil
+        rebirthObservedLiveTurnAt = nil
+        rebirthRetryAt = nil
         rebirthObservedCompaction = false
+        let header = snapshot.snapshot
+        guard snapshot.hasVerifiedAttachIdentity, let target = currentTarget,
+              snapshot.activeSessionId == target.activeSessionId,
+              header["activeSessionId"] == .string(target.activeSessionId),
+              let state = header["state"], let summary = header["summary"],
+              state["activeSessionId"] == .string(target.activeSessionId),
+              summary["activeSessionId"] == .string(target.activeSessionId),
+              let durableID = state["sessionId"]?.stringValue, !durableID.isEmpty,
+              summary["sessionId"] == .string(durableID),
+              target.durableSessionId == nil || target.durableSessionId == durableID,
+              let name = state["sessionName"]?.stringValue, !name.isEmpty,
+              summary["sessionName"] == .string(name), !target.list.isBotList || name == target.key,
+              let summaryBusy = RebirthEvidence.rootSummaryHasWork(summary),
+              let streaming = state["isStreaming"]?.boolValue,
+              let compacting = state["isCompacting"]?.boolValue,
+              let bashRunning = state["isBashRunning"]?.boolValue,
+              state["sessionActions"]?.objectValue != nil else { return }
+        rebirthHasMatchingAttach = true
+        // The new header is independent of a transcript retained on replay.
+        let busy = summaryBusy || streaming || compacting || bashRunning
+            || !RebirthEvidence.actionsAreIdle(state["sessionActions"])
+        rebirthAttachedWorkAt = busy ? .now : nil
     }
 
     private func attachmentChanged() {
+        if let liveID = currentTarget?.activeSessionId {
+            for owner in attachedSideQuestionRuns.keys where owner.liveID == liveID && detachedSideQuestionRunsAt[owner] == nil {
+                detachedSideQuestionRunsAt[owner] = .now
+            }
+        }
         invalidateUndispatchedRebirths()
         rootFrameCoalescer = nil
         rebirthHasMatchingAttach = false
         rebirthAttachedWorkAt = nil
         rebirthIdentityChangedAt = nil
-        rebirthObservedLiveTurn = false
+        rebirthObservedLiveTurnAt = nil
+        rebirthRetryAt = nil
         rebirthObservedCompaction = false
         contextStatsRefreshTask?.cancel()
         contextStatsGeneration &+= 1

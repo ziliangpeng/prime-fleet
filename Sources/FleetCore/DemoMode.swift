@@ -575,6 +575,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
                         if let thinkingLevel = status.thinkingLevel {
                             row["thinkingLevel"] = .string(thinkingLevel)
                         }
+                        row["isSessionActive"] = .bool(session.activity == "working" || status.queuedCount > 0 || status.isCompacting)
                         row["isStreaming"] = .bool(status.isStreaming)
                         row["isRunningTools"] = .bool(status.isRunningTools)
                         row["isBashRunning"] = .bool(status.isBashRunning)
@@ -634,19 +635,31 @@ public final class DemoDaemonServer: @unchecked Sendable {
             }
 
             let snapshotId = "\(activeId)-demo-g1-\(lastSeq)"
+            let status = session.status ?? SessionStatus()
+            let actions = JSONValue.object([
+                "queuedCount": .int(Int64(status.queuedCount)),
+                "steering": .array((0..<status.steeringCount).map { .string("demo-steer-\($0)") }),
+                "followUps": .array((0..<status.followUpCount).map { .string("demo-follow-up-\($0)") }),
+            ])
             var stateFields: [String: JSONValue] = [
-                "status": .string(session.activity),
-                "isStreaming": .bool(session.activity == "working"),
-                "sessionFile": .string("/tmp/\(session.sessionId).jsonl"),
+                "activeSessionId": .string(activeId), "sessionId": .string(session.sessionId),
+                "sessionName": .string(session.sessionName), "sessionFile": .string(session.sessionFile),
+                "isStreaming": .bool(session.activity == "working" || status.isStreaming),
+                "isCompacting": .bool(status.isCompacting), "isBashRunning": .bool(status.isBashRunning),
+                "sessionActions": actions,
             ]
             if let levels = session.availableThinkingLevels {
                 stateFields["availableThinkingLevels"] = .array(levels.map { .string($0) })
             }
+            var summaryFields = stateFields
+            summaryFields["activity"] = .string(session.activity)
+            summaryFields["isSessionActive"] = .bool(session.activity == "working" || status.queuedCount > 0 || status.isCompacting)
+            summaryFields["isRunningTools"] = .bool(status.isRunningTools)
+            summaryFields["isQuotaParked"] = .bool(status.isQuotaParked)
+            summaryFields["hasRunningSubagents"] = .bool(status.hasRunningSubagents)
             let header: JSONValue = .object([
-                "state": .object(stateFields),
-                "summary": .object([
-                    "activity": .string(session.activity),
-                ]),
+                "activeSessionId": .string(activeId),
+                "state": .object(stateFields), "summary": .object(summaryFields),
             ])
             let frames: [JSONValue] = [
                 .object([

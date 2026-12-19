@@ -76,16 +76,19 @@ identity plus its own single-request guard (see Interactions).
 - **Delivery mode and online-only exception.** A Rebirth request sends with `streamingBehavior:
   followUp` and `queueIfBusy: true` — a narrow exception to the ordinary `steer` mode, for this
   request only. If work starts after final admission, the request queues behind the running turn
-  instead of steering into it. The request is online-only: an offline target is never woken and
-  never falls back to wake-then-send ([waking](waking.md)); a validation failure sends nothing.
+  instead of steering into it. The app path is online-only: Fleet issues no wake RPC and never
+  uses its wake-then-send path ([waking](waking.md)); a validation failure sends nothing. After
+  local admission, external lifecycle changes can still race daemon routing: the daemon can
+  rebind a stale live ID, auto-wake its saved session, or switch stores under the same live ID.
   `followUp` is not an atomic idle-only guarantee — other clients can act after the final read —
   so the prompt itself tells the bot to re-verify identity and work before any lifecycle action;
   this makes the request non-interrupting, not race-free.
 - **Busy predicate.** A Rebirth request requires a healthy matched identity plus affirmative idle
   evidence; absent list activity or an unmatched or broken attachment blocks the request
   instead of passing as idle. An attachment must supply the requested live ID on the daemon
-  response and a real snapshot header with a recognized runtime status. A synthesized ID,
-  mismatched identity, or missing or unknown status is not evidence for Rebirth. Busy means any
+  response and matching raw snapshot, state and summary identities. Use `summary.activity`,
+  the summary work flags and the state flags/queue, not a synthetic `state.status`. A synthesized
+  ID, conflicting identity or missing or unknown work proof cannot authorize Rebirth. Busy means any
   evidence of work: live attached conversation work; roster activity flags (`isStreaming`, running
   tools or bash, compacting, quota parked); root or descendant tree activity or advertised running
   descendants; any queued, steering, or follow-up entries; a wake or local send with a pending
@@ -102,7 +105,9 @@ identity plus its own single-request guard (see Interactions).
   cursor-accepted `message_start` / `message_end` delivery of a user prompt or heartbeat
   firing (`heartbeat_prompt` or legacy `heartbeat`) vetoes admission even if the final list was idle. For
   that attachment, only a later authoritative list started after the observation and proving the
-  root and descendants idle supersedes it. See [side questions](side-questions.md) for live-work
+  root and descendants idle supersedes it. A cursor-accepted `auto_retry_start` is separately
+  busy until `auto_retry_end` or a later positive-idle list; `agent_end` alone does not clear it.
+  See [side questions](side-questions.md) for live-work
   evidence when the user clears or aborts a side question. Overlapping Retire or Archive claims
   veto admission for the matching identity even after a row changes; see [session lifecycle](session-lifecycle.md)
   for their lifetime.
@@ -132,7 +137,10 @@ identity plus its own single-request guard (see Interactions).
   across projection changes until the same worker sends a matching echo, verified attached history
   contains a matching message dated after dispatch, an authoritative list started after the send
   proves the old worker stopped, or the prompt is proven not admitted. Detached bubble heuristics
-  or a generic connection failure are not proof.
+  or a generic connection failure are not proof. A slash command can echo its original text in
+  `session_slash_command`; a skill can expand the submitted text instead. Only for slash/skill
+  input, ACK followed by a strictly idle list started after ACK can also retire the evidence.
+  The visible bubble is not a separate veto once the delivery evidence has been retired.
   The final gate grants a one-time handoff to the off-main socket writer synchronously in that
   same main-actor turn, and only while the attachment event buffer is drained and no disconnect
   callback is pending. There is no separate awaited call to start sending after validation.

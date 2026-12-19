@@ -130,19 +130,43 @@ import Testing
     }
 
     enum UnverifiedAttach: CaseIterable, Sendable {
-        case emptyData, mismatchingID, missingID, missingStatus, unknownStatus
+        case emptyData, mismatchingID, missingID, missingActivity, unknownActivity, wrongStateID
 
         var data: JSONValue {
             if self == .emptyData { return .object([:]) }
-            let status = self == .unknownStatus ? "not-known" : "idle"
-            var state: [String: JSONValue] = ["isStreaming": .bool(false)]
-            if self != .missingStatus { state["status"] = .string(status) }
-            var data: [String: JSONValue] = ["snapshot": .object(["state": .object(state)])]
+            var header = realRebirthAttachHeader(activeID: "live-alpha", durableID: "fixture-alpha", name: "bot-alpha").objectValue!
+            var summary = header["summary"]!.objectValue!
+            if self == .missingActivity { summary.removeValue(forKey: "activity") }
+            if self == .unknownActivity { summary["activity"] = .string("not-known") }
+            header["summary"] = .object(summary)
+            if self == .wrongStateID {
+                var state = header["state"]!.objectValue!
+                state["sessionId"] = .string("different-durable-id")
+                header["state"] = .object(state)
+            }
+            var data: [String: JSONValue] = ["snapshot": .object(header)]
             if self != .missingID {
                 data["activeSessionId"] = .string(self == .mismatchingID ? "different-worker" : "live-alpha")
             }
             return .object(data)
         }
+    }
+
+    @Test(arguments: [false, true])
+    func rustShapedAttachUsesSummaryActivityNotStateStatus(working: Bool) async throws {
+        let header = realRebirthAttachHeader(activeID: "live-alpha", durableID: "fixture-alpha",
+                                             name: "bot-alpha", working: working)
+        #expect(header["state"]?["status"] == nil)
+        let daemon = try RebirthWireFixture(attachData: .object([
+            "activeSessionId": .string("live-alpha"), "snapshot": header,
+        ]))
+        defer { daemon.stop() }
+        let rig = try RebirthRig(wireAttacher: DaemonSessionAttacher(socketPath: daemon.socketPath))
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.selectedRebirthItem == (working ? nil : .available(name: "bot-alpha")))
+        #expect(daemon.commandTypes == ["attach"])
     }
 
     @Test(arguments: UnverifiedAttach.allCases)
@@ -213,6 +237,8 @@ import Testing
             ["message_start", "message_end"].map { Self(type: $0, details: ["message": prompt.message]) }
         } + [
             Self(type: "bash_start", details: ["command": .string("echo fixture"), "excludeFromContext": .bool(false)]),
+            Self(type: "auto_retry_start", details: ["attempt": .int(1), "maxAttempts": .int(2),
+                                                     "delayMs": .int(1_000), "errorMessage": .string("Fixture retry")]),
             Self(type: "session_action_update", details: ["actions": .object([
                 "queuedCount": .int(1), "steering": .array([]),
                 "followUps": .array([.string("Agent message received: Fixture relay")]),
@@ -500,6 +526,118 @@ import Testing
         try await waitUntil { rig.vm.selectedRebirthItem == .available(name: "bot-alpha") }
     }
 
+    enum SlashDeliveryWitness: CaseIterable, Sendable { case customEcho, expandedSkill, plainTextControl }
+
+    @Test(arguments: SlashDeliveryWitness.allCases)
+    func slashDeliveryDoesNotRequireAnUntransformedUserEcho(_ witness: SlashDeliveryWitness) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let text = switch witness {
+        case .customEcho: "/goal status"
+        case .expandedSkill: "/skill:fixture"
+        case .plainTextControl: "Fixture plain prompt"
+        }
+        let send = Task { await rig.vm.sendQuickReply(text) }
+        await rig.sender.normalSendArrived.wait()
+        let begunBeforeAck = RebirthRig.snapshot()
+        await rig.sender.releaseNormalSend.open()
+        await send.value
+        rig.vm.applyRosterSnapshot(begunBeforeAck)
+        #expect(rig.vm.stageRebirth() == nil)
+        if witness == .customEcho {
+            await rig.push("message_end", details: ["message": .object([
+                "role": .string("custom"), "customType": .string("session_slash_command"),
+                "content": .string(text), "display": .bool(true),
+                "details": .object(["command": .object([
+                    "name": .string("goal"), "args": .string("status"), "text": .string(text),
+                ])]),
+            ])])
+        } else {
+            if witness == .expandedSkill {
+                await rig.push("message_end", details: ["message": .object([
+                    "role": .string("user"), "content": .array([.object([
+                        "type": .string("text"), "text": .string("<skill name=\"fixture\">Fixture skill context</skill>"),
+                    ])]),
+                ])])
+            }
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        }
+        #expect(rig.vm.selectedRebirthItem == (witness == .plainTextControl ? nil : .available(name: "bot-alpha")))
+    }
+
+    @Test func retryEndClearsOnlyItsRetryWork() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.push("auto_retry_start", details: ["attempt": .int(1), "maxAttempts": .int(2),
+            "delayMs": .int(1_000), "errorMessage": .string("Fixture retry")])
+        await rig.push("agent_end")
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.push("auto_retry_end", details: ["success": .bool(false), "attempt": .int(1)])
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func turnWithoutAgentEndClearsOnLaterIdleEvidence() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        let older = RebirthRig.snapshot()
+        rig.vm.applyRosterSnapshot(older)
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.push("turn_start")
+        rig.vm.applyRosterSnapshot(older)
+        #expect(rig.vm.stageRebirth() == nil)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.conversation.isWorking) // No synthetic agent_end was emitted.
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test(arguments: [false, true])
+    func detachedExternalSideQuestionDoesNotPermanentlyVeto(_ workerRestarted: Bool) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        let older = RebirthRig.snapshot()
+        rig.vm.applyRosterSnapshot(older)
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.pushSideQuestion(.running, runID: "external-fixture-run")
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.stageRebirth() == nil) // Same connected worker: list lacks BTW status.
+        rig.vm.setVisibleList(.sessions)
+        rig.vm.applyRosterSnapshot(older)
+        rig.vm.setVisibleList(.bots)
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        rig.vm.setVisibleList(.sessions)
+        let root = workerRestarted ? RebirthRig.edit(RebirthRig.root, "activeSessionId", .string("new-fixture-worker")) : RebirthRig.root
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        rig.vm.setVisibleList(.bots)
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func selectedWorkerRestartIgnoresStaleOrdinaryBubbleWithoutRewritingIt() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let send = Task { await rig.vm.sendQuickReply("Fixture prompt held in user interface") }
+        await rig.sender.normalSendArrived.wait()
+        await rig.sender.releaseNormalSend.open()
+        await send.value
+        #expect(rig.vm.pendingMessages(for: "bot-alpha").count == 1)
+        #expect(rig.vm.stageRebirth() == nil)
+        let root = RebirthRig.edit(RebirthRig.root, "activeSessionId", .string("new-fixture-worker"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        try await waitUntil { rig.vm.connectionState == .attached && rig.vm.conversation.activeSessionId == "new-fixture-worker" }
+        #expect(rig.vm.selectedKey == "bot-alpha")
+        #expect(rig.vm.conversation.items.isEmpty)
+        #expect(rig.vm.pendingMessages(for: "bot-alpha").count == 1)
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        #expect(await rig.sender.dispatchCount == 0)
+    }
+
     enum PendingResolution: CaseIterable, Sendable { case snapshotEcho, stopped, restarted }
 
     @Test(.timeLimit(.minutes(1)), arguments: PendingResolution.allCases)
@@ -783,9 +921,11 @@ import Testing
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.stageRebirth() == nil)
         // Authoritative rename with the same durable identity does not release it.
+        await rig.attacher.setSnapshotName("bot-renamed")
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(name: "bot-renamed", renames: [.init(from: "bot-alpha", to: "bot-renamed")]))
         await rig.waitForAttachment()
         #expect(rig.vm.selectedRebirthItem == .requesting)
+        await rig.attacher.setSnapshotName("bot-alpha")
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(name: "bot-alpha", renames: [.init(from: "bot-renamed", to: "bot-alpha")]))
         await rig.waitForAttachment()
         // Read and hold the old attachment's context response.
@@ -1001,6 +1141,7 @@ private actor RebirthAttacher: SessionAttacher {
     private var notifyDisconnect: (@Sendable () -> Void)?
     private var sequence: UInt64 = 0
     private var snapshotMessages: [JSONValue] = []
+    private var snapshotName = "bot-alpha"
     private let initiallyBusy: Bool
     private let reconnectReplay: Bool
 
@@ -1011,6 +1152,7 @@ private actor RebirthAttacher: SessionAttacher {
 
     func disconnect() { notifyDisconnect?() }
     func setSnapshotMessages(_ messages: [JSONValue]) { snapshotMessages = messages }
+    func setSnapshotName(_ name: String) { snapshotName = name }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
@@ -1022,14 +1164,15 @@ private actor RebirthAttacher: SessionAttacher {
             await replayArrived.open()
             await releaseReplay.wait()
         }
-        let state: [String: JSONValue] = isReplay ? [
-            "status": .string("idle"), "isStreaming": .bool(false), "isCompacting": .bool(true),
-            "sessionActions": .object(["queuedCount": .int(1)]),
-        ] : ["status": .string(initiallyBusy ? "working" : "idle"), "isStreaming": .bool(initiallyBusy)]
+        let durableID = activeSessionId == "live-beta" ? "fixture-beta"
+            : (activeSessionId == "live-new" && !reconnectReplay ? "fixture-new" : "fixture-alpha")
+        let name = activeSessionId == "live-beta" ? "bot-beta" : snapshotName
+        let header = realRebirthAttachHeader(activeID: activeSessionId, durableID: durableID,
+                                             name: name, working: initiallyBusy, replayBusy: isReplay)
         let messages: [JSONValue] = reconnectReplay && !isReplay
             ? [.object(["role": .string("user"), "content": .string("Fixture history")])] : snapshotMessages
         var snapshot = DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: nil,
-            snapshot: .object(["state": .object(state)]), messages: messages,
+            snapshot: header, messages: messages,
             lastEventSequence: reconnectReplay ? 1 : nil, lastEventGeneration: nil, chunkCount: 0)
         snapshot.hasVerifiedAttachIdentity = true
         return AttachResult(snapshot: snapshot, handle: RebirthAttachHandle())
@@ -1143,7 +1286,7 @@ private final class RebirthRig {
         "sessionId": .string("fixture-alpha"), "activeSessionId": .string("live-alpha"),
         "sessionName": .string("bot-alpha"), "workerState": .string("running"), "rlmDepth": .int(0),
         "sessionFile": .string("/tmp/fake-alpha.jsonl"), "activity": .string("idle"), "lifecycle": .string("live"),
-        "isStreaming": .bool(false), "isRunningTools": .bool(false), "isBashRunning": .bool(false),
+        "isSessionActive": .bool(false), "isStreaming": .bool(false), "isRunningTools": .bool(false), "isBashRunning": .bool(false),
         "isCompacting": .bool(false), "isQuotaParked": .bool(false), "hasRunningSubagents": .bool(false),
         "sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]),
     ])

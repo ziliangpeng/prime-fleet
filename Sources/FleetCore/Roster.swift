@@ -396,6 +396,19 @@ struct RebirthEvidence: Equatable, Sendable {
         return rows.contains { !$0.live && $0.isRoot && $0.activeId == liveID }
     }
 
+    static func rootSummaryHasWork(_ summary: JSONValue) -> Bool? {
+        guard let activity = summary["activity"]?.stringValue, activity == "idle" || activity == "working",
+              let active = summary["isSessionActive"]?.boolValue,
+              summary["sessionActions"]?.objectValue != nil else { return nil }
+        let keys = ["isStreaming", "isRunningTools", "isBashRunning", "isCompacting",
+                    "isQuotaParked", "hasRunningSubagents"]
+        let flags = keys.compactMap { summary[$0]?.boolValue }
+        guard flags.count == keys.count else { return nil }
+        if let unfinished = summary["unfinishedActionCount"], unfinished.intValue.map({ $0 >= 0 }) != true { return nil }
+        return activity == "working" || active || flags.contains(true)
+            || (summary["unfinishedActionCount"]?.intValue ?? 0) > 0 || !actionsAreIdle(summary["sessionActions"])
+    }
+
     static func actionsAreIdle(_ actions: JSONValue?) -> Bool {
         guard let actions, actions["queuedCount"] == .int(0), actions["steering"] == .array([]),
               actions["followUps"] == .array([]) else { return false }
@@ -491,8 +504,8 @@ struct RebirthEvidence: Equatable, Sendable {
             // must not turn into a root or an offline alias by default.
             guard case let .int(depth) = raw["rlmDepth"], depth >= 0,
                 raw["workerState"] == nil || RebirthEvidence.nonblank(raw["workerState"]) != nil,
-                ["activeSessionId", "sessionId", "sessionFile", "parentSessionPath",
-                 "rlmChildId", "runtimeKind"].allSatisfy({ key in
+                ["activeSessionId", "sessionId", "sessionFile", "parentSessionPath", "parentActiveSessionId",
+                 "parentSessionId", "rlmChildId", "runtimeKind"].allSatisfy({ key in
                     raw[key] == nil || raw[key] == .null || RebirthEvidence.nonblank(raw[key]) != nil
                  })
             else { return nil }
@@ -508,7 +521,10 @@ struct RebirthEvidence: Equatable, Sendable {
                 guard activeId != nil, durableId != nil, file != nil else { return nil }
             }
             if depth == 0 {
-                guard parent == nil, childId == nil, runtimeKind == nil || runtimeKind == "top-level"
+                guard parent == nil, childId == nil,
+                      raw["parentActiveSessionId"] == nil || raw["parentActiveSessionId"] == .null,
+                      raw["parentSessionId"] == nil || raw["parentSessionId"] == .null,
+                      runtimeKind == nil || runtimeKind == "top-level"
                 else { return nil }
             } else {
                 guard parent != nil, file != nil, runtimeKind == nil || runtimeKind == "subagent"
@@ -540,8 +556,9 @@ struct RebirthEvidence: Equatable, Sendable {
                 guard !isRoot, ["completed", "cancelled", "error"].contains(task.stringValue ?? "")
                 else { return false }
             }
+            if live { return RebirthEvidence.rootSummaryHasWork(raw) == false }
             let flags = ["isStreaming", "isRunningTools", "isBashRunning", "isCompacting",
-                         "isQuotaParked", "hasRunningSubagents"]
+                         "isQuotaParked", "hasRunningSubagents", "isSessionActive"]
             guard flags.allSatisfy({ raw[$0] == .bool(false) || (!live && raw[$0] == nil) }) else { return false }
             guard let actions = raw["sessionActions"] else { return !live }
             return RebirthEvidence.actionsAreIdle(actions)

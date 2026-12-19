@@ -66,7 +66,11 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   hidden or an abort error was shown), a matching `session_closed`, or proof that the start was
   not admitted. Only an explicit pre-dispatch failure or correlated definitive refusal retires
   the marker on a local failure; a generic transport failure leaves the run unknown. The
-  [Sending](sending.md) guard uses this evidence only for the original session.
+  [Sending](sending.md) guard uses this evidence only for the original session. A list has no
+  side-question status: after detaching, a later positive-idle roster read can retire only the
+  separately observed external marker. This cannot detect an external run that was active before
+  attachment or whose updates occurred while detached. A known local run still needs its own
+  terminal or non-admission evidence.
 - The attachment filters incoming events by both `activeSessionId` and `sideQuestionId`, and ignores the attach snapshot and all main session events.
 - The daemon executes side questions without tools.
 
