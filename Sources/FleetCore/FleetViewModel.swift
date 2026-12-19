@@ -127,6 +127,7 @@ public final class FleetViewModel {
     private var rebirthEvidence: RebirthEvidence?
     private var rebirthHasMatchingAttach = false
     private var rebirthAttachedWorkAt: ContinuousClock.Instant?
+    private var rebirthIdentityChangedAt: ContinuousClock.Instant?
     private var rebirthObservedLiveTurn = false
     private var rebirthObservedCompaction = false
     private var stagedRebirth: RebirthConfirmation?
@@ -160,11 +161,12 @@ public final class FleetViewModel {
         }
     }
     private var sideQuestionsBySession: [SideQuestionSessionKey: SideQuestionSessionState] = [:]
-    private struct SideQuestionRunTarget {
+    private struct SideQuestionRunTarget: Hashable {
         let activeId: String
         let sessionId: String
     }
     private var sideQuestionRunTargets: [String: SideQuestionRunTarget] = [:]
+    private var attachedSideQuestionRuns: [SideQuestionRunTarget: Set<String>] = [:]
 
     private struct SideQuestionSessionKey: Hashable {
         let row: SidebarEntryID
@@ -356,6 +358,8 @@ public final class FleetViewModel {
 
     /// The bot awaiting the Retire confirmation dialog; `nil` when none.
     public private(set) var pendingRetireBot: SidebarEntry?
+    /// Durable bot sessions with a claimed retirement, through the final roster refresh.
+    private(set) var retiringBotSessionIDs: Set<String> = []
     /// Retired `fleet.json` entries of the last roster snapshot, in file
     /// order (the Retired footer, issue #99).
     public private(set) var retiredBots: [FleetEntry] = []
@@ -1290,7 +1294,8 @@ public final class FleetViewModel {
               let activeID = entry.activeSessionId, entry.isOnline,
               currentTarget == AttachTarget(list: entry.kind, key: entry.key, sessionId: entry.sessionId,
                                             activeSessionId: activeID), conversation.activeSessionId == activeID,
-              rebirthAttachedWorkAt == nil, !rebirthObservedLiveTurn, !rebirthObservedCompaction,
+              rebirthAttachedWorkAt == nil, rebirthIdentityChangedAt == nil,
+              !rebirthObservedLiveTurn, !rebirthObservedCompaction,
               !wakeCoordinator.isWaking(entry.listID),
               !inFlightSends.contains(where: { $0.key != token && $0.value.sessionId == entry.sessionId }),
               !(pendingMessagesByEntry[entry.listID]?.contains(where: { $0.id != token }) ?? false),
@@ -1303,7 +1308,10 @@ public final class FleetViewModel {
               transcribingSideQuestions[entry.sessionId] == nil,
               inFlightVoiceBatchSends[entry.sessionId] == nil,
               sideQuestionsBySession[SideQuestionSessionKey(entry)]?.isRunning != true,
-              !sideQuestionRunTargets.values.contains(where: { $0.sessionId == entry.sessionId }) else { return nil }
+              !sideQuestionRunTargets.values.contains(where: { $0.sessionId == entry.sessionId }),
+              !attachedSideQuestionRuns.keys.contains(where: { $0.sessionId == entry.sessionId }),
+              pendingRetireBot?.sessionId != entry.sessionId,
+              !retiringBotSessionIDs.contains(entry.sessionId) else { return nil }
         return rebirthEvidence?.idleRoot(name: entry.key, sessionId: entry.sessionId, activeSessionId: activeID)
     }
 
@@ -1900,6 +1908,7 @@ public final class FleetViewModel {
                 }
             }
         } catch {
+            if error is SideQuestionNotStarted { sideQuestionRunTargets.removeValue(forKey: runId) }
             failSideQuestion(key: key, runId: runId, message: String(describing: error))
         }
     }
@@ -1925,7 +1934,7 @@ public final class FleetViewModel {
         do {
             try await sender.abortSideQuestion(activeSessionId: activeId, sideQuestionId: runId)
         } catch {
-            failSideQuestion(key: key, runId: runId, message: String(describing: error), endRun: false)
+            failSideQuestion(key: key, runId: runId, message: String(describing: error))
         }
     }
 
@@ -1936,9 +1945,8 @@ public final class FleetViewModel {
         return sideQuestionsBySession.first { $0.value.activeRunId == runId }?.key ?? fallback
     }
 
-    private func failSideQuestion(
-        key: SideQuestionSessionKey, runId: String, message: String, endRun: Bool = true
-    ) {
+    // Local errors, including a closed stream, are not proof of daemon termination.
+    private func failSideQuestion(key: SideQuestionSessionKey, runId: String, message: String) {
         let resolvedKey = sideQuestionSessionKey(forRunId: runId, fallback: key)
         guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
               let turn = sideQuestionsBySession[resolvedKey]?.turns[index],
@@ -1946,17 +1954,37 @@ public final class FleetViewModel {
         sideQuestionsBySession[resolvedKey]?.turns[index] = SideQuestionTurn(
             id: runId, question: turn.question, answer: turn.answer, status: .error, errorMessage: message
         )
-        if endRun { sideQuestionRunTargets.removeValue(forKey: runId) }
     }
 
     private func applySideQuestionEvent(_ event: SideQuestionTurn, for key: SideQuestionSessionKey) {
         // A terminal event can arrive after Clear hid the thread, or after
         // an abort error was displayed. Retire the daemon evidence either way.
-        if event.status != .running { sideQuestionRunTargets.removeValue(forKey: event.id) }
+        if event.status != .running, let target = sideQuestionRunTargets.removeValue(forKey: event.id) {
+            removeAttachedSideQuestionRun(event.id, target: target)
+        }
         let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
         guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
               sideQuestionsBySession[resolvedKey]?.activeRunId == event.id else { return }
         sideQuestionsBySession[resolvedKey]?.turns[index] = event
+    }
+
+    private func observeAttachedSideQuestion(_ frame: DaemonEventFrame, target: AttachTarget) {
+        guard fixtureRebirthEnabled, frame.activeSessionId == target.activeSessionId,
+              let event = frame.value["event"], let runID = event["id"]?.stringValue, !runID.isEmpty,
+              let status = event["status"]?.stringValue.flatMap(SideQuestionStatus.init(rawValue:)) else { return }
+        let owner = SideQuestionRunTarget(activeId: target.activeSessionId, sessionId: target.sessionId)
+        if status == .running {
+            attachedSideQuestionRuns[owner, default: []].insert(runID)
+        } else {
+            removeAttachedSideQuestionRun(runID, target: owner)
+            if sideQuestionRunTargets[runID] == owner { sideQuestionRunTargets.removeValue(forKey: runID) }
+        }
+    }
+
+    private func removeAttachedSideQuestionRun(_ id: String, target: SideQuestionRunTarget) {
+        guard var runs = attachedSideQuestionRuns[target] else { return }
+        runs.remove(id)
+        attachedSideQuestionRuns[target] = runs.isEmpty ? nil : runs
     }
 
     // MARK: - Voice input actions (issue #115)
@@ -2662,12 +2690,23 @@ public final class FleetViewModel {
         }
     }
 
+    private func retireBotEntry(named name: String) -> SidebarEntry? {
+        SidebarListKind.botLists.lazy.compactMap { self.entriesByList[$0]?[name] }.first
+    }
+
+    private func retireBlockedByRebirth(sessionId: String) -> Bool {
+        switch rebirthOperations[sessionId]?.phase {
+        case .dispatched, .requested, .deliveryUnknown: true
+        default: false
+        }
+    }
+
     /// Open the Retire confirmation for the visible Bots row `key`
     /// (the archivebox button or "Retire Bot…" menu item, issue #99).
     public func requestRetireBot(_ key: String) {
-        guard let entry = SidebarListKind.botLists.lazy.compactMap({ self.entriesByList[$0]?[key] }).first else {
-            return
-        }
+        guard let entry = retireBotEntry(named: key), let sessionId = entry.durableSessionId,
+              !retiringBotSessionIDs.contains(sessionId), !retireBlockedByRebirth(sessionId: sessionId)
+        else { return }
         pendingRetireBot = entry
     }
 
@@ -2676,33 +2715,46 @@ public final class FleetViewModel {
         pendingRetireBot = nil
     }
 
-    /// The user confirmed the Retire dialog: stop the live worker (a
-    /// best-effort daemon `kill`; a worker that already stopped is not a
-    /// failure), write `status: "retired"` + the `retired` timestamp to
-    /// `fleet.json`, and refresh. Files and transcripts are never deleted.
-    /// A selected retired bot loses its selection in the refresh's fallback.
-    ///
-    /// The caller passes the bot it captured synchronously when the dialog's
-    /// button was tapped, like the model switch's confirm (#87): dismissing
-    /// the dialog runs the `isPresented` binding's `set(false)`, which cancels
-    /// `pendingRetireBot` — a deferred `Task` reading the property afterwards
-    /// would find it already cancelled and retire nothing. `nil` retires
-    /// nothing.
-    public func confirmRetireBot(_ bot: SidebarEntry?) async {
-        pendingRetireBot = nil
-        guard let entry = bot else { return }
+    /// Claim the confirmed bot's durable session before dismissing the dialog
+    /// or yielding, so a competing request for that session cannot pass.
+    @discardableResult
+    public func beginRetireBot(_ bot: SidebarEntry?) -> Task<Void, Never>? {
+        guard let bot, pendingRetireBot == bot else { return nil }
+        defer { pendingRetireBot = nil }
+        guard let sessionId = bot.durableSessionId,
+              retireBotEntry(named: bot.key)?.durableSessionId == sessionId,
+              !retiringBotSessionIDs.contains(sessionId), !retireBlockedByRebirth(sessionId: sessionId)
+        else { return nil }
         guard let fleetStore else {
             lifecycleError = "Retire is unavailable (no fleet.json writer)"
-            return
+            return nil
         }
-        await stopWorkerIfOnline(entry)
-        do {
-            try fleetStore.retireBot(named: entry.key, at: now())
-        } catch {
-            lifecycleError = String(describing: error)
-            return
+        retiringBotSessionIDs.insert(sessionId)
+        if let rebirth = rebirthOperations[sessionId], rebirth.phase == .requesting {
+            rebirthOperations[sessionId]?.phase = .notSent
+            forgetRebirthPendingSend(rebirth.token)
         }
-        await refreshNow()
+        return Task { [weak self] in
+            guard let self else { return }
+            defer { self.retiringBotSessionIDs.remove(sessionId) }
+            guard let entry = self.retireBotEntry(named: bot.key), entry.durableSessionId == sessionId else {
+                return
+            }
+            do {
+                try fleetStore.verifyRetireTarget(named: bot.key, sessionId: sessionId)
+                await self.stopWorkerIfOnline(entry)
+                try fleetStore.retireBot(named: bot.key, sessionId: sessionId, at: self.now())
+            } catch {
+                self.lifecycleError = String(describing: error)
+                return
+            }
+            await self.refreshNow()
+        }
+    }
+
+    /// Async convenience for callers that need to wait for the roster refresh.
+    public func confirmRetireBot(_ bot: SidebarEntry?) async {
+        await beginRetireBot(bot)?.value
     }
 
     /// Reinstate a retired bot from the Retired footer: `status: "active"`,
@@ -4286,11 +4338,12 @@ public final class FleetViewModel {
         let hasAuthoritativeRows = snapshot.rowOrder != nil || snapshot.failure == nil
         if fixtureRebirthEnabled {
             rebirthEvidence = snapshot.rebirthEvidence
-            if let observedAt = rebirthAttachedWorkAt, let listStartedAt = snapshot.rebirthListStartedAt,
-               listStartedAt > observedAt, let target = currentTarget,
+            if rebirthAttachedWorkAt != nil || rebirthIdentityChangedAt != nil,
+               let listStartedAt = snapshot.rebirthListStartedAt, let target = currentTarget,
                snapshot.rebirthEvidence?.idleRoot(name: target.key, sessionId: target.sessionId,
                                                   activeSessionId: target.activeSessionId) != nil {
-                rebirthAttachedWorkAt = nil
+                if let observedAt = rebirthAttachedWorkAt, listStartedAt > observedAt { rebirthAttachedWorkAt = nil }
+                if let changedAt = rebirthIdentityChangedAt, listStartedAt > changedAt { rebirthIdentityChangedAt = nil }
             }
             if hasAuthoritativeRows, let activeIDs = snapshot.rebirthEvidence?.activeDurableIDs {
                 for (sessionID, operation) in rebirthOperations where !activeIDs.contains(sessionID) {
@@ -4899,9 +4952,11 @@ public final class FleetViewModel {
         target: AttachTarget
     ) {
         guard attachGeneration == generation, currentTarget == target else { return }
-        // The daemon supervisor broadcasts side questions to attached clients.
-        // Their dedicated stream handles the update without touching this projection.
-        if frame.type == "side_question_event" { return }
+        // Read activity broadcasts without projecting another client's thread.
+        if frame.type == "side_question_event" {
+            observeAttachedSideQuestion(frame, target: target)
+            return
+        }
 
         // A bare `heartbeats_changed` broadcast: refetch the selected entry's
         // heartbeats — the ⏱ popover's list while it is open (issue #38) and,
@@ -4921,6 +4976,11 @@ public final class FleetViewModel {
         }
 
         if frame.type == "session_closed" {
+            if frame.activeSessionId == target.activeSessionId {
+                let owner = SideQuestionRunTarget(activeId: target.activeSessionId, sessionId: target.sessionId)
+                attachedSideQuestionRuns.removeValue(forKey: owner)
+                sideQuestionRunTargets = sideQuestionRunTargets.filter { $0.value != owner }
+            }
             _ = conversation.apply(frame)
             projectTurnLatency()
             stopTracingAttachment(activeOutcome: .aborted)
@@ -4963,6 +5023,11 @@ public final class FleetViewModel {
                     // attachment while the final read/admission was suspended.
                     rebirthAttachedWorkAt = .now
                 }
+            case "session_info_changed":
+                // This frame is not a proof of a new identity. Invalidate
+                // undispatched work and let a later raw list prove it again.
+                rebirthIdentityChangedAt = .now
+                invalidateUndispatchedRebirths()
             case "compaction_start": rebirthObservedCompaction = true
             case "compaction_end": rebirthObservedCompaction = false
             default: break
@@ -5107,6 +5172,7 @@ public final class FleetViewModel {
         invalidateUndispatchedRebirths()
         rebirthHasMatchingAttach = false
         rebirthAttachedWorkAt = nil
+        rebirthIdentityChangedAt = nil
         rebirthObservedLiveTurn = false
         rebirthObservedCompaction = false
         contextStatsRefreshTask?.cancel()

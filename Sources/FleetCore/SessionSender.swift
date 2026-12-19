@@ -146,7 +146,7 @@ public protocol SessionSender: Sendable {
 public extension SessionSender {
     func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
                            previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
-        throw SideQuestionTransportError.unsupported
+        throw SideQuestionNotStarted(underlying: SideQuestionTransportError.unsupported)
     }
 
     func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws {
@@ -169,6 +169,13 @@ typealias RebirthAdmission = @MainActor @Sendable (RebirthEvidence, _ dispatch: 
 protocol RebirthSessionSender: SessionSender {
     func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,
                      admit: RebirthAdmission) async -> RebirthDeliveryOutcome
+}
+
+/// The caller can retire its work marker only when no start could have
+/// reached daemon admission. Keep the original user-visible error text.
+struct SideQuestionNotStarted: Error, CustomStringConvertible {
+    let underlying: any Error
+    var description: String { String(describing: underlying) }
 }
 
 private enum SideQuestionTransportError: Error, CustomStringConvertible {
@@ -294,7 +301,12 @@ public struct DaemonSessionSender: RebirthSessionSender {
                                   previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
         let (stream, continuation) = AsyncThrowingStream<SideQuestionTurn, Error>.makeStream()
         let runs = sideQuestionRuns
-        let run = try runs.reserve(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+        let run: SideQuestionConnections.Run
+        do {
+            run = try runs.reserve(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+        } catch {
+            throw SideQuestionNotStarted(underlying: error)
+        }
         let abortCommand = DaemonCommand.abortSideQuestion(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
         let timeout = requestTimeout
         continuation.onTermination = { [weak runs, weak run] reason in
@@ -359,7 +371,9 @@ public struct DaemonSessionSender: RebirthSessionSender {
                 throw DaemonClient.ClientError.unexpectedResponse(response.command)
             }
             guard response.success else {
-                startSent = false
+                // A correlated explicit refusal is definitive; permissive
+                // legacy response decoding alone cannot establish that.
+                if response.isExplicitResponse { startSent = false }
                 throw DaemonClient.ClientError.daemonRefusal(response.command, response.error)
             }
             try Task.checkCancellation()
@@ -375,7 +389,8 @@ public struct DaemonSessionSender: RebirthSessionSender {
             continuation.finish(throwing: error)
             runs.finish(run)
             client?.disconnect()
-            throw error
+            if startSent { throw error }
+            throw SideQuestionNotStarted(underlying: error)
         }
     }
 

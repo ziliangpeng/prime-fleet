@@ -421,6 +421,11 @@ struct RebirthEvidence: Equatable, Sendable {
             guard root == nil, row.live, row.isRoot, row.raw["lifecycle"] == .string("live"),
                 row.activeId == activeSessionId, row.durableId == sessionId
             else { return nil }
+            // The candidate is chosen by its exact live and durable IDs; its
+            // present canonical name must still be the captured Fleet name.
+            // A worker renamed before the roster published the name is not
+            // this bot, so any mismatch vetoes the proof.
+            guard Self.nonblank(row.raw["sessionName"]) == name else { return nil }
             root = row
         }
         guard let root, root.isIdle, let rootFile = root.file else { return nil }

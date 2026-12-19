@@ -13,8 +13,9 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 - Owns: list identity keys, bot rebirth and rename semantics, the cross-feature state identity
   and lifetime table, and strict Rebirth request identity proof (active roster identity plus a
-  unique exact live root) with the durable-ID lifetime of a captured Rebirth confirmation,
-  request, and error.
+  unique exact live root whose present canonical name is the captured Fleet name) with the
+  durable-ID lifetime of a captured Rebirth confirmation, request, and error, and the alias
+  lifetime around that proof (saved-row aliases and the captured live alias).
 - Does not own: `state.json` serialization → [persistence](persistence.md); send-completion
   tracking and provisional-to-durable send rekey mechanics → [sending](sending.md); Agent Effort
   provenance and conversion mechanics → [agent-effort](agent-effort.md); voice clip rekey →
@@ -59,18 +60,25 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 - A Rebirth request targets only a selected active bot with exactly one active roster entry for
   the bot name and durable ID and exactly one live daemon root whose durable and live IDs both
-  match exactly. Identity is checked from the raw roster and daemon-list evidence before either
-  the roster or the list projection is built; a permissive decoder's defaults for a missing
-  `activeSessionId` or depth are never identity evidence.
-- Rejected: blank or missing IDs; alias, name, or path-only matches; duplicate or conflicting rows
+  match exactly and whose present canonical `sessionName` is exactly the captured Fleet name.
+  Identity is checked from the raw roster and daemon-list evidence before either the roster or
+  the list projection is built; a permissive decoder's defaults for a missing `activeSessionId`
+  or depth are never identity evidence.
+- Rejected: blank or missing IDs; alias, name, or path-only matches; a candidate whose present
+  canonical `sessionName` is missing, non-canonical, or differs from the captured Fleet name (a
+  rename that landed before the roster published the name vetoes); duplicate or conflicting rows
   under either the live or the durable ID (including a colliding child); absent or malformed root
   proof; child markers (`parentSessionPath`, `rlmChildId`); and a plain session projected into a
-  bot tab. A separate saved row for the same durable session is not another live candidate, and
-  the displayed tab never implies bot status. Malformed or ambiguous proof fails closed: no
-  request is made ([sending](sending.md)).
+  bot tab. A separate saved row for the same durable session is an alias, never another live
+  candidate: it neither blocks nor extends the proof and is no longer tolerated once its IDs
+  collide with the live candidate. The displayed tab never implies bot status. Malformed or
+  ambiguous proof fails closed: no request is made ([sending](sending.md)).
 - The staged confirmation and any request not yet handed to the writer are valid only for the
   original selection and attachment generation. Changing selection or replacing or losing that
-  attachment invalidates them; returning to the same row does not revive them.
+  attachment invalidates them; returning to the same row does not revive them. A cursor-accepted
+  attached `session_info_changed` for the attached session invalidates a staged, undispatched
+  confirmation the same way; a later strictly matched raw list may establish eligibility anew
+  but never revives the invalidated confirmation.
 - A handed-off request and its status stay with the original durable ID across relabels,
   renames and tab moves and never transfer to a same-name replacement (see §3). A roster
   transition releases the durable guard only on authoritative removal or replacement, not a

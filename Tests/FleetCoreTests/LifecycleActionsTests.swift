@@ -90,10 +90,28 @@ private final class FakeSessionKiller: SessionKiller, @unchecked Sendable {
 }
 
 @MainActor
+private final class HeldRetireKiller: SessionKiller {
+    private(set) var kills: [String] = []
+    private var pendingKill: CheckedContinuation<Void, Never>?
+
+    func kill(activeSessionId: String) async throws {
+        kills.append(activeSessionId)
+        if kills.count == 1 {
+            await withCheckedContinuation { pendingKill = $0 }
+        }
+    }
+
+    func release() {
+        pendingKill?.resume()
+        pendingKill = nil
+    }
+}
+
+@MainActor
 private func makeViewModel(
     fleetFile: FleetFile,
     lister: FakeSessionLister,
-    killer: FakeSessionKiller,
+    killer: any SessionKiller,
     stateURL: URL,
     undoBannerDuration: TimeInterval = 5
 ) -> FleetViewModel {
@@ -127,7 +145,7 @@ private struct NoopSessionAttacher: SessionAttacher {
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
         let store = FleetStore(url: fleetFile.url)
 
-        try store.retireBot(named: "bot-alpha", at: isoDate("2026-02-03T04:05:06Z"))
+        try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha", at: isoDate("2026-02-03T04:05:06Z"))
 
         let entries = try fleetFile.load()
         let alpha = entries.first { $0.name == "bot-alpha" }
@@ -171,7 +189,7 @@ private struct NoopSessionAttacher: SessionAttacher {
         let store = FleetStore(url: fleetFile.url)
 
         #expect(throws: FleetStoreError.botNotFound("bot-nope")) {
-            try store.retireBot(named: "bot-nope")
+            try store.retireBot(named: "bot-nope", sessionId: "fake-session-nope")
         }
 
         let empty = FleetStore(url: dir.appendingPathComponent("fleet/none.json"))
@@ -180,16 +198,17 @@ private struct NoopSessionAttacher: SessionAttacher {
         }
     }
 
-    @Test func retireIsIdempotentPerFileState() throws {
-        // Retiring twice keeps the same fields shape (the second write's
-        // backup is the already-retired file).
+    @Test func retiringAnAlreadyRetiredBotDoesNotChangeItsTimestamp() throws {
         let dir = makeTempDir()
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
         let store = FleetStore(url: fleetFile.url)
-        try store.retireBot(named: "bot-beta", at: isoDate("2026-02-03T04:05:06Z"))
-        try store.retireBot(named: "bot-beta", at: isoDate("2026-02-04T04:05:06Z"))
+        let date = isoDate("2026-02-03T04:05:06Z")
+        try store.retireBot(named: "bot-beta", sessionId: "fake-session-beta", at: date)
+        #expect(throws: FleetStoreError.botChanged("bot-beta")) {
+            try store.retireBot(named: "bot-beta", sessionId: "fake-session-beta")
+        }
         let entries = try fleetFile.load()
-        #expect(entries.first { $0.name == "bot-beta" }?.retiredAt == isoDate("2026-02-04T04:05:06Z"))
+        #expect(entries.first { $0.name == "bot-beta" }?.retiredAt == date)
     }
 }
 
@@ -274,6 +293,79 @@ private struct NoopSessionAttacher: SessionAttacher {
 
         #expect(killer.kills().isEmpty)
         #expect(!vm.visibleEntries.contains { $0.key == "bot-beta" })
+    }
+
+    @Test func aClaimedRetireCannotKillAReplacementEvenWithAnUnrefreshedSidebar() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = FakeSessionLister(sessions: onlineSessions())
+        let killer = FakeSessionKiller()
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        defer { vm.stop() }
+        await vm.refreshNow()
+        vm.requestRetireBot("bot-alpha")
+        let task = try #require(vm.beginRetireBot(vm.pendingRetireBot))
+        #expect(vm.retiringBotSessionIDs == ["fake-session-alpha"])
+        #expect(vm.pendingRetireBot == nil)
+
+        // Replace the on-disk identity before the claimed task can enter kill.
+        // The sidebar still displays the original projection.
+        _ = writeFleetJSON(dir, payload: demoFleetJSON.replacingOccurrences(
+            of: "fake-session-alpha", with: "fake-session-replacement"
+        ))
+        await task.value
+
+        #expect(killer.kills().isEmpty)
+        #expect(vm.retiringBotSessionIDs.isEmpty)
+        #expect(try fleetFile.load().first { $0.name == "bot-alpha" }?.isActive == true)
+        #expect(!FileManager.default.fileExists(atPath: FleetStore(url: fleetFile.url).backupURL.path))
+    }
+
+    @Test func aRetireHeldInKillDoesNotRetireTheReplacementOrClaimTheOriginalTwice() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = FakeSessionLister(sessions: onlineSessions())
+        let killer = HeldRetireKiller()
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        defer { vm.stop() }
+        await vm.refreshNow()
+        vm.requestRetireBot("bot-alpha")
+        let original = try #require(vm.pendingRetireBot)
+        let task = try #require(vm.beginRetireBot(original))
+        defer { killer.release() }
+        try #require(await waitUntil { killer.kills == ["live-alpha"] })
+
+        #expect(vm.retiringBotSessionIDs == ["fake-session-alpha"])
+        vm.requestRetireBot("bot-alpha")
+        #expect(vm.pendingRetireBot == nil)
+        #expect(vm.beginRetireBot(original) == nil)
+        _ = writeFleetJSON(dir, payload: demoFleetJSON.replacingOccurrences(
+            of: "fake-session-alpha", with: "fake-session-replacement"
+        ))
+        lister.setSessions([.init(activeSessionId: "live-replacement", sessionId: "fake-session-replacement",
+                                  hasLiveWorker: true)])
+        await vm.refreshNow()
+        vm.requestRetireBot("bot-alpha")
+        #expect(vm.pendingRetireBot?.sessionId == "fake-session-replacement")
+        vm.cancelRetireBot()
+        killer.release()
+        await task.value
+
+        #expect(killer.kills == ["live-alpha"])
+        #expect(vm.retiringBotSessionIDs.isEmpty)
+        let replacement = try #require(fleetFile.load().first { $0.name == "bot-alpha" })
+        #expect(replacement.sessionId == "fake-session-replacement")
+        #expect(replacement.isActive)
+        #expect(replacement.retiredAt == nil)
+        #expect(!FileManager.default.fileExists(atPath: FleetStore(url: fleetFile.url).backupURL.path))
     }
 
     @Test func aFailedKillDoesNotBlockTheRetire() async throws {

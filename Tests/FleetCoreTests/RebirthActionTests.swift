@@ -52,7 +52,9 @@ import Testing
         #expect(await rig.sender.dispatchCount == 0)
     }
 
-    enum AdmissionChange: CaseIterable, Sendable { case selectAwayAndBack, reconnect, localWork, finalListWork, effort, finalListModel }
+    enum AdmissionChange: CaseIterable, Sendable {
+        case selectAwayAndBack, reconnect, localWork, attachedIdentityChange, finalListWork, effort, finalListModel
+    }
 
     @Test(arguments: AdmissionChange.allCases)
     func rebirthCancelAndStaleConfirmationDoNotDispatch(change: AdmissionChange) async throws {
@@ -77,6 +79,9 @@ import Testing
             rig.vm.retryAttach()
         case .localWork:
             await rig.push("compaction_start")
+        case .attachedIdentityChange:
+            await rig.push("session_info_changed")
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         case .finalListWork:
             final = RebirthRig.evidence(root: RebirthRig.edit(RebirthRig.root, "isQuotaParked", .bool(true)))
         case .effort:
@@ -251,6 +256,127 @@ import Testing
         try await waitUntil { rig.vm.selectedRebirthItem == .available(name: "bot-alpha") }
         #expect(rig.vm.sideQuestions.turns.isEmpty)
         #expect(await rig.sender.dispatchCount == 0)
+    }
+
+    @Test func externalSideQuestionAfterFinalListPreventsWireHandoff() async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [RebirthRig.root])
+        defer { daemon.stop() }
+        let readArrived = RebirthLatch()
+        let releaseRead = RebirthLatch()
+        let sender = DaemonSessionSender(socketPath: daemon.socketPath) { _ in
+            await readArrived.open()
+            await releaseRead.wait()
+            return [RebirthRig.fleetRow]
+        }
+        let rig = try RebirthRig(wireSender: sender)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await readArrived.wait()
+        await rig.pushSideQuestion(.running, runID: "external-run")
+        // A terminal event for another run or another worker is not proof.
+        await rig.pushSideQuestion(.complete, runID: "unrelated-run")
+        await rig.pushSideQuestion(.complete, runID: "external-run", activeID: "different-worker")
+        await releaseRead.open()
+        await request.value
+        #expect(daemon.commandTypes == ["list"])
+        #expect(rig.vm.sideQuestions.turns.isEmpty)
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: "external-run")
+        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+    }
+
+    @Test(arguments: [false, true])
+    func droppedSideQuestionStreamDoesNotProveTermination(clearFirst: Bool) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        await rig.vm.submitSideQuestion("Fixture side question")
+        let runID = try #require(rig.vm.sideQuestions.activeRunId)
+        if clearFirst {
+            let clear = Task { await rig.vm.clearSideQuestions() }
+            await rig.sender.abortArrived.wait()
+            await rig.sender.releaseAbort.open()
+            await clear.value
+            #expect(rig.vm.sideQuestions.turns.isEmpty)
+        }
+        await rig.sender.dropSideQuestionStream()
+        if !clearFirst {
+            try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .error }
+        }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot()) // Idle main list does not prove BTW stopped.
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.cancelled, runID: runID)
+        #expect(rig.vm.stageRebirth() != nil)
+    }
+
+    @Test(arguments: [false, true])
+    func competingRetireAndRebirthHaveOneLocalWinner(retireFirst: Bool) async throws {
+        let killer = HeldRebirthKiller()
+        let rig = try RebirthRig(killer: killer)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        let target = try #require(rig.vm.selectedEntry)
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await rig.sender.arrived.wait()
+
+        if retireFirst {
+            rig.vm.requestRetireBot(target.key)
+            let retire = try #require(rig.vm.beginRetireBot(rig.vm.pendingRetireBot))
+            await killer.arrived.wait()
+            #expect(rig.vm.pendingRetireBot == nil)
+            await rig.sender.admit.open()
+            await rig.sender.reply.open()
+            await request.value
+            #expect(await rig.sender.dispatchCount == 0)
+            await killer.release.open()
+            await retire.value
+        } else {
+            await rig.sender.admit.open()
+            await rig.sender.dispatched.wait()
+            rig.vm.requestRetireBot(target.key)
+            #expect(rig.vm.pendingRetireBot == nil)
+            #expect(rig.vm.beginRetireBot(rig.vm.pendingRetireBot) == nil)
+            #expect(await killer.calls == 0)
+            await rig.sender.reply.open()
+            await request.value
+        }
+    }
+
+    @Test func knownUnstartedSideQuestionReleasesButGenericErrorDoesNot() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        await rig.sender.configureSideStartFailure(SideQuestionNotStarted(underlying: DaemonClient.ClientError.connectionClosed))
+        await rig.vm.submitSideQuestion("Fixture known failure")
+        let confirmation = try #require(rig.vm.stageRebirth())
+        rig.vm.cancelRebirth(confirmation)
+        await rig.sender.configureSideStartFailure(DaemonClient.ClientError.connectionClosed)
+        await rig.vm.submitSideQuestion("Fixture ambiguous failure")
+        #expect(rig.vm.stageRebirth() == nil)
+    }
+
+    @Test func renamedWorkerAfterFinalListBlocksBeforeFleetPublication() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await rig.sender.arrived.wait()
+        let renamed = RebirthRig.edit(RebirthRig.root, "sessionName", .string("bot-alpha-old-20300101"))
+        await rig.sender.configure(evidence: RebirthEvidence(fleetRows: [RebirthRig.fleetRow], daemonRows: [renamed]))
+        await rig.sender.admit.open()
+        await rig.sender.reply.open()
+        await request.value
+        #expect(await rig.sender.dispatchCount == 0)
+        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
     }
 
     @Test func effortPreflightRechecksAfterItsModelCatalogWait() async throws {
@@ -433,6 +559,7 @@ private actor HeldRebirthSender: RebirthSessionSender {
     let abortArrived = RebirthLatch()
     let releaseAbort = RebirthLatch()
     private var abortFails = false
+    private var sideStartFailure: (any Error)?
     private var sideQuestion: (id: String, text: String, continuation: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation)?
     private(set) var dispatchCount = 0
     private(set) var openCount = 0
@@ -460,9 +587,11 @@ private actor HeldRebirthSender: RebirthSessionSender {
     }
 
     func configureSideAbortFailure(_ fail: Bool) { abortFails = fail }
+    func configureSideStartFailure(_ error: any Error) { sideStartFailure = error }
 
     func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
                            previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
+        if let sideStartFailure { throw sideStartFailure }
         let (stream, continuation) = AsyncThrowingStream<SideQuestionTurn, Error>.makeStream()
         sideQuestion = (sideQuestionId, question, continuation)
         return stream
@@ -472,6 +601,11 @@ private actor HeldRebirthSender: RebirthSessionSender {
         await abortArrived.open()
         await releaseAbort.wait()
         if abortFails { throw DaemonClient.ClientError.daemonRefusal("abort_side_question", "Fixture refusal") }
+    }
+
+    func dropSideQuestionStream() {
+        sideQuestion?.continuation.finish(throwing: DaemonClient.ClientError.connectionClosed)
+        sideQuestion = nil
     }
 
     func emitSideQuestion(_ status: SideQuestionStatus) {
@@ -487,6 +621,17 @@ private actor HeldRebirthSender: RebirthSessionSender {
     func openSavedSession(sessionPath: String) async throws -> String {
         openCount += 1
         throw DaemonClient.ClientError.connectionClosed
+    }
+}
+
+private actor HeldRebirthKiller: SessionKiller {
+    let arrived = RebirthLatch()
+    let release = RebirthLatch()
+    private(set) var calls = 0
+    func kill(activeSessionId: String) async throws {
+        calls += 1
+        await arrived.open()
+        await release.wait()
     }
 }
 
@@ -532,6 +677,14 @@ private actor RebirthAttacher: SessionAttacher {
             lastEventSequence: reconnectReplay ? 1 : nil, lastEventGeneration: nil, chunkCount: 0)
         snapshot.hasVerifiedAttachIdentity = true
         return AttachResult(snapshot: snapshot, handle: RebirthAttachHandle())
+    }
+
+    func pushSideQuestion(_ status: SideQuestionStatus, runID: String, activeID: String) {
+        deliver?(DaemonEventFrame(type: "side_question_event", value: .object([
+            "type": .string("side_question_event"), "activeSessionId": .string(activeID),
+            "event": .object(["id": .string(runID), "status": .string(status.rawValue),
+                              "question": .string("Fixture question"), "answer": .string("")]),
+        ])))
     }
 
     func push(_ type: String, activeID: String, details: [String: JSONValue]) -> UInt64 {
@@ -627,7 +780,8 @@ private final class RebirthRig {
 
     init(fixtureEnabled: Bool = true, attachBusy: Bool = false, pendingAutomaticEffort: Bool = false,
          reconnectReplay: Bool = false, wireSender: DaemonSessionSender? = nil,
-         wireAttacher: DaemonSessionAttacher? = nil, voiceTranscriber: (any VoiceTranscribing)? = nil) throws {
+         wireAttacher: DaemonSessionAttacher? = nil, voiceTranscriber: (any VoiceTranscribing)? = nil,
+         killer: (any SessionKiller)? = nil) throws {
         folder = try Self.directory()
         sender = HeldRebirthSender(evidence: Self.evidence())
         attacher = RebirthAttacher(initiallyBusy: attachBusy, reconnectReplay: reconnectReplay)
@@ -641,12 +795,19 @@ private final class RebirthRig {
             }
             try store.save(state)
         }
+        let fleetFile = FleetFile(agentDirectory: folder)
+        if killer != nil {
+            try FileManager.default.createDirectory(at: fleetFile.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try RebirthWireFixture.writeRoster(rows: [Self.fleetRow], to: fleetFile.url)
+        }
         vm = FleetViewModel(store: store,
-            rosterService: RosterService(fleetFile: FleetFile(agentDirectory: folder), lister: EmptyRebirthLister()),
+            rosterService: RosterService(fleetFile: fleetFile, lister: EmptyRebirthLister()),
             attacher: wireAttacher.map { $0 as any SessionAttacher } ?? attacher,
             sender: wireSender.map { $0 as any RebirthSessionSender } ?? sender,
             voiceRecorder: RebirthVoiceRecorder(file: folder.appendingPathComponent("fake-recording.wav")),
-            voiceTranscriber: voiceTranscriber ?? OpenAIVoiceTranscriber(), statusController: status, isDemoMode: fixtureEnabled, reconnectDelay: 0)
+            voiceTranscriber: voiceTranscriber ?? OpenAIVoiceTranscriber(), statusController: status,
+            fleetStore: killer == nil ? nil : FleetStore(url: fleetFile.url), killer: killer,
+            isDemoMode: fixtureEnabled, reconnectDelay: 0)
         if fixtureEnabled { vm.enableFixtureRebirth() }
     }
 
@@ -669,6 +830,12 @@ private final class RebirthRig {
         guard let activeID = vm.selectedEntry?.activeSessionId else { return }
         let sequence = await attacher.push(type, activeID: activeID, details: details)
         try? await waitUntil { vm.conversation.lastEventSequence == sequence }
+    }
+
+    func pushSideQuestion(_ status: SideQuestionStatus, runID: String, activeID: String? = nil) async {
+        guard let activeID = activeID ?? vm.selectedEntry?.activeSessionId else { return }
+        await attacher.pushSideQuestion(status, runID: runID, activeID: activeID)
+        await push("fixture_event_barrier") // Same event coalescer, next cursor; no UI side effect.
     }
 
     func holdOldStats() async throws -> Task<Void, Never> {

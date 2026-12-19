@@ -67,7 +67,7 @@ import Testing
             let original = try read()
             let originalLabels = original["bots"]?.arrayValue?.map { $0["labels"] }
 
-            try store.retireBot(named: "bot-alpha")
+            try store.retireBot(named: "bot-alpha", sessionId: "fake-alpha")
             let retired = try read()
             #expect(retired["labels"] == original["labels"])
             #expect(retired["bots"]?.arrayValue?.map { $0["labels"] } == originalLabels)

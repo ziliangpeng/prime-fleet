@@ -57,6 +57,27 @@ import Testing
         #expect(DaemonSessionInfo(value: permissive)?.rlmDepth == 0)
     }
 
+    @Test func candidateChosenByExactIDsMustCarryTheCapturedFleetName() {
+        // Exact live and durable IDs, but the worker was renamed before the
+        // roster published the captured name: the candidate is vetoed.
+        #expect(idleRoot(evidence([wireRoot(["sessionName": .string("bot-renamed")])])) == nil)
+        // The present name must be canonical and exact: missing, null, blank,
+        // or padded all fail the strict match.
+        for sessionName: JSONValue? in [nil, .null, .string(""), .string(" "),
+                                         .string(" \(wireBotName)"), .string("\(wireBotName) ")] {
+            #expect(idleRoot(evidence([wireRoot(["sessionName": sessionName])])) == nil)
+        }
+        // The exact captured name on the ID-matching candidate still proves.
+        #expect(idleRoot(evidence([wireRoot()])) != nil)
+        // A saved alias sharing the durable ID is not the candidate; its name
+        // is never checked, so a differently named alias does not veto.
+        let alias = wireRoot([
+            "activeSessionId": .string("fake-saved-alias"), "workerState": nil,
+            "sessionName": .string("bot-renamed"),
+        ])
+        #expect(idleRoot(evidence([alias, wireRoot()])) != nil)
+    }
+
     @Test func unrelatedLoadedDraftAndDistinguishableMalformedRowsDoNotVetoRoot() {
         let draft = wireRoot([
             "activeSessionId": .string("fake-draft-live"), "sessionId": .string("fake-draft-saved"),

@@ -55,11 +55,7 @@ struct QuietInstrumentSidebarView: View {
             titleVisibility: .visible
         ) {
             Button("Retire", role: .destructive) {
-                // Capture synchronously (Classic's #87 pattern): the
-                // dialog's dismissal cancels `pendingRetireBot` before a
-                // deferred Task would read it.
-                let bot = viewModel.pendingRetireBot
-                Task { await viewModel.confirmRetireBot(bot) }
+                viewModel.beginRetireBot(viewModel.pendingRetireBot)
             }
             Button("Cancel", role: .cancel) {
                 viewModel.cancelRetireBot()

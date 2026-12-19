@@ -17,7 +17,7 @@ Zero-token lifecycle operations for creating plain sessions, retiring and reinst
 - Does not own: `archivedSessionKeys` schema → [Persistence](persistence.md).
 - Does not own: new-session Agent Effort initialization → [Agent effort](agent-effort.md).
 - Does not own: voice clip retention → [Voice](voice.md).
-- Does not own: rebirth requests — a rebirth is requested from the live bot by a confirmed user prompt via [Sending](sending.md); the app never performs the bot-side rebirth procedure itself.
+- Does not own: rebirth requests → [Sending](sending.md).
 
 ## 2. Model
 
@@ -50,7 +50,15 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 
 ### Retiring and reinstating a bot
 
-- Retire stops any live worker with daemon `kill` (best-effort: an already-stopped worker is not an error).
+- Confirmation claims the original bot's durable session ID before the dialog closes. A second
+  Retire for that ID cannot compete. The claim lasts through the kill, roster write and refresh.
+  A Rebirth already handed to the writer blocks Retire until the [Sending](sending.md) guard is
+  released.
+- Before stopping a live worker, Retire checks that the original name and durable ID still identify
+  one active roster entry. It stops only that session's live worker with daemon `kill` (best-effort:
+  an already-stopped worker is not an error). The roster mutation checks the same identity again;
+  a removed, ambiguous, or replaced entry is left untouched. These checks are not a transaction
+  with an external roster writer or the daemon.
 - The app never writes session files; all session changes go through the daemon ([Invariants](../invariants.md)). The one roster write is Retire / Reinstate: an atomic `fleet.json` edit (`.prev` backup + `.tmp` + rename, preserving all unknown keys) that touches only `status` and `retired` of the named bot:
   - Retire sets `status = "retired"` and `retired` to an ISO 8601 timestamp.
   - Reinstate sets `status = "active"` and removes `retired`.
@@ -67,7 +75,9 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 - **No deletion**: retiring a bot or archiving a session never deletes session files, bot files, or transcripts. Voice clip retention is managed separately ([Voice](voice.md)).
 - **Visibility-only recovery**: Reinstate, Restore, and Archive Undo restore list visibility only; they do not restart stopped workers or recover discarded pending UI state.
 - **Plain session boundary**: a newly created session is a normal non-bot session and is never added to `fleet.json`.
-- **Rebirth is not a lifecycle operation**: for a rebirth the app never creates, renames, or stops the bot's sessions, never edits the bot's state, pointer, or session files, and never writes the roster (the sole roster write remains Retire / Reinstate). A rebirth is requested from the live bot via one user prompt ([Sending](sending.md), [Status line](../ui/status-line.md)); the Retire/Reinstate roster-write and `kill` boundaries are unchanged by it.
+- **Rebirth boundary**: the [Rebirth request](sending.md#rebirth-requests) does not perform the
+  bot's lifecycle operations. Prime Fleet does not create, rename or stop a session for Rebirth,
+  nor edit bot state, pointers, session files or the roster to perform it.
 - **Best-effort `kill`**: an already-stopped worker during retire or archive is never treated as an error.
 
 ## 6. Unshipped approved targets

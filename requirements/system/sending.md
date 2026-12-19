@@ -101,7 +101,8 @@ identity plus its own single-request guard (see Interactions).
   reporting a running child vetoes admission even if the final list already reported idle. For
   that attachment, only a later authoritative list started after the observation and proving the
   root and descendants idle supersedes it. See [side questions](side-questions.md) for live-work
-  evidence when the user clears or aborts a side question.
+  evidence when the user clears or aborts a side question. An overlapping Retire claim also
+  vetoes this admission; see [session lifecycle](session-lifecycle.md) for its lifetime.
 - **Atomic claim.** On explicit confirmation, a single-use request token (bot name, durable ID,
   live ID) is consumed and the in-memory request guard for the durable ID is claimed in one
   main-actor transaction before the dialog dismisses or any task launches. A second activation or

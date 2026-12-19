@@ -10,6 +10,8 @@ public enum FleetStoreError: Error, CustomStringConvertible, Equatable, Sendable
     case unreadable(String)
     /// No `bots` entry with that name.
     case botNotFound(String)
+    /// The active roster no longer identifies the bot from the confirmation.
+    case botChanged(String)
     /// The write failed (permissions, disk full).
     case writeFailed(String)
 
@@ -19,6 +21,8 @@ public enum FleetStoreError: Error, CustomStringConvertible, Equatable, Sendable
             return "fleet.json is unreadable: \(reason)"
         case let .botNotFound(name):
             return "no bot named \(name) in fleet.json"
+        case let .botChanged(name):
+            return "the active roster identity for \(name) changed; retirement cancelled"
         case let .writeFailed(reason):
             return "writing fleet.json failed: \(reason)"
         }
@@ -51,10 +55,16 @@ public struct FleetStore: Sendable {
     /// The staging path the atomic write renames into place.
     var temporaryURL: URL { url.appendingPathExtension("tmp") }
 
-    /// Retire `name`: `status = "retired"` plus the `retired` timestamp
-    /// (issue #99). Bot files and transcripts are never touched.
-    public func retireBot(named name: String, at date: Date = Date()) throws {
-        try mutate(named: name) { fields in
+    /// Refuse stale confirmations before the live worker is stopped.
+    func verifyRetireTarget(named name: String, sessionId: String) throws {
+        let (_, bots) = try loadRoster()
+        _ = try activeBotIndex(in: bots, named: name, sessionId: sessionId)
+    }
+
+    /// Retire the original active bot, checking the same file snapshot that
+    /// will be edited. Bot files and transcripts are never touched.
+    public func retireBot(named name: String, sessionId: String, at date: Date = Date()) throws {
+        try mutate(named: name, expectedDurableID: sessionId) { fields in
             fields["status"] = .string("retired")
             fields["retired"] = .string(Self.timestamp(date))
         }
@@ -69,13 +79,7 @@ public struct FleetStore: Sendable {
         }
     }
 
-    /// Load the file, replace the named bot entry, write back atomically.
-    /// The mutation edits the entry's fields in place; every other key of
-    /// the file stays exactly as it was.
-    private func mutate(
-        named name: String,
-        _ change: (inout [String: JSONValue]) -> Void
-    ) throws {
+    private func loadRoster() throws -> (JSONValue, [JSONValue]) {
         let root: JSONValue
         if FileManager.default.fileExists(atPath: url.path) {
             guard let data = try? Data(contentsOf: url),
@@ -88,10 +92,40 @@ public struct FleetStore: Sendable {
             // A missing file retires nothing; say so instead of creating one.
             throw FleetStoreError.unreadable("the file does not exist")
         }
-        guard var bots = root["bots"]?.arrayValue else {
+        guard let bots = root["bots"]?.arrayValue else {
             throw FleetStoreError.unreadable("no \"bots\" array")
         }
-        guard let index = bots.firstIndex(where: { $0["name"]?.stringValue == name }) else {
+        return (root, bots)
+    }
+
+    private func activeBotIndex(in bots: [JSONValue], named name: String, sessionId: String) throws -> Int {
+        let named = bots.indices.filter { bots[$0]["name"]?.stringValue == name }
+        guard !named.isEmpty else { throw FleetStoreError.botNotFound(name) }
+        guard !sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              named.count == 1, let index = named.first,
+              bots[index]["status"]?.stringValue == "active",
+              bots[index]["sessionId"]?.stringValue == sessionId,
+              !bots.indices.contains(where: {
+                  $0 != index && bots[$0]["status"]?.stringValue == "active"
+                      && bots[$0]["sessionId"]?.stringValue == sessionId
+              }) else { throw FleetStoreError.botChanged(name) }
+        return index
+    }
+
+    /// Load the file, replace the matching bot entry, write back atomically.
+    private func mutate(
+        named name: String,
+        expectedDurableID: String? = nil,
+        _ change: (inout [String: JSONValue]) -> Void
+    ) throws {
+        let (root, originalBots) = try loadRoster()
+        var bots = originalBots
+        let index: Int
+        if let sessionId = expectedDurableID {
+            index = try activeBotIndex(in: bots, named: name, sessionId: sessionId)
+        } else if let named = bots.firstIndex(where: { $0["name"]?.stringValue == name }) {
+            index = named
+        } else {
             throw FleetStoreError.botNotFound(name)
         }
         guard var fields = bots[index].objectValue else {

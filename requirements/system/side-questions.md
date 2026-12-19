@@ -10,8 +10,9 @@ Isolated daemon wire protocol and in-memory thread state for `/btw` side questio
 
 ## 1. Purpose and boundaries
 
-- Owns: `start_side_question` and `abort_side_question` wire routing, dedicated side daemon attachment, `side_question_event` handling, in-memory thread/draft/visibility state, and strict isolation from the main transcript and disk persistence.
+- Owns: `start_side_question` and `abort_side_question` wire routing, dedicated side daemon attachment, `side_question_event` handling (including same-session broadcasts observed on an attached main stream), in-memory thread/draft/visibility state, the lifetime of side-question run evidence, and strict isolation from the main transcript and disk persistence.
 - Does not own: BTW mode entry/exit, inline card, inspector tab, and responsive layout switching → [Side questions UI](../ui/side-questions.md).
+- Does not own: the session-work guards that consume run evidence (Rebirth admission) → [Sending](sending.md).
 - Does not own: `sideQuestionLayoutMode` persistence → [Persistence](persistence.md).
 - Does not own: temporary BTW voice recording audio cleanup → [Voice](voice.md).
 - Does not own: Agent Effort prefix exclusion rule → [Agent effort](agent-effort.md).
@@ -52,9 +53,20 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 ### Separate daemon attachment
 
 - Side questions use a dedicated daemon attachment that stays open for `start_side_question`, `side_question_event`, and `abort_side_question`, independent of sidebar selection.
-- Clearing local thread history does not establish that a daemon run ended. For guards that need
-  live-work evidence ([Sending](sending.md)), keep the run tied to its original session during
-  abort and after an abort error; a terminal event retires it even if the thread is hidden.
+- The daemon broadcasts `side_question_event` to attached clients. On the attached main stream,
+  the app independently records a `running` broadcast as side-question work on the attached
+  session, keyed by the attached worker's live ID plus the session's durable ID; a terminal
+  broadcast for the matching run on that worker — or `session_closed` for that session — ends it,
+  and a terminal event for another run or another worker proves nothing. This evidence is
+  independent of the dedicated side stream, the local thread, and thread visibility, and never
+  projects another client's thread into the side panel, transcript, or main working status.
+- Run evidence outlives local failures. Clearing thread history, an abort error, or a dropped or
+  closed dedicated stream never establishes that the daemon stopped the run: the evidence stays
+  tied to its original session until a terminal `side_question_event` (even after the thread was
+  hidden or an abort error was shown), a matching `session_closed`, or proof that the start was
+  not admitted. Only an explicit pre-dispatch failure or correlated definitive refusal retires
+  the marker on a local failure; a generic transport failure leaves the run unknown. The
+  [Sending](sending.md) guard uses this evidence only for the original session.
 - The attachment filters incoming events by both `activeSessionId` and `sideQuestionId`, and ignores the attach snapshot and all main session events.
 - The daemon executes side questions without tools.
 
@@ -68,7 +80,7 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 
 - **No persistence**: side-question turns, running state, drafts, and voice clips are never written to `state.json`, the main transcript, or the voice clip store ([Persistence](persistence.md), [Voice](voice.md)).
 - **No cross-rebirth reuse**: keying by both sidebar row and session identity ensures a reborn bot starts with a fresh side thread ([Identity](identity.md)).
-- **No replay on lost stream**: if the side attachment stream drops while a question is running, the turn fails without replaying `start_side_question`.
+- **No replay on lost stream**: if the side attachment stream drops while a question is running, the turn fails without replaying `start_side_question`; the failure does not prove the daemon stopped the run, so the run evidence persists until a terminal event or proven stop (§4).
 - **Single in-flight question per thread**: while a question is running on a thread, that thread cannot submit another question until it finishes or is cancelled.
 - **No Agent Effort prefix and no tools**: `start_side_question` sends the raw `question` without an `[agent-effort: ...]` prefix ([Agent effort](agent-effort.md)), and the daemon runs it without tools.
 
