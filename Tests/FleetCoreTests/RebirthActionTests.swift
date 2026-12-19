@@ -719,6 +719,43 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
+    @Test(arguments: [false, true])
+    func delayedPreAttachListCannotReapSuccessorSideQuestion(local: Bool) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        let predecessor = RebirthRig.snapshot()
+        rig.vm.applyRosterSnapshot(predecessor)
+        try await waitUntil { rig.vm.connectionState == .attached }
+        // A refresh started and sampled old A, but its response is held.
+        let heldList = RebirthRig.snapshot()
+        let releaseHeldList = RebirthLatch()
+        let pendingList = Task {
+            await releaseHeldList.wait()
+            rig.vm.applyRosterSnapshot(heldList)
+        }
+        await rig.attacher.setInstanceID("fake-instance-2")
+        rig.vm.retryAttach()
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let attachedBefore = await rig.attacher.attachCount
+        let runID: String
+        if local {
+            await rig.vm.submitSideQuestion("Fixture successor local BTW")
+            runID = try #require(rig.vm.sideQuestions.activeRunId)
+        } else {
+            runID = "fixture-successor-external-btw"
+        }
+        await rig.pushSideQuestion(.running, runID: runID)
+        await releaseHeldList.open()
+        await pendingList.value
+        #expect(rig.vm.connectionState == .attached)
+        #expect(await rig.attacher.attachCount == attachedBefore)
+        let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: runID)
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
     @Test(arguments: [false, true], [false, true])
     func sameLiveIDWorkerRecoveryRequiresNewAttachmentAndReapsPredecessorBTW(local: Bool, withPathlessNeighbour: Bool) async throws {
         let rig = try RebirthRig()

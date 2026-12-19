@@ -63,7 +63,8 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
   match exactly and whose present canonical `sessionName` is exactly the captured Fleet name.
   Its nonblank `workerInstanceId` must match the attached summary and both raw lists. A verified
   successor instance invalidates the old attachment and retires predecessor-only observations,
-  even when the durable and live IDs did not change. Admission still requires fresh attached
+  even when the durable and live IDs did not change. The list request must have started after
+  the attachment or work observation it replaces. Admission still requires fresh attached
   and raw-list proof of the successor; a process change does not prove what happened to queued work.
   Identity is checked from the raw roster and daemon-list evidence before either the roster or
   the list projection is built; a permissive decoder's defaults for a missing `activeSessionId`

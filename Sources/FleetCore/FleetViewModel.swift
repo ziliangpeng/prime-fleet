@@ -128,6 +128,7 @@ public final class FleetViewModel {
     private var rebirthHasMatchingAttach = false
     private var rebirthVerifiedAttachedDurableID: String?
     private var rebirthAttachedInstanceID: String?
+    private var rebirthAttachmentObservedAt: ContinuousClock.Instant?
     private var rebirthAttachedWorkAt: ContinuousClock.Instant?
     private var rebirthIdentityChangedAt: ContinuousClock.Instant?
     private var rebirthObservedLiveTurnAt: ContinuousClock.Instant?
@@ -190,10 +191,12 @@ public final class FleetViewModel {
     private struct ObservedWorker: Hashable {
         let identity: LocalWorkIdentity
         let instanceID: String?
+        let observedAt: ContinuousClock.Instant
 
-        init(_ identity: LocalWorkIdentity, instanceID: String?) {
+        init(_ identity: LocalWorkIdentity, instanceID: String?, observedAt: ContinuousClock.Instant = .now) {
             self.identity = identity
             self.instanceID = instanceID
+            self.observedAt = observedAt
         }
 
         func matches(durableID: String, liveID: String) -> Bool {
@@ -203,7 +206,7 @@ public final class FleetViewModel {
     private var sideQuestionRunTargets: [String: ObservedWorker] = [:]
     // This local command may still reach a successor after the predecessor dies.
     private var sideQuestionStartsInFlight: [String: LocalWorkIdentity] = [:]
-    private var attachedSideQuestionRuns: [ObservedWorker: Set<String>] = [:]
+    private var attachedSideQuestionRuns: [String: ObservedWorker] = [:]
 
     private struct SideQuestionSessionKey: Hashable {
         let row: SidebarEntryID
@@ -1365,7 +1368,7 @@ public final class FleetViewModel {
               !inFlightVoiceBatchSends.values.contains(where: { $0.identity.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !sideQuestionStartsInFlight.values.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !sideQuestionRunTargets.values.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
-              !attachedSideQuestionRuns.keys.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
+              !attachedSideQuestionRuns.values.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
               pendingRetireBot?.sessionId != entry.sessionId,
               !retiringBotSessionIDs.contains(entry.sessionId),
               !archivingSessionIDs.contains(entry.sessionId), !archivingLiveIDs.contains(activeID) else { return nil }
@@ -2093,8 +2096,10 @@ public final class FleetViewModel {
     private func applySideQuestionEvent(_ event: SideQuestionTurn, for key: SideQuestionSessionKey) {
         // A terminal event can arrive after Clear hid the thread, or after
         // an abort error was displayed. Retire the daemon evidence either way.
-        if event.status != .running, let target = sideQuestionRunTargets.removeValue(forKey: event.id),
-           let liveID = target.identity.liveID {
+        if event.status == .running, let owner = sideQuestionRunTargets[event.id] {
+            sideQuestionRunTargets[event.id] = ObservedWorker(owner.identity, instanceID: owner.instanceID)
+        } else if event.status != .running, let target = sideQuestionRunTargets.removeValue(forKey: event.id),
+                  let liveID = target.identity.liveID {
             clearSideQuestionWork(runID: event.id, liveID: liveID)
         }
         let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
@@ -2110,7 +2115,7 @@ public final class FleetViewModel {
         if status == .running {
             let owner = ObservedWorker(LocalWorkIdentity(durableID: target.durableSessionId, liveID: target.activeSessionId),
                                        instanceID: rebirthAttachedInstanceID)
-            attachedSideQuestionRuns[owner, default: []].insert(runID)
+            attachedSideQuestionRuns[runID] = owner
             if let local = sideQuestionRunTargets[runID], local.identity.liveID == target.activeSessionId,
                let workerInstanceID = rebirthAttachedInstanceID {
                 sideQuestionRunTargets[runID] = ObservedWorker(local.identity, instanceID: workerInstanceID)
@@ -2122,9 +2127,8 @@ public final class FleetViewModel {
 
     private func clearSideQuestionWork(runID: String, liveID: String) {
         if sideQuestionRunTargets[runID]?.identity.liveID == liveID { sideQuestionRunTargets.removeValue(forKey: runID) }
-        for (owner, var runs) in attachedSideQuestionRuns where owner.identity.liveID == liveID {
-            runs.remove(runID)
-            attachedSideQuestionRuns[owner] = runs.isEmpty ? nil : runs
+        if attachedSideQuestionRuns[runID]?.identity.liveID == liveID {
+            attachedSideQuestionRuns.removeValue(forKey: runID)
         }
     }
 
@@ -4502,19 +4506,21 @@ public final class FleetViewModel {
             if snapshot.failure == nil, let evidence = snapshot.rebirthEvidence,
                let listStartedAt = snapshot.rebirthListStartedAt {
                 if let target = currentTarget, let instance = rebirthAttachedInstanceID,
+                   let observedAt = rebirthAttachmentObservedAt, observedAt < listStartedAt,
                    evidence.provesWorkerStopped(durableID: target.durableSessionId,
                                                 liveID: target.activeSessionId, instanceID: instance) {
                     replacedAttachedWorker = true
                     rebirthHasMatchingAttach = false
                     invalidateUndispatchedRebirths()
                 }
-                attachedSideQuestionRuns = attachedSideQuestionRuns.filter { owner, _ in
-                    !evidence.provesWorkerStopped(durableID: owner.identity.durableID, liveID: owner.identity.liveID,
-                                                  instanceID: owner.instanceID)
+                attachedSideQuestionRuns = attachedSideQuestionRuns.filter { _, owner in
+                    owner.observedAt >= listStartedAt || !evidence.provesWorkerStopped(
+                        durableID: owner.identity.durableID, liveID: owner.identity.liveID, instanceID: owner.instanceID)
                 }
                 sideQuestionRunTargets = sideQuestionRunTargets.filter { runID, owner in
-                    sideQuestionStartsInFlight[runID] != nil || !evidence.provesWorkerStopped(durableID: owner.identity.durableID, liveID: owner.identity.liveID,
-                                                  instanceID: owner.instanceID)
+                    sideQuestionStartsInFlight[runID] != nil || owner.observedAt >= listStartedAt
+                        || !evidence.provesWorkerStopped(durableID: owner.identity.durableID,
+                                                        liveID: owner.identity.liveID, instanceID: owner.instanceID)
                 }
                 pendingSendEvidence.removeAll { work in
                     // A local send may still be in its handshake or write,
@@ -5203,7 +5209,7 @@ public final class FleetViewModel {
                     }
                     pruneConsumedPendingEchoes()
                 }
-                attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.key.identity.liveID != target.activeSessionId }
+                attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.value.identity.liveID != target.activeSessionId }
                 sideQuestionRunTargets = sideQuestionRunTargets.filter {
                     sideQuestionStartsInFlight[$0.key] != nil || $0.value.identity.liveID != target.activeSessionId
                 }
@@ -5503,6 +5509,7 @@ public final class FleetViewModel {
         rebirthHasMatchingAttach = false
         rebirthVerifiedAttachedDurableID = nil
         rebirthAttachedInstanceID = nil
+        rebirthAttachmentObservedAt = nil
         rebirthAttachedWorkAt = nil
         rebirthObservedLiveTurnAt = nil
         rebirthRetryAt = nil
@@ -5528,6 +5535,7 @@ public final class FleetViewModel {
         rebirthHasMatchingAttach = true
         rebirthVerifiedAttachedDurableID = durableID
         rebirthAttachedInstanceID = instanceID
+        rebirthAttachmentObservedAt = .now
         // The new header is independent of a transcript retained on replay.
         let busy = summaryBusy || streaming || compacting || bashRunning
             || !RebirthEvidence.actionsAreIdle(state["sessionActions"])
@@ -5540,6 +5548,7 @@ public final class FleetViewModel {
         rebirthHasMatchingAttach = false
         rebirthVerifiedAttachedDurableID = nil
         rebirthAttachedInstanceID = nil
+        rebirthAttachmentObservedAt = nil
         rebirthAttachedWorkAt = nil
         rebirthIdentityChangedAt = nil
         rebirthObservedLiveTurnAt = nil
