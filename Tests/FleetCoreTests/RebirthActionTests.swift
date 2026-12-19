@@ -728,8 +728,8 @@ import Testing
         let submit = Task { await rig.vm.submitSideQuestion("Fixture dual-stream BTW") }
         await rig.sender.sideStartArrived.wait()
         let runID = try #require(rig.vm.sideQuestions.activeRunId)
-        // The dedicated reader queues progress but its VM consumer has not
-        // yet started. The main subscriber independently sees the terminal.
+        // The main subscriber sees terminal first. The fixture releases a
+        // dedicated stream with older progress buffered ahead of its failure.
         await rig.sender.bufferProgressBeforeSideStartResponse()
         await rig.pushSideQuestion(.complete, runID: runID)
         #expect(rig.vm.stageRebirth() == nil) // Local start RPC still held.
@@ -744,7 +744,7 @@ import Testing
     func unverifiedAttachSideQuestionSettlesAfterNameBecomesVerified(renaming: Bool, instanceStampPresent: Bool) async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
-        if !instanceStampPresent { await rig.attacher.setInstanceID("") }
+        if !instanceStampPresent { await rig.attacher.setInstanceID(nil) }
         if renaming {
             await rig.attacher.setSnapshotName("previous-fixture-name")
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
@@ -764,6 +764,45 @@ import Testing
         try await waitUntil { rig.vm.connectionState == .attached }
         #expect(rig.vm.stageRebirth() == nil)
         await rig.pushSideQuestion(.complete, runID: "fixture-name-change")
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func dedicatedTerminalSettlesIdentityOnlyAttachedSideQuestionWithoutMainTerminal() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        await rig.attacher.setSnapshotName("fixture-worker-previous-name")
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.vm.submitSideQuestion("Fixture local question during rename")
+        let runID = try #require(rig.vm.sideQuestions.activeRunId)
+        await rig.pushSideQuestion(.running, runID: runID)
+        rig.vm.setVisibleList(.sessions) // Miss the main subscriber terminal.
+        await rig.sender.emitSideQuestion(.complete)
+        await rig.attacher.setSnapshotName("bot-alpha")
+        rig.vm.setVisibleList(.bots)
+        try await waitUntil { rig.vm.connectionState == .attached }
+        try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .complete }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func nameGapSubscriptionDoesNotMisattributeSuccessorRunningFrame() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        await rig.attacher.setSnapshotName("fixture-worker-previous-name")
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        // Same selector: this unstamped frame can be from the recovered B
+        // process, even though the original subscriber attached to A.
+        await rig.attacher.setSnapshotName("bot-alpha")
+        await rig.attacher.setInstanceID("fake-instance-2")
+        await rig.pushSideQuestion(.running, runID: "fixture-successor-run")
+        let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        rig.vm.retryAttach()
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: "fixture-successor-run")
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -843,6 +882,8 @@ import Testing
             "attachedClients": .int(0), "messageCount": .int(1),
             "sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]),
         ]))
+        let savedEvidence = try #require(heldSavedList.rebirthEvidence)
+        #expect(savedEvidence.provesWorkerStopped(durableID: "fixture-alpha", liveID: "live-alpha"))
         await rig.attacher.setInstanceID("fake-instance-2")
         await rig.attacher.releaseHeldAttach.open()
         await rig.sender.releaseSideStart.open()
@@ -1797,7 +1838,7 @@ private actor RebirthAttacher: SessionAttacher {
     private var sequence: UInt64 = 0
     private var snapshotMessages: [JSONValue] = []
     private var snapshotName: String? = "bot-alpha"
-    private var instanceID = "fake-instance-1"
+    private var instanceID: String? = "fake-instance-1"
     private(set) var attachCount = 0
     private var holdsNextAttach = false
     let heldAttachArrived = RebirthLatch()
@@ -1816,7 +1857,7 @@ private actor RebirthAttacher: SessionAttacher {
     func disconnect() { notifyDisconnect?() }
     func setSnapshotMessages(_ messages: [JSONValue]) { snapshotMessages = messages }
     func setSnapshotName(_ name: String?) { snapshotName = name }
-    func setInstanceID(_ id: String) { instanceID = id }
+    func setInstanceID(_ id: String?) { instanceID = id }
     func preload(_ result: AttachResult) { preloadedWireSnapshot = result }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,

@@ -210,21 +210,22 @@ func wireRoot(_ overrides: [String: JSONValue?] = [:]) -> JSONValue {
 // Fields consumed by the guard, in the AgentConnectionState / SessionSummary
 // envelopes used by the Rust attach producer. State deliberately has no status.
 func realRebirthAttachHeader(activeID: String, durableID: String, name: String?,
-                             working: Bool = false, replayBusy: Bool = false, instanceID: String = "fake-instance-1") -> JSONValue {
+                             working: Bool = false, replayBusy: Bool = false, instanceID: String? = "fake-instance-1") -> JSONValue {
     let actions = JSONValue.object([
         "queuedCount": .int(replayBusy ? 1 : 0), "steering": .array([]),
         "followUps": .array(replayBusy ? [.string("Fixture queued reply")] : []),
     ])
+    let path = activeID == "live-beta" ? "/tmp/fake-beta.jsonl" : "/tmp/fake-alpha.jsonl"
     let state: [String: JSONValue] = [
         "activeSessionId": .string(activeID), "sessionId": .string(durableID),
-        "sessionName": .string(name), "sessionFile": .string(activeID == "live-beta" ? "/tmp/fake-beta.jsonl" : "/tmp/fake-alpha.jsonl"),
+        "sessionName": .string(name), "sessionFile": .string(path),
         "isStreaming": .bool(working), "isCompacting": .bool(replayBusy),
         "isBashRunning": .bool(false), "sessionActions": actions,
     ]
     let summary = wireRoot([
         "activeSessionId": .string(activeID), "sessionId": .string(durableID), "sessionName": .string(name),
         "activity": .string(working ? "working" : "idle"), "isSessionActive": .bool(working || replayBusy),
-        "workerInstanceId": .string(instanceID),
+        "workerInstanceId": instanceID.map(JSONValue.string), "sessionFile": .string(path),
         "isStreaming": .bool(working), "isCompacting": .bool(replayBusy), "sessionActions": actions,
     ])
     return .object(["activeSessionId": .string(activeID), "state": .object(state), "summary": summary])

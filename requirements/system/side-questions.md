@@ -55,11 +55,11 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 - Side questions use a dedicated daemon attachment that stays open for `start_side_question`, `side_question_event`, and `abort_side_question`, independent of sidebar selection.
 - The daemon broadcasts `side_question_event` to attached clients. On the attached main stream,
   the app independently records a `running` broadcast as side-question work on the attached
-  session, keyed by the attached worker's live ID plus the session's durable ID; a terminal
-  broadcast for the matching store, live worker, instance when known, and run ends it. A matching
-  `session_closed` also ends that worker's marks. A nil-instance broadcast can be settled by later
-  matching store/live/run evidence and promoted when attachment proof verifies the instance;
-  known-instance evidence is never demoted or folded into another known process. This evidence is
+  session for Rebirth only, keyed by store, live ID and run, with optional instance provenance.
+  A terminal from either stream settles all forms of the matching store/live/run mark; a matching
+  `session_closed` ends that worker route's marks. Unstamped broadcasts from a name-gap attachment
+  remain unbound; neither a later attach nor a same-live-ID relaunch retroactively identifies them.
+  A verified instance is used for list-based stop proof, not to split settlement of one run. This evidence is
   independent of the dedicated side stream, the local thread, and thread visibility, and never
   projects another client's thread into the side panel, transcript, or main working status.
 - Run evidence outlives local failures. Clearing thread history, an abort error, or a dropped or
@@ -78,8 +78,9 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   idle list has no side-question status and cannot retire either marker after detaching. A new
   authoritative list can prove the recorded worker stopped or was replaced. Updates missed while
   detached are not replayed; an external run already active before attachment is not advertised.
-  The main and dedicated connections have independent delivery queues: a main-stream terminal
-  prevents restoration by older running frames until that local dedicated stream stops draining.
+  Main-stream observation and its tombstones are Rebirth-only bookkeeping; ordinary local BTW
+  routing remains independent. While its dedicated stream is open, a locally settled run ignores
+  older running or terminal frames from that stream, even if the main terminal arrived first.
 - The attachment filters incoming events by both `activeSessionId` and `sideQuestionId`, and ignores the attach snapshot and all main session events.
 - The daemon executes side questions without tools.
 
