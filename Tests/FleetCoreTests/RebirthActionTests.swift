@@ -819,6 +819,52 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
+    @Test func successorHistoryCannotReusePredecessorEchoForAnotherSend() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.sender.releaseNormalSend.open()
+        await rig.vm.sendQuickReply("Fixture identical recovery prompt")
+        await rig.sender.holdNextNormalSend()
+        let send = Task { await rig.vm.sendQuickReply("Fixture identical recovery prompt") }
+        await rig.sender.nextSendArrived.wait()
+        let wire = try #require(await rig.sender.lastNormalWireMessage)
+        let stamp = try await nextWireMillisecond()
+        let oldEcho = userPromptFixture(wire, timestamp: stamp)
+        await rig.push("message_end", details: ["message": oldEcho], cursorGeneration: "fixture-predecessor")
+        await rig.attacher.setInstanceID("fake-instance-2")
+        await rig.attacher.setSnapshotMessages([oldEcho])
+        let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.sender.releaseNextSend.open()
+        await send.value
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        #expect(rig.vm.stageRebirth() == nil) // The old persisted echo was already spent.
+        let newEcho = userPromptFixture(wire, timestamp: try await nextWireMillisecond(after: stamp))
+        await rig.push("message_end", details: ["message": newEcho], cursorGeneration: "fixture-successor")
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func compactingHintClearsOnlyWithLaterStrictIdleWithoutEndFrame() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        let older = RebirthRig.snapshot()
+        rig.vm.applyRosterSnapshot(older)
+        await rig.waitForAttachment()
+        await rig.push("compaction_start")
+        rig.vm.applyRosterSnapshot(older)
+        #expect(rig.vm.stageRebirth() == nil)
+        let compacting = RebirthRig.edit(RebirthRig.root, "isCompacting", .bool(true))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: compacting))
+        #expect(rig.vm.stageRebirth() == nil)
+        // An external abort can suppress compaction_end; the later list is proof.
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
     @Test func pendingPromptSurvivesCloseWhileRPCCouldStillArrive() async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
@@ -1421,6 +1467,11 @@ private actor HeldRebirthSender: RebirthSessionSender {
     private(set) var lastNormalWireMessage: String?
     let normalSendArrived = RebirthLatch()
     let releaseNormalSend = RebirthLatch()
+    let nextSendArrived = RebirthLatch()
+    let releaseNextSend = RebirthLatch()
+    private var holdsNextSend = false
+
+    func holdNextNormalSend() { holdsNextSend = true }
     let wakeArrived = RebirthLatch()
     let releaseWake = RebirthLatch()
     private var holdsWake = false
@@ -1486,8 +1537,14 @@ private actor HeldRebirthSender: RebirthSessionSender {
             return
         }
         lastNormalWireMessage = message
-        await normalSendArrived.open()
-        await releaseNormalSend.wait()
+        if holdsNextSend {
+            holdsNextSend = false
+            await nextSendArrived.open()
+            await releaseNextSend.wait()
+        } else {
+            await normalSendArrived.open()
+            await releaseNormalSend.wait()
+        }
     }
 
     func configureHeldWake() { holdsWake = true }

@@ -3,6 +3,26 @@ import Testing
 @testable import FleetCore
 
 @Suite struct RebirthEvidenceTests {
+    @Test func stoppedWorkerProofRejectsConflictingOrMalformedCandidates() {
+        let successor = wireRoot(["workerInstanceId": .string("fake-instance-2")])
+        let saved = wireRoot(["workerState": nil, "activeSessionId": .string("fake-saved")])
+        let invalid: [[JSONValue]] = [
+            [successor, wireRoot(["activeSessionId": .string("other-live")])],
+            [successor, child("fake-child", depth: 1, parent: wireRootFile,
+                              ["workerState": nil, "sessionId": .string(wireDurableID)])],
+            [successor, wireRoot(["workerState": nil])],
+            [saved, wireRoot(["workerState": nil, "activeSessionId": .string("other-saved")])],
+            [wireRoot(["workerInstanceId": .string("fake-instance-2"), "workerState": .string("unknown")])],
+            [wireRoot(["workerInstanceId": .string("fake-instance-2"), "rlmDepth": nil])],
+        ]
+        for rows in invalid {
+            #expect(!evidence(rows).provesWorkerStopped(durableID: wireDurableID, liveID: wireLiveID,
+                                                       instanceID: "fake-instance-1"))
+        }
+        #expect(evidence([successor, saved]).provesWorkerStopped(durableID: wireDurableID, liveID: wireLiveID,
+                                                                instanceID: "fake-instance-1"))
+    }
+
     @Test func exactIdleWorkerAndSeparateSavedAlias() {
         let saved = wireRoot(["activeSessionId": .string("fake-saved"), "workerState": nil])
         let proof = evidence([saved, wireRoot()])

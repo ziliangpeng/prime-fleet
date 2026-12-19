@@ -107,7 +107,8 @@ identity plus its own single-request guard (see Interactions).
   (`heartbeat_prompt` or legacy `heartbeat`), or injected kernel notice (`async_bash_completion`
   or `factory_progress_notice`) vetoes admission even if the final list was idle. For
   that attachment, only a later authoritative list started after the observation and proving the
-  root and descendants idle supersedes it. A cursor-accepted `auto_retry_start` is separately
+  root and descendants idle supersedes it, including a compaction whose end was not emitted.
+  A cursor-accepted `auto_retry_start` is separately
   busy until `auto_retry_end` or a later positive-idle list; `agent_end` alone does not clear it.
   See [side questions](side-questions.md) for live-work
   evidence when the user clears or aborts a side question. Overlapping Retire or Archive claims
@@ -138,7 +139,8 @@ identity plus its own single-request guard (see Interactions).
   Rebirth routing identity.
   An ordinary prompt can remain pending after ACK. For the Rebirth veto, retain delivery evidence
   across projection changes until the same worker/store sends a matching echo or verified attach
-  history contains one. Each witness must be no older than dispatch at daemon millisecond
+  history contains a distinct one. The durable store remembers spent witnesses while any send
+  for it remains pending, even when its worker changes. Each witness must be no older than dispatch at daemon millisecond
   precision and can retire only one pending send;
   identical same-millisecond live rows can each count once if they have distinct cursors. A
   snapshot has no stable entry IDs; only after it actually contains indistinguishable duplicate

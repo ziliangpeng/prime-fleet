@@ -132,7 +132,7 @@ public final class FleetViewModel {
     private var rebirthIdentityChangedAt: ContinuousClock.Instant?
     private var rebirthObservedLiveTurnAt: ContinuousClock.Instant?
     private var rebirthRetryAt: ContinuousClock.Instant?
-    private var rebirthObservedCompaction = false
+    private var rebirthObservedCompactionAt: ContinuousClock.Instant?
     private var stagedRebirth: RebirthConfirmation?
     private var rebirthOperations: [String: RebirthOperation] = [:]
     private var explicitSettingsWrites: [String: Int] = [:]
@@ -1350,7 +1350,7 @@ public final class FleetViewModel {
                                             activeSessionId: activeID, durableSessionId: entry.durableSessionId),
               conversation.activeSessionId == activeID,
               rebirthAttachedWorkAt == nil, rebirthIdentityChangedAt == nil,
-              rebirthObservedLiveTurnAt == nil, rebirthRetryAt == nil, !rebirthObservedCompaction,
+              rebirthObservedLiveTurnAt == nil, rebirthRetryAt == nil, rebirthObservedCompactionAt == nil,
               !wakeCoordinator.isWaking(entry.listID),
               !standaloneWakeTargets.values.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !inFlightSends.contains(where: { $0.key != token && $0.value.identity.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
@@ -1688,9 +1688,9 @@ public final class FleetViewModel {
         var historyCursor: EchoCursor?
         var hasUnsequencedWitness = false
     }
-    // Snapshot rows lack durable entry IDs; keep the history watermark and
-    // live transport cursors for an exact worker/store across attachments.
-    private var consumedPendingEchoes: [ObservedWorker: [PendingEchoWitness: EchoUse]] = [:]
+    // Snapshot rows lack stable entry IDs. A durable store retains used
+    // witnesses across worker replacements while any send can still match.
+    private var consumedPendingEchoes: [String: [PendingEchoWitness: EchoUse]] = [:]
 
     private func currentSendTarget(_ send: InFlightSend) -> SidebarEntry? {
         guard let current = entriesByList[send.row.list]?[send.row.key],
@@ -1909,6 +1909,7 @@ public final class FleetViewModel {
         } catch {
             if error is MainPromptNotStarted {
                 pendingSendEvidence.removeAll { $0.token == pending.id }
+                pruneConsumedPendingEchoes()
             } else if let index = pendingSendEvidence.firstIndex(where: { $0.token == pending.id }),
                       pendingSendEvidence[index].workerInstanceID != rebirthAttachedInstanceID {
                 pendingSendEvidence[index].workerInstanceID = nil
@@ -4515,10 +4516,6 @@ public final class FleetViewModel {
                     sideQuestionStartsInFlight[runID] != nil || !evidence.provesWorkerStopped(durableID: owner.identity.durableID, liveID: owner.identity.liveID,
                                                   instanceID: owner.instanceID)
                 }
-                consumedPendingEchoes = consumedPendingEchoes.filter { owner, _ in
-                    !evidence.provesWorkerStopped(durableID: owner.identity.durableID, liveID: owner.identity.liveID,
-                                                  instanceID: owner.instanceID)
-                }
                 pendingSendEvidence.removeAll { work in
                     // A local send may still be in its handshake or write,
                     // even though the worker observed at claim is now gone.
@@ -4536,8 +4533,10 @@ public final class FleetViewModel {
                             && evidence.idleRoot(name: bot.key, sessionId: bot.sessionId, activeSessionId: liveID) != nil
                     }
                 }
+                pruneConsumedPendingEchoes()
             }
-            if rebirthAttachedWorkAt != nil || rebirthIdentityChangedAt != nil || rebirthObservedLiveTurnAt != nil || rebirthRetryAt != nil,
+            if rebirthAttachedWorkAt != nil || rebirthIdentityChangedAt != nil || rebirthObservedLiveTurnAt != nil
+                || rebirthRetryAt != nil || rebirthObservedCompactionAt != nil,
                let listStartedAt = snapshot.rebirthListStartedAt, let target = currentTarget,
                snapshot.rebirthEvidence?.idleRoot(name: target.key, sessionId: target.sessionId,
                                                   activeSessionId: target.activeSessionId) != nil {
@@ -4545,6 +4544,7 @@ public final class FleetViewModel {
                 if let changedAt = rebirthIdentityChangedAt, listStartedAt > changedAt { rebirthIdentityChangedAt = nil }
                 if let turnAt = rebirthObservedLiveTurnAt, listStartedAt > turnAt { rebirthObservedLiveTurnAt = nil }
                 if let retryAt = rebirthRetryAt, listStartedAt > retryAt { rebirthRetryAt = nil }
+                if let compactionAt = rebirthObservedCompactionAt, listStartedAt > compactionAt { rebirthObservedCompactionAt = nil }
             }
             if hasAuthoritativeRows, let activeIDs = snapshot.rebirthEvidence?.activeDurableIDs {
                 for (sessionID, operation) in rebirthOperations where !activeIDs.contains(sessionID) {
@@ -5201,6 +5201,7 @@ public final class FleetViewModel {
                     pendingSendEvidence.removeAll {
                         $0.identity.liveID == target.activeSessionId && inFlightSends[$0.token] == nil
                     }
+                    pruneConsumedPendingEchoes()
                 }
                 attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.key.identity.liveID != target.activeSessionId }
                 sideQuestionRunTargets = sideQuestionRunTargets.filter {
@@ -5286,8 +5287,8 @@ public final class FleetViewModel {
                 // undispatched work and let a later raw list prove it again.
                 rebirthIdentityChangedAt = .now
                 invalidateUndispatchedRebirths()
-            case "compaction_start", "compaction_summary_delta": rebirthObservedCompaction = true
-            case "compaction_end": rebirthObservedCompaction = false
+            case "compaction_start", "compaction_summary_delta": rebirthObservedCompactionAt = .now
+            case "compaction_end": rebirthObservedCompactionAt = nil
             default: break
             }
         }
@@ -5438,8 +5439,6 @@ public final class FleetViewModel {
               let timestamp = ConversationModel.messageTimestamp(message["timestamp"]) else { return nil }
         let slash = Self.slashCommandEcho(message)
         guard let text = ConversationModel.userEchoText(message) ?? slash else { return nil }
-        let owner = ObservedWorker(LocalWorkIdentity(durableID: durableID, liveID: target.activeSessionId),
-                                   instanceID: rebirthAttachedInstanceID)
         let witness = PendingEchoWitness(timestamp: timestamp, text: text, isSlash: slash != nil)
         guard let index = pendingSendEvidence.firstIndex(where: {
             $0.identity.liveID == target.activeSessionId
@@ -5450,7 +5449,7 @@ public final class FleetViewModel {
                 && (slash == nil || $0.isSlashPrompt)
                 && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == text
         }) else { return witness }
-        var used = consumedPendingEchoes[owner]?[witness] ?? EchoUse()
+        var used = consumedPendingEchoes[durableID]?[witness] ?? EchoUse()
         if fromHistory {
             if used.historyCursor != nil || used.hasUnsequencedWitness || !used.liveCursors.isEmpty {
                 if repeatedInSnapshot { pendingSendEvidence[index].ambiguousEchoObservedAt = .now }
@@ -5459,7 +5458,8 @@ public final class FleetViewModel {
             used.historyCursor = historyCursor
             used.hasUnsequencedWitness = historyCursor == nil
         } else if let liveCursor, slash == nil {
-            guard !used.hasUnsequencedWitness else { return witness }
+            guard !used.hasUnsequencedWitness,
+                  used.liveCursors.allSatisfy({ $0.generation == liveCursor.generation }) else { return witness }
             if let prior = used.historyCursor {
                 guard prior.generation == liveCursor.generation, prior.sequence < liveCursor.sequence else { return witness }
             }
@@ -5468,9 +5468,18 @@ public final class FleetViewModel {
             guard used.historyCursor == nil, !used.hasUnsequencedWitness, used.liveCursors.isEmpty else { return witness }
             used.hasUnsequencedWitness = true
         }
-        consumedPendingEchoes[owner, default: [:]][witness] = used
+        consumedPendingEchoes[durableID, default: [:]][witness] = used
         pendingSendEvidence.remove(at: index)
+        pruneConsumedPendingEchoes()
         return witness
+    }
+
+    private func pruneConsumedPendingEchoes() {
+        // A live-only pending row may later acquire a durable store. Do not
+        // discard any store's witnesses while such an unresolved send exists.
+        guard !pendingSendEvidence.contains(where: { $0.identity.durableID == nil }) else { return }
+        let pendingStores = Set(pendingSendEvidence.compactMap { $0.identity.durableID })
+        consumedPendingEchoes = consumedPendingEchoes.filter { pendingStores.contains($0.key) }
     }
 
     private func reconcilePendingSendEvidence(from snapshot: DaemonSnapshot, target: AttachTarget) {
@@ -5497,7 +5506,7 @@ public final class FleetViewModel {
         rebirthAttachedWorkAt = nil
         rebirthObservedLiveTurnAt = nil
         rebirthRetryAt = nil
-        rebirthObservedCompaction = false
+        rebirthObservedCompactionAt = nil
         let header = snapshot.snapshot
         guard snapshot.hasVerifiedAttachIdentity, let target = currentTarget,
               snapshot.activeSessionId == target.activeSessionId,
@@ -5535,7 +5544,7 @@ public final class FleetViewModel {
         rebirthIdentityChangedAt = nil
         rebirthObservedLiveTurnAt = nil
         rebirthRetryAt = nil
-        rebirthObservedCompaction = false
+        rebirthObservedCompactionAt = nil
         contextStatsRefreshTask?.cancel()
         contextStatsGeneration &+= 1
         contextStats = nil

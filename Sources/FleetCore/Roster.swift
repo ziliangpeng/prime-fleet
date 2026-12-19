@@ -385,37 +385,72 @@ struct RebirthEvidence: Equatable, Sendable {
     func provesWorkerStopped(durableID: String?, liveID: String?, instanceID: String? = nil) -> Bool {
         guard let liveID else { return false }
         let ids = Set([durableID, liveID].compactMap { $0 })
-        var rows: [ListedSession] = []
+        guard let proof = listedEvidence(collidingWith: ids) else { return false }
+        let targetRows = proof.collisions
+        if let successor = targetRows.first(where: \.live) {
+            guard let successorLiveID = successor.activeId,
+                  durableID.map({ successor.durableId == $0 }) ?? (successorLiveID == liveID),
+                  let successorInstance = Self.workerInstanceID(successor.raw) else { return false }
+            // Check the union of the predecessor and successor selectors. A
+            // saved duplicate on either live axis is not an allowed alias.
+            let selectors = ids.union([successorLiveID]).union([successor.durableId].compactMap { $0 })
+            guard let combined = listedEvidence(collidingWith: selectors),
+                  Self.uniqueLiveRoot(combined.collisions, durableID: successor.durableId,
+                                      liveID: successorLiveID, reservedLiveIDs: [liveID, successorLiveID]) != nil
+            else { return false }
+            return successorLiveID != liveID || (instanceID.map { $0 != successorInstance } == true)
+        }
+        guard targetRows.count == 1, let saved = targetRows.first, saved.isRoot else { return false }
+        return durableID.map { saved.durableId == $0 } ?? (saved.activeId == liveID)
+    }
+
+    private struct ListedEvidence {
+        var collisions: [ListedSession] = []
+        var childrenByPath: [String: [ListedSession]] = [:]
+        var malformedChildrenByParent: Set<String> = []
+    }
+
+    private func listedEvidence(collidingWith ids: Set<String>, name: String? = nil) -> ListedEvidence? {
+        var evidence = ListedEvidence()
         for value in daemonRows {
             let rawIDs = ["activeSessionId", "sessionId"].compactMap { value[$0] }
-            let targetCollision = rawIDs.contains {
+            let collision = rawIDs.contains {
                 $0.stringValue.map { ids.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) } == true
             }
-            if let row = ListedSession(value) {
-                if targetCollision { rows.append(row) }
-            } else if targetCollision || !rawIDs.contains(where: { Self.nonblank($0) != nil }) {
-                // Only a distinguishable unrelated row can lack schema proof.
-                return false
+            guard let row = ListedSession(value) else {
+                guard !collision, rawIDs.contains(where: { Self.nonblank($0) != nil }),
+                      name.map({ value["sessionName"] != .string($0) }) ?? true else { return nil }
+                if let parent = Self.nonblank(value["parentSessionPath"]) {
+                    evidence.malformedChildrenByParent.insert(parent)
+                } else if name != nil {
+                    // Idle proof also needs to rule out hidden descendants.
+                    let kind = value["runtimeKind"]
+                    guard value["rlmDepth"] == .int(0),
+                          ["parentSessionPath", "parentActiveSessionId", "parentSessionId", "rlmChildId"].allSatisfy({
+                              value[$0] == nil || value[$0] == .null
+                          }), kind == nil || kind == .null || kind == .string("top-level") else { return nil }
+                }
+                continue
             }
+            if let parent = row.parent { evidence.childrenByPath[parent, default: []].append(row) }
+            if collision { evidence.collisions.append(row) }
         }
-        let sameLive = rows.filter { $0.live && $0.activeId == liveID }
-        if !sameLive.isEmpty {
-            guard sameLive.count == 1, let worker = sameLive.first, worker.isRoot,
-                  worker.raw["lifecycle"] == .string("live"), durableID == nil || worker.durableId == durableID,
-                  rows.filter(\.live).count == 1,
-                  let instanceID, let successor = Self.workerInstanceID(worker.raw) else { return false }
-            return successor != instanceID
+        return evidence
+    }
+
+    private static func uniqueLiveRoot(
+        _ candidates: [ListedSession], durableID: String?, liveID: String, reservedLiveIDs: Set<String>
+    ) -> ListedSession? {
+        var root: ListedSession?
+        for row in candidates {
+            if !row.live, row.isRoot, let durableID, row.durableId == durableID,
+               row.activeId.map(reservedLiveIDs.contains) != true { continue }
+            guard root == nil, row.live, row.isRoot, row.hasReadyWorker,
+                  row.raw["lifecycle"] == .string("live"), row.activeId == liveID,
+                  row.durableId == durableID else { return nil }
+            root = row
         }
-        if let durableID {
-            let matching = rows.filter { $0.durableId == durableID }
-            let live = matching.filter(\.live)
-            if live.count == 1 {
-                return live[0].isRoot && live[0].raw["lifecycle"] == .string("live")
-                    && live[0].activeId != liveID && Self.workerInstanceID(live[0].raw) != nil
-            }
-            return live.isEmpty && matching.contains { $0.isRoot && !$0.live }
-        }
-        return rows.contains { !$0.live && $0.isRoot && $0.activeId == liveID }
+        return root
     }
 
     static func workerInstanceID(_ summary: JSONValue) -> String? {
@@ -454,59 +489,17 @@ struct RebirthEvidence: Equatable, Sendable {
             Self.nonblank(.string(activeSessionId)) != nil
         else { return nil }
 
-        let ids: Set<String> = [sessionId, activeSessionId]
-        var root: ListedSession?
-        var childrenByPath: [String: [ListedSession]] = [:]
-        var malformedChildrenByParent: Set<String> = []
-        for value in daemonRows {
-            guard let row = ListedSession(value) else {
-                // An incomplete unrelated row is not evidence against this root.
-                // Check raw IDs for collisions and use the name only as a veto.
-                let rawIDs = ["activeSessionId", "sessionId"].compactMap { value[$0] }
-                guard rawIDs.contains(where: { Self.nonblank($0) != nil }),
-                    !rawIDs.contains(where: { id in
-                        id.stringValue.map { ids.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) } == true
-                    }),
-                    value["sessionName"] != .string(name)
-                else { return nil }
-
-                if let parent = Self.nonblank(value["parentSessionPath"]) {
-                    malformedChildrenByParent.insert(parent)
-                } else {
-                    // Without a usable parent link, a malformed row must still
-                    // be distinguishable as a root to rule out hidden descendants.
-                    let kind = value["runtimeKind"]
-                    guard value["rlmDepth"] == .int(0),
-                        ["parentSessionPath", "rlmChildId"].allSatisfy({ value[$0] == nil || value[$0] == .null }),
-                        kind == nil || kind == .null || kind == .string("top-level")
-                    else { return nil }
-                }
-                continue
-            }
-            if let parent = row.parent { childrenByPath[parent, default: []].append(row) }
-            guard row.activeId.map(ids.contains) == true || row.durableId.map(ids.contains) == true else { continue }
-            // A distinct saved root may share the durable ID. A colliding child,
-            // a reused live ID, or a second live candidate is not a saved alias.
-            if !row.live, row.isRoot, row.durableId == sessionId, row.activeId != activeSessionId {
-                continue
-            }
-            guard root == nil, row.live, row.isRoot, row.raw["lifecycle"] == .string("live"),
-                row.activeId == activeSessionId, row.durableId == sessionId
-            else { return nil }
-            // The candidate is chosen by its exact live and durable IDs; its
-            // present canonical name must still be the captured Fleet name.
-            // A worker renamed before the roster published the name is not
-            // this bot, so any mismatch vetoes the proof.
-            guard Self.nonblank(row.raw["sessionName"]) == name else { return nil }
-            root = row
-        }
-        guard let root, root.isIdle, let rootFile = root.file, Self.workerInstanceID(root.raw) != nil else { return nil }
+        guard let evidence = listedEvidence(collidingWith: [sessionId, activeSessionId], name: name),
+              let root = Self.uniqueLiveRoot(evidence.collisions, durableID: sessionId, liveID: activeSessionId,
+                                            reservedLiveIDs: [activeSessionId]),
+              Self.nonblank(root.raw["sessionName"]) == name,
+              root.isIdle, let rootFile = root.file, Self.workerInstanceID(root.raw) != nil else { return nil }
         var pending = [(path: rootFile, depth: Int64(0))]
         var visitedFiles: Set<String> = []
         while let parent = pending.popLast() {
-            guard !malformedChildrenByParent.contains(parent.path), visitedFiles.insert(parent.path).inserted
+            guard !evidence.malformedChildrenByParent.contains(parent.path), visitedFiles.insert(parent.path).inserted
             else { return nil }
-            for child in childrenByPath[parent.path] ?? [] {
+            for child in evidence.childrenByPath[parent.path] ?? [] {
                 guard child.depth > parent.depth, child.depth - parent.depth == 1,
                     child.isIdle, let childFile = child.file
                 else { return nil }
@@ -573,13 +566,13 @@ struct RebirthEvidence: Equatable, Sendable {
             self.live = live
         }
 
+        var hasReadyWorker: Bool {
+            // `running` is the legacy loaded-worker fixture spelling.
+            raw["workerState"] == .string("ready") || raw["workerState"] == .string("running")
+        }
+
         var isIdle: Bool {
-            if live {
-                // The public fixtures use `running` for a loaded process,
-                // not as an activity value. Unknown worker states prove nothing.
-                guard raw["workerState"] == .string("ready") || raw["workerState"] == .string("running")
-                else { return false }
-            }
+            if live && !hasReadyWorker { return false }
             if live || (raw["activity"] != nil && raw["activity"] != .null) {
                 guard raw["activity"] == .string("idle") else { return false }
             }
