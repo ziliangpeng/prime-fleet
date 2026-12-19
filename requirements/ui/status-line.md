@@ -77,7 +77,11 @@ Items that are false or empty are omitted.
 - **Thinking override independence**: owned by [Agent Effort](../system/agent-effort.md).
 - **Rebirth production gate**: the Rebirth item and its request path are hard-disabled in production at both layers — the item is not presented, and final admission refuses the request even if reached — until the bot-side rebirth procedure this request delegates to is corrected and verified by that procedure's owner, including an isolated handoff verification. Production never opts in; only an isolated demo environment or unit tests exercise the full flow against fixtures ([Sending](../system/sending.md)).
 - **Rebirth warning color**: the item shares the `ctx` warning threshold (the displayed, rounded whole percent, `>= 80%`); at or above it the button and `ctx` both use palette amber, never red. Missing stats hide only `ctx` and keep the native totals fallback tooltip; an otherwise eligible button stays quiet in that trailing group.
-- **Rebirth stats binding**: the warning color follows the current attachment's context stats; stale results are cleared or ignored when the attachment or session is replaced, including under the same row key.
+- **Rebirth stats binding (fixture only)**: the warning color follows the current attachment's
+  context stats. The Rebirth gate also enables clearing or ignoring stale results when an
+  attachment or session is replaced, including under the same row key, and prevents context
+  initialization from a superseded attach after delayed Effort sync. With the gate off, ordinary
+  context refresh behavior is unchanged.
 - **Rebirth narrow layout**: `Rebirth` and `ctx` stay unbroken, untruncated, and accessible. When the trailing group no longer fits at roughly 300 pt of actual composer width (measured after sidebar, inspector, and padding), the pair moves to a compact second control line ahead of any metadata that would squeeze their width. No whole-window breakpoint, no icon-only fallback, no larger window minimum, and no change to today's layout when there is no Rebirth item; existing controls and the `ctx` tooltip are preserved.
 - **Rebirth and a missed side-question completion**: an unstamped main-stream BTW broadcast
   can keep the action hidden even after Retry or a same-live-ID relaunch. This includes the

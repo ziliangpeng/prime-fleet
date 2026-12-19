@@ -757,6 +757,46 @@ import Testing
     }
 
     @Test(arguments: [false, true])
+    func lateEffortContinuationOnlySkipsStaleContextInitializationInFixture(fixtureEnabled: Bool) async throws {
+        let rig = try RebirthRig(fixtureEnabled: fixtureEnabled)
+        defer { rig.close() }
+        await rig.status.interleaveEffortAndContext()
+        let alpha = RebirthRig.snapshot()
+        let betaRoot = RebirthRig.edit(RebirthRig.edit(RebirthRig.root,
+            "sessionId", .string("fixture-beta")), "activeSessionId", .string("live-beta"))
+        let beta = RebirthRig.snapshot(name: "bot-beta", root: betaRoot)
+        let roster = RosterSnapshot(bots: alpha.bots + beta.bots, renames: [], fetchedAt: .now)
+        let header = realRebirthAttachHeader(activeID: "live-alpha", durableID: "fixture-alpha", name: "bot-alpha")
+        let state = try #require(header["state"])
+        let thinking = RebirthRig.edit(state, "availableThinkingLevels", .array([.string("low"), .string("high")]))
+        await rig.attacher.preload(AttachResult(snapshot: DaemonSnapshot(activeSessionId: "live-alpha", sessionFile: nil,
+            snapshot: RebirthRig.edit(header, "state", thinking), messages: [], lastEventSequence: nil,
+            lastEventGeneration: nil, chunkCount: 0), handle: RebirthAttachHandle()))
+        await rig.attacher.holdNextAttach()
+        rig.vm.applyRosterSnapshot(roster)
+        rig.vm.select("bot-alpha")
+        await rig.attacher.heldAttachArrived.wait()
+        await rig.vm.setAgentEffort(.interactive)
+        await rig.attacher.releaseHeldAttach.open()
+        await rig.status.deferredThinkingArrived.wait()
+        await rig.status.initialAlphaStatsArrived.wait()
+        let beforeSelection = await rig.status.interleavedContextRequests.count
+        rig.vm.select("bot-beta")
+        // Hold both of Beta's stats requests: proactive selection and attach.
+        await rig.status.betaStatsArrived.wait()
+        await rig.status.firstBetaHeartbeatsArrived.wait()
+        await rig.status.releaseDeferredThinking.open()
+        // Alpha looks up Beta's heartbeats only after deciding whether to
+        // request stale Alpha stats. Beta's attach still waits for stats.
+        await rig.status.secondBetaHeartbeatsArrived.wait()
+        let requests = await rig.status.interleavedContextRequests.dropFirst(beforeSelection)
+        #expect(Array(requests) == (fixtureEnabled ? ["live-beta", "live-beta"] : ["live-beta", "live-beta", "live-alpha"]))
+        await rig.status.releaseBetaStats.open()
+        await rig.status.thirdBetaHeartbeatsArrived.wait()
+        #expect(rig.vm.contextStats == (fixtureEnabled ? RebirthRig.newStats : nil))
+    }
+
+    @Test(arguments: [false, true])
     func retryInvalidatesContextOnlyForFixtureRebirth(fixtureEnabled: Bool) async throws {
         let rig = try RebirthRig(fixtureEnabled: fixtureEnabled)
         defer { rig.close() }
@@ -2111,11 +2151,34 @@ private actor RebirthStatusFixture: SessionStatusController {
     let releaseOldStats = RebirthLatch()
     let catalogArrived = RebirthLatch()
     let releaseCatalog = RebirthLatch()
+    let deferredThinkingArrived = RebirthLatch()
+    let releaseDeferredThinking = RebirthLatch()
+    let initialAlphaStatsArrived = RebirthLatch()
+    let betaStatsArrived = RebirthLatch()
+    let releaseBetaStats = RebirthLatch()
+    let firstBetaHeartbeatsArrived = RebirthLatch()
+    let secondBetaHeartbeatsArrived = RebirthLatch()
+    let thirdBetaHeartbeatsArrived = RebirthLatch()
+    private(set) var interleavedContextRequests: [String] = []
+    private var shouldInterleaveEffortAndContext = false
+    private var betaStatsRequests = 0
+    private var betaHeartbeatRequests = 0
     private let holdCatalog: Bool
     private var hold = false
     init(holdCatalog: Bool) { self.holdCatalog = holdCatalog }
     func holdOldStats() { hold = true }
+    func interleaveEffortAndContext() { shouldInterleaveEffortAndContext = true }
     func contextStats(activeSessionId: String) async throws -> ContextStats? {
+        if shouldInterleaveEffortAndContext {
+            interleavedContextRequests.append(activeSessionId)
+            if activeSessionId == "live-beta" {
+                betaStatsRequests += 1
+                if betaStatsRequests == 2 { await betaStatsArrived.open() }
+                await releaseBetaStats.wait()
+                return RebirthRig.newStats
+            }
+            if activeSessionId == "live-alpha" { await initialAlphaStatsArrived.open() }
+        }
         if activeSessionId == "live-new" { return RebirthRig.newStats }
         if hold {
             await oldStatsArrived.open()
@@ -2132,8 +2195,25 @@ private actor RebirthStatusFixture: SessionStatusController {
     func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
         throw DaemonClient.ClientError.connectionClosed
     }
-    func setThinkingLevel(activeSessionId: String, level: String) async throws {}
-    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] { [] }
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {
+        if shouldInterleaveEffortAndContext && activeSessionId == "live-alpha" {
+            await deferredThinkingArrived.open()
+            await releaseDeferredThinking.wait()
+            // Return through the error path without an unrelated roster refresh.
+            throw DaemonClient.ClientError.connectionClosed
+        }
+    }
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] {
+        if shouldInterleaveEffortAndContext && activeSessionId == "live-beta" {
+            betaHeartbeatRequests += 1
+            switch betaHeartbeatRequests {
+            case 1: await firstBetaHeartbeatsArrived.open()
+            case 2: await secondBetaHeartbeatsArrived.open()
+            default: await thirdBetaHeartbeatsArrived.open()
+            }
+        }
+        return []
+    }
     func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
 }
 

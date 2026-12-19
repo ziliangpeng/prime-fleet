@@ -5179,7 +5179,7 @@ public final class FleetViewModel {
                 // session (issue #42), including rebirths and reconnects;
                 // the ⏱ item's heartbeats follow the same refresh (issue
                 // #111).
-                if refreshContextOnAttach, self.attachGeneration == generation {
+                if refreshContextOnAttach, !self.fixtureRebirthEnabled || self.attachGeneration == generation {
                     await self.loadContextStats(
                         for: SidebarEntryID(target.list, target.key),
                         activeSessionId: target.activeSessionId
@@ -5727,7 +5727,7 @@ public final class FleetViewModel {
             markEntrySeen(id)
             result.handle.startDeliveringEvents()
             await syncEffortAfterAttach(activeId: activeSessionId)
-            if attachGeneration == generation {
+            if !fixtureRebirthEnabled || attachGeneration == generation {
                 await loadContextStats(for: id, activeSessionId: activeSessionId)
             }
             await loadHeartbeats()
