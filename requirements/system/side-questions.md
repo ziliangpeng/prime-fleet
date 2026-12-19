@@ -55,11 +55,12 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 - Side questions use a dedicated daemon attachment that stays open for `start_side_question`, `side_question_event`, and `abort_side_question`, independent of sidebar selection.
 - The daemon broadcasts `side_question_event` to attached clients. On the attached main stream,
   the app independently records a `running` broadcast as side-question work on the attached
-  session for Rebirth only, keyed by store, live ID and run, with optional instance provenance.
-  A terminal from either stream settles all forms of the matching store/live/run mark; a matching
-  `session_closed` ends that worker route's marks. Broadcasts do not carry an instance; Fleet
-  does not infer one from the attachment or a later same-live-ID relaunch. An instance on local
-  work is used for list-based stop proof, not to split settlement of one run. This evidence is
+  session for Rebirth only, scoped to live ID, run and durable store when known. A matching
+  terminal from either stream settles both forms of evidence; a matching `session_closed` ends
+  settled work on that worker route. Broadcasts carry no worker instance, even for a local run's
+  main-stream echo. That echo can retain a veto through a same-live-ID relaunch even when an
+  instance-stamped local ACK marker can be retired. An inferred local instance is used only
+  for list-based stop proof, not to split settlement of one run. This evidence is
   independent of the dedicated side stream, the local thread, and thread visibility, and never
   projects another client's thread into the side panel, transcript, or main working status.
 - Run evidence outlives local failures. Clearing thread history, an abort error, or a dropped or
@@ -68,21 +69,24 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   hidden or an abort error was shown), a matching `session_closed`, or proof that the start was
   not admitted. Only an explicit pre-dispatch failure or correlated definitive refusal retires
   the marker on a local failure; a generic transport failure leaves the run unknown. The
-  [Sending](sending.md) guard uses this evidence only for the original identity. Process-owned
-  evidence includes `workerInstanceId` when verified, in addition to durable and live IDs. A locally
+  [Sending](sending.md) guard uses this evidence only for the original identity. A locally
   outstanding start remains a separate veto during handshake, attach and admission: a stopped
   predecessor does not prove the start cannot reach its successor. An ACK updates the local
-  observation time even if process ownership remains unknown. Broadcast evidence is scoped to
-  the exact worker, store and run, not to a globally unique run ID. An unsettled start stays
-  unknown until terminal or non-admission proof if no worker can be bound to the run. A same-worker
-  idle list has no side-question status and cannot retire either marker after detaching. A new
-  authoritative list can prove the recorded worker stopped or was replaced. Updates missed while
-  detached are not replayed; an external run already active before attachment is not advertised.
-  Main-stream observation and tombstones are Rebirth-only bookkeeping. A matching close can
-  retire ordinary local route bookkeeping even with Rebirth off; it never replaces the
-  dedicated stream's answer, status or history. An already-settled run cannot recreate Rebirth
-  work from stale dedicated frames, but those frames still reach the ordinary side thread.
-- The attachment filters incoming events by both `activeSessionId` and `sideQuestionId`, and ignores the attach snapshot and all main session events.
+  observation time. If the verified main attachment's live ID and instance did not change across
+  the dedicated RPC, Fleet uses that instance as a hint, not per-run proof: a successor can ACK
+  before the roster notices. Route matching requires the same live ID and run and, if both sides
+  know the durable ID, the same store. An unbound admitted or unknown record can also be retired
+  by a matching close or a qualifying fresh list that proves a stop or a different-live successor.
+  Same-live idle or relaunch is not that proof. Replay does not restore missed BTW events;
+  the daemon does not advertise an external run already active before attach.
+  Main-stream observation, reaping and tombstones are Rebirth-only. They never change the
+  ordinary Stop/Clear route or the dedicated stream's answer, status or history. The route keeps
+  the original live ID until Clear or a local terminal outcome for the visible run. An already
+  settled run cannot recreate Rebirth work from stale dedicated frames, but those frames still
+  reach the ordinary side thread.
+- The dedicated attachment filters incoming updates by `activeSessionId` and nested `event.id`.
+  It ignores attach snapshots and ordinary transcript events, but handles `session_closed` and
+  `session_detached` on that socket independently of the main attachment.
 - The daemon executes side questions without tools.
 
 ### Isolation and layout independence

@@ -79,10 +79,15 @@ Items that are false or empty are omitted.
 - **Rebirth warning color**: the item shares the `ctx` warning threshold (the displayed, rounded whole percent, `>= 80%`); at or above it the button and `ctx` both use palette amber, never red. Missing stats hide only `ctx` and keep the native totals fallback tooltip; an otherwise eligible button stays quiet in that trailing group.
 - **Rebirth stats binding**: the warning color follows the current attachment's context stats; stale results are cleared or ignored when the attachment or session is replaced, including under the same row key.
 - **Rebirth narrow layout**: `Rebirth` and `ctx` stay unbroken, untruncated, and accessible. When the trailing group no longer fits at roughly 300 pt of actual composer width (measured after sidebar, inspector, and padding), the pair moves to a compact second control line ahead of any metadata that would squeeze their width. No whole-window breakpoint, no icon-only fallback, no larger window minimum, and no change to today's layout when there is no Rebirth item; existing controls and the `ctx` tooltip are preserved.
-- **Rebirth and a missed side-question completion**: an unstamped external BTW can keep the
-  action hidden even after Retry or a same-live-ID relaunch. No timeout guesses that it ended.
-  A matched terminal or close, or a newer unambiguous list proving stop or a different live ID,
-  clears the evidence. Restarting Fleet clears the in-memory veto, not the daemon's work. Local
+- **Rebirth and a missed side-question completion**: an unstamped main-stream BTW broadcast
+  can keep the action hidden even after Retry or a same-live-ID relaunch. This includes the
+  echo of a local run with a stamped ACK, or a main-stream `running` applied after the dedicated
+  terminal when the main terminal is lost. The main stream remains independently observable;
+  no timeout guesses that the unbound marker ended.
+  A matching terminal or close can clear the mark. So can a list started after the latest
+  running observation, if it proves an unambiguous matching saved-only root or a unique ready
+  different-live successor for the known store. Missing, ambiguous, and recovering rows are not
+  proof. Restarting Fleet clears the in-memory veto, not the daemon's work. Local
   ACKs can also lack a verified process stamp; see [Side questions](../system/side-questions.md).
 - **Unobservable prompt withdrawal**: a direct prompt may be acknowledged, then withdrawn by
   another client's Abort before any echo or observable queue update. A same-worker idle display

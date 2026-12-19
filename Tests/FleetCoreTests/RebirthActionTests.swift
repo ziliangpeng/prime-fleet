@@ -756,6 +756,33 @@ import Testing
         #expect(rig.vm.sideQuestions.turns.last?.errorMessage == nil)
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func ordinaryStopAndClearKeepOriginalRouteAfterMainSessionClosed(fixtureEnabled: Bool, clear: Bool) async throws {
+        let rig = try RebirthRig(fixtureEnabled: fixtureEnabled)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.vm.submitSideQuestion("Fixture question with dedicated terminal held")
+        let runID = try #require(rig.vm.sideQuestions.activeRunId)
+        await rig.attacher.pushClosed(activeID: "live-alpha", reason: "killed")
+        try await waitUntil { rig.vm.selectedEntry == nil }
+        let successor = RebirthRig.edit(RebirthRig.root, "activeSessionId", .string("live-successor"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        rig.vm.select("bot-alpha")
+        #expect(rig.vm.selectedEntry?.activeSessionId == "live-successor")
+        #expect(rig.vm.sideQuestions.activeRunId == runID)
+        await rig.sender.releaseAbort.open()
+        if clear {
+            await rig.vm.clearSideQuestions()
+            #expect(rig.vm.sideQuestions.turns.isEmpty)
+        } else {
+            await rig.vm.abortSideQuestion()
+        }
+        #expect(await rig.sender.lastAbortLiveID == "live-alpha")
+        #expect(await rig.sender.lastAbortRunID == runID)
+        await rig.sender.emitSideQuestion(.cancelled)
+    }
+
     @Test func mainTerminalCannotBeUndoneByBufferedDedicatedRunningAndDrop() async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
@@ -993,6 +1020,28 @@ import Testing
         #expect(await rig.attacher.attachCount == attachedBefore)
         let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: runID)
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func dualDeliveryRetainsUnboundMainEchoAfterLocalACKInstanceStops() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.vm.submitSideQuestion("Fixture question delivered on both sockets")
+        let runID = try #require(rig.vm.sideQuestions.activeRunId)
+        await rig.sender.emitSideQuestion(.running, answer: "Fixture progress")
+        await rig.pushSideQuestion(.running, runID: runID)
+        try await waitUntil { rig.vm.sideQuestions.turns.last?.answer == "Fixture progress" }
+        await rig.sender.dropSideQuestionStream()
+        try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .error }
+        await rig.attacher.setInstanceID("fake-instance-2")
+        let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(await rig.attacher.attachCount == 2)
         #expect(rig.vm.stageRebirth() == nil)
         await rig.pushSideQuestion(.complete, runID: runID)
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
