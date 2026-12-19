@@ -161,6 +161,10 @@ class FakeSocketDaemon: @unchecked Sendable {
         lock.withLock { acceptDone = true }
         guard clientFD >= 0 else { return }
         defer { close(clientFD) }
+        #if canImport(Darwin)
+        var noSignal: Int32 = 1
+        _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
+        #endif
 
         writeAll(clientFD, helloLine())
         afterGreeting(fd: clientFD)

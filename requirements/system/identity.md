@@ -76,9 +76,10 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 - The staged confirmation and any request not yet handed to the writer are valid only for the
   original selection and attachment generation. Changing selection or replacing or losing that
   attachment invalidates them; returning to the same row does not revive them. A cursor-accepted
-  attached `session_info_changed` for the attached session invalidates a staged, undispatched
-  confirmation the same way; a later strictly matched raw list may establish eligibility anew
-  but never revives the invalidated confirmation.
+  attached `session_info_changed` invalidates a staged, undispatched confirmation the same way.
+  A `session_binding` naming the previous attached live ID, or an attached-session replace,
+  resync, attach or detach notice, also invalidates the attachment proof itself. New eligibility
+  needs a verified attachment and later exact list; neither can revive the invalidated token.
 - A handed-off request and its status stay with the original durable ID across relabels,
   renames and tab moves and never transfer to a same-name replacement (see §3). A roster
   transition releases the durable guard only on authoritative removal or replacement, not a

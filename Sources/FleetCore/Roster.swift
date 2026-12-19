@@ -409,6 +409,14 @@ struct RebirthEvidence: Equatable, Sendable {
             || (summary["unfinishedActionCount"]?.intValue ?? 0) > 0 || !actionsAreIdle(summary["sessionActions"])
     }
 
+    static func knownQueuedActions(_ actions: JSONValue?) -> [String]? {
+        guard let actions, case let .int(count) = actions["queuedCount"], count >= 0,
+              let steering = actions["steering"]?.arrayValue, let followUps = actions["followUps"]?.arrayValue,
+              Int64(steering.count + followUps.count) == count else { return nil }
+        let lanes = (steering + followUps).compactMap(\.stringValue)
+        return Int64(lanes.count) == count ? lanes : nil
+    }
+
     static func actionsAreIdle(_ actions: JSONValue?) -> Bool {
         guard let actions, actions["queuedCount"] == .int(0), actions["steering"] == .array([]),
               actions["followUps"] == .array([]) else { return false }

@@ -188,7 +188,6 @@ public final class FleetViewModel {
     }
     private var sideQuestionRunTargets: [String: LocalWorkIdentity] = [:]
     private var attachedSideQuestionRuns: [LocalWorkIdentity: Set<String>] = [:]
-    private var detachedSideQuestionRunsAt: [LocalWorkIdentity: ContinuousClock.Instant] = [:]
 
     private struct SideQuestionSessionKey: Hashable {
         let row: SidebarEntryID
@@ -1646,6 +1645,8 @@ public final class FleetViewModel {
         let dispatchedAt: Date
         let dispatchedUptime: ContinuousClock.Instant
         var acknowledgedAt: ContinuousClock.Instant?
+        var queueRemovalObservedAt: ContinuousClock.Instant?
+        var ambiguousEchoObservedAt: ContinuousClock.Instant?
 
         var isSlashPrompt: Bool { wireText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") }
     }
@@ -1658,9 +1659,18 @@ public final class FleetViewModel {
         let text: String
         let isSlash: Bool
     }
-    // Rust's attach message arrays omit durable entry IDs. Treat equal
-    // timestamp and text conservatively as one witness per exact worker/store.
-    private var consumedPendingEchoes: [LocalWorkIdentity: Set<PendingEchoWitness>] = [:]
+    private struct EchoCursor: Hashable {
+        let generation: String
+        let sequence: UInt64
+    }
+    private struct EchoUse {
+        var liveCursors: Set<EchoCursor> = []
+        var historyCursor: EchoCursor?
+        var hasUnsequencedWitness = false
+    }
+    // Snapshot rows lack durable entry IDs; keep the history watermark and
+    // live transport cursors for an exact worker/store across attachments.
+    private var consumedPendingEchoes: [LocalWorkIdentity: [PendingEchoWitness: EchoUse]] = [:]
 
     private func currentSendTarget(_ send: InFlightSend) -> SidebarEntry? {
         guard let current = entriesByList[send.row.list]?[send.row.key],
@@ -2058,7 +2068,6 @@ public final class FleetViewModel {
         if status == .running {
             let owner = LocalWorkIdentity(durableID: target.durableSessionId, liveID: target.activeSessionId)
             attachedSideQuestionRuns[owner, default: []].insert(runID)
-            detachedSideQuestionRunsAt.removeValue(forKey: owner)
         } else {
             clearSideQuestionWork(runID: runID, liveID: target.activeSessionId)
         }
@@ -2069,7 +2078,6 @@ public final class FleetViewModel {
         for (owner, var runs) in attachedSideQuestionRuns where owner.liveID == liveID {
             runs.remove(runID)
             attachedSideQuestionRuns[owner] = runs.isEmpty ? nil : runs
-            if runs.isEmpty { detachedSideQuestionRunsAt.removeValue(forKey: owner) }
         }
     }
 
@@ -4445,18 +4453,11 @@ public final class FleetViewModel {
             rebirthEvidence = snapshot.rebirthEvidence
             if snapshot.failure == nil, let evidence = snapshot.rebirthEvidence,
                let listStartedAt = snapshot.rebirthListStartedAt {
-                for owner in attachedSideQuestionRuns.keys {
-                    if evidence.provesWorkerStopped(durableID: owner.durableID, liveID: owner.liveID) {
-                        attachedSideQuestionRuns.removeValue(forKey: owner)
-                        detachedSideQuestionRunsAt.removeValue(forKey: owner)
-                    } else if let detachedAt = detachedSideQuestionRunsAt[owner], detachedAt < listStartedAt,
-                              let liveID = owner.liveID, snapshot.bots.contains(where: { bot in
-                                  (owner.durableID == nil || owner.durableID == bot.durableSessionId)
-                                      && evidence.idleRoot(name: bot.key, sessionId: bot.sessionId, activeSessionId: liveID) != nil
-                              }) {
-                        attachedSideQuestionRuns.removeValue(forKey: owner)
-                        detachedSideQuestionRunsAt.removeValue(forKey: owner)
-                    }
+                attachedSideQuestionRuns = attachedSideQuestionRuns.filter { owner, _ in
+                    !evidence.provesWorkerStopped(durableID: owner.durableID, liveID: owner.liveID)
+                }
+                sideQuestionRunTargets = sideQuestionRunTargets.filter { _, owner in
+                    !evidence.provesWorkerStopped(durableID: owner.durableID, liveID: owner.liveID)
                 }
                 consumedPendingEchoes = consumedPendingEchoes.filter { owner, _ in
                     !evidence.provesWorkerStopped(durableID: owner.durableID, liveID: owner.liveID)
@@ -4465,8 +4466,10 @@ public final class FleetViewModel {
                     if work.dispatchedUptime < listStartedAt && evidence.provesWorkerStopped(
                         durableID: work.identity.durableID, liveID: work.identity.liveID
                     ) { return true }
-                    guard work.isSlashPrompt, let ack = work.acknowledgedAt, ack < listStartedAt,
-                          let liveID = work.identity.liveID else { return false }
+                    guard let ack = work.acknowledgedAt, ack < listStartedAt, let liveID = work.identity.liveID,
+                          work.isSlashPrompt || work.queueRemovalObservedAt.map({ $0 < listStartedAt }) == true
+                              || work.ambiguousEchoObservedAt.map({ $0 < listStartedAt }) == true
+                    else { return false }
                     return snapshot.bots.contains { bot in
                         bot.activeSessionId == liveID && bot.durableSessionId == bot.sessionId
                             && (work.identity.durableID == nil || work.identity.durableID == bot.sessionId)
@@ -5094,6 +5097,19 @@ public final class FleetViewModel {
         target: AttachTarget
     ) {
         guard attachGeneration == generation, currentTarget == target else { return }
+        if fixtureRebirthEnabled {
+            let bindingChanged = frame.type == "session_binding"
+                && frame.value["previousActiveSessionId"] == .string(target.activeSessionId)
+            let topologyChanged = frame.activeSessionId == target.activeSessionId
+                && ["session_replaced", "session_resynced", "session_attached", "session_detached"].contains(frame.type)
+            if bindingChanged || topologyChanged {
+                // The replacement notice cannot establish a new attachment.
+                rebirthHasMatchingAttach = false
+                rebirthIdentityChangedAt = .now
+                invalidateUndispatchedRebirths()
+                return
+            }
+        }
         // Read activity broadcasts without projecting another client's thread.
         if frame.type == "side_question_event" {
             observeAttachedSideQuestion(frame, target: target)
@@ -5122,7 +5138,6 @@ public final class FleetViewModel {
                 pendingSendEvidence.removeAll { $0.identity.liveID == target.activeSessionId }
                 consumedPendingEchoes = consumedPendingEchoes.filter { $0.key.liveID != target.activeSessionId }
                 attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.key.liveID != target.activeSessionId }
-                detachedSideQuestionRunsAt = detachedSideQuestionRunsAt.filter { $0.key.liveID != target.activeSessionId }
                 sideQuestionRunTargets = sideQuestionRunTargets.filter { $0.value.liveID != target.activeSessionId }
             }
             _ = conversation.apply(frame)
@@ -5158,7 +5173,10 @@ public final class FleetViewModel {
            let eventType = frame.sessionEventType, eventType == "message_start" || eventType == "message_end" {
             if let message = frame.value["event"]?["message"],
                userEcho != nil || Self.slashCommandEcho(message) != nil {
-                consumePendingEcho(message, target: target)
+                let cursor = frame.eventSequence.flatMap { sequence in
+                    frame.eventGeneration.map { EchoCursor(generation: $0, sequence: sequence) }
+                }
+                _ = consumePendingEcho(message, target: target, liveCursor: cursor)
             }
         }
         if fixtureRebirthEnabled, accepted, let type = frame.sessionEventType {
@@ -5185,8 +5203,10 @@ public final class FleetViewModel {
             case "bash_start":
                 rebirthAttachedWorkAt = .now
             case "session_action_update":
-                if !RebirthEvidence.actionsAreIdle(frame.value["event"]?["actions"]) {
-                    rebirthAttachedWorkAt = .now
+                let actions = frame.value["event"]?["actions"]
+                if !RebirthEvidence.actionsAreIdle(actions) { rebirthAttachedWorkAt = .now }
+                if frame.activeSessionId == target.activeSessionId {
+                    observePendingQueue(actions, liveID: target.activeSessionId)
                 }
             case "rlm_child_update":
                 if frame.value["event"]?["child"]?["status"] == .string("running") {
@@ -5319,6 +5339,18 @@ public final class FleetViewModel {
         }
     }
 
+    private func observePendingQueue(_ actions: JSONValue?, liveID: String) {
+        let observedAt = ContinuousClock.now
+        let queued = RebirthEvidence.knownQueuedActions(actions)?.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for index in pendingSendEvidence.indices where pendingSendEvidence[index].identity.liveID == liveID {
+            let work = pendingSendEvidence[index]
+            let text = work.wireText.trimmingCharacters(in: .whitespacesAndNewlines)
+            pendingSendEvidence[index].queueRemovalObservedAt = queued?.contains(text) == false ? observedAt : nil
+        }
+    }
+
     private static func slashCommandEcho(_ message: JSONValue?) -> String? {
         guard message?["role"] == .string("custom"), message?["customType"] == .string("session_slash_command"),
               let text = message?["details"]?["command"]?["text"]?.stringValue,
@@ -5326,28 +5358,60 @@ public final class FleetViewModel {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func consumePendingEcho(_ message: JSONValue, target: AttachTarget) {
+    private func consumePendingEcho(
+        _ message: JSONValue, target: AttachTarget, liveCursor: EchoCursor? = nil,
+        historyCursor: EchoCursor? = nil, fromHistory: Bool = false, repeatedInSnapshot: Bool = false
+    ) -> PendingEchoWitness? {
         guard rebirthHasMatchingAttach, !pendingSendEvidence.isEmpty,
               let durableID = rebirthVerifiedAttachedDurableID,
-              let timestamp = ConversationModel.messageTimestamp(message["timestamp"]) else { return }
+              let timestamp = ConversationModel.messageTimestamp(message["timestamp"]) else { return nil }
         let slash = Self.slashCommandEcho(message)
-        guard let text = ConversationModel.userEchoText(message) ?? slash else { return }
+        guard let text = ConversationModel.userEchoText(message) ?? slash else { return nil }
         let owner = LocalWorkIdentity(durableID: durableID, liveID: target.activeSessionId)
         let witness = PendingEchoWitness(timestamp: timestamp, text: text, isSlash: slash != nil)
-        guard consumedPendingEchoes[owner]?.contains(witness) != true,
-              let index = pendingSendEvidence.firstIndex(where: {
-                  $0.identity.liveID == target.activeSessionId
-                      && ($0.identity.durableID == nil || $0.identity.durableID == durableID)
-                      && timestamp > $0.dispatchedAt && (slash == nil || $0.isSlashPrompt)
-                      && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == text
-              }) else { return }
-        consumedPendingEchoes[owner, default: []].insert(witness)
+        guard let index = pendingSendEvidence.firstIndex(where: {
+            $0.identity.liveID == target.activeSessionId
+                && ($0.identity.durableID == nil || $0.identity.durableID == durableID)
+                && timestamp > $0.dispatchedAt && (slash == nil || $0.isSlashPrompt)
+                && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == text
+        }) else { return witness }
+        var used = consumedPendingEchoes[owner]?[witness] ?? EchoUse()
+        if fromHistory {
+            if used.historyCursor != nil || used.hasUnsequencedWitness || !used.liveCursors.isEmpty {
+                if repeatedInSnapshot { pendingSendEvidence[index].ambiguousEchoObservedAt = .now }
+                return witness
+            }
+            used.historyCursor = historyCursor
+            used.hasUnsequencedWitness = historyCursor == nil
+        } else if let liveCursor, slash == nil {
+            guard !used.hasUnsequencedWitness else { return witness }
+            if let prior = used.historyCursor {
+                guard prior.generation == liveCursor.generation, prior.sequence < liveCursor.sequence else { return witness }
+            }
+            guard used.liveCursors.insert(liveCursor).inserted else { return witness }
+        } else {
+            guard used.historyCursor == nil, !used.hasUnsequencedWitness, used.liveCursors.isEmpty else { return witness }
+            used.hasUnsequencedWitness = true
+        }
+        consumedPendingEchoes[owner, default: [:]][witness] = used
         pendingSendEvidence.remove(at: index)
+        return witness
     }
 
     private func reconcilePendingSendEvidence(from snapshot: DaemonSnapshot, target: AttachTarget) {
         guard rebirthHasMatchingAttach, !pendingSendEvidence.isEmpty else { return }
-        for message in snapshot.messages { consumePendingEcho(message, target: target) }
+        let cursor = snapshot.lastEventSequence.flatMap { sequence in
+            snapshot.lastEventGeneration.map { EchoCursor(generation: $0, sequence: sequence) }
+        }
+        var seen: Set<PendingEchoWitness> = []
+        for message in snapshot.messages {
+            guard let timestamp = ConversationModel.messageTimestamp(message["timestamp"]) else { continue }
+            let slash = Self.slashCommandEcho(message)
+            guard let text = ConversationModel.userEchoText(message) ?? slash else { continue }
+            let key = PendingEchoWitness(timestamp: timestamp, text: text, isSlash: slash != nil)
+            _ = consumePendingEcho(message, target: target, historyCursor: cursor, fromHistory: true,
+                                   repeatedInSnapshot: !seen.insert(key).inserted)
+        }
     }
 
     private func captureRebirthAttachHint(from snapshot: DaemonSnapshot) {
@@ -5384,11 +5448,6 @@ public final class FleetViewModel {
     }
 
     private func attachmentChanged() {
-        if let liveID = currentTarget?.activeSessionId {
-            for owner in attachedSideQuestionRuns.keys where owner.liveID == liveID && detachedSideQuestionRunsAt[owner] == nil {
-                detachedSideQuestionRunsAt[owner] = .now
-            }
-        }
         invalidateUndispatchedRebirths()
         rootFrameCoalescer = nil
         rebirthHasMatchingAttach = false

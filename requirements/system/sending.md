@@ -137,11 +137,17 @@ identity plus its own single-request guard (see Interactions).
   An ordinary prompt can remain pending after ACK. For the Rebirth veto, retain delivery evidence
   across projection changes until the same worker/store sends a matching echo or verified attach
   history contains one. Each witness must postdate dispatch and can retire only one pending send;
-  identical text at the same timestamp is conservatively one witness across reattaches. A list started after the send
-  proves the old worker stopped, or the prompt is proven not admitted. Detached bubble heuristics
-  or a generic connection failure are not proof. A slash command can echo its original text in
-  `session_slash_command`; a skill can expand the submitted text instead. Only for slash/skill
-  input, ACK followed by a strictly idle list started after ACK can also retire the evidence.
+  identical same-millisecond live rows can each count once if they have distinct cursors. A
+  snapshot has no stable entry IDs; only after it actually contains indistinguishable duplicate
+  rows may the affected ACKed send also retire on a strictly idle list started after the ACK
+  and that observation. Positive stopped-worker evidence from a list started after dispatch or
+  proven non-admission can also retire a record; detached bubble heuristics and generic connection
+  errors cannot. A slash command can echo its original text in `session_slash_command` and a skill
+  can expand the submitted text. Slash/skill input can retire on ACK followed by a strictly idle
+  list started after ACK, even without either echo.
+  For a pending prompt with ACK, a same-worker accepted queue update with complete, consistent
+  lanes that omit the prompt can also be a witness, but only when a strictly idle list starts
+  after both that update and ACK. Missing or invalid lanes cannot supply this evidence.
   The visible bubble is not a separate veto once the delivery evidence has been retired.
   The final gate grants a one-time handoff to the off-main socket writer synchronously in that
   same main-actor turn, and only while the attachment event buffer is drained and no disconnect

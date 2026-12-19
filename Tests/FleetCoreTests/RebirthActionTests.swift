@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Testing
 @testable import FleetCore
 
@@ -152,7 +153,7 @@ import Testing
         }
     }
 
-    @Test(arguments: [false, true])
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
     func rustShapedAttachUsesSummaryActivityNotStateStatus(working: Bool) async throws {
         let header = realRebirthAttachHeader(activeID: "live-alpha", durableID: "fixture-alpha",
                                              name: "bot-alpha", working: working)
@@ -161,22 +162,19 @@ import Testing
             "activeSessionId": .string("live-alpha"), "snapshot": header,
         ]))
         defer { daemon.stop() }
-        let rig = try RebirthRig(wireAttacher: DaemonSessionAttacher(socketPath: daemon.socketPath))
+        let rig = try await RebirthRig.withWireSnapshot(from: daemon)
         defer { rig.close() }
-        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        try await waitUntil { rig.vm.connectionState == .attached }
         #expect(rig.vm.selectedRebirthItem == (working ? nil : .available(name: "bot-alpha")))
         #expect(daemon.commandTypes == ["attach"])
     }
 
-    @Test(arguments: UnverifiedAttach.allCases)
+    @Test(.timeLimit(.minutes(1)), arguments: UnverifiedAttach.allCases)
     func rebirthCannotUsePermissiveOrdinaryAttach(shape: UnverifiedAttach) async throws {
         let daemon = try RebirthWireFixture(attachData: shape.data)
         defer { daemon.stop() }
-        let rig = try RebirthRig(wireAttacher: DaemonSessionAttacher(socketPath: daemon.socketPath))
+        let rig = try await RebirthRig.withWireSnapshot(from: daemon)
         defer { rig.close() }
-        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        try await waitUntil { rig.vm.connectionState == .attached } // ordinary attach is unchanged
+        #expect(rig.vm.connectionState == .attached) // ordinary attach is unchanged
         #expect(rig.vm.selectedRebirthItem == nil)
         #expect(rig.vm.stageRebirth() == nil)
         #expect(daemon.commandTypes == ["attach"])
@@ -418,6 +416,31 @@ import Testing
         try await waitUntil { rig.vm.selectedRebirthItem == .available(name: "bot-alpha") }
         #expect(rig.vm.sideQuestions.turns.isEmpty)
         #expect(await rig.sender.dispatchCount == 0)
+    }
+
+    @Test func successorBindingAfterFinalListPreventsHandoffToOldSelector() async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [RebirthRig.root])
+        defer { daemon.stop() }
+        let readArrived = RebirthLatch()
+        let releaseRead = RebirthLatch()
+        let sender = DaemonSessionSender(socketPath: daemon.socketPath) { _ in
+            await readArrived.open()
+            await releaseRead.wait()
+            return [RebirthRig.fleetRow]
+        }
+        let rig = try RebirthRig(wireSender: sender)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await readArrived.wait()
+        await rig.attacher.pushBinding(previousID: "live-alpha", successorID: "next-fixture-worker")
+        await rig.push("fixture_event_barrier")
+        await releaseRead.open()
+        await request.value
+        #expect(daemon.commandTypes == ["list"])
+        #expect(rig.vm.stageRebirth() == nil)
     }
 
     @Test func externalSideQuestionAfterFinalListPreventsWireHandoff() async throws {
@@ -662,7 +685,7 @@ import Testing
     }
 
     @Test(arguments: [false, true])
-    func detachedExternalSideQuestionDoesNotPermanentlyVeto(_ workerRestarted: Bool) async throws {
+    func detachedExternalSideQuestionWaitsForTerminalOrWorkerReplacement(_ workerRestarted: Bool) async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
         let older = RebirthRig.snapshot()
@@ -681,6 +704,26 @@ import Testing
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
         rig.vm.setVisibleList(.bots)
         try await waitUntil { rig.vm.connectionState == .attached }
+        if !workerRestarted {
+            #expect(rig.vm.stageRebirth() == nil)
+            await rig.pushSideQuestion(.complete, runID: "external-fixture-run")
+        }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func stoppedWorkerReleasesUnknownLocalSideQuestion() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.vm.submitSideQuestion("Fixture BTW")
+        await rig.sender.dropSideQuestionStream()
+        try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .error }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.stageRebirth() == nil)
+        let successor = RebirthRig.edit(RebirthRig.root, "activeSessionId", .string("new-fixture-worker"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        try await waitUntil { rig.vm.connectionState == .attached && rig.vm.conversation.activeSessionId == "new-fixture-worker" }
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -697,9 +740,8 @@ import Testing
         await rig.vm.sendQuickReply("Identical fixture prompt")
         let wire = try #require(await rig.sender.lastNormalWireMessage)
         #expect(rig.vm.pendingMessages(for: "bot-alpha").count == 2)
-        let stamp = Date.now.timeIntervalSince1970 * 1_000 + 10
-        let echo1 = JSONValue.object(["role": .string("user"), "content": .string(wire), "timestamp": .double(stamp)])
-        let echo2 = JSONValue.object(["role": .string("user"), "content": .string(wire), "timestamp": .double(stamp + 10)])
+        let stamp = try await nextWireMillisecond()
+        let echo1 = userPromptFixture(wire, timestamp: stamp)
         if firstEchoWasLive {
             await rig.push("message_end", details: ["message": echo1])
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
@@ -715,7 +757,75 @@ import Testing
         await rig.push("message_end", details: ["message": echo1])
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.stageRebirth() == nil) // Live repeat cannot reuse the history witness.
+        let echo2 = userPromptFixture(wire, timestamp: try await nextWireMillisecond(after: stamp))
         await rig.push("message_end", details: ["message": echo2])
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    enum QueueObservation: CaseIterable, Sendable { case removed, stillQueued, malformed, wrongWorker }
+
+    @Test(arguments: QueueObservation.allCases)
+    func ackedPromptOmittedFromQueueNeedsLaterIdleProof(_ observation: QueueObservation) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.push("agent_start")
+        let send = Task { await rig.vm.sendQuickReply("Fixture queued then removed", mode: .followUp) }
+        await rig.sender.normalSendArrived.wait()
+        await rig.sender.releaseNormalSend.open()
+        await send.value
+        let wire = try #require(await rig.sender.lastNormalWireMessage)
+        let olderIdle = RebirthRig.snapshot()
+        let removed: [String: JSONValue] = ["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]
+        let queued: [String: JSONValue] = ["queuedCount": .int(1), "steering": .array([]), "followUps": .array([.string(wire)])]
+        await rig.push("session_action_update", details: ["actions": .object(queued)])
+        switch observation {
+        case .removed:
+            await rig.push("session_action_update", details: ["actions": .object(removed)])
+        case .stillQueued:
+            break
+        case .malformed:
+            await rig.push("session_action_update", details: ["actions": .object(["queuedCount": .int(0)])])
+        case .wrongWorker:
+            await rig.push("session_action_update", details: ["actions": .object(removed)], activeID: "other-worker")
+        }
+        #expect(rig.vm.stageRebirth() == nil)
+        rig.vm.applyRosterSnapshot(olderIdle)
+        #expect(rig.vm.stageRebirth() == nil)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == (observation == .removed ? .available(name: "bot-alpha") : nil))
+        #expect(await rig.sender.dispatchCount == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func sameMillisecondBatchedEchoesHaveSeparateLiveCursorsOrNeedIdleHistoryProof(fromHistory: Bool) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let send = Task { await rig.vm.sendQuickReply("Identical fixture prompt") }
+        await rig.sender.normalSendArrived.wait()
+        await rig.sender.releaseNormalSend.open()
+        await send.value
+        await rig.vm.sendQuickReply("Identical fixture prompt")
+        let wire = try #require(await rig.sender.lastNormalWireMessage)
+        let echo = userPromptFixture(wire, timestamp: try await nextWireMillisecond())
+        if fromHistory {
+            await rig.attacher.setSnapshotMessages([echo, echo])
+            rig.vm.setVisibleList(.sessions)
+            rig.vm.setVisibleList(.bots)
+            try await waitUntil { rig.vm.connectionState == .attached }
+            #expect(rig.vm.stageRebirth() == nil)
+        } else {
+            await rig.push("message_start", details: ["message": echo], cursorGeneration: "fixture-generation")
+            await rig.push("message_end", details: ["message": echo], cursorGeneration: "fixture-generation")
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+            #expect(rig.vm.stageRebirth() == nil)
+            await rig.push("message_start", details: ["message": echo], cursorGeneration: "fixture-generation")
+            await rig.push("message_end", details: ["message": echo], cursorGeneration: "fixture-generation")
+        }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
@@ -1103,6 +1213,18 @@ import Testing
     }
 }
 
+private func userPromptFixture(_ wireText: String, timestamp: Int64) -> JSONValue {
+    .object(["role": .string("user"), "timestamp": .int(timestamp),
+             "content": .array([.object(["type": .string("text"), "text": .string(wireText)])])])
+}
+
+private func nextWireMillisecond(after stamp: Int64? = nil) async throws -> Int64 {
+    func current() -> Int64 { Int64(Date.now.timeIntervalSince1970 * 1_000) }
+    let previous = stamp ?? current()
+    while current() <= previous { try await Task.sleep(for: .milliseconds(1)) }
+    return current()
+}
+
 @MainActor
 private func waitUntil(_ predicate: @MainActor () -> Bool) async throws {
     let clock = ContinuousClock()
@@ -1245,6 +1367,7 @@ private actor RebirthAttacher: SessionAttacher {
     private var sequence: UInt64 = 0
     private var snapshotMessages: [JSONValue] = []
     private var snapshotName = "bot-alpha"
+    private var preloadedWireSnapshot: AttachResult?
     private let initiallyBusy: Bool
     private let reconnectReplay: Bool
 
@@ -1256,12 +1379,17 @@ private actor RebirthAttacher: SessionAttacher {
     func disconnect() { notifyDisconnect?() }
     func setSnapshotMessages(_ messages: [JSONValue]) { snapshotMessages = messages }
     func setSnapshotName(_ name: String) { snapshotName = name }
+    func preload(_ result: AttachResult) { preloadedWireSnapshot = result }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
         deliver = onEvent
         notifyDisconnect = onDisconnect
+        if let result = preloadedWireSnapshot {
+            preloadedWireSnapshot = nil
+            return result
+        }
         let isReplay = reconnectReplay && resumeCursor != nil
         if isReplay {
             await replayArrived.open()
@@ -1281,6 +1409,14 @@ private actor RebirthAttacher: SessionAttacher {
         return AttachResult(snapshot: snapshot, handle: RebirthAttachHandle())
     }
 
+    func pushBinding(previousID: String, successorID: String) {
+        deliver?(DaemonEventFrame(type: "session_binding", value: .object([
+            "type": .string("session_binding"), "previousActiveSessionId": .string(previousID),
+            "activeSessionId": .string(successorID), "sessionId": .string("fixture-alpha"),
+            "sessionFile": .string("/tmp/fake-alpha.jsonl"),
+        ])))
+    }
+
     func pushSideQuestion(_ status: SideQuestionStatus, runID: String, activeID: String) {
         deliver?(DaemonEventFrame(type: "side_question_event", value: .object([
             "type": .string("side_question_event"), "activeSessionId": .string(activeID),
@@ -1289,13 +1425,17 @@ private actor RebirthAttacher: SessionAttacher {
         ])))
     }
 
-    func push(_ type: String, activeID: String, details: [String: JSONValue]) -> UInt64 {
+    func push(_ type: String, activeID: String, details: [String: JSONValue], cursorGeneration: String?) -> UInt64 {
         sequence += 1
         var event = details
         event["type"] = .string(type)
+        var meta: [String: JSONValue] = ["sequence": .int(Int64(sequence))]
+        if let cursorGeneration {
+            meta["cursor"] = .object(["generation": .string(cursorGeneration), "sequence": .int(Int64(sequence))])
+        }
         deliver?(DaemonEventFrame(type: "session_event", value: .object([
             "type": .string("session_event"), "activeSessionId": .string(activeID),
-            "event": .object(event), "meta": .object(["sequence": .int(Int64(sequence))]),
+            "event": .object(event), "meta": .object(meta),
         ])))
         return sequence
     }
@@ -1400,7 +1540,7 @@ private final class RebirthRig {
 
     init(fixtureEnabled: Bool = true, attachBusy: Bool = false, pendingAutomaticEffort: Bool = false,
          reconnectReplay: Bool = false, wireSender: DaemonSessionSender? = nil,
-         wireAttacher: DaemonSessionAttacher? = nil, voiceTranscriber: (any VoiceTranscribing)? = nil,
+         voiceTranscriber: (any VoiceTranscribing)? = nil,
          killer: (any SessionKiller)? = nil, lister: any SessionLister = EmptyRebirthLister()) throws {
         folder = try Self.directory()
         sender = HeldRebirthSender(evidence: Self.evidence())
@@ -1422,13 +1562,37 @@ private final class RebirthRig {
         }
         vm = FleetViewModel(store: store,
             rosterService: RosterService(fleetFile: fleetFile, lister: lister),
-            attacher: wireAttacher.map { $0 as any SessionAttacher } ?? attacher,
+            attacher: attacher,
             sender: wireSender.map { $0 as any RebirthSessionSender } ?? sender,
             voiceRecorder: RebirthVoiceRecorder(file: folder.appendingPathComponent("fake-recording.wav")),
             voiceTranscriber: voiceTranscriber ?? OpenAIVoiceTranscriber(), statusController: status,
             fleetStore: killer == nil ? nil : FleetStore(url: fleetFile.url), killer: killer,
             isDemoMode: fixtureEnabled, reconnectDelay: 0)
         if fixtureEnabled { vm.enableFixtureRebirth() }
+    }
+
+    static func withWireSnapshot(from daemon: RebirthWireFixture) async throws -> RebirthRig {
+        // Wait on the real wire RPC rather than a 3 s view-model predicate.
+        // Handshake, response or snapshot failures surface as the original error.
+        let transport = DaemonSessionAttacher(socketPath: daemon.socketPath)
+        let result = try await transport.attach(activeSessionId: "live-alpha", resumeCursor: nil,
+                                                onEvent: { _ in }, onDisconnect: {})
+        let rig = try RebirthRig()
+        await rig.attacher.preload(result)
+        let settled = AsyncStream<Void>.makeStream()
+        defer { settled.continuation.finish() }
+        rig.vm.applyRosterSnapshot(snapshot())
+        withObservationTracking {
+            _ = rig.vm.connectionState
+        } onChange: {
+            settled.continuation.yield(())
+        }
+        if rig.vm.connectionState == .attaching {
+            var iterator = settled.stream.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        try #require(rig.vm.connectionState == .attached)
+        return rig
     }
 
     static func directory() throws -> URL {
@@ -1446,10 +1610,12 @@ private final class RebirthRig {
         try? await waitUntil { vm.connectionState == .attached }
     }
 
-    func push(_ type: String, details: [String: JSONValue] = [:]) async {
-        guard let activeID = vm.selectedEntry?.activeSessionId else { return }
-        let sequence = await attacher.push(type, activeID: activeID, details: details)
-        try? await waitUntil { vm.conversation.lastEventSequence == sequence }
+    func push(_ type: String, details: [String: JSONValue] = [:], activeID: String? = nil,
+              cursorGeneration: String? = nil) async {
+        guard let id = activeID ?? vm.selectedEntry?.activeSessionId else { return }
+        let sequence = await attacher.push(type, activeID: id, details: details, cursorGeneration: cursorGeneration)
+        if activeID == nil { try? await waitUntil { vm.conversation.lastEventSequence == sequence } }
+        else { await push("fixture_event_barrier") }
     }
 
     func pushSideQuestion(_ status: SideQuestionStatus, runID: String, activeID: String? = nil) async {
