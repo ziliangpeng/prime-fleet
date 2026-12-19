@@ -719,6 +719,43 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
+    @Test(arguments: [false, true])
+    func dedicatedCompletedAnswerAndHistorySurviveMainTerminalFirst(fixtureEnabled: Bool) async throws {
+        let rig = try RebirthRig(fixtureEnabled: fixtureEnabled)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.vm.submitSideQuestion("Fixture first question")
+        let runID = try #require(rig.vm.sideQuestions.activeRunId)
+        await rig.pushSideQuestion(.complete, runID: runID)
+        await rig.sender.emitSideQuestion(.complete, answer: "Fixture completed answer")
+        try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .complete }
+        #expect(rig.vm.sideQuestions.turns.last?.answer == "Fixture completed answer")
+        #expect(rig.vm.sideQuestions.turns.last?.errorMessage == nil)
+        await rig.vm.submitSideQuestion("Fixture follow-up question")
+        #expect(await rig.sender.lastSideQuestionPrevious == [
+            SideQuestionPreviousTurn(question: "Fixture first question", answer: "Fixture completed answer"),
+        ])
+        await rig.sender.emitSideQuestion(.cancelled)
+    }
+
+    @Test(arguments: [false, true], [SideQuestionStatus.cancelled, .complete])
+    func dedicatedTerminalProjectsAfterMainSessionClosed(fixtureEnabled: Bool, terminal: SideQuestionStatus) async throws {
+        let rig = try RebirthRig(fixtureEnabled: fixtureEnabled)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.vm.submitSideQuestion("Fixture question before close")
+        await rig.attacher.pushClosed(activeID: "live-alpha", reason: "killed")
+        try await waitUntil { rig.vm.selectedEntry == nil }
+        await rig.sender.emitSideQuestion(terminal, answer: "Fixture terminal answer")
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.sideQuestions.turns.last?.status == terminal }
+        #expect(rig.vm.sideQuestions.turns.last?.answer == "Fixture terminal answer")
+        #expect(rig.vm.sideQuestions.turns.last?.errorMessage == nil)
+    }
+
     @Test func mainTerminalCannotBeUndoneByBufferedDedicatedRunningAndDrop() async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
@@ -736,7 +773,7 @@ import Testing
         await rig.sender.releaseSideStart.open()
         await submit.value
         try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .error }
-        #expect(rig.vm.sideQuestions.turns.last?.answer != "Stale dedicated progress")
+        #expect(rig.vm.sideQuestions.turns.last?.answer == "Stale dedicated progress")
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -988,6 +1025,10 @@ import Testing
         #expect(await rig.attacher.attachCount == 2)
         #expect(rig.vm.selectedEntry?.activeSessionId == "live-alpha")
         #expect(rig.vm.selectedEntry?.sessionId == "fixture-alpha")
+        if !local {
+            #expect(rig.vm.stageRebirth() == nil) // The broadcast was not instance-stamped.
+            await rig.pushSideQuestion(.complete, runID: "old-fixture-run")
+        }
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -1702,6 +1743,7 @@ private actor HeldRebirthSender: RebirthSessionSender {
     private var sideStartFailure: (any Error)?
     private var holdsSideStart = false
     private var bufferProgressBeforeStartResponse = false
+    private(set) var lastSideQuestionPrevious: [SideQuestionPreviousTurn] = []
     private(set) var lastAbortLiveID: String?
     private(set) var lastAbortRunID: String?
 
@@ -1751,6 +1793,7 @@ private actor HeldRebirthSender: RebirthSessionSender {
 
     func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
                            previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
+        lastSideQuestionPrevious = previousTurns
         if holdsSideStart {
             await sideStartArrived.open()
             await releaseSideStart.wait()

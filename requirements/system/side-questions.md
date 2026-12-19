@@ -36,7 +36,7 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 |---|---|---|
 | Client → daemon | `start_side_question` | `activeSessionId`, client-generated `sideQuestionId`, raw `question` (no Agent Effort prefix), `previousTurns` (completed exchanges only) |
 | Client → daemon | `abort_side_question` | `activeSessionId`, `sideQuestionId` |
-| Daemon → client | `side_question_event` | `activeSessionId`, `sideQuestionId`, cumulative update with state `running`, `complete`, `cancelled`, or `error` |
+| Daemon → client | `side_question_event` | outer `activeSessionId`, nested `event.id`; cumulative update with status `running`, `complete`, `cancelled`, or `error` |
 
 ## 3. States and transitions
 
@@ -57,9 +57,9 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   the app independently records a `running` broadcast as side-question work on the attached
   session for Rebirth only, keyed by store, live ID and run, with optional instance provenance.
   A terminal from either stream settles all forms of the matching store/live/run mark; a matching
-  `session_closed` ends that worker route's marks. Unstamped broadcasts from a name-gap attachment
-  remain unbound; neither a later attach nor a same-live-ID relaunch retroactively identifies them.
-  A verified instance is used for list-based stop proof, not to split settlement of one run. This evidence is
+  `session_closed` ends that worker route's marks. Broadcasts do not carry an instance; Fleet
+  does not infer one from the attachment or a later same-live-ID relaunch. An instance on local
+  work is used for list-based stop proof, not to split settlement of one run. This evidence is
   independent of the dedicated side stream, the local thread, and thread visibility, and never
   projects another client's thread into the side panel, transcript, or main working status.
 - Run evidence outlives local failures. Clearing thread history, an abort error, or a dropped or
@@ -78,9 +78,10 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   idle list has no side-question status and cannot retire either marker after detaching. A new
   authoritative list can prove the recorded worker stopped or was replaced. Updates missed while
   detached are not replayed; an external run already active before attachment is not advertised.
-  Main-stream observation and its tombstones are Rebirth-only bookkeeping; ordinary local BTW
-  routing remains independent. While its dedicated stream is open, a locally settled run ignores
-  older running or terminal frames from that stream, even if the main terminal arrived first.
+  Main-stream observation and tombstones are Rebirth-only bookkeeping. A matching close can
+  retire ordinary local route bookkeeping even with Rebirth off; it never replaces the
+  dedicated stream's answer, status or history. An already-settled run cannot recreate Rebirth
+  work from stale dedicated frames, but those frames still reach the ordinary side thread.
 - The attachment filters incoming events by both `activeSessionId` and `sideQuestionId`, and ignores the attach snapshot and all main session events.
 - The daemon executes side questions without tools.
 

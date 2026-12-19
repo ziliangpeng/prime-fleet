@@ -212,7 +212,6 @@ public final class FleetViewModel {
     private var settledLocalSideQuestionStreams: Set<String> = []
     private struct AttachedSideQuestionKey: Hashable {
         let identity: LocalWorkIdentity
-        let instanceID: String?
         let runID: String
     }
     private var attachedSideQuestionRuns: [AttachedSideQuestionKey: ObservedWorker] = [:]
@@ -2031,7 +2030,7 @@ public final class FleetViewModel {
         let identity = LocalWorkIdentity(current)
         let beforeStart = currentTarget?.activeSessionId == activeId ? rebirthAttachedInstanceID : nil
         sideQuestionStartsInFlight[runId] = identity
-        localSideQuestionStreams[runId] = identity
+        if fixtureRebirthEnabled { localSideQuestionStreams[runId] = identity }
         // Keep the route for abort, but don't assign process ownership until
         // the command has returned or the worker acknowledges with an event.
         sideQuestionRunTargets[runId] = ObservedWorker(identity, instanceID: nil)
@@ -2115,16 +2114,17 @@ public final class FleetViewModel {
                                         identity: LocalWorkIdentity) {
         // A terminal event can arrive after Clear hid the thread, or after
         // an abort error was displayed. Retire the daemon evidence either way.
-        // A main-stream terminal is already definitive for this local run.
-        // A delayed dedicated terminal must not clear newer external proof.
-        guard !settledLocalSideQuestionStreams.contains(event.id) else { return }
-        if event.status == .running {
-            let owner = sideQuestionRunTargets[event.id]
-            sideQuestionRunTargets[event.id] = ObservedWorker(owner?.identity ?? identity, instanceID: owner?.instanceID)
-        } else {
-            noteLocalSideQuestionSettlement(runID: event.id,
-                                            identity: sideQuestionRunTargets[event.id]?.identity ?? identity)
-            settleSideQuestionWork(runID: event.id, identity: sideQuestionRunTargets[event.id]?.identity ?? identity)
+        // A terminal seen elsewhere can settle Rebirth evidence without
+        // replacing the dedicated stream as the thread's source of truth.
+        if !fixtureRebirthEnabled || !settledLocalSideQuestionStreams.contains(event.id) {
+            if event.status == .running {
+                let owner = sideQuestionRunTargets[event.id]
+                sideQuestionRunTargets[event.id] = ObservedWorker(owner?.identity ?? identity, instanceID: owner?.instanceID)
+            } else {
+                let target = sideQuestionRunTargets[event.id]?.identity ?? identity
+                noteLocalSideQuestionSettlement(runID: event.id, identity: target)
+                settleSideQuestionWork(runID: event.id, identity: target)
+            }
         }
         let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
         guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
@@ -2138,15 +2138,11 @@ public final class FleetViewModel {
               let status = event["status"]?.stringValue.flatMap(SideQuestionStatus.init(rawValue:)) else { return }
         let identity = attachedBTWProvenance ?? LocalWorkIdentity(durableID: target.durableSessionId,
                                                                   liveID: target.activeSessionId)
-        let owner = ObservedWorker(identity, instanceID: rebirthAttachedInstanceID)
-        let key = AttachedSideQuestionKey(identity: identity, instanceID: owner.instanceID, runID: runID)
+        // The broadcast contains no process stamp, even on a subscriber
+        // attached before a transparent same-live-ID worker replacement.
+        let key = AttachedSideQuestionKey(identity: identity, runID: runID)
         if status == .running {
-            attachedSideQuestionRuns[key] = owner
-            if let local = sideQuestionRunTargets[runID],
-               Self.sameSideQuestionRoute(local.identity, identity), let instanceID = owner.instanceID,
-               local.instanceID == nil || local.instanceID == instanceID {
-                sideQuestionRunTargets[runID] = ObservedWorker(identity, instanceID: instanceID)
-            }
+            attachedSideQuestionRuns[key] = ObservedWorker(identity, instanceID: nil)
         } else {
             // The dedicated stream can still drain an earlier running frame.
             noteLocalSideQuestionSettlement(runID: runID, identity: identity)
@@ -2162,7 +2158,8 @@ public final class FleetViewModel {
     }
 
     private func noteLocalSideQuestionSettlement(runID: String, identity: LocalWorkIdentity) {
-        guard let stream = localSideQuestionStreams[runID], Self.sameSideQuestionRoute(stream, identity) else { return }
+        guard fixtureRebirthEnabled, let stream = localSideQuestionStreams[runID],
+              Self.sameSideQuestionRoute(stream, identity) else { return }
         settledLocalSideQuestionStreams.insert(runID)
     }
 
