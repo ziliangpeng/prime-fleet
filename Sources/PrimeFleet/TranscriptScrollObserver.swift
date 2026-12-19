@@ -38,12 +38,14 @@ struct TranscriptScrollObserver: NSViewRepresentable {
     /// heights, so the view re-anchors through the real AppKit bounds when
     /// layout drift leaves the true bottom below the viewport.
     let bottomScroller: TranscriptBottomScroller
+    let rebirthDialog: RebirthDialog?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onUserScroll: onUserScroll,
             onBottomDistanceChanged: onBottomDistanceChanged,
-            bottomScroller: bottomScroller
+            bottomScroller: bottomScroller,
+            rebirthDialog: rebirthDialog
         )
     }
 
@@ -103,6 +105,7 @@ struct TranscriptScrollObserver: NSViewRepresentable {
         var onUserScroll: (CGFloat, Bool) -> Void
         var onBottomDistanceChanged: (CGFloat, Bool) -> Void
         let bottomScroller: TranscriptBottomScroller
+        let rebirthDialog: RebirthDialog?
 
         private weak var scrollView: NSScrollView?
         private var lastKnownOriginY: CGFloat?
@@ -133,11 +136,13 @@ struct TranscriptScrollObserver: NSViewRepresentable {
         init(
             onUserScroll: @escaping (CGFloat, Bool) -> Void,
             onBottomDistanceChanged: @escaping (CGFloat, Bool) -> Void,
-            bottomScroller: TranscriptBottomScroller
+            bottomScroller: TranscriptBottomScroller,
+            rebirthDialog: RebirthDialog?
         ) {
             self.onUserScroll = onUserScroll
             self.onBottomDistanceChanged = onBottomDistanceChanged
             self.bottomScroller = bottomScroller
+            self.rebirthDialog = rebirthDialog
         }
 
         func attach(to scrollView: NSScrollView) {
@@ -368,9 +373,13 @@ struct TranscriptScrollObserver: NSViewRepresentable {
         }
 
         private func handleKeyDown(_ event: NSEvent) {
-            guard let scrollView,
+            guard rebirthDialog?.blocksMainWindow != true,
+                  let scrollView,
                   let window = scrollView.window,
                   event.window === window,
+                  window === NSApp.keyWindow,
+                  window.attachedSheet == nil,
+                  NSApp.modalWindow == nil,
                   let specialKey = event.specialKey,
                   Self.scrollSpecialKeys.contains(specialKey),
                   let responder = window.firstResponder as? NSView,

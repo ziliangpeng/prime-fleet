@@ -154,6 +154,23 @@ public extension SessionSender {
     }
 }
 
+enum RebirthDeliveryOutcome: Equatable, Sendable {
+    case preHandshake
+    case preAdmission
+    case daemonRefusal
+    case postDispatchUnknown
+    case accepted
+}
+
+/// The callback may submit the prompt once, synchronously in its MainActor
+/// validation closure. It cannot retain the dispatch closure for later.
+typealias RebirthAdmission = @MainActor @Sendable (RebirthEvidence, _ dispatch: () -> Bool) -> Bool
+
+protocol RebirthSessionSender: SessionSender {
+    func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,
+                     admit: RebirthAdmission) async -> RebirthDeliveryOutcome
+}
+
 private enum SideQuestionTransportError: Error, CustomStringConvertible {
     case unsupported
     case previousTurnsUnsupported
@@ -172,7 +189,7 @@ private enum SideQuestionTransportError: Error, CustomStringConvertible {
 /// `socketPath` is given), opens a short-lived `DaemonClient`, and sends
 /// `prompt` (`streamingBehavior: followUp | steer`, `queueIfBusy: true`) or
 /// `create` (`sessionPath`) — matching the terminal UI.
-public struct DaemonSessionSender: SessionSender {
+public struct DaemonSessionSender: RebirthSessionSender {
     public let cliPath: String
     public let socketPath: String?
     public let handshakeTimeout: TimeInterval
@@ -205,6 +222,56 @@ public struct DaemonSessionSender: SessionSender {
             queueIfBusy: true,
             timeout: requestTimeout
         )
+    }
+
+    func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,
+                     admit: RebirthAdmission) async -> RebirthDeliveryOutcome {
+        let client: DaemonClient
+        do {
+            try Task.checkCancellation()
+            client = try await connectClient()
+        } catch {
+            return .preHandshake
+        }
+        defer { client.disconnect() }
+        let evidence: RebirthEvidence
+        do {
+            try Task.checkCancellation()
+            guard let daemonRows = try await client.listResponse(timeout: requestTimeout).strictSessionRows,
+                let fleetRows = try await Task.detached(operation: { try fleetFile.readRosterRows() }).value
+            else { return .preAdmission }
+            evidence = RebirthEvidence(fleetRows: fleetRows, daemonRows: daemonRows)
+        } catch {
+            return .preAdmission
+        }
+
+        let receipt = await MainActor.run {
+            guard !Task.isCancelled else { return nil as DaemonClient.RequestReceipt? }
+            var receipt: DaemonClient.RequestReceipt?
+            var dispatchStarted = false
+            _ = admit(evidence) {
+                guard !dispatchStarted else { return false }
+                dispatchStarted = true
+                receipt = try? client.dispatchRebirthPrompt(activeSessionId: activeSessionId, message: message)
+                return receipt != nil
+            }
+            // Only the actual handoff determines whether a prompt might have
+            // reached the daemon, not the gate's own return value.
+            return receipt
+        }
+        guard let receipt else { return .preAdmission }
+        guard let response = try? await client.waitForResponse(receipt, timeout: requestTimeout),
+            response.isExplicitResponse, response.command == "prompt"
+        else { return .postDispatchUnknown }
+        if response.success { return .accepted }
+        // This is the documented target lookup refusal. A generic prompt
+        // error does not establish that nothing was queued.
+        if (response.data == nil || response.data == .null),
+            response.error == "no such session" || response.error == "no such session: \(activeSessionId)"
+        {
+            return .daemonRefusal
+        }
+        return .postDispatchUnknown
     }
 
     public func openSavedSession(sessionPath: String) async throws -> String {

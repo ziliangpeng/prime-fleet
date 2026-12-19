@@ -65,7 +65,9 @@ A manual thinking-level change made *before* conversion is not a tier choice and
 
 ### Wire prefixing
 
-- Typed prompts, voice transcripts, and quick replies carry one leading `[agent-effort: interactive|balanced|deep]` line on the wire ([Sending](sending.md)).
+- Ordinary non-slash main prompts — typed prompts, voice transcripts, quick replies, and confirmed
+  Rebirth requests ([Sending](sending.md)) — carry one leading
+  `[agent-effort: interactive|balanced|deep]` line on the wire; this is the sole wire-prefix rule.
 - Slash commands, prompts that already start with a valid effort line, and side questions ([Side questions](side-questions.md)) are sent without adding a prefix.
 - Sending never uses `append_custom_message`.
 - A successful plain-session send stores `Interactive` as an automatic default only if no tier was previously saved.

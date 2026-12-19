@@ -18,11 +18,13 @@ final class NewSessionKeyMonitor {
     }
 
     init(
+        rebirthDialog: RebirthDialog,
         quickCreate: @escaping () -> Void,
         presentOptions: @escaping () -> Void,
         isOptionsSheetPresented: @escaping () -> Bool
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard MainActor.assumeIsolated({ !rebirthDialog.blocksMainWindow }) else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let commandPressed = flags.contains(.command)
             // Single owner of the New Session keys: every N+Command event is

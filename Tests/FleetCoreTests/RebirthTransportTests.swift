@@ -1,0 +1,332 @@
+import Darwin
+import Foundation
+import Testing
+@testable import FleetCore
+
+enum HeldFrame: Sendable { case hello, list }
+
+@MainActor @Suite struct RebirthTransportTests {
+    @Test(arguments: [HeldFrame.hello, .list])
+    func doesNotDispatchAfterEligibilityChangesInFlight(_ frame: HeldFrame) async throws {
+        let daemon = try RebirthWireFixture(holdHello: frame == .hello, holdList: frame == .list)
+        defer { daemon.stop() }
+        let rosterURL = try RebirthWireFixture.temporaryRoster()
+        defer { try? FileManager.default.removeItem(at: rosterURL) }
+        let gate = TestAdmission()
+        let task = Task {
+            await daemon.sender.sendRebirth(activeSessionId: wireLiveID, message: "Fake request.", fleetFile: FleetFile(url: rosterURL)) {
+                proof, dispatch in
+                gate.evaluate(proof, dispatch)
+            }
+        }
+        if frame == .hello {
+            await daemon.helloEntered.wait()
+            #expect(daemon.commands.isEmpty)
+        } else {
+            await daemon.listEntered.wait()
+            #expect(daemon.commandTypes == ["list"])
+        }
+        #expect(gate.calls == 0)
+        gate.open = false
+        daemon.helloRelease.signal()
+        daemon.listRelease.signal()
+        #expect(await task.value == .preAdmission)
+        #expect(gate.calls == 1)
+        #expect(daemon.commandTypes == ["list"])
+    }
+
+    @Test func listIsFollowedByFreshFleetRead() async throws {
+        let daemon = try RebirthWireFixture(holdList: true)
+        defer { daemon.stop() }
+        let url = try RebirthWireFixture.temporaryRoster()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let task = Task {
+            await daemon.sender.sendRebirth(activeSessionId: wireLiveID, message: "Fake request.", fleetFile: FleetFile(url: url)) {
+                proof, dispatch in
+                guard idleRoot(proof) != nil else { return false }
+                return dispatch()
+            }
+        }
+        await daemon.listEntered.wait()
+        defer { daemon.listRelease.signal() }
+        try RebirthWireFixture.writeRoster(rows: [], to: url)
+        daemon.listRelease.signal()
+        #expect(await task.value == .preAdmission)
+        #expect(daemon.commandTypes == ["list"])
+    }
+
+    @Test func synchronousHandoffDoesNotWaitForSocketResponseAndIsOneShot() async throws {
+        let daemon = try RebirthWireFixture(promptReply: .hold)
+        defer { daemon.stop() }
+        let url = try RebirthWireFixture.temporaryRoster()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = try Data(contentsOf: url)
+        let gate = TestAdmission()
+        let message = "[agent-effort: balanced]\nFake request."
+        let task = Task {
+            await daemon.sender.sendRebirth(activeSessionId: wireLiveID, message: message, fleetFile: FleetFile(url: url)) {
+                proof, dispatch in
+                let submitted = gate.evaluate(proof, dispatch)
+                #expect(submitted)
+                let duplicate = dispatch()
+                #expect(!duplicate) // same closure, still only one wire prompt
+                // Deliberately return false after handing off: the receipt,
+                // not an unrelated return value, determines the send phase.
+                return false
+            }
+        }
+        await daemon.promptEntered.wait()
+        defer { daemon.promptRelease.signal() }
+        #expect(gate.calls == 1)
+        #expect(daemon.commandTypes == ["list", "prompt"])
+        let prompt = try #require(daemon.commands.last)
+        #expect(prompt["activeSessionId"] == .string(wireLiveID))
+        #expect(prompt["message"] == .string(message))
+        #expect(prompt["streamingBehavior"] == .string("followUp"))
+        #expect(prompt["queueIfBusy"] == .bool(true))
+        #expect(daemon.commands.first?["all"] == .bool(true))
+        daemon.promptRelease.signal()
+        #expect(await task.value == .accepted)
+        #expect(daemon.commandTypes == ["list", "prompt"])
+        #expect(try Data(contentsOf: url) == original)
+    }
+
+    @Test func gateCannotReportAnUnsubmittedPromptAsDispatched() async throws {
+        let daemon = try RebirthWireFixture()
+        defer { daemon.stop() }
+        let url = try RebirthWireFixture.temporaryRoster()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let outcome = await daemon.sender.sendRebirth(
+            activeSessionId: wireLiveID, message: "Fake request.", fleetFile: FleetFile(url: url)
+        ) { _, _ in true }
+        #expect(outcome == .preAdmission)
+        #expect(daemon.commandTypes == ["list"])
+    }
+
+    @Test func sameConnectionErrorBeforeAndAfterPromptHasDifferentMeaning() async throws {
+        let url = try RebirthWireFixture.temporaryRoster()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = FleetFile(url: url)
+        let notConnected = try RebirthWireFixture(holdHello: true, greeting: "")
+        defer { notConnected.stop() }
+        let connection = Task {
+            await notConnected.sender.sendRebirth(activeSessionId: wireLiveID, message: "Fake request.", fleetFile: file) { _, _ in
+                Issue.record("Admission ran without a greeting")
+                return false
+            }
+        }
+        await notConnected.helloEntered.wait()
+        notConnected.helloRelease.signal()
+        #expect(await connection.value == .preHandshake)
+        #expect(notConnected.commands.isEmpty)
+        let noList = try RebirthWireFixture(listReply: .disconnect)
+        defer { noList.stop() }
+        let preAdmission = await noList.sender.sendRebirth(activeSessionId: wireLiveID, message: "Fake request.", fleetFile: file) { _, _ in
+            Issue.record("Admission ran without a list response")
+            return false
+        }
+        #expect(preAdmission == .preAdmission)
+        #expect(noList.commandTypes == ["list"])
+        let disconnected = try RebirthWireFixture(promptReply: .disconnect)
+        defer { disconnected.stop() }
+        let afterWrite = await disconnected.sender.sendRebirth(activeSessionId: wireLiveID, message: "Fake request.", fleetFile: file) { _, dispatch in
+            dispatch()
+        }
+        #expect(afterWrite == .postDispatchUnknown)
+        #expect(disconnected.commandTypes == ["list", "prompt"])
+    }
+
+    @Test(arguments: [RebirthWireFixture.ListReply.wrongCommand, .wrongID, .badShape, .typeless, .contradictory])
+    func malformedListCannotAuthorizeAnyHandoff(_ reply: RebirthWireFixture.ListReply) async throws {
+        let daemon = try RebirthWireFixture(listReply: reply)
+        defer { daemon.stop() }
+        let url = try RebirthWireFixture.temporaryRoster()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let phase = await daemon.sender.sendRebirth(activeSessionId: wireLiveID, message: "Fake request.", fleetFile: FleetFile(url: url)) { _, _ in
+            Issue.record("Admission ran with an invalid list frame")
+            return false
+        }
+        #expect(phase == .preAdmission)
+        #expect(daemon.commandTypes == ["list"])
+    }
+
+    @Test(arguments: [RebirthWireFixture.PromptReply.noSession, .unknownError, .wrongCommand, .wrongID, .typeless, .contradictory])
+    func promptReplyMustCorrelateAndExplicitlyRefuseAdmission(_ reply: RebirthWireFixture.PromptReply) async throws {
+        let daemon = try RebirthWireFixture(promptReply: reply)
+        defer { daemon.stop() }
+        let url = try RebirthWireFixture.temporaryRoster()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let phase = await daemon.sender.sendRebirth(activeSessionId: wireLiveID, message: "Fake request.", fleetFile: FleetFile(url: url)) { _, dispatch in
+            dispatch()
+        }
+        #expect(phase == (reply == .noSession ? .daemonRefusal : .postDispatchUnknown))
+        #expect(daemon.commandTypes == ["list", "prompt"])
+    }
+}
+
+@MainActor private final class TestAdmission {
+    var open = true
+    var calls = 0
+
+    func evaluate(_ proof: RebirthEvidence, _ dispatch: () -> Bool) -> Bool {
+        calls += 1
+        guard open, idleRoot(proof) != nil else { return false }
+        return dispatch()
+    }
+}
+
+let wireBotName = "bot-alpha"
+let wireDurableID = "fake-session-alpha"
+let wireLiveID = "fake-live-alpha"
+let wireRootFile = "/tmp/fake-root-alpha.jsonl"
+let wireFleetRow: JSONValue = .object(["name": .string(wireBotName), "sessionId": .string(wireDurableID), "status": .string("active")])
+
+func idleRoot(_ evidence: RebirthEvidence) -> DaemonSessionInfo? {
+    evidence.idleRoot(name: wireBotName, sessionId: wireDurableID, activeSessionId: wireLiveID)
+}
+
+func wireRoot(_ overrides: [String: JSONValue?] = [:]) -> JSONValue {
+    var row: [String: JSONValue] = [
+        "activeSessionId": .string(wireLiveID), "sessionId": .string(wireDurableID), "sessionName": .string(wireBotName),
+        "rlmDepth": .int(0), "sessionFile": .string(wireRootFile), "lifecycle": .string("live"),
+        "activity": .string("idle"), "workerState": .string("ready"),
+        "isStreaming": .bool(false), "isRunningTools": .bool(false), "isBashRunning": .bool(false),
+        "isCompacting": .bool(false), "isQuotaParked": .bool(false), "hasRunningSubagents": .bool(false),
+        "sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]),
+    ]
+    for (key, value) in overrides { row[key] = value }
+    return .object(row)
+}
+
+final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
+    enum ListReply: Sendable { case ok, wrongCommand, wrongID, badShape, typeless, contradictory, disconnect }
+    enum PromptReply: Sendable { case ok, hold, noSession, unknownError, wrongCommand, wrongID, typeless, contradictory, disconnect }
+
+    let helloEntered = RebirthTestSignal()
+    let listEntered = RebirthTestSignal()
+    let promptEntered = RebirthTestSignal()
+    let helloRelease = DispatchSemaphore(value: 0)
+    let listRelease = DispatchSemaphore(value: 0)
+    let promptRelease = DispatchSemaphore(value: 0)
+    private let holdHello: Bool
+    private let holdList: Bool
+    private let greeting: String?
+    private let daemonRows: [JSONValue]
+    private let listReply: ListReply
+    private let promptReply: PromptReply
+    private let lock = NSLock()
+    private var received: [JSONValue] = []
+
+    init(holdHello: Bool = false, holdList: Bool = false, greeting: String? = nil,
+         daemonRows: [JSONValue] = [wireRoot()], listReply: ListReply = .ok, promptReply: PromptReply = .ok) throws {
+        self.holdHello = holdHello
+        self.holdList = holdList
+        self.greeting = greeting
+        self.daemonRows = daemonRows
+        self.listReply = listReply
+        self.promptReply = promptReply
+        try super.init(pathPrefix: "pf-rebirth")
+    }
+
+    var sender: DaemonSessionSender {
+        DaemonSessionSender(socketPath: socketPath, handshakeTimeout: 2, requestTimeout: 2)
+    }
+
+    var commands: [JSONValue] { lock.withLock { received } }
+    var commandTypes: [String] { commands.compactMap { $0["type"]?.stringValue } }
+
+    override func helloLine() -> String {
+        helloEntered.signal()
+        if holdHello { _ = helloRelease.wait(timeout: .now() + 2) }
+        return greeting ?? super.helloLine()
+    }
+
+    override func afterGreeting(fd: Int32) {
+        if greeting?.isEmpty == true { shutdown(fd, SHUT_RDWR) }
+    }
+
+    override func handle(line: String, fd: Int32) {
+        guard let frame = try? JSONDecoder().decode(JSONValue.self, from: Data(line.utf8)),
+            let id = frame["id"], let command = frame["command"], let type = command["type"]?.stringValue
+        else { return }
+        lock.withLock { received.append(command) }
+        var response: [String: JSONValue] = ["type": .string("response"), "id": id, "command": .string(type), "success": .bool(true)]
+        switch type {
+        case "list":
+            listEntered.signal()
+            if holdList { _ = listRelease.wait(timeout: .now() + 2) }
+            response["data"] = .object(["sessions": .array(daemonRows)])
+            switch listReply {
+            case .ok: break
+            case .wrongCommand: response["command"] = .string("get_state")
+            case .wrongID: response["id"] = .string("fake-unrelated-envelope")
+            case .badShape: response["data"] = .object(["sessions": .object([:])])
+            case .typeless: response["type"] = nil
+            case .contradictory: response["error"] = .string("Fake error.")
+            case .disconnect: shutdown(fd, SHUT_RDWR); return
+            }
+        case "prompt":
+            promptEntered.signal()
+            switch promptReply {
+            case .ok: break
+            case .hold: _ = promptRelease.wait(timeout: .now() + 2)
+            case .noSession:
+                response["success"] = .bool(false)
+                response["error"] = .string("no such session")
+            case .unknownError:
+                response["success"] = .bool(false)
+                response["error"] = .string("Fake prompt error.")
+            case .wrongCommand: response["command"] = .string("steer")
+            case .wrongID: response["id"] = .string("fake-unrelated-envelope")
+            case .typeless: response["type"] = nil
+            case .contradictory:
+                response["success"] = .bool(false)
+                response["error"] = .string("no such session")
+                response["data"] = .object([:])
+            case .disconnect: shutdown(fd, SHUT_RDWR); return
+            }
+        default: break
+        }
+        if let encoded = try? JSONEncoder().encode(JSONValue.object(response)) {
+            writeAll(fd, String(decoding: encoded, as: UTF8.self) + "\n")
+        }
+        if response["id"] != id { shutdown(fd, SHUT_RDWR) }
+    }
+
+    static func temporaryRoster(rows: [JSONValue] = [wireFleetRow]) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pf-rebirth-\(UUID().uuidString).json")
+        try writeRoster(rows: rows, to: url)
+        return url
+    }
+
+    static func writeRoster(rows: [JSONValue], to url: URL) throws {
+        try JSONEncoder().encode(JSONValue.object(["bots": .array(rows)])).write(to: url, options: .atomic)
+    }
+}
+
+final class RebirthTestSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resume = lock.withLock {
+                if fired { return true }
+                waiter = continuation
+                return false
+            }
+            if resume { continuation.resume() }
+        }
+    }
+
+    func signal() {
+        let resume = lock.withLock {
+            fired = true
+            let result = waiter
+            waiter = nil
+            return result
+        }
+        resume?.resume()
+    }
+}

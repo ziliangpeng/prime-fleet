@@ -17,8 +17,9 @@ final class ComposerFocusKeyMonitor {
         var eventMonitor: Any?
     }
 
-    init(focusComposer: @escaping () -> Void) {
+    init(rebirthDialog: RebirthDialog, focusComposer: @escaping () -> Void) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard MainActor.assumeIsolated({ !rebirthDialog.blocksMainWindow }) else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let isCmdK = event.charactersIgnoringModifiers == "k"
                 && flags.contains(.command)

@@ -215,8 +215,9 @@ struct QuietInstrumentComposerView: View {
                         dynamicHeight: $editorHeight,
                         isComposing: $isComposing,
                         isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),
-                        focusToken: viewModel.pendingInputFocusRequestID,
+                        focusToken: context.rebirthDialog.blocksMainWindow ? nil : viewModel.pendingInputFocusRequestID,
                         consumeFocusToken: viewModel.consumeInputFocusRequest,
+                        canActivate: { !context.rebirthDialog.blocksMainWindow },
                         fontSize: 13.5,
                         fontWeight: .regular,
                         textColor: QuietInstrumentPalette.ink,
@@ -334,6 +335,7 @@ struct QuietInstrumentComposerView: View {
     /// the accent ring follows the live `WindowFocusState` flag (issue #123).
     private var micButton: some View {
         Button {
+            guard !context.rebirthDialog.blocksMainWindow else { return }
             if isRecording {
                 Task { await viewModel.stopAndSendVoiceRecording() }
             } else {
@@ -407,6 +409,7 @@ struct QuietInstrumentComposerView: View {
         let isOn = viewModel.isMultiClipVoiceMode
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Button {
+            guard !context.rebirthDialog.blocksMainWindow else { return }
             viewModel.toggleMultiClipVoiceMode()
         } label: {
             HStack(spacing: 3) {
@@ -460,6 +463,7 @@ struct QuietInstrumentComposerView: View {
                 .lineLimit(1)
             Spacer(minLength: 8)
             Button {
+                guard !context.rebirthDialog.blocksMainWindow else { return }
                 let targetKey = entry.key
                 Task { await viewModel.sendUnsentVoiceClips(for: targetKey) }
             } label: {
@@ -501,6 +505,7 @@ struct QuietInstrumentComposerView: View {
         let canReply = viewModel.canSendQuickReply(for: entry.key)
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Button {
+            guard !context.rebirthDialog.blocksMainWindow else { return }
             Task { await viewModel.sendQuickReply("OK", for: entry.key) }
         } label: {
             Text("OK")
@@ -742,6 +747,7 @@ struct QuietInstrumentComposerView: View {
     }
 
     private func submit(_ mode: SendMode) {
+        guard !context.rebirthDialog.blocksMainWindow else { return }
         let targetKey = entry.key
         guard viewModel.composerSubmitAction(for: targetKey) != .none else { return }
         Task {
@@ -933,14 +939,13 @@ struct QuietInstrumentStatusLine: View {
 
     @State private var isHeartbeatPopoverShown = false
 
-    private var hasContextItem: Bool { entry.isOnline && viewModel.contextStats != nil }
+    private var contextStats: ContextStats? { entry.isOnline ? viewModel.contextStats : nil }
 
-    private var items: [StatusLineItem] {
+    private var metadataItems: [StatusLineItem] {
         let effort = viewModel.agentEffort(for: entry)
         if let status = entry.status {
             return StatusLineFormat.items(
                 status,
-                context: viewModel.contextStats,
                 subagents: viewModel.selectedSubagentLineInfo,
                 heartbeats: viewModel.heartbeatJobs,
                 thinkingDisplay: viewModel.thinkingDisplay,
@@ -951,9 +956,6 @@ struct QuietInstrumentStatusLine: View {
         var fallback: [StatusLineItem] = [.effort(effort)]
         if let subagents = viewModel.selectedSubagentLineInfo {
             fallback.append(.subagents(subagents))
-        }
-        if entry.isOnline, let contextStats = viewModel.contextStats {
-            fallback.append(.context(contextStats))
         }
         return fallback
     }
@@ -980,41 +982,74 @@ struct QuietInstrumentStatusLine: View {
                 .foregroundStyle(QuietInstrumentPalette.red)
             }
 
+            if case .notSent = viewModel.selectedRebirthItem {
+                Text("Rebirth request not sent.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(QuietInstrumentPalette.ink3)
+                    .padding(.horizontal, 7)
+            }
+
+            statusControls
+                .font(.system(size: 11.5))
+                .foregroundStyle(QuietInstrumentPalette.ink3)
+                .statusLineHoverTooltipHost()
+                .help(contextStats == nil ? StatusLineFormat.lineUsageTooltip(entry.status) : "")
+                .task(id: statusLoadKey) {
+                    if entry.isOnline {
+                        await viewModel.loadAvailableModels()
+                    }
+                }
+                .confirmationDialog(
+                    modelConfirmationTitle,
+                    isPresented: Binding(
+                        get: { viewModel.pendingModelSwitch != nil },
+                        set: { if !$0 { viewModel.cancelModelSwitch() } }
+                    ),
+                    titleVisibility: .visible
+                ) {
+                    Button("Switch model") {
+                        // Capture synchronously at tap time (Classic's #87
+                        // pattern): the dismissal cancels the pending switch
+                        // before a deferred Task could read it.
+                        let pending = viewModel.pendingModelSwitch
+                        Task { await viewModel.confirmModelSwitch(pending) }
+                    }
+                    Button("Cancel", role: .cancel) {
+                        viewModel.cancelModelSwitch()
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var statusControls: some View {
+        if let rebirthItem = viewModel.selectedRebirthItem {
+            QuietRebirthStatusLayout {
+                HStack(spacing: 4) { metadata(allowsCompression: true) }
+                    .lineLimit(1)
+                QuietRebirthStatusGroup(
+                    item: rebirthItem,
+                    stats: contextStats,
+                    usageTip: StatusLineFormat.contextTooltip(entry.status),
+                    onRebirth: context.showRebirthConfirmation
+                )
+            }
+        } else {
             HStack(spacing: 4) {
-                SideQuestionToggle(viewModel: viewModel)
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    itemView(for: item)
+                metadata(allowsCompression: false)
+                if let contextStats {
+                    QuietContextStatusReadout(stats: contextStats, usageTip: StatusLineFormat.contextTooltip(entry.status))
                 }
                 Spacer(minLength: 0)
             }
-            .font(.system(size: 11.5))
-            .foregroundStyle(QuietInstrumentPalette.ink3)
-            .statusLineHoverTooltipHost()
-            .help(hasContextItem ? "" : StatusLineFormat.lineUsageTooltip(entry.status))
-            .task(id: statusLoadKey) {
-                if entry.isOnline {
-                    await viewModel.loadAvailableModels()
-                }
-            }
-            .confirmationDialog(
-                modelConfirmationTitle,
-                isPresented: Binding(
-                    get: { viewModel.pendingModelSwitch != nil },
-                    set: { if !$0 { viewModel.cancelModelSwitch() } }
-                ),
-                titleVisibility: .visible
-            ) {
-                Button("Switch model") {
-                    // Capture synchronously at tap time (Classic's #87
-                    // pattern): the dismissal cancels the pending switch
-                    // before a deferred Task could read it.
-                    let pending = viewModel.pendingModelSwitch
-                    Task { await viewModel.confirmModelSwitch(pending) }
-                }
-                Button("Cancel", role: .cancel) {
-                    viewModel.cancelModelSwitch()
-                }
-            }
+        }
+    }
+
+    @ViewBuilder
+    private func metadata(allowsCompression: Bool) -> some View {
+        SideQuestionToggle(viewModel: viewModel)
+        ForEach(Array(metadataItems.enumerated()), id: \.offset) { _, item in
+            itemView(for: item, allowsCompression: allowsCompression)
         }
     }
 
@@ -1036,11 +1071,11 @@ struct QuietInstrumentStatusLine: View {
     }
 
     @ViewBuilder
-    private func itemView(for item: StatusLineItem) -> some View {
+    private func itemView(for item: StatusLineItem, allowsCompression: Bool) -> some View {
         switch item {
         case let .model(name):
             if entry.isOnline {
-                modelMenu(currentName: name)
+                modelMenu(currentName: name, allowsCompression: allowsCompression)
             } else {
                 segmentText(name)
             }
@@ -1059,7 +1094,7 @@ struct QuietInstrumentStatusLine: View {
         case .thinking:
             let display = viewModel.thinkingDisplay
             if display.isInteractive && entry.isOnline {
-                thinkingMenu(display)
+                thinkingMenu(display, allowsCompression: allowsCompression)
             } else {
                 thinkingLabel(display.valueText)
                     .help(display.tooltip ?? "")
@@ -1115,18 +1150,7 @@ struct QuietInstrumentStatusLine: View {
             }
 
         case let .context(stats):
-            Text(item.text)
-                .monospacedDigit()
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(stats.isWarning ? QuietInstrumentPalette.amber.opacity(0.12) : Color.clear)
-                )
-                .foregroundStyle(
-                    stats.isWarning ? QuietInstrumentPalette.amber : QuietInstrumentPalette.ink3
-                )
-                .statusLineHoverTooltip(StatusLineFormat.contextTooltip(entry.status))
+            QuietContextStatusReadout(stats: stats, usageTip: StatusLineFormat.contextTooltip(entry.status))
 
         case .activity, .queued, .steering, .followUps:
             segmentText(item.text)
@@ -1141,7 +1165,7 @@ struct QuietInstrumentStatusLine: View {
             .lineLimit(1)
     }
 
-    private func modelMenu(currentName: String) -> some View {
+    private func modelMenu(currentName: String, allowsCompression: Bool) -> some View {
         Menu {
             if viewModel.availableModels.isEmpty {
                 Section(viewModel.isFetchingModels ? "Loading models…" : "No models reported") {}
@@ -1172,12 +1196,12 @@ struct QuietInstrumentStatusLine: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.visible)
-        .fixedSize()
+        .fixedSize(horizontal: !allowsCompression, vertical: true)
         .disabled(!entry.isOnline)
         .help("Switch model")
     }
 
-    private func thinkingMenu(_ display: ThinkingLevelDisplay) -> some View {
+    private func thinkingMenu(_ display: ThinkingLevelDisplay, allowsCompression: Bool) -> some View {
         Menu {
             ForEach(display.selectableLevels, id: \.rawValue) { level in
                 Button {
@@ -1196,7 +1220,7 @@ struct QuietInstrumentStatusLine: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.visible)
-        .fixedSize()
+        .fixedSize(horizontal: !allowsCompression, vertical: true)
         .help("Switch thinking level")
     }
 

@@ -2067,7 +2067,9 @@ public enum DemoFixtures {
                 sessionName: "worker",
                 activity: "working",
                 rlmDepth: 1,
-                lastActivityAt: now.addingTimeInterval(-15)
+                lastActivityAt: now.addingTimeInterval(-15),
+                parentSessionPath: "/tmp/pf-demo-sessions/fake-session-research.jsonl",
+                rlmChildId: "sub-notes-worker"
             ),
         ]
     }
@@ -2081,14 +2083,17 @@ public final class DemoEnvironment: @unchecked Sendable {
     public let stateURL: URL
     public let cliPath: String
     public let server: DemoDaemonServer
+    private let includeRebirthFixture: Bool
 
     public init(
         agentDirectory: URL? = nil,
         stateURL: URL? = nil,
         sessions: [DemoSession] = DemoFixtures.defaultSessions(),
         resetFleetFile: Bool = false,
-        enablePeriodicDemoEvents: Bool = true
+        enablePeriodicDemoEvents: Bool = true,
+        includeRebirthFixture: Bool = false
     ) throws {
+        self.includeRebirthFixture = includeRebirthFixture
         let env = ProcessInfo.processInfo.environment
         let root: URL
         if let agentDirectory {
@@ -2109,7 +2114,21 @@ public final class DemoEnvironment: @unchecked Sendable {
 
         let fleetURL = fleetDir.appendingPathComponent("fleet.json")
         if resetFleetFile || !FileManager.default.fileExists(atPath: fleetURL.path) {
-            try Data(DemoFixtures.defaultFleetJSON.utf8).write(to: fleetURL)
+            let data: Data
+            if includeRebirthFixture {
+                let value = try JSONDecoder().decode(JSONValue.self, from: Data(DemoFixtures.defaultFleetJSON.utf8))
+                var fields = value.objectValue ?? [:]
+                var bots = fields["bots"]?.arrayValue ?? []
+                bots.append(.object([
+                    "name": .string("bot-delta"), "sessionId": .string("fake-session-delta"),
+                    "status": .string("active"),
+                ]))
+                fields["bots"] = .array(bots)
+                data = try JSONEncoder().encode(JSONValue.object(fields))
+            } else {
+                data = Data(DemoFixtures.defaultFleetJSON.utf8)
+            }
+            try data.write(to: fleetURL)
         }
 
         // Seed an offline transcript file for bot-gamma so its mtime supplies offline lastActivityAt.
@@ -2121,8 +2140,18 @@ public final class DemoEnvironment: @unchecked Sendable {
             try? FileManager.default.setAttributes([.modificationDate: threeDaysAgo], ofItemAtPath: gammaURL.path)
         }
 
+        var fixtureSessions = sessions
+        if includeRebirthFixture {
+            fixtureSessions.append(DemoSession(
+                activeSessionId: "fake-session-delta", sessionName: "bot-delta",
+                lastActivityAt: Date().addingTimeInterval(-600),
+                messages: [.object(["role": .string("assistant"), "content": .string("Ready for a fixture request.")])],
+                status: SessionStatus(modelName: "demo-model-with-a-long-name", thinkingLevel: "medium"),
+                stats: ContextStats(contextTokens: 160_000, contextWindow: 200_000)
+            ))
+        }
         self.server = try DemoDaemonServer(
-            sessions: sessions,
+            sessions: fixtureSessions,
             enablePeriodicDemoEvents: enablePeriodicDemoEvents
         )
         self.agentDirectory = root
@@ -2161,7 +2190,8 @@ public final class DemoEnvironment: @unchecked Sendable {
         reconnectDelay: TimeInterval = 1.0
     ) -> FleetViewModel {
         let fleetFile = FleetFile(agentDirectory: agentDirectory)
-        let lister = DaemonSessionLister(cliPath: cliPath)
+        let fixtureSocket = includeRebirthFixture ? server.socketPath : nil
+        let lister = DaemonSessionLister(cliPath: cliPath, socketPath: fixtureSocket)
         let dir = agentDirectory
         let offlineLastActivity: @Sendable (String) -> Date? = { sessionId in
             let url = AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: dir)
@@ -2173,15 +2203,15 @@ public final class DemoEnvironment: @unchecked Sendable {
             lister: lister,
             offlineLastActivity: offlineLastActivity
         )
-        let attacher = DaemonSessionAttacher(cliPath: cliPath)
-        let sender = DaemonSessionSender(cliPath: cliPath)
-        let creator = DaemonSessionCreator(cliPath: cliPath)
-        let statusController = DaemonStatusController(cliPath: cliPath)
-        let killer = DaemonSessionKiller(cliPath: cliPath)
+        let attacher = DaemonSessionAttacher(cliPath: cliPath, socketPath: fixtureSocket)
+        let sender = DaemonSessionSender(cliPath: cliPath, socketPath: fixtureSocket)
+        let creator = DaemonSessionCreator(cliPath: cliPath, socketPath: fixtureSocket)
+        let statusController = DaemonStatusController(cliPath: cliPath, socketPath: fixtureSocket)
+        let killer = DaemonSessionKiller(cliPath: cliPath, socketPath: fixtureSocket)
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: dir).path
         }
-        return FleetViewModel(
+        let viewModel = FleetViewModel(
             store: StateStore(url: stateURL),
             rosterService: rosterService,
             attacher: attacher,
@@ -2196,6 +2226,8 @@ public final class DemoEnvironment: @unchecked Sendable {
             backgroundInterval: backgroundInterval,
             reconnectDelay: reconnectDelay
         )
+        if includeRebirthFixture { viewModel.enableFixtureRebirth() }
+        return viewModel
     }
 
     public func stop() {

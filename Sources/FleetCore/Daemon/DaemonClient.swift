@@ -46,6 +46,8 @@ public final class DaemonClient: @unchecked Sendable {
         }
     }
 
+    private struct WriteFailed: Error {}
+
     private enum ReadError: Error {
         case timeout
         case closed
@@ -300,6 +302,15 @@ public final class DaemonClient: @unchecked Sendable {
     ) async throws -> [JSONValue] {
         let data = try await request(.list(all: all), timeout: timeout)
         return data["sessions"]?.arrayValue ?? []
+    }
+
+    /// A roster refresh keeps its ordinary projection even when the raw
+    /// response cannot establish strict Rebirth proof. Admission uses only
+    /// the strict rows, never the permissive fallback.
+    func listResponse(timeout: TimeInterval) async throws -> DaemonResponse {
+        let response = try await rawRequest(.list(all: true), timeout: timeout)
+        guard response.success else { throw ClientError.daemonRefusal(response.command, response.error) }
+        return response
     }
 
     /// Attach to one live session and assemble its snapshot (whether streamed
@@ -560,75 +571,88 @@ public final class DaemonClient: @unchecked Sendable {
         _ command: DaemonCommand,
         timeout: TimeInterval = DaemonClient.requestTimeout
     ) async throws -> DaemonResponse {
+        let request = try register(command)
+        if !writeQueue.sync(execute: { writeAll(fd: request.fd, data: request.frame) }) {
+            failWrite(request)
+            metrics?.record(operation: request.operation, phase: .rpc, outcome: .writeFailed, started: request.started)
+            throw ClientError.connectionClosed
+        }
+        return try await waitForResponse(request, timeout: timeout)
+    }
+
+    /// A validated caller starts this synchronously on MainActor. Registration,
+    /// encoding and submission are one handoff; the socket write itself stays
+    /// off MainActor. The returned receipt can only await, not start, a prompt.
+    @MainActor
+    func dispatchRebirthPrompt(activeSessionId: String, message: String) throws -> RequestReceipt {
+        try Task.checkCancellation()
+        let request = try register(.prompt(
+            activeSessionId: activeSessionId, message: message, behavior: .followUp, queueIfBusy: true
+        ))
+        writeQueue.async { [self] in
+            // Hold a reference to this exact socket while using it. If it
+            // closed since handoff, do not write to a recycled descriptor.
+            let fd = queue.sync { closed ? -1 : dup(socketFD) }
+            guard fd >= 0 else {
+                failWrite(request)
+                return
+            }
+            defer { close(fd) }
+            if !writeAll(fd: fd, data: request.frame) { failWrite(request) }
+        }
+        return request
+    }
+
+    struct RequestReceipt: Sendable {
+        fileprivate let id: String
+        fileprivate let command: String
+        fileprivate let operation: DaemonRPCMetrics.Operation
+        fileprivate let started: ContinuousClock.Instant
+        fileprivate let frame: Data
+        fileprivate let fd: Int32
+        fileprivate let slot: PendingSlot
+    }
+
+    private func register(_ command: DaemonCommand) throws -> RequestReceipt {
         let operation = DaemonRPCMetrics.Operation(command: command)
         let started = ContinuousClock.now
-        let id: String
-        let envelopeLine: String
-        do {
-            (id, envelopeLine) = try queue.sync { () -> (String, String) in
-                nextRequestId += 1
-                let envelope = CommandEnvelope(
-                    id: "daemon_\(nextRequestId)",
-                    clientId: clientId,
-                    protocolVersion: negotiatedProtocolVersion,
-                    command: command
-                )
-                let data = try JSONEncoder().encode(envelope.json)
-                return (envelope.id, String(decoding: data, as: UTF8.self))
+        return try queue.sync {
+            guard !closed, socketFD >= 0 else {
+                metrics?.record(operation: operation, phase: .rpc, outcome: .connectionClosed, started: started)
+                throw ClientError.connectionClosed
             }
-        } catch {
-            metrics?.record(
-                operation: operation,
-                phase: .rpc,
-                outcome: .protocolError,
-                started: started
+            nextRequestId += 1
+            let envelope = CommandEnvelope(
+                id: "daemon_\(nextRequestId)", clientId: clientId,
+                protocolVersion: negotiatedProtocolVersion, command: command
             )
-            throw ClientError.connectionClosed
+            var frame: Data
+            do {
+                frame = try JSONEncoder().encode(envelope.json)
+            } catch {
+                metrics?.record(operation: operation, phase: .rpc, outcome: .protocolError, started: started)
+                throw ClientError.connectionClosed
+            }
+            frame.append(0x0A)
+            let slot = PendingSlot()
+            pending[envelope.id] = slot
+            return RequestReceipt(id: envelope.id, command: command.type, operation: operation,
+                                  started: started, frame: frame, fd: socketFD, slot: slot)
         }
-        var frame = Data(envelopeLine.utf8)
-        frame.append(0x0A)
+    }
 
-        let slot = PendingSlot()
-        // Only the slot registration runs on the serial queue; the write
-        // itself runs on the dedicated write queue, so a stalled daemon (a
-        // socket whose buffer is full) cannot also block event dispatch and
-        // every other caller of the queue, while whole lines still reach the
-        // socket one at a time (#60).
-        let fd: Int32
-        do {
-            fd = try queue.sync { () -> Int32 in
-                guard !closed, socketFD >= 0 else {
-                    throw ClientError.connectionClosed
-                }
-                pending[id] = slot
-                return socketFD
-            }
-        } catch {
-            metrics?.record(
-                operation: operation,
-                phase: .rpc,
-                outcome: .connectionClosed,
-                started: started
-            )
-            throw error
+    private func failWrite(_ request: RequestReceipt) {
+        queue.sync {
+            if pending[request.id] === request.slot { pending.removeValue(forKey: request.id) }
+            request.slot.resolve(.failure(WriteFailed()))
         }
-        if !writeQueue.sync(execute: { writeAll(fd: fd, data: frame) }) {
-            _ = queue.sync { () -> Bool in
-                if pending[id] === slot {
-                    pending.removeValue(forKey: id)
-                    return true
-                }
-                return false
-            }
-            metrics?.record(
-                operation: operation,
-                phase: .rpc,
-                outcome: .writeFailed,
-                started: started
-            )
-            throw ClientError.connectionClosed
-        }
+    }
 
+    func waitForResponse(_ request: RequestReceipt, timeout: TimeInterval) async throws -> DaemonResponse {
+        let operation = request.operation
+        let started = request.started
+        let id = request.id
+        let slot = request.slot
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             if let result = slot.take() {
@@ -645,10 +669,10 @@ public final class DaemonClient: @unchecked Sendable {
                     metrics?.record(
                         operation: operation,
                         phase: .rpc,
-                        outcome: .connectionClosed,
+                        outcome: error is WriteFailed ? .writeFailed : .connectionClosed,
                         started: started
                     )
-                    throw error
+                    throw error is WriteFailed ? ClientError.connectionClosed : error
                 }
             }
             if Date() >= deadline {
@@ -666,7 +690,7 @@ public final class DaemonClient: @unchecked Sendable {
                         outcome: .timeout,
                         started: started
                     )
-                    throw ClientError.requestTimeout(command.type)
+                    throw ClientError.requestTimeout(request.command)
                 }
                 // The slot was resolved concurrently; loop once more.
                 continue

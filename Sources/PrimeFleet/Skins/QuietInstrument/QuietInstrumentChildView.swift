@@ -76,7 +76,8 @@ struct QuietInstrumentChildPaneView: View {
                     spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
                     onOpenSpawnLine: viewModel.openSpawnLine,
                     leadingCardText: node.taskText,
-                    focusState: context.focusState
+                    focusState: context.focusState,
+                    rebirthDialog: context.rebirthDialog
                 )
             }
         } else {

@@ -1,6 +1,6 @@
 # Status line
 
-The compact metadata and control bar beneath the composer showing the selected session's model, thinking level, Agent Effort, activity detail, subagent count, heartbeats, queue counts, context usage, and `/btw` toggle.
+The compact metadata and control bar beneath the composer showing the selected session's model, thinking level, Agent Effort, activity detail, subagent count, heartbeats, queue counts, rebirth request button, context usage, and `/btw` toggle.
 
 | | |
 |---|---|
@@ -10,16 +10,18 @@ The compact metadata and control bar beneath the composer showing the selected s
 
 ## 1. Purpose and boundaries
 
-- Owns: status line item list and display formats, `ctx` warning threshold (>= 80%), 250 ms hover bubble and native fallback tooltip, `⑂` item forms/colors/tooltip, heartbeat readout and read-only popover, model/thinking/Agent Effort menus, context-window shrink warning dialog, and read-only thinking labels.
+- Owns: status line item list and display formats, `ctx` warning threshold (>= 80%), 250 ms hover bubble and native fallback tooltip, `⑂` item forms/colors/tooltip, heartbeat readout and read-only popover, model/thinking/Agent Effort menus, context-window shrink warning dialog, read-only thinking labels, and the Rebirth request item (placement, appearance, warning-color sharing, eligibility visibility, confirmation dialog, request status display, and narrow-layout behavior).
 - Does not own: daemon `set_model`, `set_thinking_level`, `get_session_stats`, and `heartbeats_changed` refresh contracts → [Session controls](../system/session-controls.md).
 - Does not own: Agent Effort defaults, provenance, conversion promotion, and thinking-level sync → [Agent Effort](../system/agent-effort.md).
 - Does not own: Side Question mode toggle behavior → [Side questions](side-questions.md).
 - Does not own: subagent tree construction and failure tracking → [Subagents](../system/subagents.md).
+- Does not own: Rebirth request delivery, guarded prompt, busy predicate, and final admission → [Sending](../system/sending.md).
+- Does not own: strict Rebirth identity proof and Rebirth request-state lifetime → [Identity](../system/identity.md).
 
 ## 2. Model
 
 ```
-[Model ▾] [Thinking ▾] [⚡ Interactive ▾]  running tools  [⑂ 2]  [cron]  queued  ctx 103k / 300k (34%)  [/btw]
+[/btw]  [Model ▾]  [Thinking ▾]  [⚡ Balanced ▾]  [cron]  Rebirth  ctx 103k / 300k (34%)
 ```
 
 Items that are false or empty are omitted.
@@ -33,6 +35,7 @@ Items that are false or empty are omitted.
 | Subagents (`⑂`) | `⑂ N` (running, accent), `⑂ M idle` (none running, secondary text), `⑂ 0` (dim) | Click toggles [Inspector](inspector.md) | Retained while root is offline if root has children; unopened failure tints `⑂` red (takes precedence) |
 | Heartbeats / cron | One active job: label + schedule when known; multiple jobs: count | Click opens read-only popover listing active jobs | Includes agent-owned heartbeats not flagged by the roster |
 | Queued messages | Queued count plus steering / follow-up counts | Read-only | Shown when nonzero |
+| Rebirth | Plain native button `Rebirth`, small text chip at the same scale and padding as other status controls | Click opens the rebirth confirmation dialog | Placed immediately before `ctx`; shown for an eligible selected active bot only; ink-3 when quiet, palette amber alongside `ctx` at the shared warning threshold; not presented in production until the rebirth production gate clears (see Edge cases); VoiceOver label `Rebirth <name>`, hint `Opens a confirmation dialog` |
 | Context (`ctx`) | `ctx 103k / 300k (34%)` | Non-interactive hover bubble (~250 ms) | Warning color at `>= 80%` of window; hidden when daemon omits stats; cumulative tokens/cost never shown inline |
 | `/btw` toggle | `/btw` button | Click toggles [Side questions](side-questions.md) | Slate-teal when active, muted when inactive ([Visual design](visual-design.md)) |
 
@@ -47,6 +50,11 @@ Items that are false or empty are omitted.
 | Thinking read-only | Fixed thinking (`always on`), off-only (`none`), routing alias (`backend decides`), or no levels available (`unknown`) | Non-menu label; if multiple levels are selectable but `off` is not, indicates `always on` without offering an off choice | Model changes to one with selectable levels |
 | Model shrink confirmation | Model switch requires confirmation ([Session controls](../system/session-controls.md)) | Warning dialog naming both sizes before proceeding | User confirms or cancels |
 | Heartbeat popover open | User clicks the heartbeat item | Read-only popover listing active jobs ([Session controls](../system/session-controls.md)) | Popover dismissed |
+| Rebirth item shown | Selected row is an eligible active bot: strict identity proof holds ([Identity](../system/identity.md)), the target is not busy ([Sending](../system/sending.md)), and no Rebirth request is in flight for its durable ID | Quiet `Rebirth` button immediately before `ctx` | Any eligibility condition fails, a request for the durable ID is already in flight, or the row is replaced |
+| Rebirth item hidden | No selection, target offline/attaching/busy, non-bot projected row, retired/history/child view, or a request already in flight for the durable ID | Item not shown; while a request is in flight only its scoped status shows, never an actionable button | Eligibility re-established |
+| Rebirth confirmation dialog | User clicks the Rebirth item | Native modal alert or sheet titled `Ask <name> to start a rebirth?` with body `This asks the bot to start a fresh session with the same name. If it completes, the old session ends and its history is kept. A completed rebirth cannot be undone.` and actions `Cancel` and `Ask to Rebirth` (destructive, not default); scoped to the originating bot; rechecks eligibility and identity at presentation even if the button was previously visible | Cancel, Esc, or explicit Confirm; a selection or identity change closes the dialog without dispatching (zero prompts sent) |
+| Rebirth request status | User explicitly confirms the dialog | Scoped status on the original bot: `Requesting rebirth…` during delivery, `Rebirth requested…` if accepted, or `Delivery not confirmed; check this conversation.` when delivery is unknown | Status changes according to [Sending](../system/sending.md) |
+| Rebirth request not sent | Delivery outcome is proven non-dispatch or non-admission ([Sending](../system/sending.md)) | Scoped status `Rebirth request not sent.` on the original bot; the request guard is released and the item is actionable again for a new explicit confirmation — no automatic retry | User explicitly confirms again, or eligibility is lost |
 
 ## 4. Interactions and contracts
 
@@ -58,6 +66,8 @@ Items that are false or empty are omitted.
 | Hover `⑂` item | Subagent toggle visible | Tooltip lists running and idle totals with up to five names each, a `+M more` suffix if needed, the unopened failure notice when applicable, and the panel shortcut (`Cmd+Option+I`) |
 | Click `⑂` item | Root session selected | Toggles the [Inspector](inspector.md) without stealing composer focus |
 | Click heartbeat item | Active heartbeats present | Opens read-only heartbeat popover and triggers refresh |
+| Click Rebirth item | Item shown | Opens the rebirth confirmation dialog; sends nothing |
+| Activate `Ask to Rebirth` | Dialog open; explicit click or focused native keyboard / VoiceOver activation | Claims the request and dispatches it through [Sending](../system/sending.md). `Return` on initial presentation cancels or does nothing and never dispatches; `Esc` cancels with zero prompts; focus alone never dispatches |
 
 ## 5. Edge cases and invariants
 
@@ -65,6 +75,11 @@ Items that are false or empty are omitted.
 - **Older daemons**: optional stats fields degrade cleanly — missing context stats simply hide `ctx` and expose totals via the native fallback tooltip.
 - **Switch policy**: confirmation thresholds, unknown-size handling, non-destructive thinking switches, and post-switch refreshes are owned by [Session controls](../system/session-controls.md).
 - **Thinking override independence**: owned by [Agent Effort](../system/agent-effort.md).
+- **Rebirth production gate**: the Rebirth item and its request path are hard-disabled in production at both layers — the item is not presented, and final admission refuses the request even if reached — until the bot-side rebirth procedure this request delegates to is corrected and verified by that procedure's owner, including an isolated handoff verification. Production never opts in; only an isolated demo environment or unit tests exercise the full flow against fixtures ([Sending](../system/sending.md)).
+- **Rebirth warning color**: the item shares the `ctx` warning threshold (the displayed, rounded whole percent, `>= 80%`); at or above it the button and `ctx` both use palette amber, never red. Missing stats hide only `ctx` and keep the native totals fallback tooltip; an otherwise eligible button stays quiet in that trailing group.
+- **Rebirth stats binding**: the warning color follows the current attachment's context stats; stale results are cleared or ignored when the attachment or session is replaced, including under the same row key.
+- **Rebirth narrow layout**: `Rebirth` and `ctx` stay unbroken, untruncated, and accessible. When the trailing group no longer fits at roughly 300 pt of actual composer width (measured after sidebar, inspector, and padding), the pair moves to a compact second control line ahead of any metadata that would squeeze their width. No whole-window breakpoint, no icon-only fallback, no larger window minimum, and no change to today's layout when there is no Rebirth item; existing controls and the `ctx` tooltip are preserved.
+- **Rebirth accessibility and keys**: no global shortcut and no custom Tab stop; native Full Keyboard Access and VoiceOver reach the button and both dialog actions ([Keyboard](keyboard.md)). The dialog is a native modal (alert or sheet), scoped to the originating bot: global shortcuts and local key monitors stay inert behind it, any monitor path not natively blocked is covered by the shared modal guard (including quick search and composer activation), a selection or identity change closes it without dispatching, and focus is restored on dismissal without triggering any action.
 
 ## 6. Unshipped approved targets
 
@@ -80,3 +95,5 @@ Items that are false or empty are omitted.
 - [Session controls](../system/session-controls.md) — daemon commands, stats fetch cadence, and heartbeat refresh.
 - [Agent Effort](../system/agent-effort.md) — tier defaults, provenance, and thinking sync.
 - [Subagents](../system/subagents.md) — tree counts and unopened failure state.
+- [Sending](../system/sending.md) — rebirth request delivery, guarded prompt, busy predicate, and final admission.
+- [Identity](../system/identity.md) — strict rebirth identity proof and rebirth request-state lifetime.

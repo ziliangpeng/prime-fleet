@@ -89,6 +89,17 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 - **No `File › New Window`**: removed so `Cmd+N` belongs to New Session alone.
 - **No `Edit › Find` collision**: Edit menu has no Find items, leaving `Cmd+E` free for `Sidebar › Switch List` and `Cmd+F` free for `Sidebar › Find Bot or Session…`.
 - **No Esc-to-close inspector**: `Esc` never closes the inspector.
+- **No Rebirth shortcut**: the status-line Rebirth item has no global shortcut and no custom Tab
+  stop; its confirmation dialog relies on native Cancel/`Esc` behavior and the unchanged global
+  modal conditions in the registry above ([Status line](status-line.md)).
+- **Rebirth Tab delegation**: while a Rebirth button is visible in the status line and System
+  Settings › Keyboard › Keyboard navigation is enabled, `Tab` / `Shift+Tab` are delegated to the
+  native key-view loop — started directly from the composer so a text editor never swallows the
+  key — so the button participates through the native loop with no custom stop, and the custom
+  Space/Return handling for focused voice and activity-trace controls is off in that mode (native
+  button activation applies). The custom focus cycle above applies unchanged in every other case,
+  Accessibility Full Keyboard Access traversal is left to the OS, and the rebirth dialog blocks
+  the main-window key and mouse monitors while open.
 
 ## 6. Unshipped approved targets
 

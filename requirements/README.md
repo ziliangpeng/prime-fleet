@@ -69,7 +69,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [ui/composer/popovers.md](ui/composer/popovers.md) | Slash command popover and bot mention popover |
 | [ui/voice.md](ui/voice.md) | Mic and Stop control, recording strip, clip bubble states |
 | [ui/side-questions.md](ui/side-questions.md) | BTW mode entry/exit, inline card, inspector tab, responsive layouts |
-| [ui/status-line.md](ui/status-line.md) | Status items and formats, menus, tooltips, heartbeat popover |
+| [ui/status-line.md](ui/status-line.md) | Status items and formats, menus, tooltips, heartbeat popover, rebirth request button and dialog |
 | [ui/inspector.md](ui/inspector.md) | Responsive inspector placement, top height bounds, tabs, resize, visibility |
 | [ui/inspector/subagent-tree.md](ui/inspector/subagent-tree.md) | Subagent tree rows, header counts, quiet-children disclosure, filter, tree keys |
 | [ui/keyboard.md](ui/keyboard.md) | Global shortcut registry, menus, focus cycle, Esc precedence |
@@ -85,7 +85,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [system/identity.md](system/identity.md) | Keys per list, rebirth, rename, provisional rekey, identity and lifetime table |
 | [system/persistence.md](system/persistence.md) | `state.json` schema, defaults, migration, atomic writes |
 | [system/conversation-model.md](system/conversation-model.md) | Snapshot and live events to transcript items, effort-line stripping, spawn line sources |
-| [system/sending.md](system/sending.md) | Wire command, send mode, pending tracking, identity rules, wake-then-send |
+| [system/sending.md](system/sending.md) | Wire command, send mode, pending tracking, identity rules, wake-then-send, rebirth request delivery |
 | [system/waking.md](system/waking.md) | Dwell wake state machine, wake path, failure rule |
 | [system/session-lifecycle.md](system/session-lifecycle.md) | Create, retire, reinstate, archive, restore; the single roster write |
 | [system/session-controls.md](system/session-controls.md) | Model and thinking switch policy, stats, heartbeats, command catalog |

@@ -9,8 +9,9 @@ import FleetCore
 /// A local `NSEvent` monitor for `.keyDown` sees each key event before
 /// `sendEvent` dispatches it, so the cycle works even while the composer
 /// `NSTextView` has focus (AppKit's key-view loop never claims the Tab) and
-/// regardless of System Settings "Keyboard navigation" (Full Keyboard
-/// Access) — the monitor, not AppKit focus, owns the cycle. Ctrl+Tab (the
+/// regardless of System Settings "Keyboard navigation". The native key
+/// loop instead owns Tab when a Rebirth button is visible and Keyboard
+/// navigation is enabled, so the button needs no custom stop. Ctrl+Tab (the
 /// sidebar list toggle, #24) and any Cmd/Option combination pass through
 /// untouched, as does Tab while the composer's slash/mention popover is
 /// open or an input method has marked text: those keep their existing
@@ -50,13 +51,16 @@ final class FocusCycleKeyMonitor {
         activateVoiceButton: () -> Void,
         voiceInputState: () -> VoiceInputState,
         cancelVoiceRecordingIfActive: () -> Bool,
-        exitSideQuestionIfActive: () -> Bool = { false }
+        exitSideQuestionIfActive: () -> Bool = { false },
+        rebirthDialog: RebirthDialog? = nil,
+        hasRebirthButton: () -> Bool = { false }
     ) -> Bool {
         // Only while the app's main window itself is key and free of any
         // sheet or modal session (the New Session sheet, alerts, the retire
         // dialog): a sheet or alert becomes the key window in place of the
         // main window, so the guard below keeps their Tab behavior intact.
-        guard let window = NSApp.keyWindow,
+        guard rebirthDialog?.blocksMainWindow != true,
+            let window = NSApp.keyWindow,
             window === NSApp.mainWindow,
             window.attachedSheet == nil,
             NSApp.modalWindow == nil
@@ -75,6 +79,7 @@ final class FocusCycleKeyMonitor {
         let textViewResponder = window.firstResponder as? NSTextView
         let isOtherActiveTextResponder = composerTextView == nil
             && textViewResponder.map { $0.isEditable || $0.selectedRange().length > 0 } == true
+        let usesNativeTab = hasRebirthButton() && NSApp.isFullKeyboardAccessEnabled
         let current: AppFocusTarget?
         if composerTextView != nil {
             current = .composer
@@ -129,6 +134,20 @@ final class FocusCycleKeyMonitor {
             }
             if (current == .composer || composerTextView != nil) && focusState.isComposerPopoverOpen {
                 return false
+            }
+            // Leave the Rebirth button in the native key loop, not the
+            // custom Tab cycle. A text editor would consume the native Tab
+            // as text, so start the native focus move from it directly.
+            if usesNativeTab {
+                focusState.clearVoiceButtonFocus()
+                focusState.clearActivityTraceFocus()
+                guard composerTextView != nil else { return false }
+                if tab == .plain {
+                    window.selectNextKeyView(nil)
+                } else {
+                    window.selectPreviousKeyView(nil)
+                }
+                return true
             }
             let composer = hasComposer()
             let sidebar = hasSidebar()
@@ -241,14 +260,14 @@ final class FocusCycleKeyMonitor {
         // Space (49) or Return (36) on the mic button: start a recording, or
         // stop the running one, transcribe, and auto-send. Swallowed so AppKit
         // never scrolls or activates the button a second time (issue #123).
-        if current == .voiceButton, keyCode == 49 || keyCode == 36 {
+        if !usesNativeTab, current == .voiceButton, keyCode == 49 || keyCode == 36 {
             activateVoiceButton()
             return true
         }
         // Space (49) or Return (36) on a focused activity trace button: toggle
         // that group or row reliably even with Full Keyboard Access off
         // (issue #242).
-        if current == .activityTrace,
+        if !usesNativeTab, current == .activityTrace,
            let control = focusState.focusedActivityTraceControl,
            keyCode == 49 || keyCode == 36
         {
@@ -296,6 +315,8 @@ final class FocusCycleKeyMonitor {
         hasQuickReply: @escaping () -> Bool = { false },
         activateVoiceButton: @escaping () -> Void,
         voiceInputState: @escaping () -> VoiceInputState,
+        rebirthDialog: RebirthDialog? = nil,
+        hasRebirthButton: @escaping () -> Bool = { false },
         cancelVoiceRecordingIfActive: @escaping () -> Bool,
         exitSideQuestionIfActive: @escaping () -> Bool = { false }
     ) {
@@ -320,7 +341,9 @@ final class FocusCycleKeyMonitor {
                     activateVoiceButton: activateVoiceButton,
                     voiceInputState: voiceInputState,
                     cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive,
-                    exitSideQuestionIfActive: exitSideQuestionIfActive
+                    exitSideQuestionIfActive: exitSideQuestionIfActive,
+                    rebirthDialog: rebirthDialog,
+                    hasRebirthButton: hasRebirthButton
                 )
             }
             return swallow ? nil : event
@@ -333,7 +356,8 @@ final class FocusCycleKeyMonitor {
         // after genuine focus loss (issue #242).
         tokens.mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
             MainActor.assumeIsolated {
-                if event.window === NSApp.mainWindow {
+                if rebirthDialog?.blocksMainWindow != true,
+                   event.window === NSApp.mainWindow {
                     if focusState.activeTraceFocus != nil {
                         focusState.clearActivityTraceFocus()
                     }

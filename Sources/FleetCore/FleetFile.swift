@@ -96,8 +96,28 @@ public struct FleetFile: Sendable {
     /// throws `FleetFileError.unreadable` so the caller can keep its last
     /// good roster instead of silently showing an empty fleet (requirements/system/roster.md).
     public func load() throws -> [FleetEntry] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        guard let data = try? Data(contentsOf: url) else {
+        try readRoster()?.entries ?? []
+    }
+
+    /// Preserve raw entries for strict identity checks before sidebar projection.
+    /// Missing isn't authoritative; an explicitly empty `bots` array is.
+    func readRoster() throws -> (rows: [JSONValue], entries: [FleetEntry])? {
+        guard let value = try readValue(), let bots = value["bots"]?.arrayValue else { return nil }
+        return (bots, Self.entries(bots, labels: value["labels"]?.objectValue ?? [:]))
+    }
+
+    /// The final admission needs the raw entries only, not the sidebar projection.
+    func readRosterRows() throws -> [JSONValue]? {
+        try readValue()?["bots"]?.arrayValue
+    }
+
+    private func readValue() throws -> JSONValue? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        } catch {
             throw FleetFileError.unreadable("cannot read the file (permissions?)")
         }
         let value: JSONValue
@@ -106,11 +126,14 @@ public struct FleetFile: Sendable {
         } catch {
             throw FleetFileError.unreadable("not valid JSON")
         }
-        guard let bots = value["bots"]?.arrayValue else {
+        guard value["bots"]?.arrayValue != nil else {
             throw FleetFileError.unreadable("no \"bots\" array")
         }
-        let labelDefinitions = value["labels"]?.objectValue ?? [:]
-        return bots.compactMap { bot in
+        return value
+    }
+
+    private static func entries(_ bots: [JSONValue], labels labelDefinitions: [String: JSONValue]) -> [FleetEntry] {
+        bots.compactMap { bot in
             guard let name = bot["name"]?.stringValue, !name.isEmpty,
                 let sessionId = bot["sessionId"]?.stringValue, !sessionId.isEmpty
             else { return nil }

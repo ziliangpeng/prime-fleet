@@ -176,10 +176,16 @@ public protocol SessionLister: Sendable {
     func listSessions() async throws -> [DaemonSessionInfo]
 }
 
+/// An optional internal extension for listers that actually have wire evidence.
+/// A projected test/custom lister cannot synthesize safety proof from defaults.
+protocol RawSessionLister: SessionLister {
+    func listSessionRows() async throws -> (rows: [DaemonSessionInfo], raw: [JSONValue]?)
+}
+
 /// The production lister: discover the daemon socket, connect, `list`,
 /// disconnect — one short-lived connection per refresh, exactly like a
 /// terminal client running `prime-agent list --json`.
-public struct DaemonSessionLister: SessionLister {
+public struct DaemonSessionLister: RawSessionLister {
     /// The `prime-agent` executable used for socket discovery
     /// (`$PRIME_FLEET_CLI` overrides; tests use a fake).
     public let cliPath: String
@@ -201,6 +207,10 @@ public struct DaemonSessionLister: SessionLister {
     }
 
     public func listSessions() async throws -> [DaemonSessionInfo] {
+        try await listSessionRows().rows
+    }
+
+    func listSessionRows() async throws -> (rows: [DaemonSessionInfo], raw: [JSONValue]?) {
         // Issue #71: discovery runs `prime-agent status --json` and blocks in
         // `waitUntilExit()`, and the client handshake blocks its thread; both
         // ran on the Swift cooperative pool, stalling other async work every
@@ -236,8 +246,9 @@ public struct DaemonSessionLister: SessionLister {
         // `all` so saved and draft sessions are included too: the Sessions
         // sidebar list needs them (#24). Online-ness is derived per row from
         // `workerState`, not from list presence.
-        return try await client.listSessions(all: true, timeout: listTimeout)
-            .compactMap(DaemonSessionInfo.init(value:))
+        let response = try await client.listResponse(timeout: listTimeout)
+        let rows = response.data?["sessions"]?.arrayValue ?? []
+        return (rows.compactMap(DaemonSessionInfo.init(value:)), response.strictSessionRows)
     }
 }
 
@@ -339,6 +350,152 @@ public func mergeSessions(
     return entries
 }
 
+/// Rebirth uses the raw identity, activity and queue fields, not sidebar or tree defaults.
+struct RebirthEvidence: Equatable, Sendable {
+    let fleetRows: [JSONValue]
+    let daemonRows: [JSONValue]
+
+    private struct BotIdentity {
+        let name: String
+        let sessionId: String
+    }
+
+    private var activeBots: [BotIdentity]? {
+        var names: Set<String> = []
+        var ids: Set<String> = []
+        var active: [BotIdentity] = []
+        for row in fleetRows {
+            guard let name = Self.nonblank(row["name"]), let id = Self.nonblank(row["sessionId"]),
+                let status = row["status"]?.stringValue, status == "active" || status == "retired",
+                names.insert(name).inserted, ids.insert(id).inserted
+            else { return nil }
+            if status == "active" { active.append(BotIdentity(name: name, sessionId: id)) }
+        }
+        return active
+    }
+
+    /// A malformed roster cannot establish that a durable guard is obsolete.
+    var activeDurableIDs: Set<String>? { activeBots.map { Set($0.map(\.sessionId)) } }
+
+    func idleRoot(name: String, sessionId: String, activeSessionId: String) -> DaemonSessionInfo? {
+        guard activeBots?.contains(where: { $0.name == name && $0.sessionId == sessionId }) == true,
+            Self.nonblank(.string(activeSessionId)) != nil
+        else { return nil }
+
+        let ids: Set<String> = [sessionId, activeSessionId]
+        var root: ListedSession?
+        var childrenByPath: [String: [ListedSession]] = [:]
+        for value in daemonRows {
+            guard let row = ListedSession(value) else { return nil }
+            if let parent = row.parent { childrenByPath[parent, default: []].append(row) }
+            guard row.activeId.map(ids.contains) == true || row.durableId.map(ids.contains) == true else { continue }
+            // A distinct saved root may share the durable ID. A colliding child,
+            // a reused live ID, or a second live candidate is not a saved alias.
+            if !row.live, row.isRoot, row.durableId == sessionId, row.activeId != activeSessionId {
+                continue
+            }
+            guard root == nil, row.live, row.isRoot, row.activeId == activeSessionId, row.durableId == sessionId
+            else { return nil }
+            root = row
+        }
+        guard let root, root.isIdle, let rootFile = root.file else { return nil }
+        var pending = [(path: rootFile, depth: Int64(0))]
+        var visitedFiles: Set<String> = []
+        while let parent = pending.popLast() {
+            guard visitedFiles.insert(parent.path).inserted else { return nil }
+            for child in childrenByPath[parent.path] ?? [] {
+                guard child.depth > parent.depth, child.depth - parent.depth == 1,
+                    child.isIdle, let childFile = child.file
+                else { return nil }
+                pending.append((path: childFile, depth: child.depth))
+            }
+        }
+        return DaemonSessionInfo(value: root.raw)
+    }
+
+    private static func nonblank(_ value: JSONValue?) -> String? {
+        guard let text = value?.stringValue, !text.isEmpty,
+            text == text.trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return nil }
+        return text
+    }
+
+    private struct ListedSession {
+        let raw: JSONValue
+        let activeId: String?
+        let durableId: String?
+        let file: String?
+        let parent: String?
+        let depth: Int64
+        let live: Bool
+        var isRoot: Bool { depth == 0 }
+
+        init?(_ raw: JSONValue) {
+            // Validate before projecting: missing depth and malformed fields
+            // must not turn into a root or an offline alias by default.
+            guard case let .int(depth) = raw["rlmDepth"], depth >= 0,
+                raw["workerState"] == nil || RebirthEvidence.nonblank(raw["workerState"]) != nil,
+                ["activeSessionId", "sessionId", "sessionFile", "parentSessionPath",
+                 "rlmChildId", "runtimeKind"].allSatisfy({ key in
+                    raw[key] == nil || raw[key] == .null || RebirthEvidence.nonblank(raw[key]) != nil
+                 })
+            else { return nil }
+            let activeId = RebirthEvidence.nonblank(raw["activeSessionId"])
+            let durableId = RebirthEvidence.nonblank(raw["sessionId"])
+            let parent = RebirthEvidence.nonblank(raw["parentSessionPath"])
+            let childId = RebirthEvidence.nonblank(raw["rlmChildId"])
+            let file = RebirthEvidence.nonblank(raw["sessionFile"])
+            let runtimeKind = raw["runtimeKind"]?.stringValue
+            let live = RebirthEvidence.nonblank(raw["workerState"]) != nil
+            guard activeId != nil || durableId != nil else { return nil }
+            if live {
+                guard activeId != nil, durableId != nil, file != nil, raw["lifecycle"] == .string("live")
+                else { return nil }
+            }
+            if depth == 0 {
+                guard parent == nil, childId == nil, runtimeKind == nil || runtimeKind == "top-level"
+                else { return nil }
+            } else {
+                guard parent != nil, file != nil, runtimeKind == nil || runtimeKind == "subagent"
+                else { return nil }
+            }
+            self.raw = raw
+            self.activeId = activeId
+            self.durableId = durableId
+            self.file = file
+            self.parent = parent
+            self.depth = depth
+            self.live = live
+        }
+
+        var isIdle: Bool {
+            if live {
+                // The public fixtures use `running` for a loaded process,
+                // not as an activity value. Unknown worker states prove nothing.
+                guard raw["workerState"] == .string("ready") || raw["workerState"] == .string("running")
+                else { return false }
+            }
+            if live || (raw["activity"] != nil && raw["activity"] != .null) {
+                guard raw["activity"] == .string("idle") else { return false }
+            }
+            let label = raw["statusLabel"]
+            guard label == nil || label == .null || (!isRoot && !live && label == .string("failed"))
+            else { return false }
+            if let task = raw["taskState"], task != .null {
+                guard !isRoot, ["completed", "cancelled", "error"].contains(task.stringValue ?? "")
+                else { return false }
+            }
+            let flags = ["isStreaming", "isRunningTools", "isBashRunning", "isCompacting",
+                         "isQuotaParked", "hasRunningSubagents"]
+            guard flags.allSatisfy({ raw[$0] == .bool(false) || (!live && raw[$0] == nil) }) else { return false }
+            guard let actions = raw["sessionActions"] else { return !live }
+            return actions["queuedCount"] == .int(0)
+                && actions["steering"] == .array([])
+                && actions["followUps"] == .array([])
+        }
+    }
+}
+
 /// What one refresh produced, and what went wrong if anything did.
 public struct RosterSnapshot: Equatable, Sendable {
     public let bots: [SidebarEntry]
@@ -352,6 +509,8 @@ public struct RosterSnapshot: Equatable, Sendable {
     /// The daemon's raw `list` rows, subagents included: the source of the
     /// subagent tree panel (issue #50). Retained when a failure reuses known rows.
     public let rawSessions: [DaemonSessionInfo]
+    /// Safety evidence from this refresh only, never from a last-good fallback.
+    var rebirthEvidence: RebirthEvidence?
     /// Renames the current roster implies (requirements/system/identity.md); the caller migrates its
     /// state records with `AppState.applyRenames`.
     public let renames: [Rename]
@@ -435,15 +594,22 @@ public final class RosterService: @unchecked Sendable {
             requestOrder += 1
             return requestOrder
         }
-        let entries: [FleetEntry]
+        let fleet: (rows: [JSONValue], entries: [FleetEntry])?
         do {
-            entries = try fleetFile.load()
+            fleet = try fleetFile.readRoster()
         } catch {
             return keepLastGood(.fleetFileUnreadable(String(describing: error)), order: order)
         }
+        let entries = fleet?.entries ?? []
         let sessions: [DaemonSessionInfo]
+        let daemonRows: [JSONValue]?
         do {
-            sessions = try await lister.listSessions()
+            if let rawLister = lister as? any RawSessionLister {
+                (sessions, daemonRows) = try await rawLister.listSessionRows()
+            } else {
+                sessions = try await lister.listSessions()
+                daemonRows = nil
+            }
         } catch let error as DaemonDiscovery.DiscoveryError {
             // A missing CLI is a setup problem with its own fix, not a daemon
             // hiccup; surface it as such so the sidebar can say what to do (#34).
@@ -467,6 +633,9 @@ public final class RosterService: @unchecked Sendable {
             fetchedAt: Date(),
             rebornBotNames: Set(entries.lazy.filter { $0.isActive && !$0.previousSessionIds.isEmpty }.map(\.name))
         )
+        if let fleetRows = fleet?.rows, let daemonRows {
+            snapshot.rebirthEvidence = RebirthEvidence(fleetRows: fleetRows, daemonRows: daemonRows)
+        }
         snapshot.requestOrder = order
         snapshot.rowOrder = order
         lock.withLock {

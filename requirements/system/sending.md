@@ -12,17 +12,23 @@ tracking, session-identity guards, and wake-then-send for offline rows.
 ## 1. Purpose and boundaries
 
 - Owns: prompt wire command and delivery mode, local pending-send tracking by bubble ID,
-  provisional and live-only rekey of in-flight sends, rebirth isolation for send results, and
-  wake-then-send sequencing.
+  provisional and live-only rekey of in-flight sends, rebirth isolation for send results,
+  wake-then-send sequencing, and confirmed Rebirth request delivery (guarded prompt, busy
+  predicate, post-handshake final admission, delivery-mode and online-only exceptions, duplicate
+  admission, and outcome phases).
 - Does not own: composer key bindings, draft input, and error-line UI →
   [ui/composer.md](../ui/composer.md); dwell wake state machine → [waking](waking.md); Agent Effort
   wire prefixing and pre-send thinking updates → [agent-effort](agent-effort.md); pending bubble
-  reconciliation → [conversation-model](conversation-model.md).
+  reconciliation → [conversation-model](conversation-model.md); Rebirth item placement, eligibility
+  visibility, dialog copy, and request status wording → [ui/status-line.md](../ui/status-line.md);
+  strict Rebirth identity proof and request-state lifetime → [identity](identity.md).
 
 ## 2. Model
 
 Each local send is tracked by its pending bubble's ID, independently of the pending bubble's UI
 lifetime, bound to the original session identity (`sessionId` or provisional key) that initiated it.
+A confirmed Rebirth request reuses this pending-delivery path, tracked by the original durable
+identity plus its own single-request guard (see Interactions).
 
 ## 3. States and transitions
 
@@ -52,6 +58,76 @@ lifetime, bound to the original session identity (`sessionId` or provisional key
 
 - Sending to an offline row wakes it automatically and shows `waking…` while waiting to dispatch.
 
+### Rebirth requests
+
+- **One genuine user prompt on explicit confirmation.** Explicitly confirming the rebirth dialog
+  counts as a user-initiated send. The request is one plain non-slash user prompt through the
+  ordinary `prompt` pipeline with the standard Agent Effort prefix and preflight
+  ([agent-effort](agent-effort.md)); never `prime-agent send`, `append_custom_message`, a seeded
+  draft, or an automatic send. The prompt text is:
+
+  > Use the installed FleetOS fleet-bot Rebirth procedure on this current active root session only.
+  > First read the FleetOS lifecycle rules and verify that your durable session ID is the active
+  > FleetOS roster entry for this bot. If you cannot verify that, or if work would be interrupted,
+  > take no action and report why. Do not convert, create, rename, or stop anything as a fallback.
+  > If the installed Rebirth procedure is inconsistent or a step fails, stop the procedure and
+  > report the blocker; do not improvise or roll back.
+
+- **Delivery mode and online-only exception.** A Rebirth request sends with `streamingBehavior:
+  followUp` and `queueIfBusy: true` — a narrow exception to the ordinary `steer` mode, for this
+  request only. If work starts after final admission, the request queues behind the running turn
+  instead of steering into it. The request is online-only: an offline target is never woken and
+  never falls back to wake-then-send ([waking](waking.md)); a validation failure sends nothing.
+  `followUp` is not an atomic idle-only guarantee — other clients can act after the final read —
+  so the prompt itself tells the bot to re-verify identity and work before any lifecycle action;
+  this makes the request non-interrupting, not race-free.
+- **Busy predicate.** A Rebirth request requires a healthy matched identity plus affirmative idle
+  evidence; absent list activity or an unmatched or broken attachment blocks the request
+  instead of passing as idle. Busy means any evidence of work: live attached conversation
+  work; roster working/active flags (`isStreaming`, running tools or bash, compacting, quota
+  parked); root or descendant tree activity or advertised running descendants; any queued,
+  steering, or follow-up entries; a wake or local send with a pending main prompt in flight;
+  model or preflight admission already underway; a recording, transcription, voice send, or
+  running side-question target on this session; or an existing Rebirth request for the durable ID.
+  The roster-level working helper alone is not the predicate (an attached-idle status does not
+  override roster working flags here, and the helper omits the sources above), and an attach-time
+  activity snapshot is not a perpetual busy veto — busy is re-evaluated from current evidence. An
+  idle registered heartbeat, an unsent text draft, and saved unsent voice clips are not busy.
+- **Atomic claim.** On explicit confirmation, a single-use request token (bot name, durable ID,
+  live ID) is consumed and the in-memory request guard for the durable ID is claimed in one
+  main-actor transaction before the dialog dismisses or any task launches. A second activation or
+  a late dismissal callback cannot consume a claimed token, and the request is never retargeted by
+  name, row key, display label, or whatever row is selected after a suspension.
+- **Post-handshake final admission.** The request reuses the ordinary pending-delivery path with an
+  expected identity, online-only scope, no draft to restore, and the Rebirth delivery mode (never a
+  quick-reply path that resolves the current selection and wakes offline targets). A narrow
+  one-shot admission hook in the shared transport — after connection and `daemon_hello`,
+  immediately before the `prompt` write — revalidates the latest active roster and the unique
+  exact live root ([identity](identity.md)) with one read-only live list on the already connected
+  client plus a fresh read-only roster identity read off the main actor, and no silent fallback to
+  last-good evidence; missing or invalid status or queue information in that fresh evidence
+  blocks. That fresh list is also the source for root, descendant, and queue work evidence at
+  admission. Run ordinary Effort preflight against the captured identity, then after all awaits
+  re-check canonical Effort and model, selected identity, latest attached, roster, queue and local
+  activity and the request token on the main actor. Ignore only the request's own pending
+  bookkeeping, not competing sends. The final gate grants a one-time handoff to the off-main
+  socket writer synchronously in that same main-actor turn; there is no separate awaited call to
+  start sending after validation. A change after the handoff can still race the socket write.
+- **Outcome phases and request guard.** The shared transport carries the request's phase, not an
+  error string: `preHandshake` (connection setup), `preAdmission` (Effort or final local admission
+  before the prompt), `daemonRefusal` (a verified matching refusal that explicitly means not
+  admitted), `postDispatchUnknown` (partial write, cancellation, timeout, or lost response once
+  the `prompt` write is attempted), or `accepted`. Only proven non-dispatch or non-admission — a
+  pre-handshake failure, a `preAdmission` block, or a verified unadmitted refusal — or
+  authoritative removal or replacement of the active durable ID releases the guard and permits a
+  new explicit confirmation ([status line](../ui/status-line.md)); `accepted` and
+  `postDispatchUnknown` keep the request on the original identity with no auto-retry, no
+  timeout-as-success, and no parsing of assistant text. The guard is in-memory only (it cannot
+  dedupe other clients or app restarts) and is retained across ACK,
+  echo, turn end, worker unload or restart, transient roster failures, and tab movements; it never
+  transfers to a same-name replacement ([identity](identity.md)). There is no success toast: a
+  roster replacement is observed state, never proof this request caused it.
+
 ## 5. Edge cases and invariants
 
 - **Never `prime-agent send`:** `prime-agent send` is not used because it delivers an agent-to-agent
@@ -68,6 +144,11 @@ lifetime, bound to the original session identity (`sessionId` or provisional key
   the next roster replaces it with a single durable row for the same live worker.
 - **Rebirth isolation:** apply send completion state, draft restoration, and error lines only to the
   same session, never to a reborn bot replacement that reuses the row key.
+- **Rebirth requests send one prompt and nothing else:** no wake, `create`, `kill`, rename, delete,
+  or roster write; the rebirth itself is performed by the bot
+  ([session-lifecycle](session-lifecycle.md)). The request's pending bubble is ordinary send
+  bookkeeping, not the request guard. The production gate for this request path is owned by
+  [ui/status-line.md](../ui/status-line.md).
 
 ## 6. Unshipped approved targets
 
@@ -83,4 +164,6 @@ lifetime, bound to the original session identity (`sessionId` or provisional key
 - [agent-effort](agent-effort.md) — owns wire prefixing, conversion updates, and Target T4.
 - [conversation-model](conversation-model.md) — reconciles pending bubbles against transcript echoes.
 - [identity](identity.md) — defines session identity, rebirth, and provisional rekey lifetimes.
+- [session-lifecycle](session-lifecycle.md) — rebirth is requested, not performed by the app.
+- [ui/status-line.md](../ui/status-line.md) — Rebirth item visibility, confirmation dialog, and request status wording.
 - [ui/composer.md](../ui/composer.md) — triggers sends and renders restored drafts and error lines.

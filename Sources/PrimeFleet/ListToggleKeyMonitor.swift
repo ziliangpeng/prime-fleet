@@ -23,10 +23,12 @@ final class ListToggleKeyMonitor {
     }
 
     init(
+        rebirthDialog: RebirthDialog,
         toggle: @escaping () -> Void,
         reverseToggle: @escaping () -> Void
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard MainActor.assumeIsolated({ !rebirthDialog.blocksMainWindow }) else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let characters = event.charactersIgnoringModifiers
             let controlPressed = flags.contains(.control)

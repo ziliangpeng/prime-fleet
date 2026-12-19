@@ -17,6 +17,7 @@ Zero-token lifecycle operations for creating plain sessions, retiring and reinst
 - Does not own: `archivedSessionKeys` schema → [Persistence](persistence.md).
 - Does not own: new-session Agent Effort initialization → [Agent effort](agent-effort.md).
 - Does not own: voice clip retention → [Voice](voice.md).
+- Does not own: rebirth requests — a rebirth is requested from the live bot by a confirmed user prompt via [Sending](sending.md); the app never performs the bot-side rebirth procedure itself.
 
 ## 2. Model
 
@@ -66,6 +67,7 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 - **No deletion**: retiring a bot or archiving a session never deletes session files, bot files, or transcripts. Voice clip retention is managed separately ([Voice](voice.md)).
 - **Visibility-only recovery**: Reinstate, Restore, and Archive Undo restore list visibility only; they do not restart stopped workers or recover discarded pending UI state.
 - **Plain session boundary**: a newly created session is a normal non-bot session and is never added to `fleet.json`.
+- **Rebirth is not a lifecycle operation**: for a rebirth the app never creates, renames, or stops the bot's sessions, never edits the bot's state, pointer, or session files, and never writes the roster (the sole roster write remains Retire / Reinstate). A rebirth is requested from the live bot via one user prompt ([Sending](sending.md), [Status line](../ui/status-line.md)); the Retire/Reinstate roster-write and `kill` boundaries are unchanged by it.
 - **Best-effort `kill`**: an already-stopped worker during retire or archive is never treated as an error.
 
 ## 6. Unshipped approved targets
@@ -80,3 +82,4 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 - [Persistence](persistence.md) — `archivedSessionKeys` storage in `state.json`.
 - [Agent effort](agent-effort.md) — automatic `Interactive` default on new plain sessions.
 - [Invariants](../invariants.md) — session-file non-mutation invariant.
+- [Sending](sending.md) — the user-prompt rebirth request path (not an app-owned lifecycle operation).

@@ -15,6 +15,8 @@ struct SkinRootContext {
     /// The New Session flow (issue #27): a bespoke sidebar's "+" opens the
     /// options sheet through it.
     let newSessionFlow: NewSessionFlow
+    let rebirthDialog: RebirthDialog
+    let showRebirthConfirmation: () -> Void
     /// App-lifetime Command-key tracker for the sidebar's Cmd+1…9 badges
     /// (owned by `AppRuntime`, #62).
     let commandKeyMonitor: CommandKeyMonitor
@@ -64,12 +66,14 @@ struct SkinRootContext {
     /// Creates a session right away in the home directory with the daemon
     /// default model (issue #49): the "+" button's click action.
     func startNewSession() {
+        guard !rebirthDialog.blocksMainWindow else { return }
         newSessionFlow.quickCreate(viewModel: viewModel)
     }
 
     /// Opens the New Session options sheet (issue #27): the "+" button's
     /// Option-click action.
     func presentNewSessionOptions() {
+        guard !rebirthDialog.blocksMainWindow else { return }
         newSessionFlow.present()
     }
 }

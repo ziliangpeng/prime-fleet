@@ -15,10 +15,17 @@ private struct QuickSearchPriorFocus {
     weak var firstResponder: NSResponder?
 }
 
+private struct RebirthSelectionIdentity: Equatable {
+    let row: SidebarEntryID
+    let sessionID: String
+    let liveID: String?
+}
+
 struct MainWindowView: View {
     let viewModel: FleetViewModel
     @Bindable var newSessionFlow: NewSessionFlow
     @Bindable var quickSearchFlow: QuickSearchFlow
+    @Bindable var rebirthDialog: RebirthDialog
     /// App-lifetime Command-key tracker for the sidebar's shortcut badges
     /// (owned by `AppRuntime`, #62).
     let commandKeyMonitor: CommandKeyMonitor
@@ -53,6 +60,8 @@ struct MainWindowView: View {
         SkinRootContext(
             viewModel: viewModel,
             newSessionFlow: newSessionFlow,
+            rebirthDialog: rebirthDialog,
+            showRebirthConfirmation: showRebirthConfirmation,
             commandKeyMonitor: commandKeyMonitor,
             voiceClipPlayer: voiceClipPlayer,
             focusState: focusState,
@@ -63,7 +72,7 @@ struct MainWindowView: View {
     var body: some View {
         QuietInstrumentRootView(context: rootContext)
             .frame(minWidth: 740, minHeight: 480)
-            .overlay { TranscriptQuoteOverlay(viewModel: viewModel) }
+            .overlay { TranscriptQuoteOverlay(viewModel: viewModel, rebirthDialog: rebirthDialog) }
             .overlay {
                 if quickSearchState.isPresented {
                     QuickSearchOverlayView(
@@ -80,6 +89,17 @@ struct MainWindowView: View {
         .environment(\.transcriptWorkingDirectory, viewModel.transcriptWorkingDirectory)
         .sheet(isPresented: $newSessionFlow.isPresented) {
             NewSessionSheetView(viewModel: viewModel, flow: newSessionFlow)
+        }
+        .sheet(isPresented: $rebirthDialog.isPresented, onDismiss: {
+            rebirthDialog.dismiss(on: viewModel)
+        }) {
+            if let confirmation = rebirthDialog.confirmation {
+                RebirthConfirmationSheet(
+                    name: confirmation.name,
+                    onCancel: { rebirthDialog.isPresented = false },
+                    onConfirm: { rebirthDialog.confirm(on: viewModel) }
+                )
+            }
         }
         // Whenever the `@FocusState` moves to the composer or the sidebar
         // (programmatic focus, a mouse click on another control, Esc in the
@@ -113,6 +133,9 @@ struct MainWindowView: View {
             let target: AppFocusTarget? = hasComposer ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil)
             appFocus = target
             focusState.appFocus = target
+        }
+        .onChange(of: rebirthSelectionIdentity) { _, _ in
+            if rebirthDialog.isPresented { rebirthDialog.isPresented = false }
         }
         // The mic button disappears with the composer: a subagent child
         // view (issue #51) or no selection must clear its focus flag, or a
@@ -158,6 +181,12 @@ struct MainWindowView: View {
             focusState.isQuickSearchOpen = false
             quickSearchFlow.isPresented = false
         }
+    }
+
+    private var rebirthSelectionIdentity: RebirthSelectionIdentity? {
+        guard !viewModel.isViewingSubagentChild,
+              let entry = viewModel.selectedEntry else { return nil }
+        return RebirthSelectionIdentity(row: entry.listID, sessionID: entry.sessionId, liveID: entry.activeSessionId)
     }
 
     private var hasComposer: Bool {
@@ -222,6 +251,13 @@ struct MainWindowView: View {
                 }
             },
             voiceInputState: { viewModel.voiceInputState },
+            rebirthDialog: rebirthDialog,
+            hasRebirthButton: {
+                switch viewModel.selectedRebirthItem {
+                case .available, .notSent: true
+                default: false
+                }
+            },
             cancelVoiceRecordingIfActive: {
                 guard case .recording = viewModel.voiceInputState else { return false }
                 viewModel.cancelVoiceRecording()
@@ -244,9 +280,15 @@ struct MainWindowView: View {
               window.attachedSheet == nil,
               NSApp.modalWindow == nil
         else { return true }
-        return newSessionFlow.isPresented
+        return rebirthDialog.blocksMainWindow
+            || newSessionFlow.isPresented
             || viewModel.pendingRetireBot != nil
             || viewModel.pendingModelSwitch != nil
+    }
+
+    private func showRebirthConfirmation() {
+        guard !isModalPresented, !quickSearchFlow.isPresented else { return }
+        rebirthDialog.present(for: viewModel)
     }
 
     /// Unwraps AppKit's shared window field editor (`NSTextView` with
@@ -430,6 +472,7 @@ struct MainWindowView: View {
                       window === NSApp.keyWindow,
                       window.attachedSheet == nil,
                       NSApp.modalWindow == nil,
+                      !rebirthDialog.blocksMainWindow,
                       !focusState.isQuickSearchOpen,
                       focusState.appFocus == nil,
                       !focusState.isVoiceButtonFocused,

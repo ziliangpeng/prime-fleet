@@ -1,0 +1,453 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+@MainActor
+@Suite struct RebirthActionTests {
+    @Test(arguments: SidebarListKind.botLists)
+    func rebirthEligibilityTracksSelectedLiveIdleBot(tab: SidebarListKind) async throws {
+        let rig = try RebirthRig(attachBusy: true)
+        defer { rig.close() }
+        let idle = RebirthRig.root
+        let snapshot = RebirthRig.snapshot(kind: tab)
+        rig.vm.setVisibleList(tab)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(kind: tab, root: RebirthRig.edit(idle, "activity", .string("working"))))
+        await rig.waitForAttachment()
+        #expect(rig.vm.selectedRebirthItem == nil)
+
+        // No new attach or live agent_end is needed once a fresh list proves idle.
+        rig.vm.applyRosterSnapshot(snapshot)
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        rig.vm.setDraft("Unsent", for: "bot-alpha")
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        for (key, value) in [
+            ("isStreaming", JSONValue.bool(true)), ("isRunningTools", .bool(true)),
+            ("isBashRunning", .bool(true)), ("isCompacting", .bool(true)),
+            ("isQuotaParked", .bool(true)), ("hasRunningSubagents", .bool(true)),
+            ("activity", .null), ("sessionActions", .null),
+        ] {
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot(kind: tab, root: RebirthRig.edit(idle, key, value)))
+            #expect(rig.vm.selectedRebirthItem == nil, "\(key)")
+        }
+        rig.vm.applyRosterSnapshot(snapshot)
+        await rig.push("agent_start")
+        #expect(rig.vm.selectedRebirthItem == nil) // attached work + an idle roster
+        await rig.push("agent_end")
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        rig.vm.applyRosterSnapshot(.init(bots: snapshot.bots, renames: [], fetchedAt: .now, failure: .fleetFileUnreadable("fixture")))
+        #expect(rig.vm.stageRebirth() == nil)
+    }
+
+    @Test func productionPresentationAndAdmissionStayOff() async throws {
+        let rig = try RebirthRig(fixtureEnabled: false)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        rig.vm.enableFixtureRebirth() // Production mode still cannot opt in.
+        #expect(rig.vm.selectedRebirthItem == nil)
+        #expect(rig.vm.stageRebirth() == nil)
+        let forged = RebirthConfirmation(name: "bot-alpha", sessionId: "fixture-alpha", activeSessionId: "live-alpha",
+            row: .init(.bots, "bot-alpha"), attachmentGeneration: 0)
+        #expect(rig.vm.confirmRebirth(forged) == nil)
+        #expect(await rig.sender.dispatchCount == 0)
+    }
+
+    enum AdmissionChange: CaseIterable, Sendable { case selectAwayAndBack, reconnect, localWork, finalListWork, effort, finalListModel }
+
+    @Test(arguments: AdmissionChange.allCases)
+    func rebirthCancelAndStaleConfirmationDoNotDispatch(change: AdmissionChange) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        let cancelled = try #require(rig.vm.stageRebirth())
+        rig.vm.cancelRebirth(cancelled)
+        #expect(rig.vm.confirmRebirth(cancelled) == nil)
+        let confirmed = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmed))
+        rig.vm.cancelRebirth(confirmed) // Dismissal must not cancel the successful claim.
+        #expect(rig.vm.confirmRebirth(confirmed) == nil)
+        await rig.sender.arrived.wait()
+        var final = RebirthRig.evidence()
+        switch change {
+        case .selectAwayAndBack:
+            rig.vm.setVisibleList(.sessions)
+            rig.vm.setVisibleList(.bots)
+        case .reconnect:
+            rig.vm.retryAttach()
+        case .localWork:
+            await rig.push("compaction_start")
+        case .finalListWork:
+            final = RebirthRig.evidence(root: RebirthRig.edit(RebirthRig.root, "isQuotaParked", .bool(true)))
+        case .effort:
+            await rig.vm.setAgentEffort(.deep)
+        case .finalListModel:
+            final = RebirthRig.evidence(root: RebirthRig.edit(RebirthRig.root, "model", .object(["id": .string("new-model")])))
+        }
+        await rig.sender.configure(evidence: final)
+        await rig.sender.admit.open()
+        await request.value
+        #expect(await rig.sender.dispatchCount == 0)
+        #expect(await rig.sender.openCount == 0)
+        #expect(rig.vm.selectedRebirthItem != .requesting)
+    }
+
+    @Test func effortPreflightRechecksAfterItsModelCatalogWait() async throws {
+        let rig = try RebirthRig(pendingAutomaticEffort: true)
+        defer { rig.close() }
+        let root = RebirthRig.edit(RebirthRig.root, "model", .object([
+            "id": .string("fake-model"), "provider": .string("fake-provider"),
+        ]))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        await rig.waitForAttachment()
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await rig.status.catalogArrived.wait()
+        let effort = Task { await rig.vm.setAgentEffort(.deep) }
+        try await waitUntil { rig.vm.selectedAgentEffort == .deep }
+        await rig.status.releaseCatalog.open()
+        await effort.value
+        await request.value
+        #expect(await rig.sender.dispatchCount == 0)
+        #expect(await rig.sender.preflightCallCount == 0)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        await rig.waitForAttachment()
+        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+    }
+
+    @Test(arguments: [RebirthDeliveryOutcome.preHandshake, .preAdmission, .daemonRefusal, .postDispatchUnknown, .accepted])
+    func rebirthDistinguishesRejectedFromUnknownDelivery(outcome: RebirthDeliveryOutcome) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        await rig.sender.configure(outcome: outcome)
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await rig.sender.admit.open()
+        await rig.sender.reply.open()
+        await request.value
+
+        switch outcome {
+        case .preHandshake, .preAdmission, .daemonRefusal:
+            #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+            #expect(rig.vm.stageRebirth() != nil)
+        case .postDispatchUnknown:
+            #expect(rig.vm.selectedRebirthItem == .deliveryUnknown)
+            #expect(rig.vm.stageRebirth() == nil)
+        case .accepted:
+            #expect(rig.vm.selectedRebirthItem == .requested)
+            #expect(rig.vm.stageRebirth() == nil)
+        }
+        #expect(rig.vm.sendError(for: "bot-alpha") == nil)
+        #expect(await rig.sender.openCount == 0)
+    }
+
+    @Test func rebirthResolvesOnlyOnRosterReplacement() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        rig.vm.pin("bot-alpha")
+        rig.vm.setDraft("Keep this draft", for: "bot-alpha")
+        rig.vm.setSideQuestionPanelDraft("Original side draft")
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await rig.sender.admit.open()
+        await rig.sender.dispatched.wait()
+        await rig.push("agent_start")
+        await rig.push("agent_end")
+        rig.vm.applyRosterSnapshot(.init(bots: RebirthRig.snapshot().bots, renames: [], fetchedAt: .now, failure: .daemonUnreachable("fixture")))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.stageRebirth() == nil)
+        // Authoritative rename with the same durable identity does not release it.
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(name: "bot-renamed", renames: [.init(from: "bot-alpha", to: "bot-renamed")]))
+        await rig.waitForAttachment()
+        #expect(rig.vm.selectedRebirthItem == .requesting)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(name: "bot-alpha", renames: [.init(from: "bot-renamed", to: "bot-alpha")]))
+        await rig.waitForAttachment()
+        // Read and hold the old attachment's context response.
+        let stats = try await rig.holdOldStats()
+        let replacement = RebirthRig.edit(RebirthRig.edit(RebirthRig.root, "sessionId", .string("fixture-new")),
+            "activeSessionId", .string("live-new"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: replacement))
+        #expect(rig.vm.contextStats == nil)
+        await rig.waitForAttachment()
+        await rig.vm.loadContextStats()
+        #expect(rig.vm.contextStats == RebirthRig.newStats)
+        await rig.status.releaseOldStats.open()
+        await stats.value
+        #expect(rig.vm.contextStats == RebirthRig.newStats)
+        #expect(rig.vm.selectedEntry?.sessionId == "fixture-new")
+        #expect(rig.vm.selectedKey == "bot-alpha")
+        #expect(rig.vm.isPinned("bot-alpha"))
+        #expect(rig.vm.draft(for: "bot-alpha") == "Keep this draft")
+        #expect(rig.vm.sideQuestions.panelDraft.isEmpty)
+        #expect(rig.vm.pendingMessages(for: "bot-alpha").isEmpty)
+        #expect(!rig.vm.isSending("bot-alpha"))
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        let next = try #require(rig.vm.stageRebirth())
+        await rig.sender.configure(outcome: .postDispatchUnknown)
+        await rig.sender.reply.open()
+        await request.value
+        #expect(rig.vm.sendError(for: "bot-alpha") == nil)
+        #expect(rig.vm.contextStats == RebirthRig.newStats)
+        rig.vm.cancelRebirth(next)
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func rebirthConfirmUsesOneUserPromptAndNeverMutatesLifecycle() async throws {
+        let root = try RebirthRig.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let demo = try DemoEnvironment(agentDirectory: root, resetFleetFile: true, enablePeriodicDemoEvents: false,
+                                       includeRebirthFixture: true)
+        let vm = demo.makeViewModel()
+        defer { vm.stop(); demo.server.stop() }
+        await vm.refreshNow()
+        vm.select("bot-delta")
+        try await waitUntil { vm.connectionState == .attached }
+        let roster = FleetFile(agentDirectory: root).url
+        let before = try Data(contentsOf: roster)
+        vm.setDraft("Keep draft", for: "bot-delta")
+        let confirmation = try #require(vm.stageRebirth())
+        let request = try #require(vm.confirmRebirth(confirmation))
+        vm.cancelRebirth(confirmation)
+        #expect(vm.confirmRebirth(confirmation) == nil)
+        await request.value
+        let sends = demo.server.recordedSends()
+        let sent = try #require(sends.first)
+        #expect(sends.count == 1)
+        #expect(sent.activeSessionId == "fake-session-delta")
+        #expect(sent.command == "prompt")
+        #expect(sent.streamingBehavior == "followUp")
+        #expect(sent.queueIfBusy == true)
+        #expect(AgentEffortTag.strip(from: sent.message).effort == .balanced)
+        #expect(sent.message.contains("active FleetOS roster entry"))
+        #expect(sent.message.contains("take no action and report why"))
+        #expect(vm.selectedRebirthItem == .requested)
+        #expect(vm.draft(for: "bot-delta") == "Keep draft")
+        #expect(try Data(contentsOf: roster) == before)
+        #expect(demo.server.recordedCreates().isEmpty)
+        #expect(demo.server.recordedNewSessionConfigs().isEmpty)
+        #expect(demo.server.recordedKills().isEmpty)
+
+        await vm.sendMessage(for: "bot-delta")
+        #expect(demo.server.recordedSends().last?.streamingBehavior == "steer")
+    }
+}
+
+@MainActor
+private func waitUntil(_ predicate: @MainActor () -> Bool) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(3)
+    while !predicate() && clock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    try #require(predicate())
+}
+
+private actor RebirthLatch {
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if opened { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        opened = true
+        for waiter in waiters { waiter.resume() }
+        waiters.removeAll()
+    }
+}
+
+private actor HeldRebirthSender: RebirthSessionSender {
+    let admit = RebirthLatch()
+    let arrived = RebirthLatch()
+    let dispatched = RebirthLatch()
+    let reply = RebirthLatch()
+    private var evidence: RebirthEvidence
+    private var outcome: RebirthDeliveryOutcome = .accepted
+    private(set) var dispatchCount = 0
+    private(set) var openCount = 0
+    private(set) var preflightCallCount = 0
+
+    init(evidence: RebirthEvidence) { self.evidence = evidence }
+
+    func configure(evidence: RebirthEvidence? = nil, outcome: RebirthDeliveryOutcome? = nil) {
+        if let evidence { self.evidence = evidence }
+        if let outcome { self.outcome = outcome }
+    }
+
+    func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,
+                     admit gate: RebirthAdmission) async -> RebirthDeliveryOutcome {
+        preflightCallCount += 1
+        await arrived.open()
+        await admit.wait()
+        guard outcome != .preAdmission, outcome != .preHandshake else { return outcome }
+        let entered = await gate(evidence) { true }
+        if !entered { return .preAdmission }
+        dispatchCount += 1
+        await dispatched.open()
+        await reply.wait()
+        return outcome
+    }
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        Issue.record("A Rebirth request must not fall back to an ordinary send")
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        openCount += 1
+        throw DaemonClient.ClientError.connectionClosed
+    }
+}
+
+private final class RebirthAttachHandle: AttachedSessionHandle, Sendable {
+    func startDeliveringEvents() {}
+    func detach() async {}
+}
+
+private actor RebirthAttacher: SessionAttacher {
+    private var deliver: (@Sendable (DaemonEventFrame) -> Void)?
+    private var sequence: UInt64 = 0
+    private let initiallyBusy: Bool
+    init(initiallyBusy: Bool) { self.initiallyBusy = initiallyBusy }
+
+    func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
+                onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+                onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
+        deliver = onEvent
+        return AttachResult(snapshot: DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: nil,
+            snapshot: .object(["state": .object(["isStreaming": .bool(initiallyBusy)])]), messages: [],
+            lastEventSequence: nil, lastEventGeneration: nil, chunkCount: 0), handle: RebirthAttachHandle())
+    }
+
+    func push(_ type: String, activeID: String) -> UInt64 {
+        sequence += 1
+        deliver?(DaemonEventFrame(type: "session_event", value: .object([
+            "type": .string("session_event"), "activeSessionId": .string(activeID),
+            "event": .object(["type": .string(type)]), "meta": .object(["sequence": .int(Int64(sequence))]),
+        ])))
+        return sequence
+    }
+}
+
+private struct EmptyRebirthLister: SessionLister {
+    func listSessions() async throws -> [DaemonSessionInfo] { [] }
+}
+
+private actor RebirthStatusFixture: SessionStatusController {
+    let oldStatsArrived = RebirthLatch()
+    let releaseOldStats = RebirthLatch()
+    let catalogArrived = RebirthLatch()
+    let releaseCatalog = RebirthLatch()
+    private let holdCatalog: Bool
+    private var hold = false
+    init(holdCatalog: Bool) { self.holdCatalog = holdCatalog }
+    func holdOldStats() { hold = true }
+    func contextStats(activeSessionId: String) async throws -> ContextStats? {
+        if activeSessionId == "live-new" { return RebirthRig.newStats }
+        if hold {
+            await oldStatsArrived.open()
+            await releaseOldStats.wait()
+        }
+        return ContextStats(contextTokens: 99, contextWindow: 100)
+    }
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
+        guard holdCatalog else { return [] }
+        await catalogArrived.open()
+        await releaseCatalog.wait()
+        return [AvailableModel(provider: "fake-provider", id: "fake-model", availableThinkingLevels: ["low", "high"])]
+    }
+    func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
+        throw DaemonClient.ClientError.connectionClosed
+    }
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {}
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] { [] }
+    func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
+}
+
+@MainActor
+private final class RebirthRig {
+    let vm: FleetViewModel
+    let sender: HeldRebirthSender
+    let attacher: RebirthAttacher
+    let status: RebirthStatusFixture
+    let folder: URL
+    nonisolated static let newStats = ContextStats(contextTokens: 7, contextWindow: 100)
+    static let root: JSONValue = .object([
+        "sessionId": .string("fixture-alpha"), "activeSessionId": .string("live-alpha"),
+        "sessionName": .string("bot-alpha"), "workerState": .string("running"), "rlmDepth": .int(0),
+        "sessionFile": .string("/tmp/fake-alpha.jsonl"), "activity": .string("idle"), "lifecycle": .string("live"),
+        "isStreaming": .bool(false), "isRunningTools": .bool(false), "isBashRunning": .bool(false),
+        "isCompacting": .bool(false), "isQuotaParked": .bool(false), "hasRunningSubagents": .bool(false),
+        "sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]),
+    ])
+
+    init(fixtureEnabled: Bool = true, attachBusy: Bool = false, pendingAutomaticEffort: Bool = false) throws {
+        folder = try Self.directory()
+        sender = HeldRebirthSender(evidence: Self.evidence())
+        attacher = RebirthAttacher(initiallyBusy: attachBusy)
+        status = RebirthStatusFixture(holdCatalog: pendingAutomaticEffort)
+        let store = StateStore(url: folder.appendingPathComponent("state.json"))
+        if pendingAutomaticEffort {
+            var state = AppState()
+            state.pendingBalancedSessionIDs = ["fixture-alpha"]
+            try store.save(state)
+        }
+        vm = FleetViewModel(store: store,
+            rosterService: RosterService(fleetFile: FleetFile(agentDirectory: folder), lister: EmptyRebirthLister()),
+            attacher: attacher, sender: sender, statusController: status, isDemoMode: fixtureEnabled)
+        if fixtureEnabled { vm.enableFixtureRebirth() }
+    }
+
+    static func directory() throws -> URL {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("pf-rebirth-\(UUID())")
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        return path
+    }
+
+    func close() {
+        vm.stop()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    func waitForAttachment() async {
+        try? await waitUntil { vm.connectionState == .attached }
+    }
+
+    func push(_ type: String) async {
+        guard let activeID = vm.selectedEntry?.activeSessionId else { return }
+        let sequence = await attacher.push(type, activeID: activeID)
+        try? await waitUntil { vm.conversation.lastEventSequence == sequence }
+    }
+
+    func holdOldStats() async throws -> Task<Void, Never> {
+        await status.holdOldStats()
+        let task = Task { await vm.loadContextStats() }
+        await status.oldStatsArrived.wait()
+        return task
+    }
+
+    static func edit(_ row: JSONValue, _ field: String, _ value: JSONValue) -> JSONValue {
+        var fields = row.objectValue ?? [:]
+        fields[field] = value
+        return .object(fields)
+    }
+
+    static func evidence(name: String = "bot-alpha", root: JSONValue = root) -> RebirthEvidence {
+        RebirthEvidence(fleetRows: [.object(["name": .string(name), "status": .string("active"), "sessionId": root["sessionId"]!])],
+            daemonRows: [edit(root, "sessionName", .string(name))])
+    }
+
+    static func snapshot(kind: SidebarListKind = .bots, name: String = "bot-alpha", root: JSONValue = root,
+                         renames: [Rename] = []) -> RosterSnapshot {
+        let row = DaemonSessionInfo(value: edit(root, "sessionName", .string(name)))!
+        let bot = SidebarEntry(kind: kind, key: name, displayName: name, sessionId: row.sessionId!,
+                               activeSessionId: row.activeSessionId, isOnline: row.hasLiveWorker, isWorking: row.activity == "working",
+                               status: row.status)
+        var snapshot = RosterSnapshot(bots: [bot], rawSessions: [row], renames: renames, fetchedAt: .now)
+        snapshot.rebirthEvidence = evidence(name: name, root: root)
+        return snapshot
+    }
+}

@@ -47,7 +47,7 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
 | [ui/composer/popovers.md](ui/composer/popovers.md) | Slash command popover and bot mention popover |
 | [ui/voice.md](ui/voice.md) | Mic and Stop control, recording strip, clip bubble states |
 | [ui/side-questions.md](ui/side-questions.md) | BTW mode entry/exit, inline card, inspector tab, responsive layouts |
-| [ui/status-line.md](ui/status-line.md) | Status items and formats, menus, tooltips, heartbeat popover |
+| [ui/status-line.md](ui/status-line.md) | Status items and formats, menus, tooltips, heartbeat popover, rebirth request button and dialog |
 | [ui/inspector.md](ui/inspector.md) | Responsive placement, top height bounds, tabs, resize, visibility |
 | [ui/inspector/subagent-tree.md](ui/inspector/subagent-tree.md) | Tree rows, header counts, quiet-children disclosure, filter, tree keys |
 | [ui/keyboard.md](ui/keyboard.md) | Global shortcut registry, menus, focus cycle, Esc precedence |

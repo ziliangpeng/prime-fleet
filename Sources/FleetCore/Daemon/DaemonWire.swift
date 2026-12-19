@@ -266,6 +266,9 @@ public struct DaemonResponse: Equatable, Sendable {
     public var success: Bool
     public var data: JSONValue?
     public var error: String?
+    // The ordinary decoder supports old typeless responses; they are not
+    // valid evidence at the guarded admission boundary.
+    var isExplicitResponse = true
 
     public init(
         id: String? = nil,
@@ -286,13 +289,23 @@ public struct DaemonResponse: Equatable, Sendable {
             let command = value["command"]?.stringValue,
             let success = value["success"]?.boolValue
         else { return nil }
-        return DaemonResponse(
+        var response = DaemonResponse(
             id: value["id"]?.stringValue,
             command: command,
             success: success,
             data: value["data"],
             error: value["error"]?.stringValue
         )
+        let error = value["error"]
+        response.isExplicitResponse = value["type"] == .string("response")
+            && (error == nil || error == .null || (!success && error?.stringValue != nil))
+        return response
+    }
+
+    /// Correlation by envelope ID is already enforced by `DaemonClient`.
+    var strictSessionRows: [JSONValue]? {
+        guard isExplicitResponse, command == "list", success else { return nil }
+        return data?["sessions"]?.arrayValue
     }
 }
 
