@@ -174,6 +174,12 @@ public final class FleetViewModel {
             self.init(durableID: entry.durableSessionId, liveID: entry.activeSessionId)
         }
 
+        var isUnknown: Bool { durableID == nil && liveID == nil }
+
+        func mayAffect(durableID: String, liveID: String) -> Bool {
+            isUnknown || matches(durableID: durableID, liveID: liveID)
+        }
+
         func matches(durableID: String, liveID: String) -> Bool {
             self.durableID == durableID || self.liveID == liveID
         }
@@ -1328,17 +1334,18 @@ public final class FleetViewModel {
               rebirthAttachedWorkAt == nil, rebirthIdentityChangedAt == nil,
               !rebirthObservedLiveTurn, !rebirthObservedCompaction,
               !wakeCoordinator.isWaking(entry.listID),
-              !standaloneWakeTargets.values.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
-              !inFlightSends.contains(where: { $0.key != token && $0.value.identity.matches(durableID: entry.sessionId, liveID: activeID) }),
+              !standaloneWakeTargets.values.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
+              !inFlightSends.contains(where: { $0.key != token && $0.value.identity.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
+              !pendingSendEvidence.contains(where: { $0.identity.matches(durableID: entry.sessionId, liveID: activeID) }),
               !(pendingMessagesByEntry[entry.listID]?.contains(where: { $0.id != token }) ?? false),
               pendingModelSwitch == nil, !switchingModels.contains(activeID),
               modelSwitchEvidence[activeID]?.awaitingRosterConfirmation == nil,
               (duringOwnPreflight || automaticThinkingWrites[activeID] == nil), explicitSettingsWrites[activeID] == nil,
               pendingEffortSync?.activeId != activeID,
-              voiceTarget.map({ LocalWorkIdentity($0).matches(durableID: entry.sessionId, liveID: activeID) }) != true,
-              !transcribingVoiceClips.values.contains(where: { LocalWorkIdentity($0.target).matches(durableID: entry.sessionId, liveID: activeID) }),
-              !transcribingSideQuestions.keys.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
-              !inFlightVoiceBatchSends.values.contains(where: { $0.identity.matches(durableID: entry.sessionId, liveID: activeID) }),
+              voiceTarget.map({ LocalWorkIdentity($0).mayAffect(durableID: entry.sessionId, liveID: activeID) }) != true,
+              !transcribingVoiceClips.values.contains(where: { LocalWorkIdentity($0.target).mayAffect(durableID: entry.sessionId, liveID: activeID) }),
+              !transcribingSideQuestions.keys.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
+              !inFlightVoiceBatchSends.values.contains(where: { $0.identity.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               sideQuestionsBySession[SideQuestionSessionKey(entry)]?.isRunning != true,
               !sideQuestionRunTargets.values.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
               !attachedSideQuestionRuns.keys.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
@@ -1630,6 +1637,15 @@ public final class FleetViewModel {
     // bubble before the daemon returns the send result.
     private var inFlightSends: [UUID: InFlightSend] = [:]
 
+    private struct PendingSendEvidence {
+        let token: UUID
+        let identity: LocalWorkIdentity
+        let wireText: String
+    }
+    // Rebirth needs stronger evidence than the detached-row bubble heuristic.
+    // Preserve this across ACKs, row replacement and ordinary UI reconciliation.
+    private var pendingSendEvidence: [PendingSendEvidence] = []
+
     private func currentSendTarget(_ send: InFlightSend) -> SidebarEntry? {
         guard let current = entriesByList[send.row.list]?[send.row.key],
             current.sessionId == send.sessionId else { return nil }
@@ -1805,6 +1821,10 @@ public final class FleetViewModel {
                 finishRebirth(rebirth, outcome: outcome)
                 guard outcome == .accepted else { throw RebirthDeliveryFailure(outcome: outcome) }
             } else {
+                if fixtureRebirthEnabled, let send = inFlightSends[pending.id] {
+                    pendingSendEvidence.append(PendingSendEvidence(token: pending.id, identity: send.identity,
+                                                                  wireText: wireMessage))
+                }
                 willDispatch()
                 try await sender.send(activeSessionId: activeSessionId, message: wireMessage, mode: mode)
             }
@@ -1830,6 +1850,7 @@ public final class FleetViewModel {
                 }
             }
         } catch {
+            if error is MainPromptNotStarted { pendingSendEvidence.removeAll { $0.token == pending.id } }
             trace?.sendFailed()
             waitingTurnTraces.removeAll { $0.turn.id == pending.id }
             if activeTurnTrace?.turn.id == pending.id { activeTurnTrace = nil }
@@ -5041,6 +5062,7 @@ public final class FleetViewModel {
 
         if frame.type == "session_closed" {
             if frame.activeSessionId == target.activeSessionId {
+                pendingSendEvidence.removeAll { $0.identity.liveID == target.activeSessionId }
                 attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.key.liveID != target.activeSessionId }
                 sideQuestionRunTargets = sideQuestionRunTargets.filter { $0.value.liveID != target.activeSessionId }
             }
@@ -5069,9 +5091,17 @@ public final class FleetViewModel {
         captureChildTerminalNotice(frame)
 
         let revision = conversation.itemsRevision
-        let userEcho = activeTurnTrace != nil || !waitingTurnTraces.isEmpty ? conversation.traceUserEcho(in: frame) : nil
+        let userEcho = activeTurnTrace != nil || !waitingTurnTraces.isEmpty || !pendingSendEvidence.isEmpty
+            ? conversation.traceUserEcho(in: frame) : nil
         var accepted = false
         let changed = conversation.apply(frame, accepted: &accepted)
+        if accepted, frame.activeSessionId == target.activeSessionId, let userEcho,
+           let index = pendingSendEvidence.firstIndex(where: {
+               $0.identity.liveID == target.activeSessionId
+                   && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == userEcho.text
+           }) {
+            pendingSendEvidence.remove(at: index)
+        }
         if fixtureRebirthEnabled, accepted, let type = frame.sessionEventType {
             switch type {
             case "agent_end": rebirthObservedLiveTurn = false

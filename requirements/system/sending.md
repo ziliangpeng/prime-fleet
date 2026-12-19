@@ -124,6 +124,13 @@ identity plus its own single-request guard (see Interactions).
   activity and the request token on the main actor. Ignore only the request's own pending
   bookkeeping, not competing sends. Match local work by its known durable ID or its exact live
   worker ID, matching each on its own axis, so a live-only row becoming a bot does not hide work.
+  Local work with neither ID (a pending open or voice capture/processing) blocks admission until
+  it acquires identity or ends, even if a separate wake already ended. A saved path is not a
+  Rebirth routing identity.
+  An ordinary prompt can remain pending after ACK. For the Rebirth veto, keep separate delivery
+  evidence across projection changes until there is a matching attached echo, an explicit stop
+  of the worker, or proof the prompt was not admitted. The detached-row bubble heuristic does
+  not retire this safety evidence; a generic connection failure is not proof of non-admission.
   The final gate grants a one-time handoff to the off-main socket writer synchronously in that
   same main-actor turn, and only while the attachment event buffer is drained and no disconnect
   callback is pending. There is no separate awaited call to start sending after validation.

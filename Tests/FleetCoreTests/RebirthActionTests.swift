@@ -393,7 +393,7 @@ import Testing
         }
     }
 
-    enum ConvertedLocalWork: CaseIterable, Sendable { case send, sideQuestion, recording, voiceSTT, spokenSTT, clipBatch }
+    enum ConvertedLocalWork: CaseIterable, Sendable { case send, acknowledgedSend, sideQuestion, recording, voiceSTT, spokenSTT, clipBatch }
 
     @Test(.timeLimit(.minutes(1)), arguments: ConvertedLocalWork.allCases)
     func liveOnlyConversionKeepsInFlightLocalWork(work: ConvertedLocalWork) async throws {
@@ -408,9 +408,15 @@ import Testing
         try await waitUntil { rig.vm.connectionState == .attached }
         var ordinarySend: Task<Void, Never>?
         switch work {
-        case .send:
+        case .send, .acknowledgedSend:
             ordinarySend = Task { await rig.vm.sendQuickReply("Fixture send") }
             await rig.sender.normalSendArrived.wait()
+            if work == .acknowledgedSend {
+                await rig.sender.releaseNormalSend.open()
+                await ordinarySend?.value
+                #expect(!rig.vm.isSending(plain.key))
+                #expect(!rig.vm.pendingMessages(for: plain.key).isEmpty)
+            }
         case .sideQuestion:
             await rig.vm.submitSideQuestion("Fixture BTW")
         case .recording, .voiceSTT, .spokenSTT, .clipBatch:
@@ -439,6 +445,23 @@ import Testing
         case .send, .clipBatch:
             await rig.sender.releaseNormalSend.open()
             await ordinarySend?.value
+            if let wire = await rig.sender.lastNormalWireMessage {
+                await rig.push("message_end", details: ["message": .object([
+                    "role": .string("user"), "content": .string(wire),
+                ])])
+                rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+            }
+        case .acknowledgedSend:
+            let wire = try #require(await rig.sender.lastNormalWireMessage)
+            await rig.push("message_end", details: ["message": .object([
+                "role": .string("user"), "content": .string("Unrelated fixture echo"),
+            ])])
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+            #expect(rig.vm.stageRebirth() == nil)
+            await rig.push("message_end", details: ["message": .object([
+                "role": .string("user"), "content": .string(wire),
+            ])])
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         case .sideQuestion:
             await rig.sender.emitSideQuestion(.complete)
         case .recording:
@@ -448,6 +471,67 @@ import Testing
             await rig.vm.awaitPendingVoiceTranscriptions()
         }
         try await waitUntil { rig.vm.selectedRebirthItem == .available(name: "bot-alpha") }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func savedPathOnlyOpenBlocksRebirthWhileIdentityIsUnknown(send: Bool) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        await rig.sender.configureHeldWake()
+        let saved = SidebarEntry(kind: .sessions, key: "fake-saved-alias", sessionId: "fake-saved-alias",
+                                 hasDurableSessionId: false, isOnline: false, savedSessionPath: "/tmp/fake-alpha.jsonl")
+        rig.vm.applyRosterSnapshot(RosterSnapshot(bots: [], sessions: [saved], renames: [], fetchedAt: .now))
+        rig.vm.setVisibleList(.sessions)
+        rig.vm.select(saved.key)
+        let operation = Task {
+            if send { await rig.vm.sendQuickReply("Fixture ordinary send") }
+            else { await rig.vm.wake(saved.key) }
+        }
+        await rig.sender.wakeArrived.wait()
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        rig.vm.setVisibleList(.bots)
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(!rig.vm.isWaking("bot-alpha"))
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.sender.releaseWake.open()
+        await operation.value
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    enum SavedPathVoiceWork: CaseIterable, Sendable { case recording, clipSTT, spokenSTT }
+
+    @Test(.timeLimit(.minutes(1)), arguments: SavedPathVoiceWork.allCases)
+    func savedPathVoiceWithUnknownIdentityRemainsBusyAfterWake(_ work: SavedPathVoiceWork) async throws {
+        let transcriber = HeldRebirthTranscriber()
+        let rig = try RebirthRig(voiceTranscriber: transcriber)
+        defer { rig.close() }
+        await rig.sender.configureHeldWake()
+        let saved = SidebarEntry(kind: .sessions, key: "fake-saved-alias", sessionId: "fake-saved-alias",
+                                 hasDurableSessionId: false, isOnline: false, savedSessionPath: "/tmp/fake-alpha.jsonl")
+        rig.vm.applyRosterSnapshot(RosterSnapshot(bots: [], sessions: [saved], renames: [], fetchedAt: .now))
+        rig.vm.setVisibleList(.sessions)
+        rig.vm.select(saved.key)
+        if work == .spokenSTT { rig.vm.toggleSideQuestionMode() }
+        rig.vm.startVoiceRecording(for: saved)
+        await rig.sender.wakeArrived.wait()
+        if work != .recording {
+            await rig.vm.stopAndSendVoiceRecording()
+            await transcriber.entered.wait()
+        }
+        await rig.sender.releaseWake.open()
+        try await waitUntil { !rig.vm.isWaking(saved.key) }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        rig.vm.setVisibleList(.bots)
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        if work == .recording { rig.vm.cancelVoiceRecording() }
+        else {
+            await transcriber.release.open()
+            await rig.vm.awaitPendingVoiceTranscriptions()
+        }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
     @Test func standaloneWakeBlocksRebirthAcrossConversionOfTheSameSession() async throws {
@@ -742,6 +826,7 @@ private actor HeldRebirthSender: RebirthSessionSender {
     private var sideQuestion: (id: String, text: String, continuation: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation)?
     private(set) var dispatchCount = 0
     private(set) var openCount = 0
+    private(set) var lastNormalWireMessage: String?
     let normalSendArrived = RebirthLatch()
     let releaseNormalSend = RebirthLatch()
     let wakeArrived = RebirthLatch()
@@ -803,6 +888,7 @@ private actor HeldRebirthSender: RebirthSessionSender {
             Issue.record("A Rebirth request must not fall back to an ordinary send")
             return
         }
+        lastNormalWireMessage = message
         await normalSendArrived.open()
         await releaseNormalSend.wait()
     }

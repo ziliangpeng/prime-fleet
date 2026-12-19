@@ -171,6 +171,11 @@ protocol RebirthSessionSender: SessionSender {
                      admit: RebirthAdmission) async -> RebirthDeliveryOutcome
 }
 
+struct MainPromptNotStarted: Error, CustomStringConvertible {
+    let underlying: any Error
+    var description: String { String(describing: underlying) }
+}
+
 /// The caller can retire its work marker only when no start could have
 /// reached daemon admission. Keep the original user-visible error text.
 struct SideQuestionNotStarted: Error, CustomStringConvertible {
@@ -226,16 +231,31 @@ public struct DaemonSessionSender: RebirthSessionSender {
     }
 
     public func send(activeSessionId: String, message: String, mode: SendMode) async throws {
-        let client = try await connectClient()
+        let client: DaemonClient
+        do {
+            client = try await connectClient()
+        } catch {
+            throw MainPromptNotStarted(underlying: error)
+        }
         defer { client.disconnect() }
         let behavior: StreamingBehavior = (mode == .steer) ? .steer : .followUp
-        _ = try await client.prompt(
-            activeSessionId: activeSessionId,
-            message: message,
-            behavior: behavior,
-            queueIfBusy: true,
+        let response = try await client.rawRequest(
+            .prompt(activeSessionId: activeSessionId, message: message, behavior: behavior, queueIfBusy: true),
             timeout: requestTimeout
         )
+        if !response.success {
+            let error = DaemonClient.ClientError.daemonRefusal(response.command, response.error)
+            if Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId) {
+                throw MainPromptNotStarted(underlying: error)
+            }
+            throw error
+        }
+    }
+
+    private static func isUnadmittedPrompt(_ response: DaemonResponse, activeSessionId: String) -> Bool {
+        response.isExplicitResponse && response.command == "prompt" && !response.success
+            && (response.data == nil || response.data == .null)
+            && (response.error == "no such session" || response.error == "no such session: \(activeSessionId)")
     }
 
     func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,
@@ -280,9 +300,7 @@ public struct DaemonSessionSender: RebirthSessionSender {
         if response.success { return .accepted }
         // This is the documented target lookup refusal. A generic prompt
         // error does not establish that nothing was queued.
-        if (response.data == nil || response.data == .null),
-            response.error == "no such session" || response.error == "no such session: \(activeSessionId)"
-        {
+        if Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId) {
             return .daemonRefusal
         }
         return .postDispatchUnknown
