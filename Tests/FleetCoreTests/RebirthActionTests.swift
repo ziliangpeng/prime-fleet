@@ -206,8 +206,35 @@ import Testing
         }
     }
 
-    @Test(arguments: AttachedPromptStart.allCases, ["message_start", "message_end"])
-    func promptDeliveryAfterFinalListPreventsWireHandoff(_ prompt: AttachedPromptStart, frame: String) async throws {
+    struct AttachedWorkFrame: Sendable {
+        let type: String
+        let details: [String: JSONValue]
+        static let cases = AttachedPromptStart.allCases.flatMap { prompt in
+            ["message_start", "message_end"].map { Self(type: $0, details: ["message": prompt.message]) }
+        } + [
+            Self(type: "bash_start", details: ["command": .string("echo fixture"), "excludeFromContext": .bool(false)]),
+            Self(type: "session_action_update", details: ["actions": .object([
+                "queuedCount": .int(1), "steering": .array([]),
+                "followUps": .array([.string("Agent message received: Fixture relay")]),
+            ])]),
+            Self(type: "session_action_update", details: ["actions": .object([
+                "queuedCount": .int(1), "steering": .array([]), "followUps": .array([]),
+            ])]),
+            Self(type: "session_action_update", details: ["actions": .object([
+                "queuedCount": .int(0), "steering": .array([.string("Fixture steering")]), "followUps": .array([]),
+            ])]),
+            Self(type: "session_action_update", details: ["actions": .object([
+                "queuedCount": .int(0), "steering": .array([]), "followUps": .array([.string("Fixture follow-up")]),
+            ])]),
+            Self(type: "session_action_update", details: ["actions": .object([
+                "queuedCount": .int(0), "steering": .array([]), "followUps": .array([]),
+                "active": .object(["kind": .string("turn"), "phase": .string("preparing")]),
+            ])]),
+        ]
+    }
+
+    @Test(arguments: AttachedWorkFrame.cases)
+    func attachedWorkAfterFinalListPreventsWireHandoff(_ frame: AttachedWorkFrame) async throws {
         let daemon = try RebirthWireFixture(daemonRows: [RebirthRig.root])
         defer { daemon.stop() }
         let readArrived = RebirthLatch()
@@ -226,7 +253,7 @@ import Testing
         let request = try #require(rig.vm.confirmRebirth(confirmation))
         await readArrived.wait()
         #expect(daemon.commandTypes == ["list"])
-        await rig.push(frame, details: ["message": prompt.message])
+        await rig.push(frame.type, details: frame.details)
         #expect(!rig.vm.conversation.isWorking)
         rig.vm.applyRosterSnapshot(olderIdleList)
         await releaseRead.open()
@@ -471,6 +498,51 @@ import Testing
             await rig.vm.awaitPendingVoiceTranscriptions()
         }
         try await waitUntil { rig.vm.selectedRebirthItem == .available(name: "bot-alpha") }
+    }
+
+    enum PendingResolution: CaseIterable, Sendable { case snapshotEcho, stopped, restarted }
+
+    @Test(.timeLimit(.minutes(1)), arguments: PendingResolution.allCases)
+    func ackedPromptEvidenceClearsOnlyOnVerifiedHistoryOrWorkerStop(_ resolution: PendingResolution) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let olderIdle = RebirthRig.snapshot()
+        let send = Task { await rig.vm.sendQuickReply("Fixture prompt before detach") }
+        await rig.sender.normalSendArrived.wait()
+        await rig.sender.releaseNormalSend.open()
+        await send.value
+        let wire = try #require(await rig.sender.lastNormalWireMessage)
+        let historical = JSONValue.object([
+            "role": .string("user"), "content": .string(wire), "timestamp": .double(1_700_000_000_000),
+        ])
+        let delivered = JSONValue.object([
+            "role": .string("user"), "content": .string(wire), "timestamp": .double(Date.now.timeIntervalSince1970 * 1_000),
+        ])
+        #expect(rig.vm.stageRebirth() == nil)
+        rig.vm.setVisibleList(.sessions)
+        rig.vm.applyRosterSnapshot(olderIdle)
+        await rig.attacher.setSnapshotMessages([historical])
+        rig.vm.setVisibleList(.bots)
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        rig.vm.setVisibleList(.sessions)
+        switch resolution {
+        case .snapshotEcho:
+            await rig.attacher.setSnapshotMessages([historical, delivered])
+        case .stopped:
+            var offline = RebirthRig.root.objectValue!
+            offline.removeValue(forKey: "workerState")
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: .object(offline)))
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        case .restarted:
+            let restarted = RebirthRig.edit(RebirthRig.root, "activeSessionId", .string("new-fixture-worker"))
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: restarted))
+        }
+        rig.vm.setVisibleList(.bots)
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -928,6 +1000,7 @@ private actor RebirthAttacher: SessionAttacher {
     private var deliver: (@Sendable (DaemonEventFrame) -> Void)?
     private var notifyDisconnect: (@Sendable () -> Void)?
     private var sequence: UInt64 = 0
+    private var snapshotMessages: [JSONValue] = []
     private let initiallyBusy: Bool
     private let reconnectReplay: Bool
 
@@ -937,6 +1010,7 @@ private actor RebirthAttacher: SessionAttacher {
     }
 
     func disconnect() { notifyDisconnect?() }
+    func setSnapshotMessages(_ messages: [JSONValue]) { snapshotMessages = messages }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
@@ -953,7 +1027,7 @@ private actor RebirthAttacher: SessionAttacher {
             "sessionActions": .object(["queuedCount": .int(1)]),
         ] : ["status": .string(initiallyBusy ? "working" : "idle"), "isStreaming": .bool(initiallyBusy)]
         let messages: [JSONValue] = reconnectReplay && !isReplay
-            ? [.object(["role": .string("user"), "content": .string("Fixture history")])] : []
+            ? [.object(["role": .string("user"), "content": .string("Fixture history")])] : snapshotMessages
         var snapshot = DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: nil,
             snapshot: .object(["state": .object(state)]), messages: messages,
             lastEventSequence: reconnectReplay ? 1 : nil, lastEventGeneration: nil, chunkCount: 0)

@@ -98,7 +98,8 @@ identity plus its own single-request guard (see Interactions).
   activity snapshot is not a perpetual busy veto — busy is re-evaluated from current evidence. An
   idle registered heartbeat, an unsent text draft, and saved unsent voice clips are not busy.
   A fresh attach header reporting work, a cursor-accepted `rlm_child_update` reporting a running
-  child, or cursor-accepted `message_start` / `message_end` delivery of a user prompt or heartbeat
+  child, root `bash_start`, a `session_action_update` without proven empty actions, or
+  cursor-accepted `message_start` / `message_end` delivery of a user prompt or heartbeat
   firing (`heartbeat_prompt` or legacy `heartbeat`) vetoes admission even if the final list was idle. For
   that attachment, only a later authoritative list started after the observation and proving the
   root and descendants idle supersedes it. See [side questions](side-questions.md) for live-work
@@ -127,10 +128,11 @@ identity plus its own single-request guard (see Interactions).
   Local work with neither ID (a pending open or voice capture/processing) blocks admission until
   it acquires identity or ends, even if a separate wake already ended. A saved path is not a
   Rebirth routing identity.
-  An ordinary prompt can remain pending after ACK. For the Rebirth veto, keep separate delivery
-  evidence across projection changes until there is a matching attached echo, an explicit stop
-  of the worker, or proof the prompt was not admitted. The detached-row bubble heuristic does
-  not retire this safety evidence; a generic connection failure is not proof of non-admission.
+  An ordinary prompt can remain pending after ACK. For the Rebirth veto, retain delivery evidence
+  across projection changes until the same worker sends a matching echo, verified attached history
+  contains a matching message dated after dispatch, an authoritative list started after the send
+  proves the old worker stopped, or the prompt is proven not admitted. Detached bubble heuristics
+  or a generic connection failure are not proof.
   The final gate grants a one-time handoff to the off-main socket writer synchronously in that
   same main-actor turn, and only while the attachment event buffer is drained and no disconnect
   callback is pending. There is no separate awaited call to start sending after validation.

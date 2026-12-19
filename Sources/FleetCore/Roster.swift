@@ -377,6 +377,31 @@ struct RebirthEvidence: Equatable, Sendable {
     /// A malformed roster cannot establish that a durable guard is obsolete.
     var activeDurableIDs: Set<String>? { activeBots.map { Set($0.map(\.sessionId)) } }
 
+    /// A fresh complete raw list may prove the old worker no longer runs.
+    /// Missing or ambiguous proof is not a reason to release pending work.
+    func provesWorkerStopped(durableID: String?, liveID: String?) -> Bool {
+        guard let liveID else { return false }
+        let rows = daemonRows.compactMap(ListedSession.init)
+        guard rows.count == daemonRows.count,
+              !rows.contains(where: { $0.live && $0.activeId == liveID }) else { return false }
+        if let durableID {
+            let matching = rows.filter { $0.durableId == durableID }
+            let live = matching.filter(\.live)
+            if live.count == 1 {
+                return live[0].isRoot && live[0].raw["lifecycle"] == .string("live")
+                    && live[0].activeId != liveID
+            }
+            return live.isEmpty && matching.contains { $0.isRoot && !$0.live }
+        }
+        return rows.contains { !$0.live && $0.isRoot && $0.activeId == liveID }
+    }
+
+    static func actionsAreIdle(_ actions: JSONValue?) -> Bool {
+        guard let actions, actions["queuedCount"] == .int(0), actions["steering"] == .array([]),
+              actions["followUps"] == .array([]) else { return false }
+        return ["active", "rlmChildStatus", "injectedPrompts"].allSatisfy { actions[$0] == nil }
+    }
+
     func idleRoot(name: String, sessionId: String, activeSessionId: String) -> DaemonSessionInfo? {
         guard activeBots?.contains(where: { $0.name == name && $0.sessionId == sessionId }) == true,
             Self.nonblank(.string(activeSessionId)) != nil
@@ -519,9 +544,7 @@ struct RebirthEvidence: Equatable, Sendable {
                          "isQuotaParked", "hasRunningSubagents"]
             guard flags.allSatisfy({ raw[$0] == .bool(false) || (!live && raw[$0] == nil) }) else { return false }
             guard let actions = raw["sessionActions"] else { return !live }
-            return actions["queuedCount"] == .int(0)
-                && actions["steering"] == .array([])
-                && actions["followUps"] == .array([])
+            return RebirthEvidence.actionsAreIdle(actions)
         }
     }
 }

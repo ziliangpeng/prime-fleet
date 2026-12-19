@@ -1641,6 +1641,8 @@ public final class FleetViewModel {
         let token: UUID
         let identity: LocalWorkIdentity
         let wireText: String
+        let dispatchedAt: Date
+        let dispatchedUptime: ContinuousClock.Instant
     }
     // Rebirth needs stronger evidence than the detached-row bubble heuristic.
     // Preserve this across ACKs, row replacement and ordinary UI reconciliation.
@@ -1822,8 +1824,10 @@ public final class FleetViewModel {
                 guard outcome == .accepted else { throw RebirthDeliveryFailure(outcome: outcome) }
             } else {
                 if fixtureRebirthEnabled, let send = inFlightSends[pending.id] {
-                    pendingSendEvidence.append(PendingSendEvidence(token: pending.id, identity: send.identity,
-                                                                  wireText: wireMessage))
+                    pendingSendEvidence.append(PendingSendEvidence(
+                        token: pending.id, identity: send.identity, wireText: wireMessage,
+                        dispatchedAt: now(), dispatchedUptime: .now
+                    ))
                 }
                 willDispatch()
                 try await sender.send(activeSessionId: activeSessionId, message: wireMessage, mode: mode)
@@ -4420,6 +4424,14 @@ public final class FleetViewModel {
         let hasAuthoritativeRows = snapshot.rowOrder != nil || snapshot.failure == nil
         if fixtureRebirthEnabled {
             rebirthEvidence = snapshot.rebirthEvidence
+            if snapshot.failure == nil, let evidence = snapshot.rebirthEvidence,
+               let listStartedAt = snapshot.rebirthListStartedAt {
+                pendingSendEvidence.removeAll { work in
+                    work.dispatchedUptime < listStartedAt && evidence.provesWorkerStopped(
+                        durableID: work.identity.durableID, liveID: work.identity.liveID
+                    )
+                }
+            }
             if rebirthAttachedWorkAt != nil || rebirthIdentityChangedAt != nil,
                let listStartedAt = snapshot.rebirthListStartedAt, let target = currentTarget,
                snapshot.rebirthEvidence?.idleRoot(name: target.key, sessionId: target.sessionId,
@@ -4994,6 +5006,7 @@ public final class FleetViewModel {
                 self.reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
                 self.attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
                 self.captureRebirthAttachHint(from: result.snapshot)
+                self.reconcilePendingSendEvidence(from: result.snapshot, target: target)
                 self.connectionState = .attached
                 self.reconnectAttempts = 0
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
@@ -5117,6 +5130,12 @@ public final class FleetViewModel {
                         // Prompt delivery is work evidence, including end-only messages.
                         rebirthAttachedWorkAt = .now
                     }
+                }
+            case "bash_start":
+                rebirthAttachedWorkAt = .now
+            case "session_action_update":
+                if !RebirthEvidence.actionsAreIdle(frame.value["event"]?["actions"]) {
+                    rebirthAttachedWorkAt = .now
                 }
             case "rlm_child_update":
                 if frame.value["event"]?["child"]?["status"] == .string("running") {
@@ -5249,6 +5268,19 @@ public final class FleetViewModel {
         }
     }
 
+    private func reconcilePendingSendEvidence(from snapshot: DaemonSnapshot, target: AttachTarget) {
+        guard rebirthHasMatchingAttach, !pendingSendEvidence.isEmpty else { return }
+        for message in snapshot.messages {
+            guard let echo = ConversationModel.userEchoText(message),
+                  let timestamp = ConversationModel.messageTimestamp(message["timestamp"]),
+                  let index = pendingSendEvidence.firstIndex(where: {
+                      $0.identity.liveID == target.activeSessionId && timestamp > $0.dispatchedAt
+                          && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == echo
+                  }) else { continue }
+            pendingSendEvidence.remove(at: index)
+        }
+    }
+
     private func captureRebirthAttachHint(from snapshot: DaemonSnapshot) {
         guard fixtureRebirthEnabled else { return }
         let state = snapshot.snapshot["state"]
@@ -5376,6 +5408,7 @@ public final class FleetViewModel {
             reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
             attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
             captureRebirthAttachHint(from: result.snapshot)
+            reconcilePendingSendEvidence(from: result.snapshot, target: target)
             connectionState = .attached
             reconcilePendingMessages(for: id)
             markEntrySeen(id)
