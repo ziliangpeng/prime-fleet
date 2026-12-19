@@ -98,8 +98,8 @@ identity plus its own single-request guard (see Interactions).
   activity snapshot is not a perpetual busy veto — busy is re-evaluated from current evidence. An
   idle registered heartbeat, an unsent text draft, and saved unsent voice clips are not busy.
   A fresh attach header reporting work, a cursor-accepted `rlm_child_update` reporting a running
-  child, or a cursor-accepted `message_start` for a user prompt or heartbeat firing
-  (`heartbeat_prompt` or legacy `heartbeat`) vetoes admission even if the final list was idle. For
+  child, or cursor-accepted `message_start` / `message_end` delivery of a user prompt or heartbeat
+  firing (`heartbeat_prompt` or legacy `heartbeat`) vetoes admission even if the final list was idle. For
   that attachment, only a later authoritative list started after the observation and proving the
   root and descendants idle supersedes it. See [side questions](side-questions.md) for live-work
   evidence when the user clears or aborts a side question. Overlapping Retire or Archive claims
@@ -122,9 +122,12 @@ identity plus its own single-request guard (see Interactions).
   admission. Run ordinary Effort preflight against the captured identity, then after all awaits
   re-check canonical Effort and model, selected identity, latest attached, roster, queue and local
   activity and the request token on the main actor. Ignore only the request's own pending
-  bookkeeping, not competing sends. The final gate grants a one-time handoff to the off-main
-  socket writer synchronously in that same main-actor turn; there is no separate awaited call to
-  start sending after validation. A change after the handoff can still race the socket write.
+  bookkeeping, not competing sends. Match local work by its known durable ID or its exact live
+  worker ID, matching each on its own axis, so a live-only row becoming a bot does not hide work.
+  The final gate grants a one-time handoff to the off-main socket writer synchronously in that
+  same main-actor turn, and only while the attachment event buffer is drained and no disconnect
+  callback is pending. There is no separate awaited call to start sending after validation.
+  A change after the handoff can still race the socket write.
 - **Outcome phases and request guard.** The shared transport carries the request's phase, not an
   error string: `preHandshake` (connection setup), `preAdmission` (Effort or final local admission
   before the prompt), `daemonRefusal` (a verified matching refusal that explicitly means not

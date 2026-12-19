@@ -91,6 +91,36 @@ private func waitUntilDelivered(
     #expect(coalescer.framesDelivered == total)
 }
 
+@Test @MainActor func guardedHandoffRequiresEveryBufferedFrameAndDisconnectToBeApplied() async throws {
+    let recorder = FrameRecorder()
+    let firstApplied = AsyncStream<Void>.makeStream()
+    defer { firstApplied.continuation.finish() }
+    let coalescer = DaemonFrameCoalescer { frame in
+        let id = frame.value["n"]?.intValue.map(Int.init) ?? -1
+        recorder.append([id])
+        if id == 1 {
+            // Spend the budget in this one deterministic callback, before the
+            // next drain is scheduled. The remainder must still veto handoff.
+            Thread.sleep(forTimeInterval: DaemonFrameCoalescer.flushTimeBudget * 2)
+            firstApplied.continuation.yield(())
+        }
+    }
+    coalescer.enqueue(numberedFrame(1))
+    coalescer.enqueue(numberedFrame(2))
+    #expect(!coalescer.handoffIfDrained { true })
+    var events = firstApplied.stream.makeAsyncIterator()
+    // Simulate the receipt of a closure callback before its MainActor task.
+    let disconnect = DaemonFrameCoalescer { _ in }
+    #expect(disconnect.handoffIfDrained { true })
+    disconnect.noteDisconnect()
+    #expect(!disconnect.handoffIfDrained { true })
+    _ = await events.next()
+    let delivered = await waitUntilDelivered(recorder, coalescer: coalescer, count: 2)
+    #expect(delivered)
+    #expect(coalescer.flushRounds >= 2)
+    #expect(coalescer.handoffIfDrained { true })
+}
+
 @Test @MainActor func coalescerDeliversSingleFrameImmediately() async throws {
     let recorder = FrameRecorder()
     let coalescer = DaemonFrameCoalescer { frame in

@@ -31,6 +31,7 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
     private var bufferedFrames: [BufferedFrame] = []
     private var flushScheduled = false
     private var isFlushing = false
+    private var disconnectNoted = false
     private var flushCount = 0
     private var deliveredFrameCount = 0
     private let deliver: @MainActor @Sendable (DaemonEventFrame, ContinuousClock.Instant, Int) -> Void
@@ -49,6 +50,21 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
     ) {
         self.deliver = deliverMeasured
         self.collapsible = collapsible
+    }
+
+    // Record a callback before its MainActor disconnect handler is queued.
+    func noteDisconnect() {
+        lock.withLock { disconnectNoted = true }
+    }
+
+    /// One synchronous, nonblocking write handoff may run while delivered
+    /// events are current. No new callback can enter this buffer during it.
+    @MainActor
+    func handoffIfDrained(_ handoff: () -> Bool) -> Bool {
+        lock.withLock {
+            guard !disconnectNoted, !isFlushing, !flushScheduled, bufferedFrames.isEmpty else { return false }
+            return handoff()
+        }
     }
 
     /// Number of flush rounds run so far (tests assert batching happened).

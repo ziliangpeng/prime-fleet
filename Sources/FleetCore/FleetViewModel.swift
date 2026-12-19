@@ -161,12 +161,25 @@ public final class FleetViewModel {
         }
     }
     private var sideQuestionsBySession: [SideQuestionSessionKey: SideQuestionSessionState] = [:]
-    private struct SideQuestionRunTarget: Hashable {
-        let activeId: String
-        let sessionId: String
+    private struct LocalWorkIdentity: Hashable {
+        let durableID: String?
+        let liveID: String?
+
+        init(durableID: String?, liveID: String?) {
+            self.durableID = durableID
+            self.liveID = liveID
+        }
+
+        init(_ entry: SidebarEntry) {
+            self.init(durableID: entry.durableSessionId, liveID: entry.activeSessionId)
+        }
+
+        func matches(durableID: String, liveID: String) -> Bool {
+            self.durableID == durableID || self.liveID == liveID
+        }
     }
-    private var sideQuestionRunTargets: [String: SideQuestionRunTarget] = [:]
-    private var attachedSideQuestionRuns: [SideQuestionRunTarget: Set<String>] = [:]
+    private var sideQuestionRunTargets: [String: LocalWorkIdentity] = [:]
+    private var attachedSideQuestionRuns: [LocalWorkIdentity: Set<String>] = [:]
 
     private struct SideQuestionSessionKey: Hashable {
         let row: SidebarEntryID
@@ -394,7 +407,7 @@ public final class FleetViewModel {
     /// the post-wake overlay.
     private let wakeCoordinator: WakeCoordinator
     @ObservationIgnored private var activeWakeTasks: [SidebarEntryID: (token: UUID, task: Task<Void, Never>)] = [:]
-    private var standaloneWakeTargets: [UUID: (sessionId: String?, activeId: String?)] = [:]
+    private var standaloneWakeTargets: [UUID: LocalWorkIdentity] = [:]
     private let now: @Sendable () -> Date
     private let turnLatencyTracer: TurnLatencyTracer?
     @ObservationIgnored let rpcMetrics: DaemonRPCMetrics?
@@ -455,6 +468,8 @@ public final class FleetViewModel {
         let key: String
         let sessionId: String
         let activeSessionId: String
+
+        let durableSessionId: String?
     }
 
     private var currentTarget: AttachTarget?
@@ -477,9 +492,13 @@ public final class FleetViewModel {
 
     // Even a legacy clip's active retry belongs to the session that started it.
     private var transcribingVoiceClips: [String: VoiceTranscriptionAttempt] = [:]
-    private var transcribingSideQuestions: [String: Int] = [:]
-    /// In-flight multi-clip batch sends keyed by durable session ID -> clip IDs being sent.
-    private var inFlightVoiceBatchSends: [String: Set<String>] = [:]
+    private var transcribingSideQuestions: [LocalWorkIdentity: Int] = [:]
+    /// In-flight multi-clip batch sends keyed by the routing session ID.
+    private struct VoiceBatchSend {
+        let clipIDs: Set<String>
+        var identity: LocalWorkIdentity
+    }
+    private var inFlightVoiceBatchSends: [String: VoiceBatchSend] = [:]
     // Accepted clip IDs whose sent state has not been committed to disk yet.
     private var unpersistedAcceptedVoiceClipIDs: Set<String> = []
     // Local transcript write failures that may not be recorded in the index.
@@ -498,6 +517,7 @@ public final class FleetViewModel {
     }
     @ObservationIgnored private var modelSwitchEvidence: [String: ModelSwitchEvidence] = [:]
     private var activeHandle: (any AttachedSessionHandle)?
+    @ObservationIgnored private var rootFrameCoalescer: DaemonFrameCoalescer?
     private var isStarted: Bool = false
 
     public init(
@@ -1303,24 +1323,25 @@ public final class FleetViewModel {
               connectionState == .attached, activeHandle != nil, rebirthHasMatchingAttach,
               let activeID = entry.activeSessionId, entry.isOnline,
               currentTarget == AttachTarget(list: entry.kind, key: entry.key, sessionId: entry.sessionId,
-                                            activeSessionId: activeID), conversation.activeSessionId == activeID,
+                                            activeSessionId: activeID, durableSessionId: entry.durableSessionId),
+              conversation.activeSessionId == activeID,
               rebirthAttachedWorkAt == nil, rebirthIdentityChangedAt == nil,
               !rebirthObservedLiveTurn, !rebirthObservedCompaction,
               !wakeCoordinator.isWaking(entry.listID),
-              !standaloneWakeTargets.values.contains(where: { $0.sessionId == entry.sessionId || $0.activeId == activeID }),
-              !inFlightSends.contains(where: { $0.key != token && $0.value.sessionId == entry.sessionId }),
+              !standaloneWakeTargets.values.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
+              !inFlightSends.contains(where: { $0.key != token && $0.value.identity.matches(durableID: entry.sessionId, liveID: activeID) }),
               !(pendingMessagesByEntry[entry.listID]?.contains(where: { $0.id != token }) ?? false),
               pendingModelSwitch == nil, !switchingModels.contains(activeID),
               modelSwitchEvidence[activeID]?.awaitingRosterConfirmation == nil,
               (duringOwnPreflight || automaticThinkingWrites[activeID] == nil), explicitSettingsWrites[activeID] == nil,
               pendingEffortSync?.activeId != activeID,
-              voiceTarget?.sessionId != entry.sessionId,
-              !transcribingVoiceClips.values.contains(where: { $0.target.sessionId == entry.sessionId }),
-              transcribingSideQuestions[entry.sessionId] == nil,
-              inFlightVoiceBatchSends[entry.sessionId] == nil,
+              voiceTarget.map({ LocalWorkIdentity($0).matches(durableID: entry.sessionId, liveID: activeID) }) != true,
+              !transcribingVoiceClips.values.contains(where: { LocalWorkIdentity($0.target).matches(durableID: entry.sessionId, liveID: activeID) }),
+              !transcribingSideQuestions.keys.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
+              !inFlightVoiceBatchSends.values.contains(where: { $0.identity.matches(durableID: entry.sessionId, liveID: activeID) }),
               sideQuestionsBySession[SideQuestionSessionKey(entry)]?.isRunning != true,
-              !sideQuestionRunTargets.values.contains(where: { $0.sessionId == entry.sessionId }),
-              !attachedSideQuestionRuns.keys.contains(where: { $0.sessionId == entry.sessionId }),
+              !sideQuestionRunTargets.values.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
+              !attachedSideQuestionRuns.keys.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
               pendingRetireBot?.sessionId != entry.sessionId,
               !retiringBotSessionIDs.contains(entry.sessionId),
               !archivingSessionIDs.contains(entry.sessionId), !archivingLiveIDs.contains(activeID) else { return nil }
@@ -1597,7 +1618,8 @@ public final class FleetViewModel {
     private struct InFlightSend {
         var row: SidebarEntryID
         var sessionId: String
-        var isRebirth = false
+        var identity: LocalWorkIdentity
+        let isRebirth: Bool
     }
 
     private struct RebirthDeliveryFailure: Error {
@@ -1686,7 +1708,8 @@ public final class FleetViewModel {
             baselineMatchingCount: baseline,
             agentEffort: tagged.effort
         )
-        inFlightSends[pending.id] = InFlightSend(row: id, sessionId: entry.sessionId, isRebirth: rebirth != nil)
+        inFlightSends[pending.id] = InFlightSend(row: id, sessionId: entry.sessionId,
+                                                  identity: LocalWorkIdentity(entry), isRebirth: rebirth != nil)
         pendingMessagesByEntry[id, default: []].append(pending)
         trace?.pendingShown()
 
@@ -1704,7 +1727,12 @@ public final class FleetViewModel {
                 // (so history loads first, giving an exact baseline for
                 // pending-bubble reconciliation and capturing the immediate
                 // live events of the reply).
-                let wokenId = try await wake(entry: entry, onOpened: { trace?.woke() })
+                let wokenId = try await wake(entry: entry, onOpened: { liveID in
+                    if let send = inFlightSends[pending.id] {
+                        inFlightSends[pending.id]?.identity = LocalWorkIdentity(durableID: send.identity.durableID, liveID: liveID)
+                    }
+                    trace?.woke()
+                })
                 // The wake attached first and loaded the saved history, so
                 // the exact baseline (this text's matches in the transcript
                 // plus earlier pendings) can replace the pre-wake estimate —
@@ -1767,7 +1795,7 @@ public final class FleetViewModel {
                           let verified = evidence.idleRoot(name: rebirth.name, sessionId: rebirth.sessionId,
                                                           activeSessionId: rebirth.activeSessionId),
                           EffortModel(verified.status) == EffortModel(current.status),
-                          dispatch() else { return false }
+                          rootFrameCoalescer?.handoffIfDrained(dispatch) == true else { return false }
                     // This actor turn includes the one-shot write handoff. Any
                     // change after it may race the wire, so this guard stays held.
                     rebirthOperations[rebirth.sessionId]?.phase = .dispatched
@@ -1904,7 +1932,7 @@ public final class FleetViewModel {
             failSideQuestion(key: key, runId: runId, message: "Connect to the session before asking a side question.")
             return
         }
-        sideQuestionRunTargets[runId] = SideQuestionRunTarget(activeId: activeId, sessionId: current.sessionId)
+        sideQuestionRunTargets[runId] = LocalWorkIdentity(current)
         do {
             let events = try await sender.startSideQuestion(activeSessionId: activeId, sideQuestionId: runId,
                                                             question: text, previousTurns: previous)
@@ -1930,7 +1958,7 @@ public final class FleetViewModel {
         let key = SideQuestionSessionKey(entry)
         let runId = sideQuestionsBySession[key]?.activeRunId
         // Clearing local history does not prove the daemon stopped the run.
-        let activeId = runId.flatMap { sideQuestionRunTargets[$0]?.activeId }
+        let activeId = runId.flatMap { sideQuestionRunTargets[$0]?.liveID }
         sideQuestionsBySession[key]?.turns.removeAll()
         sideQuestionsBySession[key]?.isInlineCardVisible = false
         if let activeId, let runId {
@@ -1942,7 +1970,7 @@ public final class FleetViewModel {
         guard let entry = selectedEntry else { return }
         let key = SideQuestionSessionKey(entry)
         guard let runId = sideQuestionsBySession[key]?.activeRunId,
-              let activeId = sideQuestionRunTargets[runId]?.activeId else { return }
+              let activeId = sideQuestionRunTargets[runId]?.liveID else { return }
         do {
             try await sender.abortSideQuestion(activeSessionId: activeId, sideQuestionId: runId)
         } catch {
@@ -1971,8 +1999,9 @@ public final class FleetViewModel {
     private func applySideQuestionEvent(_ event: SideQuestionTurn, for key: SideQuestionSessionKey) {
         // A terminal event can arrive after Clear hid the thread, or after
         // an abort error was displayed. Retire the daemon evidence either way.
-        if event.status != .running, let target = sideQuestionRunTargets.removeValue(forKey: event.id) {
-            removeAttachedSideQuestionRun(event.id, target: target)
+        if event.status != .running, let target = sideQuestionRunTargets.removeValue(forKey: event.id),
+           let liveID = target.liveID {
+            clearSideQuestionWork(runID: event.id, liveID: liveID)
         }
         let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
         guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
@@ -1984,19 +2013,20 @@ public final class FleetViewModel {
         guard fixtureRebirthEnabled, frame.activeSessionId == target.activeSessionId,
               let event = frame.value["event"], let runID = event["id"]?.stringValue, !runID.isEmpty,
               let status = event["status"]?.stringValue.flatMap(SideQuestionStatus.init(rawValue:)) else { return }
-        let owner = SideQuestionRunTarget(activeId: target.activeSessionId, sessionId: target.sessionId)
         if status == .running {
+            let owner = LocalWorkIdentity(durableID: target.durableSessionId, liveID: target.activeSessionId)
             attachedSideQuestionRuns[owner, default: []].insert(runID)
         } else {
-            removeAttachedSideQuestionRun(runID, target: owner)
-            if sideQuestionRunTargets[runID] == owner { sideQuestionRunTargets.removeValue(forKey: runID) }
+            clearSideQuestionWork(runID: runID, liveID: target.activeSessionId)
         }
     }
 
-    private func removeAttachedSideQuestionRun(_ id: String, target: SideQuestionRunTarget) {
-        guard var runs = attachedSideQuestionRuns[target] else { return }
-        runs.remove(id)
-        attachedSideQuestionRuns[target] = runs.isEmpty ? nil : runs
+    private func clearSideQuestionWork(runID: String, liveID: String) {
+        if sideQuestionRunTargets[runID]?.liveID == liveID { sideQuestionRunTargets.removeValue(forKey: runID) }
+        for (owner, var runs) in attachedSideQuestionRuns where owner.liveID == liveID {
+            runs.remove(runID)
+            attachedSideQuestionRuns[owner] = runs.isEmpty ? nil : runs
+        }
     }
 
     // MARK: - Voice input actions (issue #115)
@@ -2080,12 +2110,12 @@ public final class FleetViewModel {
             .joined(separator: "\n\n")
         guard !joinedTranscript.isEmpty else { return }
 
-        inFlightVoiceBatchSends[initialSessionId] = clipIDs
+        inFlightVoiceBatchSends[initialSessionId] = VoiceBatchSend(clipIDs: clipIDs, identity: LocalWorkIdentity(target))
         if selectedEntry?.listID == target.listID, selectedEntry?.sessionId == initialSessionId {
             voiceInputError = nil
         }
         defer {
-            for (sessionKey, ids) in inFlightVoiceBatchSends where ids == clipIDs {
+            for (sessionKey, batch) in inFlightVoiceBatchSends where batch.clipIDs == clipIDs {
                 inFlightVoiceBatchSends.removeValue(forKey: sessionKey)
             }
         }
@@ -2107,7 +2137,7 @@ public final class FleetViewModel {
             }
             unpersistedAcceptedVoiceClipIDs.formUnion(clipIDs)
             persistAcceptedVoiceClips()
-            if let selectedEntry, inFlightVoiceBatchSends[selectedEntry.sessionId] == clipIDs,
+            if let selectedEntry, inFlightVoiceBatchSends[selectedEntry.sessionId]?.clipIDs == clipIDs,
                 !unpersistedAcceptedVoiceClipIDs.isDisjoint(with: clipIDs)
             {
                 setVoiceInputError(VoiceInputError.acceptedBatchNotSaved)
@@ -2204,7 +2234,7 @@ public final class FleetViewModel {
         // The destination shown when the recording ends is the destination
         // of that recording, even if mode or selection changes during STT.
         if isSideQuestionModeActive {
-            transcribingSideQuestions[target.sessionId, default: 0] += 1
+            transcribingSideQuestions[LocalWorkIdentity(target), default: 0] += 1
             voiceTarget = nil
             voiceAudioURL = nil
             voiceInputState = .idle
@@ -2331,8 +2361,9 @@ public final class FleetViewModel {
 
     private func transcribeSideQuestion(audioURL: URL, target: SidebarEntry) async {
         defer {
-            let remaining = transcribingSideQuestions[target.sessionId, default: 1] - 1
-            transcribingSideQuestions[target.sessionId] = remaining > 0 ? remaining : nil
+            let identity = LocalWorkIdentity(target)
+            let remaining = transcribingSideQuestions[identity, default: 1] - 1
+            transcribingSideQuestions[identity] = remaining > 0 ? remaining : nil
         }
         do {
             try Task.checkCancellation()
@@ -2548,7 +2579,8 @@ public final class FleetViewModel {
             attempt.clip.sessionId = confirmed.sessionId
             transcribingVoiceClips[id] = attempt
         }
-        if let batch = inFlightVoiceBatchSends.removeValue(forKey: old.sessionId) {
+        if var batch = inFlightVoiceBatchSends.removeValue(forKey: old.sessionId) {
+            batch.identity = LocalWorkIdentity(confirmed)
             inFlightVoiceBatchSends[confirmed.sessionId] = batch
         }
         try? voiceClipStore.rekeyProvisionalSession(from: old.key, to: confirmed.sessionId)
@@ -2584,11 +2616,12 @@ public final class FleetViewModel {
     /// woken session so history loads and live events arrive (a send needs the
     /// history first for exact pending-bubble reconciliation; the dwell wake
     /// attaches like a send-wake). Returns the live `activeSessionId`.
-    private func wake(entry: SidebarEntry, onOpened: () -> Void = {}) async throws -> String {
+    private func wake(entry: SidebarEntry, onOpened: (String) -> Void = { _ in }) async throws -> String {
         // The coordinator opens the saved session and records the roster
         // overlay state; the view model applies it to its fresh row and
         // attaches when the row is selected.
         let wokenId = try await wakeCoordinator.wake(entry: entry)
+        onOpened(wokenId)
         // A roster refresh may have updated, moved across bot tabs, or replaced
         // the row while the open was in flight. Apply the live ID only to the same session.
         guard let current = currentBotOrSessionEntry(for: entry), current.sessionId == entry.sessionId else {
@@ -2599,7 +2632,6 @@ public final class FleetViewModel {
         }
         let currentList = current.kind
         let currentKey = current.key
-        onOpened()
         entriesByList[currentList]?[currentKey] = current.withLiveState(
             activeSessionId: wokenId,
             isOnline: true,
@@ -2612,7 +2644,8 @@ public final class FleetViewModel {
                 list: currentList,
                 key: currentKey,
                 sessionId: entry.sessionId,
-                activeSessionId: wokenId
+                activeSessionId: wokenId,
+                durableSessionId: entry.durableSessionId
             )
             // Attaching also suspends; a send must not use an old live ID
             // if the row changed while its transcript was loading.
@@ -2650,7 +2683,7 @@ public final class FleetViewModel {
         else { return nil }
 
         let token = UUID()
-        standaloneWakeTargets[token] = (entry.durableSessionId, entry.activeSessionId)
+        standaloneWakeTargets[token] = LocalWorkIdentity(entry)
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -2662,7 +2695,9 @@ public final class FleetViewModel {
                 }
             }
             do {
-                _ = try await self.wake(entry: entry)
+                _ = try await self.wake(entry: entry) { liveID in
+                    self.standaloneWakeTargets[token] = LocalWorkIdentity(durableID: entry.durableSessionId, liveID: liveID)
+                }
                 Task { [weak self] in
                     await self?.refreshNow()
                 }
@@ -4335,7 +4370,9 @@ public final class FleetViewModel {
             sendErrorByEntry[new] = sendErr
         }
         for (token, send) in inFlightSends where send.row == old && send.sessionId == previous.sessionId {
-            inFlightSends[token] = InFlightSend(row: new, sessionId: confirmed.sessionId)
+            inFlightSends[token]?.row = new
+            inFlightSends[token]?.sessionId = confirmed.sessionId
+            inFlightSends[token]?.identity = LocalWorkIdentity(confirmed)
         }
         wakeCoordinator.rekey(from: old, to: new)
     }
@@ -4848,7 +4885,8 @@ public final class FleetViewModel {
             list: entry.kind,
             key: entry.key,
             sessionId: entry.sessionId,
-            activeSessionId: activeSessionId
+            activeSessionId: activeSessionId,
+            durableSessionId: entry.durableSessionId
         )
 
         if !forceReconnect, currentTarget == target {
@@ -4901,6 +4939,7 @@ public final class FleetViewModel {
                         eventCoalescer.enqueue(frame)
                     },
                     onDisconnect: { [weak self] in
+                        eventCoalescer.noteDisconnect()
                         Task { @MainActor [weak self] in
                             self?.handleUnexpectedDisconnect(generation: generation, target: target)
                         }
@@ -4913,6 +4952,7 @@ public final class FleetViewModel {
                 }
 
                 self.activeHandle = result.handle
+                self.rootFrameCoalescer = eventCoalescer
                 // On a resume-cursor reconnect where the daemon replays deltas rather than
                 // resending the full transcript, preserve existing items.
                 let keepExistingOnReplay = isReconnect
@@ -5001,9 +5041,8 @@ public final class FleetViewModel {
 
         if frame.type == "session_closed" {
             if frame.activeSessionId == target.activeSessionId {
-                let owner = SideQuestionRunTarget(activeId: target.activeSessionId, sessionId: target.sessionId)
-                attachedSideQuestionRuns.removeValue(forKey: owner)
-                sideQuestionRunTargets = sideQuestionRunTargets.filter { $0.value != owner }
+                attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.key.liveID != target.activeSessionId }
+                sideQuestionRunTargets = sideQuestionRunTargets.filter { $0.value.liveID != target.activeSessionId }
             }
             _ = conversation.apply(frame)
             projectTurnLatency()
@@ -5037,15 +5076,15 @@ public final class FleetViewModel {
             switch type {
             case "agent_end": rebirthObservedLiveTurn = false
             case "agent_start", "turn_start", "tool_execution_start": rebirthObservedLiveTurn = true
-            case "message_start", "message_update":
+            case "message_start", "message_update", "message_end":
                 let event = frame.value["event"]
                 let message = event?["message"] ?? event?["assistantMessageEvent"]?["partial"]
                 let role = message?["role"]?.stringValue
-                if role == "assistant" { rebirthObservedLiveTurn = true }
-                if type == "message_start" {
+                if role == "assistant", type != "message_end" { rebirthObservedLiveTurn = true }
+                if type != "message_update" {
                     let customType = message?["customType"]?.stringValue
                     if role == "user" || (role == "custom" && (customType == "heartbeat_prompt" || customType == "heartbeat")) {
-                        // Prompt delivery is positive work evidence even before an agent_start.
+                        // Prompt delivery is work evidence, including end-only messages.
                         rebirthAttachedWorkAt = .now
                     }
                 }
@@ -5202,6 +5241,7 @@ public final class FleetViewModel {
 
     private func attachmentChanged() {
         invalidateUndispatchedRebirths()
+        rootFrameCoalescer = nil
         rebirthHasMatchingAttach = false
         rebirthAttachedWorkAt = nil
         rebirthIdentityChangedAt = nil
@@ -5250,14 +5290,16 @@ public final class FleetViewModel {
         list: SidebarListKind,
         key: String,
         sessionId: String,
-        activeSessionId: String
+        activeSessionId: String,
+        durableSessionId: String?
     ) async {
         let id = SidebarEntryID(list, key)
         let target = AttachTarget(
             list: list,
             key: key,
             sessionId: sessionId,
-            activeSessionId: activeSessionId
+            activeSessionId: activeSessionId,
+            durableSessionId: durableSessionId
         )
         let isNewSession = loadedTarget != id || loadedSessionId != sessionId
         teardownAttachment(resetConversation: isNewSession)
@@ -5285,6 +5327,7 @@ public final class FleetViewModel {
                     eventCoalescer.enqueue(frame)
                 },
                 onDisconnect: { [weak self] in
+                    eventCoalescer.noteDisconnect()
                     Task { @MainActor [weak self] in
                         self?.handleUnexpectedDisconnect(generation: generation, target: target)
                     }
@@ -5295,6 +5338,7 @@ public final class FleetViewModel {
                 return
             }
             activeHandle = result.handle
+            rootFrameCoalescer = eventCoalescer
             conversation.load(snapshot: result.snapshot)
             for message in result.snapshot.messages {
                 captureChildTerminalNotice(message: message)

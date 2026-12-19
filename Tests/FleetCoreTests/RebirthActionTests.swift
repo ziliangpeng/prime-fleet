@@ -206,8 +206,8 @@ import Testing
         }
     }
 
-    @Test(arguments: AttachedPromptStart.allCases)
-    func promptStartAfterFinalListPreventsWireHandoff(_ start: AttachedPromptStart) async throws {
+    @Test(arguments: AttachedPromptStart.allCases, ["message_start", "message_end"])
+    func promptDeliveryAfterFinalListPreventsWireHandoff(_ prompt: AttachedPromptStart, frame: String) async throws {
         let daemon = try RebirthWireFixture(daemonRows: [RebirthRig.root])
         defer { daemon.stop() }
         let readArrived = RebirthLatch()
@@ -226,7 +226,7 @@ import Testing
         let request = try #require(rig.vm.confirmRebirth(confirmation))
         await readArrived.wait()
         #expect(daemon.commandTypes == ["list"])
-        await rig.push("message_start", details: ["message": start.message])
+        await rig.push(frame, details: ["message": prompt.message])
         #expect(!rig.vm.conversation.isWorking)
         rig.vm.applyRosterSnapshot(olderIdleList)
         await releaseRead.open()
@@ -391,6 +391,63 @@ import Testing
             await rig.sender.reply.open()
             await request.value
         }
+    }
+
+    enum ConvertedLocalWork: CaseIterable, Sendable { case send, sideQuestion, recording, voiceSTT, spokenSTT, clipBatch }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ConvertedLocalWork.allCases)
+    func liveOnlyConversionKeepsInFlightLocalWork(work: ConvertedLocalWork) async throws {
+        let transcriber = HeldRebirthTranscriber(hold: work != .clipBatch)
+        let rig = try RebirthRig(voiceTranscriber: transcriber)
+        defer { rig.close() }
+        let plain = SidebarEntry(kind: .sessions, key: "live-alpha", sessionId: "live-alpha",
+                                 hasDurableSessionId: false, activeSessionId: "live-alpha", isOnline: true)
+        rig.vm.applyRosterSnapshot(RosterSnapshot(bots: [], sessions: [plain], renames: [], fetchedAt: .now))
+        rig.vm.setVisibleList(.sessions)
+        rig.vm.select(plain.key)
+        try await waitUntil { rig.vm.connectionState == .attached }
+        var ordinarySend: Task<Void, Never>?
+        switch work {
+        case .send:
+            ordinarySend = Task { await rig.vm.sendQuickReply("Fixture send") }
+            await rig.sender.normalSendArrived.wait()
+        case .sideQuestion:
+            await rig.vm.submitSideQuestion("Fixture BTW")
+        case .recording, .voiceSTT, .spokenSTT, .clipBatch:
+            if work == .spokenSTT { rig.vm.toggleSideQuestionMode() }
+            if work == .clipBatch { rig.vm.toggleMultiClipVoiceMode() }
+            rig.vm.startVoiceRecording(for: plain)
+            if work != .recording {
+                await rig.vm.stopAndSendVoiceRecording()
+                await transcriber.entered.wait()
+            }
+            if work == .clipBatch {
+                await rig.vm.awaitPendingVoiceTranscriptions()
+                try #require(rig.vm.readyUnsentVoiceClips(for: plain.key).count == 1)
+                ordinarySend = Task { await rig.vm.sendUnsentVoiceClips(for: plain.key) }
+                await rig.sender.normalSendArrived.wait()
+            }
+        }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        rig.vm.setVisibleList(.bots)
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.selectedEntry?.durableSessionId == "fixture-alpha")
+        #expect(rig.vm.stageRebirth() == nil)
+
+        switch work {
+        case .send, .clipBatch:
+            await rig.sender.releaseNormalSend.open()
+            await ordinarySend?.value
+        case .sideQuestion:
+            await rig.sender.emitSideQuestion(.complete)
+        case .recording:
+            rig.vm.cancelVoiceRecording()
+        case .voiceSTT, .spokenSTT:
+            await transcriber.release.open()
+            await rig.vm.awaitPendingVoiceTranscriptions()
+        }
+        try await waitUntil { rig.vm.selectedRebirthItem == .available(name: "bot-alpha") }
     }
 
     @Test func standaloneWakeBlocksRebirthAcrossConversionOfTheSameSession() async throws {
@@ -685,6 +742,8 @@ private actor HeldRebirthSender: RebirthSessionSender {
     private var sideQuestion: (id: String, text: String, continuation: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation)?
     private(set) var dispatchCount = 0
     private(set) var openCount = 0
+    let normalSendArrived = RebirthLatch()
+    let releaseNormalSend = RebirthLatch()
     let wakeArrived = RebirthLatch()
     let releaseWake = RebirthLatch()
     private var holdsWake = false
@@ -740,7 +799,12 @@ private actor HeldRebirthSender: RebirthSessionSender {
     }
 
     func send(activeSessionId: String, message: String, mode: SendMode) async throws {
-        Issue.record("A Rebirth request must not fall back to an ordinary send")
+        if AgentEffortTag.strip(from: message).text.hasPrefix("Use the installed FleetOS") {
+            Issue.record("A Rebirth request must not fall back to an ordinary send")
+            return
+        }
+        await normalSendArrived.open()
+        await releaseNormalSend.wait()
     }
 
     func configureHeldWake() { holdsWake = true }
@@ -846,8 +910,11 @@ private struct RebirthVoiceRecorder: VoiceRecording {
 private final class HeldRebirthTranscriber: VoiceTranscribing {
     let entered = RebirthLatch()
     let release = RebirthLatch()
+    private let hold: Bool
+    init(hold: Bool = true) { self.hold = hold }
     func transcribe(audioURL: URL, config: VoiceInputConfig) async throws -> String {
         await entered.open()
+        if !hold { return "Fixture voice transcript" }
         await release.wait()
         try Task.checkCancellation()
         throw VoiceInputError.transcriptionFailed("Fixture transcription failure")
