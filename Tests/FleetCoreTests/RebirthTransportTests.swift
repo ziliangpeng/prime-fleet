@@ -209,7 +209,7 @@ func wireRoot(_ overrides: [String: JSONValue?] = [:]) -> JSONValue {
 
 // Fields consumed by the guard, in the AgentConnectionState / SessionSummary
 // envelopes used by the Rust attach producer. State deliberately has no status.
-func realRebirthAttachHeader(activeID: String, durableID: String, name: String,
+func realRebirthAttachHeader(activeID: String, durableID: String, name: String?,
                              working: Bool = false, replayBusy: Bool = false, instanceID: String = "fake-instance-1") -> JSONValue {
     let actions = JSONValue.object([
         "queuedCount": .int(replayBusy ? 1 : 0), "steering": .array([]),
@@ -217,7 +217,7 @@ func realRebirthAttachHeader(activeID: String, durableID: String, name: String,
     ])
     let state: [String: JSONValue] = [
         "activeSessionId": .string(activeID), "sessionId": .string(durableID),
-        "sessionName": .string(name), "sessionFile": .string("/tmp/fake-alpha.jsonl"),
+        "sessionName": .string(name), "sessionFile": .string(activeID == "live-beta" ? "/tmp/fake-beta.jsonl" : "/tmp/fake-alpha.jsonl"),
         "isStreaming": .bool(working), "isCompacting": .bool(replayBusy),
         "isBashRunning": .bool(false), "sessionActions": actions,
     ]

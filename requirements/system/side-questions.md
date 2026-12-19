@@ -56,8 +56,10 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 - The daemon broadcasts `side_question_event` to attached clients. On the attached main stream,
   the app independently records a `running` broadcast as side-question work on the attached
   session, keyed by the attached worker's live ID plus the session's durable ID; a terminal
-  broadcast for the matching run on that worker — or `session_closed` for that session — ends it,
-  and a terminal event for another run or another worker proves nothing. This evidence is
+  broadcast for the matching store, live worker, instance when known, and run ends it. A matching
+  `session_closed` also ends that worker's marks. A nil-instance broadcast can be settled by later
+  matching store/live/run evidence and promoted when attachment proof verifies the instance;
+  known-instance evidence is never demoted or folded into another known process. This evidence is
   independent of the dedicated side stream, the local thread, and thread visibility, and never
   projects another client's thread into the side panel, transcript, or main working status.
 - Run evidence outlives local failures. Clearing thread history, an abort error, or a dropped or
@@ -76,6 +78,8 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   idle list has no side-question status and cannot retire either marker after detaching. A new
   authoritative list can prove the recorded worker stopped or was replaced. Updates missed while
   detached are not replayed; an external run already active before attachment is not advertised.
+  The main and dedicated connections have independent delivery queues: a main-stream terminal
+  prevents restoration by older running frames until that local dedicated stream stops draining.
 - The attachment filters incoming events by both `activeSessionId` and `sideQuestionId`, and ignores the attach snapshot and all main session events.
 - The daemon executes side questions without tools.
 

@@ -369,7 +369,7 @@ import Testing
             "sessionId", .string("fixture-beta")), "activeSessionId", .string("live-beta")),
             "sessionFile", .string("/tmp/fake-beta.jsonl"))
         let alpha = RebirthRig.snapshot()
-        let beta = RebirthRig.snapshot(name: "bot-beta", root: other)
+        let beta = RebirthRig.snapshot(name: "bot-beta", root: RebirthRig.edit(other, "workerInstanceId", .string("fake-instance-beta")))
         var combined = RosterSnapshot(bots: alpha.bots + beta.bots, renames: [], fetchedAt: .now)
         combined.rebirthEvidence = RebirthEvidence(
             fleetRows: alpha.rebirthEvidence!.fleetRows + beta.rebirthEvidence!.fleetRows,
@@ -719,13 +719,84 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
+    @Test func mainTerminalCannotBeUndoneByBufferedDedicatedRunningAndDrop() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        await rig.sender.holdSideQuestionStart()
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let submit = Task { await rig.vm.submitSideQuestion("Fixture dual-stream BTW") }
+        await rig.sender.sideStartArrived.wait()
+        let runID = try #require(rig.vm.sideQuestions.activeRunId)
+        // The dedicated reader queues progress but its VM consumer has not
+        // yet started. The main subscriber independently sees the terminal.
+        await rig.sender.bufferProgressBeforeSideStartResponse()
+        await rig.pushSideQuestion(.complete, runID: runID)
+        #expect(rig.vm.stageRebirth() == nil) // Local start RPC still held.
+        await rig.sender.releaseSideStart.open()
+        await submit.value
+        try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .error }
+        #expect(rig.vm.sideQuestions.turns.last?.answer != "Stale dedicated progress")
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func unverifiedAttachSideQuestionSettlesAfterNameBecomesVerified(renaming: Bool, instanceStampPresent: Bool) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        if !instanceStampPresent { await rig.attacher.setInstanceID("") }
+        if renaming {
+            await rig.attacher.setSnapshotName("previous-fixture-name")
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        } else {
+            await rig.attacher.setSnapshotName(nil)
+            let plain = SidebarEntry(kind: .sessions, key: "fixture-alpha", sessionId: "fixture-alpha",
+                                     activeSessionId: "live-alpha", isOnline: true)
+            rig.vm.applyRosterSnapshot(RosterSnapshot(bots: [], sessions: [plain], renames: [], fetchedAt: .now))
+            rig.vm.setVisibleList(.sessions)
+        }
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.pushSideQuestion(.running, runID: "fixture-name-change")
+        await rig.attacher.setInstanceID("fake-instance-1")
+        await rig.attacher.setSnapshotName("bot-alpha")
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        if renaming { rig.vm.retryAttach() } else { rig.vm.setVisibleList(.bots) }
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: "fixture-name-change")
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test(arguments: [false, true])
+    func ordinarySideQuestionAbortAndClearRouteWhileRebirthIsHardOff(clear: Bool) async throws {
+        let rig = try RebirthRig(fixtureEnabled: false)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.vm.submitSideQuestion("Fixture ordinary BTW")
+        let runID = try #require(rig.vm.sideQuestions.activeRunId)
+        let abort = Task {
+            if clear { await rig.vm.clearSideQuestions() } else { await rig.vm.abortSideQuestion() }
+        }
+        await rig.sender.abortArrived.wait()
+        #expect(await rig.sender.lastAbortLiveID == "live-alpha")
+        #expect(await rig.sender.lastAbortRunID == runID)
+        await rig.sender.releaseAbort.open()
+        await abort.value
+        await rig.sender.emitSideQuestion(.cancelled)
+        if clear { #expect(rig.vm.sideQuestions.turns.isEmpty) }
+        else { try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .cancelled } }
+        #expect(rig.vm.stageRebirth() == nil)
+    }
+
     @Test func identicalExternalRunIDsStaySeparateAcrossRoots() async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
         let alpha = RebirthRig.snapshot()
         let betaRoot = RebirthRig.edit(RebirthRig.edit(RebirthRig.root,
             "sessionId", .string("fixture-beta")), "activeSessionId", .string("live-beta"))
-        let beta = RebirthRig.snapshot(name: "bot-beta", root: betaRoot)
+        let betaPath = RebirthRig.edit(betaRoot, "sessionFile", .string("/tmp/fake-beta.jsonl"))
+        let beta = RebirthRig.snapshot(name: "bot-beta", root: RebirthRig.edit(betaPath, "workerInstanceId", .string("fake-instance-beta")))
         let alphaProof = try #require(alpha.rebirthEvidence)
         let betaProof = try #require(beta.rebirthEvidence)
         var roster = RosterSnapshot(bots: alpha.bots + beta.bots, renames: [], fetchedAt: .now)
@@ -763,12 +834,15 @@ import Testing
         await rig.sender.sideStartArrived.wait()
         // During supervisor boot, list(all: true) can sample the saved row
         // before adoption registers the durable worker. Hold that response.
-        let saved = RebirthRig.edit(RebirthRig.edit(RebirthRig.root, "workerState", .null),
-                                   "activeSessionId", .string("fixture-alpha"))
-        var savedFields = saved.objectValue!
-        savedFields.removeValue(forKey: "workerState")
-        savedFields.removeValue(forKey: "workerInstanceId")
-        let heldSavedList = RebirthRig.snapshot(root: .object(savedFields))
+        let heldSavedList = RebirthRig.snapshot(root: .object([
+            "id": .string("fixture-alpha"), "sessionId": .string("fixture-alpha"),
+            "activeSessionId": .string("fixture-alpha"), "sessionFile": .string("/tmp/fake-alpha.jsonl"),
+            "sessionName": .string("bot-alpha"), "rlmDepth": .int(0), "lifecycle": .string("live"),
+            "activity": .string("idle"), "isSessionActive": .bool(false),
+            "isStreaming": .bool(false), "isCompacting": .bool(false),
+            "attachedClients": .int(0), "messageCount": .int(1),
+            "sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]),
+        ]))
         await rig.attacher.setInstanceID("fake-instance-2")
         await rig.attacher.releaseHeldAttach.open()
         await rig.sender.releaseSideStart.open()
@@ -1586,6 +1660,11 @@ private actor HeldRebirthSender: RebirthSessionSender {
     private var abortFails = false
     private var sideStartFailure: (any Error)?
     private var holdsSideStart = false
+    private var bufferProgressBeforeStartResponse = false
+    private(set) var lastAbortLiveID: String?
+    private(set) var lastAbortRunID: String?
+
+    func bufferProgressBeforeSideStartResponse() { bufferProgressBeforeStartResponse = true }
     let sideStartArrived = RebirthLatch()
     let releaseSideStart = RebirthLatch()
     private var sideQuestion: (id: String, text: String, continuation: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation)?
@@ -1637,11 +1716,18 @@ private actor HeldRebirthSender: RebirthSessionSender {
         }
         if let sideStartFailure { throw sideStartFailure }
         let (stream, continuation) = AsyncThrowingStream<SideQuestionTurn, Error>.makeStream()
-        sideQuestion = (sideQuestionId, question, continuation)
+        if bufferProgressBeforeStartResponse {
+            continuation.yield(SideQuestionTurn(id: sideQuestionId, question: question, answer: "Stale dedicated progress"))
+            continuation.finish(throwing: DaemonClient.ClientError.connectionClosed)
+        } else {
+            sideQuestion = (sideQuestionId, question, continuation)
+        }
         return stream
     }
 
     func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws {
+        lastAbortLiveID = activeSessionId
+        lastAbortRunID = sideQuestionId
         await abortArrived.open()
         await releaseAbort.wait()
         if abortFails { throw DaemonClient.ClientError.daemonRefusal("abort_side_question", "Fixture refusal") }
@@ -1710,7 +1796,7 @@ private actor RebirthAttacher: SessionAttacher {
     private var notifyDisconnect: (@Sendable () -> Void)?
     private var sequence: UInt64 = 0
     private var snapshotMessages: [JSONValue] = []
-    private var snapshotName = "bot-alpha"
+    private var snapshotName: String? = "bot-alpha"
     private var instanceID = "fake-instance-1"
     private(set) var attachCount = 0
     private var holdsNextAttach = false
@@ -1729,7 +1815,7 @@ private actor RebirthAttacher: SessionAttacher {
 
     func disconnect() { notifyDisconnect?() }
     func setSnapshotMessages(_ messages: [JSONValue]) { snapshotMessages = messages }
-    func setSnapshotName(_ name: String) { snapshotName = name }
+    func setSnapshotName(_ name: String?) { snapshotName = name }
     func setInstanceID(_ id: String) { instanceID = id }
     func preload(_ result: AttachResult) { preloadedWireSnapshot = result }
 
@@ -1757,7 +1843,8 @@ private actor RebirthAttacher: SessionAttacher {
             : (activeSessionId == "live-new" && !reconnectReplay ? "fixture-new" : "fixture-alpha")
         let name = activeSessionId == "live-beta" ? "bot-beta" : snapshotName
         let header = realRebirthAttachHeader(activeID: activeSessionId, durableID: durableID,
-                                             name: name, working: initiallyBusy, replayBusy: isReplay, instanceID: instanceID)
+                                             name: name, working: initiallyBusy, replayBusy: isReplay,
+            instanceID: activeSessionId == "live-beta" ? "fake-instance-beta" : instanceID)
         let messages: [JSONValue] = reconnectReplay && !isReplay
             ? [.object(["role": .string("user"), "content": .string("Fixture history")])] : snapshotMessages
         var snapshot = DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: nil,
