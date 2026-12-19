@@ -253,9 +253,14 @@ public struct DaemonSessionSender: RebirthSessionSender {
     }
 
     private static func isUnadmittedPrompt(_ response: DaemonResponse, activeSessionId: String) -> Bool {
-        response.isExplicitResponse && response.command == "prompt" && !response.success
-            && (response.data == nil || response.data == .null)
-            && (response.error == "no such session" || response.error == "no such session: \(activeSessionId)")
+        guard response.isExplicitResponse, response.command == "prompt", !response.success,
+              response.data == nil || response.data == .null else { return false }
+        if response.errorInfoCode == "update_restarting" || response.errorInfoCode == "worker_overloaded" {
+            return true
+        }
+        guard response.errorInfo == nil || response.errorInfo == .null else { return false }
+        return response.error == "Unknown active session: \(activeSessionId)"
+            || response.error == "no such session" || response.error == "no such session: \(activeSessionId)"
     }
 
     func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,
@@ -298,18 +303,8 @@ public struct DaemonSessionSender: RebirthSessionSender {
             response.isExplicitResponse, response.command == "prompt"
         else { return .postDispatchUnknown }
         if response.success { return .accepted }
-        guard response.data == nil || response.data == .null else { return .postDispatchUnknown }
-        // These typed supervisor refusals happen before work can be queued.
-        if response.errorInfoCode == "update_restarting" || response.errorInfoCode == "worker_overloaded" {
-            return .daemonRefusal
-        }
-        // Only an untyped target lookup refusal proves non-admission by text.
-        guard response.errorInfo == nil || response.errorInfo == .null else { return .postDispatchUnknown }
-        if response.error == "Unknown active session: \(activeSessionId)"
-            || Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId) {
-            return .daemonRefusal
-        }
-        return .postDispatchUnknown
+        return Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId)
+            ? .daemonRefusal : .postDispatchUnknown
     }
 
     public func openSavedSession(sessionPath: String) async throws -> String {

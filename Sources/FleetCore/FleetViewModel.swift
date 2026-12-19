@@ -201,6 +201,8 @@ public final class FleetViewModel {
         }
     }
     private var sideQuestionRunTargets: [String: ObservedWorker] = [:]
+    // This local command may still reach a successor after the predecessor dies.
+    private var sideQuestionStartsInFlight: [String: LocalWorkIdentity] = [:]
     private var attachedSideQuestionRuns: [ObservedWorker: Set<String>] = [:]
 
     private struct SideQuestionSessionKey: Hashable {
@@ -1361,6 +1363,7 @@ public final class FleetViewModel {
               !transcribingVoiceClips.values.contains(where: { LocalWorkIdentity($0.target).mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !transcribingSideQuestions.keys.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !inFlightVoiceBatchSends.values.contains(where: { $0.identity.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
+              !sideQuestionStartsInFlight.values.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !sideQuestionRunTargets.values.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
               !attachedSideQuestionRuns.keys.contains(where: { $0.matches(durableID: entry.sessionId, liveID: activeID) }),
               pendingRetireBot?.sessionId != entry.sessionId,
@@ -1657,7 +1660,7 @@ public final class FleetViewModel {
     private struct PendingSendEvidence {
         let token: UUID
         let identity: LocalWorkIdentity
-        let workerInstanceID: String?
+        var workerInstanceID: String?
         let wireText: String
         let dispatchedAt: Date
         let dispatchedUptime: ContinuousClock.Instant
@@ -1877,6 +1880,9 @@ public final class FleetViewModel {
                 try await sender.send(activeSessionId: activeSessionId, message: wireMessage, mode: mode)
                 if let index = pendingSendEvidence.firstIndex(where: { $0.token == pending.id }) {
                     pendingSendEvidence[index].acknowledgedAt = .now
+                    if pendingSendEvidence[index].workerInstanceID != rebirthAttachedInstanceID {
+                        pendingSendEvidence[index].workerInstanceID = nil
+                    }
                 }
             }
             trace?.accepted()
@@ -1901,7 +1907,12 @@ public final class FleetViewModel {
                 }
             }
         } catch {
-            if error is MainPromptNotStarted { pendingSendEvidence.removeAll { $0.token == pending.id } }
+            if error is MainPromptNotStarted {
+                pendingSendEvidence.removeAll { $0.token == pending.id }
+            } else if let index = pendingSendEvidence.firstIndex(where: { $0.token == pending.id }),
+                      pendingSendEvidence[index].workerInstanceID != rebirthAttachedInstanceID {
+                pendingSendEvidence[index].workerInstanceID = nil
+            }
             trace?.sendFailed()
             waitingTurnTraces.removeAll { $0.turn.id == pending.id }
             if activeTurnTrace?.turn.id == pending.id { activeTurnTrace = nil }
@@ -2004,11 +2015,20 @@ public final class FleetViewModel {
             failSideQuestion(key: key, runId: runId, message: "Connect to the session before asking a side question.")
             return
         }
-        sideQuestionRunTargets[runId] = ObservedWorker(LocalWorkIdentity(current),
-            instanceID: currentTarget?.activeSessionId == activeId ? rebirthAttachedInstanceID : nil)
+        let identity = LocalWorkIdentity(current)
+        let beforeStart = currentTarget?.activeSessionId == activeId ? rebirthAttachedInstanceID : nil
+        sideQuestionStartsInFlight[runId] = identity
+        // Keep the route for abort, but don't assign process ownership until
+        // the command has returned or the worker acknowledges with an event.
+        sideQuestionRunTargets[runId] = ObservedWorker(identity, instanceID: nil)
+        defer { sideQuestionStartsInFlight.removeValue(forKey: runId) }
         do {
             let events = try await sender.startSideQuestion(activeSessionId: activeId, sideQuestionId: runId,
                                                             question: text, previousTurns: previous)
+            if sideQuestionRunTargets[runId] != nil,
+               let beforeStart, currentTarget?.activeSessionId == activeId, rebirthAttachedInstanceID == beforeStart {
+                sideQuestionRunTargets[runId] = ObservedWorker(identity, instanceID: beforeStart)
+            }
             Task { [weak self] in
                 do {
                     for try await event in events {
@@ -2090,6 +2110,10 @@ public final class FleetViewModel {
             let owner = ObservedWorker(LocalWorkIdentity(durableID: target.durableSessionId, liveID: target.activeSessionId),
                                        instanceID: rebirthAttachedInstanceID)
             attachedSideQuestionRuns[owner, default: []].insert(runID)
+            if let local = sideQuestionRunTargets[runID], local.identity.liveID == target.activeSessionId,
+               let workerInstanceID = rebirthAttachedInstanceID {
+                sideQuestionRunTargets[runID] = ObservedWorker(local.identity, instanceID: workerInstanceID)
+            }
         } else {
             clearSideQuestionWork(runID: runID, liveID: target.activeSessionId)
         }
@@ -4487,8 +4511,8 @@ public final class FleetViewModel {
                     !evidence.provesWorkerStopped(durableID: owner.identity.durableID, liveID: owner.identity.liveID,
                                                   instanceID: owner.instanceID)
                 }
-                sideQuestionRunTargets = sideQuestionRunTargets.filter { _, owner in
-                    !evidence.provesWorkerStopped(durableID: owner.identity.durableID, liveID: owner.identity.liveID,
+                sideQuestionRunTargets = sideQuestionRunTargets.filter { runID, owner in
+                    sideQuestionStartsInFlight[runID] != nil || !evidence.provesWorkerStopped(durableID: owner.identity.durableID, liveID: owner.identity.liveID,
                                                   instanceID: owner.instanceID)
                 }
                 consumedPendingEchoes = consumedPendingEchoes.filter { owner, _ in
@@ -4496,6 +4520,9 @@ public final class FleetViewModel {
                                                   instanceID: owner.instanceID)
                 }
                 pendingSendEvidence.removeAll { work in
+                    // A local send may still be in its handshake or write,
+                    // even though the worker observed at claim is now gone.
+                    guard inFlightSends[work.token] == nil else { return false }
                     if work.dispatchedUptime < listStartedAt && evidence.provesWorkerStopped(
                         durableID: work.identity.durableID, liveID: work.identity.liveID, instanceID: work.workerInstanceID
                     ) { return true }
@@ -5171,7 +5198,9 @@ public final class FleetViewModel {
                 pendingSendEvidence.removeAll { $0.identity.liveID == target.activeSessionId }
                 consumedPendingEchoes = consumedPendingEchoes.filter { $0.key.identity.liveID != target.activeSessionId }
                 attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.key.identity.liveID != target.activeSessionId }
-                sideQuestionRunTargets = sideQuestionRunTargets.filter { $0.value.identity.liveID != target.activeSessionId }
+                sideQuestionRunTargets = sideQuestionRunTargets.filter {
+                    sideQuestionStartsInFlight[$0.key] != nil || $0.value.identity.liveID != target.activeSessionId
+                }
             }
             _ = conversation.apply(frame)
             projectTurnLatency()

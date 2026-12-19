@@ -744,6 +744,67 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
+    @Test func localSideQuestionStartRemainsBusyAcrossSameIDRecovery() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        await rig.sender.holdSideQuestionStart()
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let submit = Task { await rig.vm.submitSideQuestion("Fixture start before worker recovery") }
+        await rig.sender.sideStartArrived.wait()
+        await rig.attacher.setInstanceID("fake-instance-2")
+        let root = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(await rig.attacher.attachCount == 2)
+        #expect(rig.vm.stageRebirth() == nil)
+        #expect(await rig.sender.dispatchCount == 0)
+        await rig.sender.releaseSideStart.open()
+        await submit.value
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.sender.emitSideQuestion(.complete)
+        try await waitUntil { rig.vm.selectedRebirthItem == .available(name: "bot-alpha") }
+    }
+
+    @Test(arguments: [RebirthWireFixture.PromptReply.unknownActiveSession, .updateRestarting, .workerOverloaded, .unknownError])
+    func realOrdinaryPromptRefusalOnlyReleasesProvenNonAdmission(_ reply: RebirthWireFixture.PromptReply) async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [RebirthRig.root], promptReply: reply)
+        defer { daemon.stop() }
+        let rig = try RebirthRig(wireSender: daemon.sender)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        rig.vm.setDraft("Fixture original text", for: "bot-alpha")
+        await rig.vm.sendMessage(for: "bot-alpha")
+        #expect(daemon.commandTypes == ["prompt"])
+        #expect(rig.vm.draft(for: "bot-alpha") == "Fixture original text")
+        #expect(rig.vm.sendError(for: "bot-alpha") != nil)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == (reply == .unknownError ? nil : .available(name: "bot-alpha")))
+    }
+
+    @Test func ordinaryPromptRPCAndPendingProofSurviveSameIDRecovery() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let send = Task { await rig.vm.sendQuickReply("Fixture ordinary send before worker recovery") }
+        await rig.sender.normalSendArrived.wait()
+        await rig.attacher.setInstanceID("fake-instance-2")
+        let root = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.sender.releaseNormalSend.open()
+        await send.value
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        #expect(rig.vm.stageRebirth() == nil)
+        let wire = try #require(await rig.sender.lastNormalWireMessage)
+        await rig.push("message_end", details: ["message": userPromptFixture(wire, timestamp: try await nextWireMillisecond())])
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
     @Test func stoppedWorkerReleasesUnknownLocalSideQuestion() async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
@@ -1313,6 +1374,9 @@ private actor HeldRebirthSender: RebirthSessionSender {
     let releaseAbort = RebirthLatch()
     private var abortFails = false
     private var sideStartFailure: (any Error)?
+    private var holdsSideStart = false
+    let sideStartArrived = RebirthLatch()
+    let releaseSideStart = RebirthLatch()
     private var sideQuestion: (id: String, text: String, continuation: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation)?
     private(set) var dispatchCount = 0
     private(set) var openCount = 0
@@ -1347,9 +1411,14 @@ private actor HeldRebirthSender: RebirthSessionSender {
 
     func configureSideAbortFailure(_ fail: Bool) { abortFails = fail }
     func configureSideStartFailure(_ error: any Error) { sideStartFailure = error }
+    func holdSideQuestionStart() { holdsSideStart = true }
 
     func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
                            previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
+        if holdsSideStart {
+            await sideStartArrived.open()
+            await releaseSideStart.wait()
+        }
         if let sideStartFailure { throw sideStartFailure }
         let (stream, continuation) = AsyncThrowingStream<SideQuestionTurn, Error>.makeStream()
         sideQuestion = (sideQuestionId, question, continuation)

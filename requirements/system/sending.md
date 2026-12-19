@@ -145,7 +145,9 @@ identity plus its own single-request guard (see Interactions).
   rows may the affected ACKed send also retire on a strictly idle list started after the ACK
   and that observation. Positive stopped-worker evidence from a list started after dispatch or
   proven non-admission can also retire a record; detached bubble heuristics and generic connection
-  errors cannot. A slash command can echo its original text in `session_slash_command` and a skill
+  errors cannot. Ordinary and Rebirth prompts use the same definitive non-admission classification;
+  the ordinary send error and draft recovery are unchanged. A slash command can echo its original text in
+  `session_slash_command` and a skill
   can expand the submitted text. Slash/skill input can retire on ACK followed by a strictly idle
   list started after ACK, even without either echo.
   For a pending prompt with ACK, a same-worker accepted queue update with complete, consistent

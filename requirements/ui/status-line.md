@@ -83,12 +83,18 @@ Items that are false or empty are omitted.
   hidden after returning to the same worker, even if the roster says idle. See
   [Side questions](../system/side-questions.md) for the required evidence to show it again.
 - **Unobservable prompt withdrawal**: a direct prompt may be acknowledged, then withdrawn by
-  another client's Abort before any echo or observable queue update. Rebirth can stay hidden on
-  that worker; a verified worker stop or replacement, with fresh attach and idle evidence, restores
-  eligibility. A same-worker idle display alone does not prove withdrawal.
+  another client's Abort before any echo or observable queue update. A same-worker idle display
+  does not prove withdrawal. Fresh attachment and idle evidence can restore eligibility after a
+  verified stop, live-ID replacement, or replacement of a known worker instance.
+- **Unknown process ownership**: a background or pre-attach local prompt or side question may
+  have no verified worker-instance stamp. If it settles without a known outcome, an idle
+  same-live-ID relaunch alone cannot release the veto. Matching terminal or delivery evidence,
+  proven non-admission, or a verified stop or change of live ID can release it. See
+  [Sending](../system/sending.md) and [Side questions](../system/side-questions.md).
 - **Unadvertised work**: the daemon does not report detached kernel background Bash handles as
-  user Bash work. A locally idle status is not proof those handles are absent; this is a release
-  limitation, separate from the [production gate](#5-edge-cases-and-invariants).
+  user Bash work. It also does not advertise restored next-turn prefixes; they cannot start a
+  turn alone but can be included with the next prompt. Local idle does not prove either is absent;
+  these release limitations are separate from the [production gate](#5-edge-cases-and-invariants).
 - **Rebirth dialog scope**: the originating bot's dialog closes without dispatching when its
   [confirmation token is invalidated](../system/identity.md#rebirth-request-identity), including
   when the selected identity changes or the attachment is lost or replaced. Dismissal restores

@@ -308,6 +308,7 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
             }
         case "prompt":
             promptEntered.signal()
+            let selector = command["activeSessionId"]?.stringValue ?? ""
             switch promptReply {
             case .ok: break
             case .hold: _ = promptRelease.wait(timeout: .now() + 2)
@@ -319,7 +320,7 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
                 response["error"] = .string("no such session: \(wireLiveID)")
             case .unknownActiveSession:
                 response["success"] = .bool(false)
-                response["error"] = .string("Unknown active session: \(wireLiveID)")
+                response["error"] = .string("Unknown active session: \(selector)")
             case .updateRestarting, .untypedUpdateRestarting, .malformedCode, .wrongCommand, .wrongID, .typeless, .typedWithData:
                 response["success"] = .bool(false)
                 response["error"] = .string("Daemon is preparing an update restart")
