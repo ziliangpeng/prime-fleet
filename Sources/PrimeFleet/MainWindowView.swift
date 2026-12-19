@@ -15,12 +15,6 @@ private struct QuickSearchPriorFocus {
     weak var firstResponder: NSResponder?
 }
 
-private struct RebirthSelectionIdentity: Equatable {
-    let row: SidebarEntryID
-    let sessionID: String
-    let liveID: String?
-}
-
 struct MainWindowView: View {
     let viewModel: FleetViewModel
     @Bindable var newSessionFlow: NewSessionFlow
@@ -134,8 +128,8 @@ struct MainWindowView: View {
             appFocus = target
             focusState.appFocus = target
         }
-        .onChange(of: rebirthSelectionIdentity) { _, _ in
-            if rebirthDialog.isPresented { rebirthDialog.isPresented = false }
+        .onChange(of: rebirthDialog.isCurrent(on: viewModel)) { _, _ in
+            rebirthDialog.dismissIfInvalidated(on: viewModel)
         }
         // The mic button disappears with the composer: a subagent child
         // view (issue #51) or no selection must clear its focus flag, or a
@@ -181,12 +175,6 @@ struct MainWindowView: View {
             focusState.isQuickSearchOpen = false
             quickSearchFlow.isPresented = false
         }
-    }
-
-    private var rebirthSelectionIdentity: RebirthSelectionIdentity? {
-        guard !viewModel.isViewingSubagentChild,
-              let entry = viewModel.selectedEntry else { return nil }
-        return RebirthSelectionIdentity(row: entry.listID, sessionID: entry.sessionId, liveID: entry.activeSessionId)
     }
 
     private var hasComposer: Bool {

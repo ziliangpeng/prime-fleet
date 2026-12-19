@@ -192,6 +192,51 @@ import Testing
         #expect(rig.vm.stageRebirth() != nil)
     }
 
+    enum AttachedPromptStart: CaseIterable, Sendable {
+        case heartbeatPrompt, legacyHeartbeat, userPrompt
+
+        var message: JSONValue {
+            if self == .userPrompt {
+                return .object(["role": .string("user"), "content": .string("Fixture external prompt")])
+            }
+            return .object([
+                "role": .string("custom"), "content": .string("Fixture heartbeat"),
+                "customType": .string(self == .heartbeatPrompt ? "heartbeat_prompt" : "heartbeat"),
+            ])
+        }
+    }
+
+    @Test(arguments: AttachedPromptStart.allCases)
+    func promptStartAfterFinalListPreventsWireHandoff(_ start: AttachedPromptStart) async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [RebirthRig.root])
+        defer { daemon.stop() }
+        let readArrived = RebirthLatch()
+        let releaseRead = RebirthLatch()
+        let sender = DaemonSessionSender(socketPath: daemon.socketPath) { _ in
+            await readArrived.open()
+            await releaseRead.wait()
+            return [RebirthRig.fleetRow]
+        }
+        let rig = try RebirthRig(wireSender: sender)
+        defer { rig.close() }
+        let olderIdleList = RebirthRig.snapshot()
+        rig.vm.applyRosterSnapshot(olderIdleList)
+        await rig.waitForAttachment()
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await readArrived.wait()
+        #expect(daemon.commandTypes == ["list"])
+        await rig.push("message_start", details: ["message": start.message])
+        #expect(!rig.vm.conversation.isWorking)
+        rig.vm.applyRosterSnapshot(olderIdleList)
+        await releaseRead.open()
+        await request.value
+        #expect(daemon.commandTypes == ["list"])
+        #expect(rig.vm.stageRebirth() == nil)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+    }
+
     @Test(arguments: [false, true])
     func spokenSideQuestionTranscriptionBlocksOnlyItsCapturedSession(cancel: Bool) async throws {
         let transcriber = HeldRebirthTranscriber()
@@ -346,6 +391,83 @@ import Testing
             await rig.sender.reply.open()
             await request.value
         }
+    }
+
+    @Test func standaloneWakeBlocksRebirthAcrossConversionOfTheSameSession() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        await rig.sender.configureHeldWake()
+        let saved = SidebarEntry(kind: .sessions, key: "fixture-alpha", sessionId: "fixture-alpha", isOnline: false,
+                                 savedSessionPath: "/tmp/fake-alpha.jsonl")
+        rig.vm.applyRosterSnapshot(RosterSnapshot(bots: [], sessions: [saved], renames: [], fetchedAt: .now))
+        rig.vm.setVisibleList(.sessions)
+        rig.vm.select(saved.key)
+        let wake = Task { await rig.vm.wake(saved.key) }
+        await rig.sender.wakeArrived.wait()
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        rig.vm.setVisibleList(.bots)
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(!rig.vm.isWaking("bot-alpha")) // A different row, same durable session.
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.sender.releaseWake.open()
+        await wake.value
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test(arguments: [true, false])
+    func archiveHeldInKillBlocksRebirthAfterSessionBecomesBot(hasDurableID: Bool) async throws {
+        let root = RebirthRig.root
+        let lister = ArchiveRebirthLister(root: hasDurableID ? root : RebirthRig.edit(root, "sessionId", .null))
+        let killer = HeldRebirthKiller()
+        let rig = try RebirthRig(killer: killer, lister: lister)
+        defer { rig.close() }
+        let fleetURL = FleetFile(agentDirectory: rig.folder).url
+        try RebirthWireFixture.writeRoster(rows: [], to: fleetURL)
+        let vm = rig.vm
+        vm.setVisibleList(.sessions)
+        await vm.refreshNow()
+        let row = try #require(vm.selectedEntry)
+        #expect(row.kind == .sessions)
+        #expect(row.durableSessionId == (hasDurableID ? "fixture-alpha" : nil))
+        #expect(row.activeSessionId == "live-alpha")
+
+        let archive = Task { await vm.archiveSession(row.key) }
+        defer { Task { await killer.release.open() } }
+        await killer.arrived.wait()
+        #expect(await killer.activeIDs == ["live-alpha"])
+        #expect(vm.state.archivedSessionKeys.isEmpty)
+
+        // An external roster writer registers the very same worker as a bot.
+        try RebirthWireFixture.writeRoster(rows: [RebirthRig.fleetRow], to: fleetURL)
+        await lister.setRoot(root)
+        await vm.refreshNow()
+        vm.setVisibleList(.bots)
+        vm.select("bot-alpha")
+        try await waitUntil { vm.connectionState == .attached }
+        #expect(vm.selectedEntry?.durableSessionId == "fixture-alpha")
+        #expect(vm.selectedEntry?.activeSessionId == "live-alpha")
+        #expect(vm.selectedRebirthItem == nil)
+        #expect(vm.stageRebirth() == nil)
+
+        if hasDurableID {
+            // The old live ID must not be the only guard for a known durable session.
+            await lister.setRoot(RebirthRig.edit(root, "activeSessionId", .string("live-reconnected")))
+            await vm.refreshNow()
+            try await waitUntil { vm.connectionState == .attached }
+            #expect(vm.selectedEntry?.activeSessionId == "live-reconnected")
+            #expect(vm.selectedRebirthItem == nil)
+        }
+
+        await killer.release.open()
+        await archive.value
+        #expect(vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        #expect(await killer.activeIDs == ["live-alpha"])
+        #expect(await rig.sender.preflightCallCount == 0)
+        #expect(await rig.sender.openCount == 0)
+        let state = StateStore(url: rig.folder.appendingPathComponent("state.json")).load()
+        #expect(state.archivedSessionKeys == [row.key])
     }
 
     @Test func knownUnstartedSideQuestionReleasesButGenericErrorDoesNot() async throws {
@@ -563,6 +685,9 @@ private actor HeldRebirthSender: RebirthSessionSender {
     private var sideQuestion: (id: String, text: String, continuation: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation)?
     private(set) var dispatchCount = 0
     private(set) var openCount = 0
+    let wakeArrived = RebirthLatch()
+    let releaseWake = RebirthLatch()
+    private var holdsWake = false
     private(set) var preflightCallCount = 0
 
     init(evidence: RebirthEvidence) { self.evidence = evidence }
@@ -618,8 +743,14 @@ private actor HeldRebirthSender: RebirthSessionSender {
         Issue.record("A Rebirth request must not fall back to an ordinary send")
     }
 
+    func configureHeldWake() { holdsWake = true }
+
     func openSavedSession(sessionPath: String) async throws -> String {
         openCount += 1
+        if holdsWake {
+            await wakeArrived.open()
+            await releaseWake.wait()
+        }
         throw DaemonClient.ClientError.connectionClosed
     }
 }
@@ -627,9 +758,10 @@ private actor HeldRebirthSender: RebirthSessionSender {
 private actor HeldRebirthKiller: SessionKiller {
     let arrived = RebirthLatch()
     let release = RebirthLatch()
-    private(set) var calls = 0
+    private(set) var activeIDs: [String] = []
+    var calls: Int { activeIDs.count }
     func kill(activeSessionId: String) async throws {
-        calls += 1
+        activeIDs.append(activeSessionId)
         await arrived.open()
         await release.wait()
     }
@@ -726,6 +858,21 @@ private struct EmptyRebirthLister: SessionLister {
     func listSessions() async throws -> [DaemonSessionInfo] { [] }
 }
 
+private actor ArchiveRebirthLister: RawSessionLister {
+    private var root: JSONValue
+
+    init(root: JSONValue) { self.root = root }
+    func setRoot(_ root: JSONValue) { self.root = root }
+
+    func listSessions() async throws -> [DaemonSessionInfo] {
+        [DaemonSessionInfo(value: root)!]
+    }
+
+    func listSessionRows() async throws -> (rows: [DaemonSessionInfo], raw: [JSONValue]?) {
+        ([DaemonSessionInfo(value: root)!], [root])
+    }
+}
+
 private actor RebirthStatusFixture: SessionStatusController {
     let oldStatsArrived = RebirthLatch()
     let releaseOldStats = RebirthLatch()
@@ -781,7 +928,7 @@ private final class RebirthRig {
     init(fixtureEnabled: Bool = true, attachBusy: Bool = false, pendingAutomaticEffort: Bool = false,
          reconnectReplay: Bool = false, wireSender: DaemonSessionSender? = nil,
          wireAttacher: DaemonSessionAttacher? = nil, voiceTranscriber: (any VoiceTranscribing)? = nil,
-         killer: (any SessionKiller)? = nil) throws {
+         killer: (any SessionKiller)? = nil, lister: any SessionLister = EmptyRebirthLister()) throws {
         folder = try Self.directory()
         sender = HeldRebirthSender(evidence: Self.evidence())
         attacher = RebirthAttacher(initiallyBusy: attachBusy, reconnectReplay: reconnectReplay)
@@ -801,7 +948,7 @@ private final class RebirthRig {
             try RebirthWireFixture.writeRoster(rows: [Self.fleetRow], to: fleetFile.url)
         }
         vm = FleetViewModel(store: store,
-            rosterService: RosterService(fleetFile: fleetFile, lister: EmptyRebirthLister()),
+            rosterService: RosterService(fleetFile: fleetFile, lister: lister),
             attacher: wireAttacher.map { $0 as any SessionAttacher } ?? attacher,
             sender: wireSender.map { $0 as any RebirthSessionSender } ?? sender,
             voiceRecorder: RebirthVoiceRecorder(file: folder.appendingPathComponent("fake-recording.wav")),

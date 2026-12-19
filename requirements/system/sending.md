@@ -88,8 +88,8 @@ identity plus its own single-request guard (see Interactions).
   mismatched identity, or missing or unknown status is not evidence for Rebirth. Busy means any
   evidence of work: live attached conversation work; roster activity flags (`isStreaming`, running
   tools or bash, compacting, quota parked); root or descendant tree activity or advertised running
-  descendants; any queued,
-  steering, or follow-up entries; a wake or local send with a pending main prompt in flight;
+  descendants; any queued, steering, or follow-up entries; a wake or local send with a pending
+  main prompt in flight for the durable session, even if the sidebar row changed;
   model or preflight admission already underway; a recording, transcription (including a spoken
   side question before it is submitted), voice send, or running side question on this session;
   or an existing Rebirth request for the durable ID.
@@ -97,12 +97,14 @@ identity plus its own single-request guard (see Interactions).
   override roster working flags here, and the helper omits the sources above), and an attach-time
   activity snapshot is not a perpetual busy veto — busy is re-evaluated from current evidence. An
   idle registered heartbeat, an unsent text draft, and saved unsent voice clips are not busy.
-  A fresh attach header reporting work or a cursor-accepted attached `rlm_child_update`
-  reporting a running child vetoes admission even if the final list already reported idle. For
+  A fresh attach header reporting work, a cursor-accepted `rlm_child_update` reporting a running
+  child, or a cursor-accepted `message_start` for a user prompt or heartbeat firing
+  (`heartbeat_prompt` or legacy `heartbeat`) vetoes admission even if the final list was idle. For
   that attachment, only a later authoritative list started after the observation and proving the
   root and descendants idle supersedes it. See [side questions](side-questions.md) for live-work
-  evidence when the user clears or aborts a side question. An overlapping Retire claim also
-  vetoes this admission; see [session lifecycle](session-lifecycle.md) for its lifetime.
+  evidence when the user clears or aborts a side question. Overlapping Retire or Archive claims
+  veto admission for the matching identity even after a row changes; see [session lifecycle](session-lifecycle.md)
+  for their lifetime.
 - **Atomic claim.** On explicit confirmation, a single-use request token (bot name, durable ID,
   live ID) is consumed and the in-memory request guard for the durable ID is claimed in one
   main-actor transaction before the dialog dismisses or any task launches. A second activation or

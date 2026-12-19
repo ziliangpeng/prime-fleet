@@ -360,6 +360,10 @@ public final class FleetViewModel {
     public private(set) var pendingRetireBot: SidebarEntry?
     /// Durable bot sessions with a claimed retirement, through the final roster refresh.
     private(set) var retiringBotSessionIDs: Set<String> = []
+    /// Durable sessions being archived, even if a roster refresh moves them to a bot tab.
+    private var archivingSessionIDs: Set<String> = []
+    /// Live workers targeted by Archive, including rows without a durable ID yet.
+    private var archivingLiveIDs: Set<String> = []
     /// Retired `fleet.json` entries of the last roster snapshot, in file
     /// order (the Retired footer, issue #99).
     public private(set) var retiredBots: [FleetEntry] = []
@@ -390,6 +394,7 @@ public final class FleetViewModel {
     /// the post-wake overlay.
     private let wakeCoordinator: WakeCoordinator
     @ObservationIgnored private var activeWakeTasks: [SidebarEntryID: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var standaloneWakeTargets: [UUID: (sessionId: String?, activeId: String?)] = [:]
     private let now: @Sendable () -> Date
     private let turnLatencyTracer: TurnLatencyTracer?
     @ObservationIgnored let rpcMetrics: DaemonRPCMetrics?
@@ -1251,6 +1256,11 @@ public final class FleetViewModel {
         return confirmation
     }
 
+    /// The window shell observes the token, not just the projected row.
+    public func isStagingRebirth(_ confirmation: RebirthConfirmation) -> Bool {
+        stagedRebirth == confirmation && confirmation.attachmentGeneration == attachGeneration
+    }
+
     public func cancelRebirth(_ confirmation: RebirthConfirmation) {
         if stagedRebirth == confirmation { stagedRebirth = nil }
     }
@@ -1297,6 +1307,7 @@ public final class FleetViewModel {
               rebirthAttachedWorkAt == nil, rebirthIdentityChangedAt == nil,
               !rebirthObservedLiveTurn, !rebirthObservedCompaction,
               !wakeCoordinator.isWaking(entry.listID),
+              !standaloneWakeTargets.values.contains(where: { $0.sessionId == entry.sessionId || $0.activeId == activeID }),
               !inFlightSends.contains(where: { $0.key != token && $0.value.sessionId == entry.sessionId }),
               !(pendingMessagesByEntry[entry.listID]?.contains(where: { $0.id != token }) ?? false),
               pendingModelSwitch == nil, !switchingModels.contains(activeID),
@@ -1311,7 +1322,8 @@ public final class FleetViewModel {
               !sideQuestionRunTargets.values.contains(where: { $0.sessionId == entry.sessionId }),
               !attachedSideQuestionRuns.keys.contains(where: { $0.sessionId == entry.sessionId }),
               pendingRetireBot?.sessionId != entry.sessionId,
-              !retiringBotSessionIDs.contains(entry.sessionId) else { return nil }
+              !retiringBotSessionIDs.contains(entry.sessionId),
+              !archivingSessionIDs.contains(entry.sessionId), !archivingLiveIDs.contains(activeID) else { return nil }
         return rebirthEvidence?.idleRoot(name: entry.key, sessionId: entry.sessionId, activeSessionId: activeID)
     }
 
@@ -2638,9 +2650,11 @@ public final class FleetViewModel {
         else { return nil }
 
         let token = UUID()
+        standaloneWakeTargets[token] = (entry.durableSessionId, entry.activeSessionId)
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
+                self.standaloneWakeTargets.removeValue(forKey: token)
                 let currentID = self.activeWakeTasks.first { $0.value.token == token }?.key ?? id
                 if self.activeWakeTasks[currentID]?.token == token {
                     self.activeWakeTasks.removeValue(forKey: currentID)
@@ -2780,6 +2794,16 @@ public final class FleetViewModel {
     public func archiveSession(_ key: String) async {
         let id = SidebarEntryID(.sessions, key)
         guard let entry = entriesByList[.sessions]?[key] else { return }
+        let durableID = entry.durableSessionId
+        let liveID = entry.isOnline ? entry.activeSessionId : nil
+        if let durableID, archivingSessionIDs.contains(durableID) { return }
+        if let liveID, archivingLiveIDs.contains(liveID) { return }
+        if let durableID { archivingSessionIDs.insert(durableID) }
+        if let liveID { archivingLiveIDs.insert(liveID) }
+        defer {
+            if let durableID { archivingSessionIDs.remove(durableID) }
+            if let liveID { archivingLiveIDs.remove(liveID) }
+        }
         await stopWorkerIfOnline(entry)
         if !state.archivedSessionKeys.contains(key) {
             state.archivedSessionKeys.insert(key, at: 0)
@@ -5016,7 +5040,15 @@ public final class FleetViewModel {
             case "message_start", "message_update":
                 let event = frame.value["event"]
                 let message = event?["message"] ?? event?["assistantMessageEvent"]?["partial"]
-                if message?["role"]?.stringValue == "assistant" { rebirthObservedLiveTurn = true }
+                let role = message?["role"]?.stringValue
+                if role == "assistant" { rebirthObservedLiveTurn = true }
+                if type == "message_start" {
+                    let customType = message?["customType"]?.stringValue
+                    if role == "user" || (role == "custom" && (customType == "heartbeat_prompt" || customType == "heartbeat")) {
+                        // Prompt delivery is positive work evidence even before an agent_start.
+                        rebirthAttachedWorkAt = .now
+                    }
+                }
             case "rlm_child_update":
                 if frame.value["event"]?["child"]?["status"] == .string("running") {
                     // An older idle list cannot overrule work learned from this

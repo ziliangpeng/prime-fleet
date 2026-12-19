@@ -19,6 +19,16 @@ final class RebirthDialog {
         isPresented = true
     }
 
+    func isCurrent(on viewModel: FleetViewModel) -> Bool {
+        confirmation.map(viewModel.isStagingRebirth) ?? false
+    }
+
+    func dismissIfInvalidated(on viewModel: FleetViewModel) {
+        guard isPresented, !isCurrent(on: viewModel) else { return }
+        isPresented = false
+        // Keep the shared modal guard through the native dismissal callback.
+    }
+
     func confirm(on viewModel: FleetViewModel) {
         guard isPresented, let confirmation else { return }
         // Claim synchronously, before SwiftUI begins the sheet dismissal.

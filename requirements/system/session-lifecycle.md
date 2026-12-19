@@ -54,10 +54,10 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
   Retire for that ID cannot compete. The claim lasts through the kill, roster write and refresh.
   A Rebirth already handed to the writer blocks Retire until the [Sending](sending.md) guard is
   released.
-- Before stopping a live worker, Retire checks that the original name and durable ID still identify
-  one active roster entry. It stops only that session's live worker with daemon `kill` (best-effort:
-  an already-stopped worker is not an error). The roster mutation checks the same identity again;
-  a removed, ambiguous, or replaced entry is left untouched. These checks are not a transaction
+- Before calling `kill`, Retire checks that the original name and durable ID still identify one
+  active Fleet roster entry. This is a FleetFile check, not independent verification of the live
+  ID in the sidebar projection. The roster mutation checks the same Fleet identity again; a
+  removed, ambiguous, or replaced entry is left untouched. These checks are not a transaction
   with an external roster writer or the daemon.
 - The app never writes session files; all session changes go through the daemon ([Invariants](../invariants.md)). The one roster write is Retire / Reinstate: an atomic `fleet.json` edit (`.prev` backup + `.tmp` + rename, preserving all unknown keys) that touches only `status` and `retired` of the named bot:
   - Retire sets `status = "retired"` and `retired` to an ISO 8601 timestamp.
@@ -66,6 +66,10 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 
 ### Archiving and restoring a session
 
+- Before attempting to stop the worker, Archive claims the known durable session ID and the
+  exact live worker ID, when present. The claims last through persistence and roster refresh.
+  Another Archive for the same session or worker is ignored. See [Sending](sending.md#rebirth-requests)
+  for how Rebirth admission uses these claims.
 - Archive stops any live root worker with daemon `kill` (best-effort: an already-stopped worker is not an error), appends/records the session key in `archivedSessionKeys` (newest first), hides the row from active lists, and exposes a 5-second Undo window ([Lifecycle actions](../ui/sidebar/lifecycle-actions.md)).
 - Restore and Undo remove the key from `archivedSessionKeys`.
 

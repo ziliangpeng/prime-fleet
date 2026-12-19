@@ -79,7 +79,11 @@ Items that are false or empty are omitted.
 - **Rebirth warning color**: the item shares the `ctx` warning threshold (the displayed, rounded whole percent, `>= 80%`); at or above it the button and `ctx` both use palette amber, never red. Missing stats hide only `ctx` and keep the native totals fallback tooltip; an otherwise eligible button stays quiet in that trailing group.
 - **Rebirth stats binding**: the warning color follows the current attachment's context stats; stale results are cleared or ignored when the attachment or session is replaced, including under the same row key.
 - **Rebirth narrow layout**: `Rebirth` and `ctx` stay unbroken, untruncated, and accessible. When the trailing group no longer fits at roughly 300 pt of actual composer width (measured after sidebar, inspector, and padding), the pair moves to a compact second control line ahead of any metadata that would squeeze their width. No whole-window breakpoint, no icon-only fallback, no larger window minimum, and no change to today's layout when there is no Rebirth item; existing controls and the `ctx` tooltip are preserved.
-- **Rebirth dialog scope**: a selection or identity change closes the originating bot's dialog without dispatching. Dismissal restores focus without triggering an action. [Keyboard](keyboard.md) owns focus traversal, activation and modal key handling.
+- **Rebirth dialog scope**: the originating bot's dialog closes without dispatching when its
+  [confirmation token is invalidated](../system/identity.md#rebirth-request-identity), including
+  when the selected identity changes or the attachment is lost or replaced. Dismissal restores
+  focus without triggering an action. [Keyboard](keyboard.md) owns focus traversal, activation and
+  modal key handling.
 
 ## 6. Unshipped approved targets
 
