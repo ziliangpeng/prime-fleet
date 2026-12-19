@@ -82,6 +82,10 @@ Items that are false or empty are omitted.
 - **Rebirth and a missed side-question completion**: a known side question can keep the action
   hidden after returning to the same worker, even if the roster says idle. See
   [Side questions](../system/side-questions.md) for the required evidence to show it again.
+- **Unobservable prompt withdrawal**: a direct prompt may be acknowledged, then withdrawn by
+  another client's Abort before any echo or observable queue update. Rebirth can stay hidden on
+  that worker; a verified worker stop or replacement, with fresh attach and idle evidence, restores
+  eligibility. A same-worker idle display alone does not prove withdrawal.
 - **Unadvertised work**: the daemon does not report detached kernel background Bash handles as
   user Bash work. A locally idle status is not proof those handles are absent; this is a release
   limitation, separate from the [production gate](#5-edge-cases-and-invariants).

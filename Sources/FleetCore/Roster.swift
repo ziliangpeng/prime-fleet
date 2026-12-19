@@ -48,6 +48,8 @@ public struct DaemonSessionInfo: Equatable, Sendable {
     /// (`workerState` present). With `list all` the roster includes saved
     /// (passivated) sessions too, so presence alone no longer means online.
     public let hasLiveWorker: Bool
+    // Raw proof retained separately from the ordinary online projection.
+    var workerInstanceId: String?
     /// Runtime status fields of the row (model, thinking level, activity
     /// detail, subagents, cron, queued messages, usage) shown in the status
     /// line under the input bar (#32); nil when the row has none of them.
@@ -135,6 +137,7 @@ public struct DaemonSessionInfo: Equatable, Sendable {
             status: SessionStatus(value: value),
             workingDirectory: value["cwd"]?.stringValue
         )
+        self.workerInstanceId = value["workerInstanceId"]?.stringValue
     }
 }
 
@@ -379,21 +382,31 @@ struct RebirthEvidence: Equatable, Sendable {
 
     /// A fresh complete raw list may prove the old worker no longer runs.
     /// Missing or ambiguous proof is not a reason to release pending work.
-    func provesWorkerStopped(durableID: String?, liveID: String?) -> Bool {
+    func provesWorkerStopped(durableID: String?, liveID: String?, instanceID: String? = nil) -> Bool {
         guard let liveID else { return false }
         let rows = daemonRows.compactMap(ListedSession.init)
-        guard rows.count == daemonRows.count,
-              !rows.contains(where: { $0.live && $0.activeId == liveID }) else { return false }
+        guard rows.count == daemonRows.count else { return false }
+        let sameLive = rows.filter { $0.live && $0.activeId == liveID }
+        if !sameLive.isEmpty {
+            guard sameLive.count == 1, let worker = sameLive.first, worker.isRoot,
+                  worker.raw["lifecycle"] == .string("live"), durableID == nil || worker.durableId == durableID,
+                  let instanceID, let successor = Self.workerInstanceID(worker.raw) else { return false }
+            return successor != instanceID
+        }
         if let durableID {
             let matching = rows.filter { $0.durableId == durableID }
             let live = matching.filter(\.live)
             if live.count == 1 {
                 return live[0].isRoot && live[0].raw["lifecycle"] == .string("live")
-                    && live[0].activeId != liveID
+                    && live[0].activeId != liveID && Self.workerInstanceID(live[0].raw) != nil
             }
             return live.isEmpty && matching.contains { $0.isRoot && !$0.live }
         }
         return rows.contains { !$0.live && $0.isRoot && $0.activeId == liveID }
+    }
+
+    static func workerInstanceID(_ summary: JSONValue) -> String? {
+        nonblank(summary["workerInstanceId"])
     }
 
     static func rootSummaryHasWork(_ summary: JSONValue) -> Bool? {
@@ -474,7 +487,7 @@ struct RebirthEvidence: Equatable, Sendable {
             guard Self.nonblank(row.raw["sessionName"]) == name else { return nil }
             root = row
         }
-        guard let root, root.isIdle, let rootFile = root.file else { return nil }
+        guard let root, root.isIdle, let rootFile = root.file, Self.workerInstanceID(root.raw) != nil else { return nil }
         var pending = [(path: rootFile, depth: Int64(0))]
         var visitedFiles: Set<String> = []
         while let parent = pending.popLast() {

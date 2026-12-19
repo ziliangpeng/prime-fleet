@@ -555,7 +555,8 @@ public final class DemoDaemonServer: @unchecked Sendable {
                         row["taskState"] = .string(taskState)
                     }
                     if session.online {
-                        row["workerState"] = .string("running")
+                        row["workerState"] = .string("ready")
+                        row["workerInstanceId"] = .string("fixture-instance-\(session.activeSessionId)")
                         row["runtimeKind"] = .string(session.rlmDepth == 0 ? "top-level" : "subagent")
                     }
                     if let status = session.status {
@@ -653,6 +654,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
             }
             var summaryFields = stateFields
             summaryFields["activity"] = .string(session.activity)
+            summaryFields["workerInstanceId"] = .string("fixture-instance-\(activeId)")
             summaryFields["isSessionActive"] = .bool(session.activity == "working" || status.queuedCount > 0 || status.isCompacting)
             summaryFields["isRunningTools"] = .bool(status.isRunningTools)
             summaryFields["isQuotaParked"] = .bool(status.isQuotaParked)

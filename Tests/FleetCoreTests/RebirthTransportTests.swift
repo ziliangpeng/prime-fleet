@@ -150,7 +150,11 @@ enum HeldFrame: Sendable { case hello, list }
         #expect(daemon.commandTypes == ["list"])
     }
 
-    @Test(arguments: [RebirthWireFixture.PromptReply.noSession, .unknownError, .wrongCommand, .wrongID, .typeless, .contradictory])
+    @Test(arguments: [
+        RebirthWireFixture.PromptReply.noSession, .noSessionWithID, .unknownActiveSession,
+        .updateRestarting, .workerOverloaded, .wrongSession, .unknownError, .unknownCode,
+        .untypedUpdateRestarting, .malformedCode, .wrongCommand, .wrongID, .typeless, .contradictory, .typedWithData,
+    ])
     func promptReplyMustCorrelateAndExplicitlyRefuseAdmission(_ reply: RebirthWireFixture.PromptReply) async throws {
         let daemon = try RebirthWireFixture(promptReply: reply)
         defer { daemon.stop() }
@@ -159,7 +163,12 @@ enum HeldFrame: Sendable { case hello, list }
         let phase = await daemon.sender.sendRebirth(activeSessionId: wireLiveID, message: "Fake request.", fleetFile: FleetFile(url: url)) { _, dispatch in
             dispatch()
         }
-        #expect(phase == (reply == .noSession ? .daemonRefusal : .postDispatchUnknown))
+        switch reply {
+        case .noSession, .noSessionWithID, .unknownActiveSession, .updateRestarting, .workerOverloaded:
+            #expect(phase == .daemonRefusal)
+        default:
+            #expect(phase == .postDispatchUnknown)
+        }
         #expect(daemon.commandTypes == ["list", "prompt"])
     }
 }
@@ -189,7 +198,7 @@ func wireRoot(_ overrides: [String: JSONValue?] = [:]) -> JSONValue {
     var row: [String: JSONValue] = [
         "activeSessionId": .string(wireLiveID), "sessionId": .string(wireDurableID), "sessionName": .string(wireBotName),
         "rlmDepth": .int(0), "sessionFile": .string(wireRootFile), "lifecycle": .string("live"),
-        "activity": .string("idle"), "workerState": .string("ready"),
+        "activity": .string("idle"), "workerState": .string("ready"), "workerInstanceId": .string("fake-instance-1"),
         "isSessionActive": .bool(false), "isStreaming": .bool(false), "isRunningTools": .bool(false), "isBashRunning": .bool(false),
         "isCompacting": .bool(false), "isQuotaParked": .bool(false), "hasRunningSubagents": .bool(false),
         "sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]),
@@ -201,7 +210,7 @@ func wireRoot(_ overrides: [String: JSONValue?] = [:]) -> JSONValue {
 // Fields consumed by the guard, in the AgentConnectionState / SessionSummary
 // envelopes used by the Rust attach producer. State deliberately has no status.
 func realRebirthAttachHeader(activeID: String, durableID: String, name: String,
-                             working: Bool = false, replayBusy: Bool = false) -> JSONValue {
+                             working: Bool = false, replayBusy: Bool = false, instanceID: String = "fake-instance-1") -> JSONValue {
     let actions = JSONValue.object([
         "queuedCount": .int(replayBusy ? 1 : 0), "steering": .array([]),
         "followUps": .array(replayBusy ? [.string("Fixture queued reply")] : []),
@@ -215,6 +224,7 @@ func realRebirthAttachHeader(activeID: String, durableID: String, name: String,
     let summary = wireRoot([
         "activeSessionId": .string(activeID), "sessionId": .string(durableID), "sessionName": .string(name),
         "activity": .string(working ? "working" : "idle"), "isSessionActive": .bool(working || replayBusy),
+        "workerInstanceId": .string(instanceID),
         "isStreaming": .bool(working), "isCompacting": .bool(replayBusy), "sessionActions": actions,
     ])
     return .object(["activeSessionId": .string(activeID), "state": .object(state), "summary": summary])
@@ -222,7 +232,11 @@ func realRebirthAttachHeader(activeID: String, durableID: String, name: String,
 
 final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
     enum ListReply: Sendable { case ok, wrongCommand, wrongID, badShape, typeless, contradictory, disconnect }
-    enum PromptReply: Sendable { case ok, hold, noSession, unknownError, wrongCommand, wrongID, typeless, contradictory, disconnect }
+    enum PromptReply: Sendable {
+        case ok, hold, noSession, noSessionWithID, unknownActiveSession, updateRestarting, workerOverloaded
+        case wrongSession, unknownError, unknownCode, untypedUpdateRestarting, malformedCode
+        case wrongCommand, wrongID, typeless, contradictory, typedWithData, disconnect
+    }
 
     let helloEntered = RebirthTestSignal()
     let listEntered = RebirthTestSignal()
@@ -300,12 +314,39 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
             case .noSession:
                 response["success"] = .bool(false)
                 response["error"] = .string("no such session")
+            case .noSessionWithID:
+                response["success"] = .bool(false)
+                response["error"] = .string("no such session: \(wireLiveID)")
+            case .unknownActiveSession:
+                response["success"] = .bool(false)
+                response["error"] = .string("Unknown active session: \(wireLiveID)")
+            case .updateRestarting, .untypedUpdateRestarting, .malformedCode, .wrongCommand, .wrongID, .typeless, .typedWithData:
+                response["success"] = .bool(false)
+                response["error"] = .string("Daemon is preparing an update restart")
+                response["errorInfo"] = .object(["code": .string("update_restarting")])
+                switch promptReply {
+                case .untypedUpdateRestarting: response["errorInfo"] = nil
+                case .malformedCode: response["errorInfo"] = .object(["code": .int(1)])
+                case .wrongCommand: response["command"] = .string("steer")
+                case .wrongID: response["id"] = .string("fake-unrelated-envelope")
+                case .typeless: response["type"] = nil
+                case .typedWithData: response["data"] = .object([:])
+                default: break
+                }
+            case .workerOverloaded:
+                response["success"] = .bool(false)
+                response["error"] = .string("Session worker \(wireLiveID) is overloaded; retry later")
+                response["errorInfo"] = .object(["code": .string("worker_overloaded")])
+            case .wrongSession:
+                response["success"] = .bool(false)
+                response["error"] = .string("Unknown active session: fake-other-live")
             case .unknownError:
                 response["success"] = .bool(false)
                 response["error"] = .string("Fake prompt error.")
-            case .wrongCommand: response["command"] = .string("steer")
-            case .wrongID: response["id"] = .string("fake-unrelated-envelope")
-            case .typeless: response["type"] = nil
+            case .unknownCode:
+                response["success"] = .bool(false)
+                response["error"] = .string("Unknown active session: \(wireLiveID)")
+                response["errorInfo"] = .object(["code": .string("command_result_uncertain")])
             case .contradictory:
                 response["success"] = .bool(false)
                 response["error"] = .string("no such session")

@@ -266,6 +266,8 @@ public struct DaemonResponse: Equatable, Sendable {
     public var success: Bool
     public var data: JSONValue?
     public var error: String?
+    public var errorInfo: JSONValue?
+    public var errorInfoCode: String? { errorInfo?["code"]?.stringValue }
     // The ordinary decoder supports old typeless responses; they are not
     // valid evidence at the guarded admission boundary.
     var isExplicitResponse = true
@@ -275,13 +277,15 @@ public struct DaemonResponse: Equatable, Sendable {
         command: String,
         success: Bool,
         data: JSONValue? = nil,
-        error: String? = nil
+        error: String? = nil,
+        errorInfo: JSONValue? = nil
     ) {
         self.id = id
         self.command = command
         self.success = success
         self.data = data
         self.error = error
+        self.errorInfo = errorInfo
     }
 
     public static func decode(from value: JSONValue) -> DaemonResponse? {
@@ -294,7 +298,8 @@ public struct DaemonResponse: Equatable, Sendable {
             command: command,
             success: success,
             data: value["data"],
-            error: value["error"]?.stringValue
+            error: value["error"]?.stringValue,
+            errorInfo: value["errorInfo"]
         )
         let error = value["error"]
         response.isExplicitResponse = value["type"] == .string("response")

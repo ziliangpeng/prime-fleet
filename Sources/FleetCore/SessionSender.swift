@@ -298,9 +298,15 @@ public struct DaemonSessionSender: RebirthSessionSender {
             response.isExplicitResponse, response.command == "prompt"
         else { return .postDispatchUnknown }
         if response.success { return .accepted }
-        // This is the documented target lookup refusal. A generic prompt
-        // error does not establish that nothing was queued.
-        if Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId) {
+        guard response.data == nil || response.data == .null else { return .postDispatchUnknown }
+        // These typed supervisor refusals happen before work can be queued.
+        if response.errorInfoCode == "update_restarting" || response.errorInfoCode == "worker_overloaded" {
+            return .daemonRefusal
+        }
+        // Only an untyped target lookup refusal proves non-admission by text.
+        guard response.errorInfo == nil || response.errorInfo == .null else { return .postDispatchUnknown }
+        if response.error == "Unknown active session: \(activeSessionId)"
+            || Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId) {
             return .daemonRefusal
         }
         return .postDispatchUnknown

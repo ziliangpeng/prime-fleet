@@ -61,6 +61,10 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 - A Rebirth request targets only a selected active bot with exactly one active roster entry for
   the bot name and durable ID and exactly one live daemon root whose durable and live IDs both
   match exactly and whose present canonical `sessionName` is exactly the captured Fleet name.
+  Its nonblank `workerInstanceId` must match the attached summary and both raw lists. A verified
+  successor instance invalidates the old attachment and retires predecessor-only observations,
+  even when the durable and live IDs did not change. Admission still requires fresh attached
+  and raw-list proof of the successor; a process change does not prove what happened to queued work.
   Identity is checked from the raw roster and daemon-list evidence before either the roster or
   the list projection is built; a permissive decoder's defaults for a missing `activeSessionId`
   or depth are never identity evidence.

@@ -101,7 +101,8 @@ identity plus its own single-request guard (see Interactions).
   activity snapshot is not a perpetual busy veto — busy is re-evaluated from current evidence. An
   idle registered heartbeat, an unsent text draft, and saved unsent voice clips are not busy.
   A fresh attach header reporting work, a cursor-accepted `rlm_child_update` reporting a running
-  child, root `bash_start`, a `session_action_update` without proven empty actions, or
+  child, root `bash_start`, a `compaction_summary_delta` continuing compaction,
+  a `session_action_update` without proven empty actions, or
   cursor-accepted `message_start` / `message_end` delivery of a user prompt, heartbeat firing
   (`heartbeat_prompt` or legacy `heartbeat`), or injected kernel notice (`async_bash_completion`
   or `factory_progress_notice`) vetoes admission even if the final list was idle. For
@@ -128,15 +129,17 @@ identity plus its own single-request guard (see Interactions).
   blocks. That fresh list is also the source for root, descendant, and queue work evidence at
   admission. Run ordinary Effort preflight against the captured identity, then after all awaits
   re-check canonical Effort and model, selected identity, latest attached, roster, queue and local
-  activity and the request token on the main actor. Ignore only the request's own pending
-  bookkeeping, not competing sends. Match local work by its known durable ID or its exact live
+  activity and the request token on the main actor. A cursor-accepted `service_tier_changed`
+  invalidates a staged request as a settings change, not as a new turn. Ignore only this
+  request's own pending bookkeeping, not competing sends. Match local work by its known durable ID or its exact live
   worker ID, matching each on its own axis, so a live-only row becoming a bot does not hide work.
   Local work with neither ID (a pending open or voice capture/processing) blocks admission until
   it acquires identity or ends, even if a separate wake already ended. A saved path is not a
   Rebirth routing identity.
   An ordinary prompt can remain pending after ACK. For the Rebirth veto, retain delivery evidence
   across projection changes until the same worker/store sends a matching echo or verified attach
-  history contains one. Each witness must postdate dispatch and can retire only one pending send;
+  history contains one. Each witness must be no older than dispatch at daemon millisecond
+  precision and can retire only one pending send;
   identical same-millisecond live rows can each count once if they have distinct cursors. A
   snapshot has no stable entry IDs; only after it actually contains indistinguishable duplicate
   rows may the affected ACKed send also retire on a strictly idle list started after the ACK
