@@ -126,6 +126,7 @@ public final class FleetViewModel {
     private var fixtureRebirthEnabled = false
     private var rebirthEvidence: RebirthEvidence?
     private var rebirthHasMatchingAttach = false
+    private var rebirthVerifiedAttachedDurableID: String?
     private var rebirthAttachedWorkAt: ContinuousClock.Instant?
     private var rebirthIdentityChangedAt: ContinuousClock.Instant?
     private var rebirthObservedLiveTurnAt: ContinuousClock.Instant?
@@ -1651,6 +1652,15 @@ public final class FleetViewModel {
     // Rebirth needs stronger evidence than the detached-row bubble heuristic.
     // Preserve this across ACKs, row replacement and ordinary UI reconciliation.
     private var pendingSendEvidence: [PendingSendEvidence] = []
+
+    private struct PendingEchoWitness: Hashable {
+        let timestamp: Date
+        let text: String
+        let isSlash: Bool
+    }
+    // Rust's attach message arrays omit durable entry IDs. Treat equal
+    // timestamp and text conservatively as one witness per exact worker/store.
+    private var consumedPendingEchoes: [LocalWorkIdentity: Set<PendingEchoWitness>] = [:]
 
     private func currentSendTarget(_ send: InFlightSend) -> SidebarEntry? {
         guard let current = entriesByList[send.row.list]?[send.row.key],
@@ -4448,6 +4458,9 @@ public final class FleetViewModel {
                         detachedSideQuestionRunsAt.removeValue(forKey: owner)
                     }
                 }
+                consumedPendingEchoes = consumedPendingEchoes.filter { owner, _ in
+                    !evidence.provesWorkerStopped(durableID: owner.durableID, liveID: owner.liveID)
+                }
                 pendingSendEvidence.removeAll { work in
                     if work.dispatchedUptime < listStartedAt && evidence.provesWorkerStopped(
                         durableID: work.identity.durableID, liveID: work.identity.liveID
@@ -5107,6 +5120,7 @@ public final class FleetViewModel {
         if frame.type == "session_closed" {
             if frame.activeSessionId == target.activeSessionId {
                 pendingSendEvidence.removeAll { $0.identity.liveID == target.activeSessionId }
+                consumedPendingEchoes = consumedPendingEchoes.filter { $0.key.liveID != target.activeSessionId }
                 attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.key.liveID != target.activeSessionId }
                 detachedSideQuestionRunsAt = detachedSideQuestionRunsAt.filter { $0.key.liveID != target.activeSessionId }
                 sideQuestionRunTargets = sideQuestionRunTargets.filter { $0.value.liveID != target.activeSessionId }
@@ -5142,13 +5156,9 @@ public final class FleetViewModel {
         let changed = conversation.apply(frame, accepted: &accepted)
         if accepted, frame.activeSessionId == target.activeSessionId,
            let eventType = frame.sessionEventType, eventType == "message_start" || eventType == "message_end" {
-            let slashEcho = Self.slashCommandEcho(frame.value["event"]?["message"])
-            if let echo = userEcho?.text ?? slashEcho,
-               let index = pendingSendEvidence.firstIndex(where: {
-                   $0.identity.liveID == target.activeSessionId && (slashEcho == nil || $0.isSlashPrompt)
-                       && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == echo
-               }) {
-                pendingSendEvidence.remove(at: index)
+            if let message = frame.value["event"]?["message"],
+               userEcho != nil || Self.slashCommandEcho(message) != nil {
+                consumePendingEcho(message, target: target)
             }
         }
         if fixtureRebirthEnabled, accepted, let type = frame.sessionEventType {
@@ -5162,7 +5172,8 @@ public final class FleetViewModel {
                 if role == "assistant", type != "message_end" { rebirthObservedLiveTurnAt = .now }
                 if type != "message_update" {
                     let customType = message?["customType"]?.stringValue
-                    if role == "user" || (role == "custom" && (customType == "heartbeat_prompt" || customType == "heartbeat")) {
+                    let injectedPromptTypes = ["heartbeat_prompt", "heartbeat", "async_bash_completion", "factory_progress_notice"]
+                    if role == "user" || (role == "custom" && customType.map(injectedPromptTypes.contains) == true) {
                         // Prompt delivery is work evidence, including end-only messages.
                         rebirthAttachedWorkAt = .now
                     }
@@ -5315,22 +5326,34 @@ public final class FleetViewModel {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func consumePendingEcho(_ message: JSONValue, target: AttachTarget) {
+        guard rebirthHasMatchingAttach, !pendingSendEvidence.isEmpty,
+              let durableID = rebirthVerifiedAttachedDurableID,
+              let timestamp = ConversationModel.messageTimestamp(message["timestamp"]) else { return }
+        let slash = Self.slashCommandEcho(message)
+        guard let text = ConversationModel.userEchoText(message) ?? slash else { return }
+        let owner = LocalWorkIdentity(durableID: durableID, liveID: target.activeSessionId)
+        let witness = PendingEchoWitness(timestamp: timestamp, text: text, isSlash: slash != nil)
+        guard consumedPendingEchoes[owner]?.contains(witness) != true,
+              let index = pendingSendEvidence.firstIndex(where: {
+                  $0.identity.liveID == target.activeSessionId
+                      && ($0.identity.durableID == nil || $0.identity.durableID == durableID)
+                      && timestamp > $0.dispatchedAt && (slash == nil || $0.isSlashPrompt)
+                      && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == text
+              }) else { return }
+        consumedPendingEchoes[owner, default: []].insert(witness)
+        pendingSendEvidence.remove(at: index)
+    }
+
     private func reconcilePendingSendEvidence(from snapshot: DaemonSnapshot, target: AttachTarget) {
         guard rebirthHasMatchingAttach, !pendingSendEvidence.isEmpty else { return }
-        for message in snapshot.messages {
-            guard let echo = ConversationModel.userEchoText(message) ?? Self.slashCommandEcho(message),
-                  let timestamp = ConversationModel.messageTimestamp(message["timestamp"]),
-                  let index = pendingSendEvidence.firstIndex(where: {
-                      $0.identity.liveID == target.activeSessionId && timestamp > $0.dispatchedAt
-                          && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == echo
-                  }) else { continue }
-            pendingSendEvidence.remove(at: index)
-        }
+        for message in snapshot.messages { consumePendingEcho(message, target: target) }
     }
 
     private func captureRebirthAttachHint(from snapshot: DaemonSnapshot) {
         guard fixtureRebirthEnabled else { return }
         rebirthHasMatchingAttach = false
+        rebirthVerifiedAttachedDurableID = nil
         rebirthAttachedWorkAt = nil
         rebirthObservedLiveTurnAt = nil
         rebirthRetryAt = nil
@@ -5353,6 +5376,7 @@ public final class FleetViewModel {
               let bashRunning = state["isBashRunning"]?.boolValue,
               state["sessionActions"]?.objectValue != nil else { return }
         rebirthHasMatchingAttach = true
+        rebirthVerifiedAttachedDurableID = durableID
         // The new header is independent of a transcript retained on replay.
         let busy = summaryBusy || streaming || compacting || bashRunning
             || !RebirthEvidence.actionsAreIdle(state["sessionActions"])
@@ -5368,6 +5392,7 @@ public final class FleetViewModel {
         invalidateUndispatchedRebirths()
         rootFrameCoalescer = nil
         rebirthHasMatchingAttach = false
+        rebirthVerifiedAttachedDurableID = nil
         rebirthAttachedWorkAt = nil
         rebirthIdentityChangedAt = nil
         rebirthObservedLiveTurnAt = nil

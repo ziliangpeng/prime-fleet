@@ -256,7 +256,71 @@ import Testing
                 "queuedCount": .int(0), "steering": .array([]), "followUps": .array([]),
                 "active": .object(["kind": .string("turn"), "phase": .string("preparing")]),
             ])]),
-        ]
+        ] + KernelNotice.allCases.flatMap { notice in
+            ["message_start", "message_end"].map { Self(type: $0, details: ["message": notice.message]) }
+        }
+    }
+
+    enum KernelNotice: CaseIterable, Sendable {
+        case bashCompletion, factoryProgress
+
+        var message: JSONValue {
+            let timestamp = JSONValue.double(Date.now.timeIntervalSince1970 * 1_000)
+            switch self {
+            case .bashCompletion:
+                return .object([
+                    "role": .string("custom"), "customType": .string("async_bash_completion"),
+                    "content": .string("[bash-done pid:42 exit:0]\n\nCommand: \"echo fixture\""),
+                    "display": .bool(true), "timestamp": timestamp,
+                    "details": .object(["pid": .int(42), "command": .string("echo fixture"), "exitCode": .int(0)]),
+                ])
+            case .factoryProgress:
+                return .object([
+                    "role": .string("custom"), "customType": .string("factory_progress_notice"),
+                    "content": .string("[factory-progress run:fixture-run] finished: Fixture milestone"),
+                    "display": .bool(true), "timestamp": timestamp,
+                    "details": .object(["runId": .string("fixture-run"), "kind": .string("finished"),
+                                        "detail": .string("Fixture milestone")]),
+                ])
+            }
+        }
+    }
+
+    @Test(arguments: KernelNotice.allCases)
+    func injectedKernelNoticeThenFailedRunAndRetryVetoHandoff(_ notice: KernelNotice) async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [RebirthRig.root])
+        defer { daemon.stop() }
+        let readArrived = RebirthLatch()
+        let releaseRead = RebirthLatch()
+        let sender = DaemonSessionSender(socketPath: daemon.socketPath) { _ in
+            await readArrived.open()
+            await releaseRead.wait()
+            return [RebirthRig.fleetRow]
+        }
+        let rig = try RebirthRig(wireSender: sender)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await readArrived.wait()
+        #expect(daemon.commandTypes == ["list"])
+        // Notice was admitted queue_visible=false and picked up without actions.active.
+        let message = notice.message
+        await rig.push("agent_start")
+        await rig.push("message_start", details: ["message": message])
+        await rig.push("message_end", details: ["message": message])
+        await rig.push("turn_end", details: ["error": .string("Fixture transient failure")])
+        await rig.push("agent_end")
+        await rig.push("auto_retry_start", details: ["attempt": .int(1), "maxAttempts": .int(2),
+            "delayMs": .int(1_000), "errorMessage": .string("Fixture transient failure")])
+        #expect(!rig.vm.conversation.isWorking)
+        await releaseRead.open()
+        await request.value
+        #expect(daemon.commandTypes == ["list"])
+        #expect(rig.vm.stageRebirth() == nil)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
     }
 
     @Test(arguments: AttachedWorkFrame.cases)
@@ -501,6 +565,7 @@ import Testing
             if let wire = await rig.sender.lastNormalWireMessage {
                 await rig.push("message_end", details: ["message": .object([
                     "role": .string("user"), "content": .string(wire),
+                    "timestamp": .double(Date.now.timeIntervalSince1970 * 1_000),
                 ])])
                 rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
             }
@@ -513,6 +578,7 @@ import Testing
             #expect(rig.vm.stageRebirth() == nil)
             await rig.push("message_end", details: ["message": .object([
                 "role": .string("user"), "content": .string(wire),
+                "timestamp": .double(Date.now.timeIntervalSince1970 * 1_000),
             ])])
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         case .sideQuestion:
@@ -550,6 +616,7 @@ import Testing
             await rig.push("message_end", details: ["message": .object([
                 "role": .string("custom"), "customType": .string("session_slash_command"),
                 "content": .string(text), "display": .bool(true),
+                "timestamp": .double(Date.now.timeIntervalSince1970 * 1_000),
                 "details": .object(["command": .object([
                     "name": .string("goal"), "args": .string("status"), "text": .string(text),
                 ])]),
@@ -614,6 +681,42 @@ import Testing
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
         rig.vm.setVisibleList(.bots)
         try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test(arguments: [false, true])
+    func identicalSendsNeedDistinctEchoWitnesses(firstEchoWasLive: Bool) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let first = Task { await rig.vm.sendQuickReply("Identical fixture prompt") }
+        await rig.sender.normalSendArrived.wait()
+        await rig.sender.releaseNormalSend.open()
+        await first.value
+        await rig.vm.sendQuickReply("Identical fixture prompt")
+        let wire = try #require(await rig.sender.lastNormalWireMessage)
+        #expect(rig.vm.pendingMessages(for: "bot-alpha").count == 2)
+        let stamp = Date.now.timeIntervalSince1970 * 1_000 + 10
+        let echo1 = JSONValue.object(["role": .string("user"), "content": .string(wire), "timestamp": .double(stamp)])
+        let echo2 = JSONValue.object(["role": .string("user"), "content": .string(wire), "timestamp": .double(stamp + 10)])
+        if firstEchoWasLive {
+            await rig.push("message_end", details: ["message": echo1])
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+            #expect(rig.vm.stageRebirth() == nil)
+        }
+        await rig.attacher.setSnapshotMessages([echo1])
+        for _ in 0..<2 {
+            rig.vm.setVisibleList(.sessions)
+            rig.vm.setVisibleList(.bots)
+            try await waitUntil { rig.vm.connectionState == .attached }
+            #expect(rig.vm.stageRebirth() == nil)
+        }
+        await rig.push("message_end", details: ["message": echo1])
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.stageRebirth() == nil) // Live repeat cannot reuse the history witness.
+        await rig.push("message_end", details: ["message": echo2])
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 

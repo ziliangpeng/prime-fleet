@@ -102,8 +102,9 @@ identity plus its own single-request guard (see Interactions).
   idle registered heartbeat, an unsent text draft, and saved unsent voice clips are not busy.
   A fresh attach header reporting work, a cursor-accepted `rlm_child_update` reporting a running
   child, root `bash_start`, a `session_action_update` without proven empty actions, or
-  cursor-accepted `message_start` / `message_end` delivery of a user prompt or heartbeat
-  firing (`heartbeat_prompt` or legacy `heartbeat`) vetoes admission even if the final list was idle. For
+  cursor-accepted `message_start` / `message_end` delivery of a user prompt, heartbeat firing
+  (`heartbeat_prompt` or legacy `heartbeat`), or injected kernel notice (`async_bash_completion`
+  or `factory_progress_notice`) vetoes admission even if the final list was idle. For
   that attachment, only a later authoritative list started after the observation and proving the
   root and descendants idle supersedes it. A cursor-accepted `auto_retry_start` is separately
   busy until `auto_retry_end` or a later positive-idle list; `agent_end` alone does not clear it.
@@ -134,8 +135,9 @@ identity plus its own single-request guard (see Interactions).
   it acquires identity or ends, even if a separate wake already ended. A saved path is not a
   Rebirth routing identity.
   An ordinary prompt can remain pending after ACK. For the Rebirth veto, retain delivery evidence
-  across projection changes until the same worker sends a matching echo, verified attached history
-  contains a matching message dated after dispatch, an authoritative list started after the send
+  across projection changes until the same worker/store sends a matching echo or verified attach
+  history contains one. Each witness must postdate dispatch and can retire only one pending send;
+  identical text at the same timestamp is conservatively one witness across reattaches. A list started after the send
   proves the old worker stopped, or the prompt is proven not admitted. Detached bubble heuristics
   or a generic connection failure are not proof. A slash command can echo its original text in
   `session_slash_command`; a skill can expand the submitted text instead. Only for slash/skill
