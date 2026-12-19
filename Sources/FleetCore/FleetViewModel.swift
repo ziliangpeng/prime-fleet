@@ -206,7 +206,12 @@ public final class FleetViewModel {
     private var sideQuestionRunTargets: [String: ObservedWorker] = [:]
     // This local command may still reach a successor after the predecessor dies.
     private var sideQuestionStartsInFlight: [String: LocalWorkIdentity] = [:]
-    private var attachedSideQuestionRuns: [String: ObservedWorker] = [:]
+    private struct AttachedSideQuestionKey: Hashable {
+        let identity: LocalWorkIdentity
+        let instanceID: String?
+        let runID: String
+    }
+    private var attachedSideQuestionRuns: [AttachedSideQuestionKey: ObservedWorker] = [:]
 
     private struct SideQuestionSessionKey: Hashable {
         let row: SidebarEntryID
@@ -2029,15 +2034,16 @@ public final class FleetViewModel {
         do {
             let events = try await sender.startSideQuestion(activeSessionId: activeId, sideQuestionId: runId,
                                                             question: text, previousTurns: previous)
-            if sideQuestionRunTargets[runId] != nil,
-               let beforeStart, currentTarget?.activeSessionId == activeId, rebirthAttachedInstanceID == beforeStart {
-                sideQuestionRunTargets[runId] = ObservedWorker(identity, instanceID: beforeStart)
+            if let owner = sideQuestionRunTargets[runId] {
+                let unchangedInstance = currentTarget?.activeSessionId == activeId && rebirthAttachedInstanceID == beforeStart
+                    ? beforeStart : nil
+                sideQuestionRunTargets[runId] = ObservedWorker(owner.identity, instanceID: owner.instanceID ?? unchangedInstance)
             }
             Task { [weak self] in
                 do {
                     for try await event in events {
                         guard event.id == runId else { continue }
-                        self?.applySideQuestionEvent(event, for: key)
+                        self?.applySideQuestionEvent(event, for: key, identity: identity)
                     }
                     self?.failSideQuestion(key: key, runId: runId, message: "Side question stream closed unexpectedly.")
                 } catch {
@@ -2093,14 +2099,16 @@ public final class FleetViewModel {
         )
     }
 
-    private func applySideQuestionEvent(_ event: SideQuestionTurn, for key: SideQuestionSessionKey) {
+    private func applySideQuestionEvent(_ event: SideQuestionTurn, for key: SideQuestionSessionKey,
+                                        identity: LocalWorkIdentity) {
         // A terminal event can arrive after Clear hid the thread, or after
         // an abort error was displayed. Retire the daemon evidence either way.
-        if event.status == .running, let owner = sideQuestionRunTargets[event.id] {
-            sideQuestionRunTargets[event.id] = ObservedWorker(owner.identity, instanceID: owner.instanceID)
+        if event.status == .running {
+            let owner = sideQuestionRunTargets[event.id]
+            sideQuestionRunTargets[event.id] = ObservedWorker(owner?.identity ?? identity, instanceID: owner?.instanceID)
         } else if event.status != .running, let target = sideQuestionRunTargets.removeValue(forKey: event.id),
                   let liveID = target.identity.liveID {
-            clearSideQuestionWork(runID: event.id, liveID: liveID)
+            clearSideQuestionWork(runID: event.id, owner: target)
         }
         let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
         guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
@@ -2112,24 +2120,31 @@ public final class FleetViewModel {
         guard fixtureRebirthEnabled, frame.activeSessionId == target.activeSessionId,
               let event = frame.value["event"], let runID = event["id"]?.stringValue, !runID.isEmpty,
               let status = event["status"]?.stringValue.flatMap(SideQuestionStatus.init(rawValue:)) else { return }
+        let identity = LocalWorkIdentity(durableID: rebirthVerifiedAttachedDurableID ?? target.durableSessionId,
+                                         liveID: target.activeSessionId)
+        let owner = ObservedWorker(identity, instanceID: rebirthAttachedInstanceID)
+        let key = AttachedSideQuestionKey(identity: identity, instanceID: owner.instanceID, runID: runID)
         if status == .running {
-            let owner = ObservedWorker(LocalWorkIdentity(durableID: target.durableSessionId, liveID: target.activeSessionId),
-                                       instanceID: rebirthAttachedInstanceID)
-            attachedSideQuestionRuns[runID] = owner
+            attachedSideQuestionRuns[key] = owner
             if let local = sideQuestionRunTargets[runID], local.identity.liveID == target.activeSessionId,
+               local.identity.durableID == nil || local.identity.durableID == identity.durableID,
                let workerInstanceID = rebirthAttachedInstanceID {
                 sideQuestionRunTargets[runID] = ObservedWorker(local.identity, instanceID: workerInstanceID)
             }
         } else {
-            clearSideQuestionWork(runID: runID, liveID: target.activeSessionId)
+            clearSideQuestionWork(runID: runID, owner: owner)
         }
     }
 
-    private func clearSideQuestionWork(runID: String, liveID: String) {
-        if sideQuestionRunTargets[runID]?.identity.liveID == liveID { sideQuestionRunTargets.removeValue(forKey: runID) }
-        if attachedSideQuestionRuns[runID]?.identity.liveID == liveID {
-            attachedSideQuestionRuns.removeValue(forKey: runID)
+    private func clearSideQuestionWork(runID: String, owner: ObservedWorker) {
+        guard let liveID = owner.identity.liveID else { return }
+        if let local = sideQuestionRunTargets[runID], local.identity.liveID == liveID,
+           local.identity.durableID == nil || local.identity.durableID == owner.identity.durableID,
+           local.instanceID == nil || local.instanceID == owner.instanceID {
+            sideQuestionRunTargets.removeValue(forKey: runID)
         }
+        let key = AttachedSideQuestionKey(identity: owner.identity, instanceID: owner.instanceID, runID: runID)
+        attachedSideQuestionRuns.removeValue(forKey: key)
     }
 
     // MARK: - Voice input actions (issue #115)
@@ -5209,7 +5224,11 @@ public final class FleetViewModel {
                     }
                     pruneConsumedPendingEchoes()
                 }
-                attachedSideQuestionRuns = attachedSideQuestionRuns.filter { $0.value.identity.liveID != target.activeSessionId }
+                let closingIdentity = LocalWorkIdentity(durableID: rebirthVerifiedAttachedDurableID ?? target.durableSessionId,
+                                                        liveID: target.activeSessionId)
+                attachedSideQuestionRuns = attachedSideQuestionRuns.filter {
+                    $0.key.identity != closingIdentity || $0.key.instanceID != rebirthAttachedInstanceID
+                }
                 sideQuestionRunTargets = sideQuestionRunTargets.filter {
                     sideQuestionStartsInFlight[$0.key] != nil || $0.value.identity.liveID != target.activeSessionId
                 }

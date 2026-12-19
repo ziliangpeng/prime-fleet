@@ -69,7 +69,9 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   [Sending](sending.md) guard uses this evidence only for the original identity. Process-owned
   evidence includes `workerInstanceId` when verified, in addition to durable and live IDs. A locally
   outstanding start remains a separate veto during handshake, attach and admission: a stopped
-  predecessor does not prove the start cannot reach its successor. An unsettled start stays
+  predecessor does not prove the start cannot reach its successor. An ACK updates the local
+  observation time even if process ownership remains unknown. Broadcast evidence is scoped to
+  the exact worker, store and run, not to a globally unique run ID. An unsettled start stays
   unknown until terminal or non-admission proof if no worker can be bound to the run. A same-worker
   idle list has no side-question status and cannot retire either marker after detaching. A new
   authoritative list can prove the recorded worker stopped or was replaced. Updates missed while

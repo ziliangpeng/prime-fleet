@@ -87,9 +87,10 @@ Items that are false or empty are omitted.
   does not prove withdrawal. Fresh attachment and idle evidence can restore eligibility after a
   verified stop, live-ID replacement, or replacement of a known worker instance.
 - **Echo omitted by history compaction**: if a prompt was delivered while Fleet was detached,
-  the next attach may omit its echo after compaction or windowing. Rebirth can stay hidden until
-  a distinct matching echo or verified worker stop or replacement resolves that pending work;
-  empty or newer history alone is not a delivery receipt.
+  the next attach may omit its echo after compaction (or windowing if negotiated). Rebirth can
+  stay hidden until a distinct matching echo, a verified stop or live-ID replacement, or replacement
+  of its known worker instance. An unknown instance cannot be cleared by a same-ID relaunch.
+  Empty or newer history alone is not a delivery receipt.
 - **Unknown process ownership**: a background or pre-attach local prompt or side question may
   have no verified worker-instance stamp. If it settles without a known outcome, an idle
   same-live-ID relaunch alone cannot release the veto. Matching terminal or delivery evidence,

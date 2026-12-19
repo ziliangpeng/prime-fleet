@@ -719,6 +719,96 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
+    @Test func identicalExternalRunIDsStaySeparateAcrossRoots() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        let alpha = RebirthRig.snapshot()
+        let betaRoot = RebirthRig.edit(RebirthRig.edit(RebirthRig.root,
+            "sessionId", .string("fixture-beta")), "activeSessionId", .string("live-beta"))
+        let beta = RebirthRig.snapshot(name: "bot-beta", root: betaRoot)
+        let alphaProof = try #require(alpha.rebirthEvidence)
+        let betaProof = try #require(beta.rebirthEvidence)
+        var roster = RosterSnapshot(bots: alpha.bots + beta.bots, renames: [], fetchedAt: .now)
+        roster.rebirthEvidence = RebirthEvidence(fleetRows: alphaProof.fleetRows + betaProof.fleetRows,
+                                                 daemonRows: alphaProof.daemonRows + betaProof.daemonRows)
+        rig.vm.applyRosterSnapshot(roster)
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.pushSideQuestion(.running, runID: "same-fixture-run")
+        rig.vm.select("bot-beta")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.pushSideQuestion(.running, runID: "same-fixture-run")
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: "same-fixture-run")
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        rig.vm.select("bot-beta")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: "same-fixture-run")
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-beta"))
+    }
+
+    @Test func savedOnlyBootListCannotReapUnknownOwnerAcknowledgedAfterTheSample() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        // The listed live row exists before the main attach completes. Delay
+        // that attach so our local start has no verified worker-instance stamp.
+        await rig.attacher.holdNextAttach()
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.attacher.heldAttachArrived.wait()
+        await rig.sender.holdSideQuestionStart()
+        let submit = Task { await rig.vm.submitSideQuestion("Fixture BTW during adoption") }
+        await rig.sender.sideStartArrived.wait()
+        // During supervisor boot, list(all: true) can sample the saved row
+        // before adoption registers the durable worker. Hold that response.
+        let saved = RebirthRig.edit(RebirthRig.edit(RebirthRig.root, "workerState", .null),
+                                   "activeSessionId", .string("fixture-alpha"))
+        var savedFields = saved.objectValue!
+        savedFields.removeValue(forKey: "workerState")
+        savedFields.removeValue(forKey: "workerInstanceId")
+        let heldSavedList = RebirthRig.snapshot(root: .object(savedFields))
+        await rig.attacher.setInstanceID("fake-instance-2")
+        await rig.attacher.releaseHeldAttach.open()
+        await rig.sender.releaseSideStart.open()
+        await submit.value // ACK from successor; no .running yet.
+        rig.vm.applyRosterSnapshot(heldSavedList)
+        let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        try await waitUntil { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil) // ACK, not the older saved sample, wins.
+        await rig.sender.emitSideQuestion(.running, answer: "Fixture progress")
+        try await waitUntil { rig.vm.sideQuestions.turns.last?.answer == "Fixture progress" }
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.sender.emitSideQuestion(.complete)
+        try await waitUntil { rig.vm.selectedRebirthItem == .available(name: "bot-alpha") }
+    }
+
+    @Test func delayedPredecessorListCannotReapLocalACKWithChangedAttach() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.sender.holdSideQuestionStart()
+        let submit = Task { await rig.vm.submitSideQuestion("Fixture RPC before worker replacement") }
+        await rig.sender.sideStartArrived.wait()
+        let stale = RebirthRig.snapshot()
+        await rig.attacher.setInstanceID("fake-instance-2")
+        rig.vm.retryAttach()
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.sender.releaseSideStart.open()
+        await submit.value // The dedicated stream hasn't supplied a running event.
+        rig.vm.applyRosterSnapshot(stale)
+        let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        #expect(rig.vm.connectionState == .attached)
+        #expect(await rig.attacher.attachCount == 2)
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.sender.emitSideQuestion(.complete)
+        try await waitUntil { rig.vm.selectedRebirthItem == .available(name: "bot-alpha") }
+    }
+
     @Test(arguments: [false, true])
     func delayedPreAttachListCannotReapSuccessorSideQuestion(local: Bool) async throws {
         let rig = try RebirthRig()
@@ -1562,9 +1652,9 @@ private actor HeldRebirthSender: RebirthSessionSender {
         sideQuestion = nil
     }
 
-    func emitSideQuestion(_ status: SideQuestionStatus) {
+    func emitSideQuestion(_ status: SideQuestionStatus, answer: String = "") {
         guard let run = sideQuestion else { return }
-        run.continuation.yield(SideQuestionTurn(id: run.id, question: run.text, status: status))
+        run.continuation.yield(SideQuestionTurn(id: run.id, question: run.text, answer: answer, status: status))
         if status != .running { run.continuation.finish(); sideQuestion = nil }
     }
 
@@ -1623,6 +1713,11 @@ private actor RebirthAttacher: SessionAttacher {
     private var snapshotName = "bot-alpha"
     private var instanceID = "fake-instance-1"
     private(set) var attachCount = 0
+    private var holdsNextAttach = false
+    let heldAttachArrived = RebirthLatch()
+    let releaseHeldAttach = RebirthLatch()
+
+    func holdNextAttach() { holdsNextAttach = true }
     private var preloadedWireSnapshot: AttachResult?
     private let initiallyBusy: Bool
     private let reconnectReplay: Bool
@@ -1642,6 +1737,11 @@ private actor RebirthAttacher: SessionAttacher {
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
         attachCount += 1
+        if holdsNextAttach {
+            holdsNextAttach = false
+            await heldAttachArrived.open()
+            await releaseHeldAttach.wait()
+        }
         deliver = onEvent
         notifyDisconnect = onDisconnect
         if let result = preloadedWireSnapshot {
