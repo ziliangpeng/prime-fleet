@@ -2117,16 +2117,15 @@ public final class FleetViewModel {
                                         identity: LocalWorkIdentity) {
         // A terminal event can arrive after Clear hid the thread, or after
         // an abort error was displayed. Retire the daemon evidence either way.
-        // A terminal seen elsewhere can settle Rebirth evidence without
-        // replacing the dedicated stream as the thread's source of truth.
-        if fixtureRebirthEnabled && !settledLocalSideQuestionStreams.contains(event.id) {
-            if event.status == .running {
+        // A list may retire the stamped local owner while an unbound main
+        // echo of the same run still waits for this dedicated terminal.
+        if fixtureRebirthEnabled {
+            if event.status != .running {
+                noteLocalSideQuestionSettlement(runID: event.id, identity: identity)
+                settleSideQuestionWork(runID: event.id, identity: identity)
+            } else if !settledLocalSideQuestionStreams.contains(event.id) {
                 let owner = localSideQuestionWork[event.id]
                 localSideQuestionWork[event.id] = ObservedWorker(owner?.identity ?? identity, instanceID: owner?.instanceID)
-            } else {
-                let target = localSideQuestionWork[event.id]?.identity ?? identity
-                noteLocalSideQuestionSettlement(runID: event.id, identity: target)
-                settleSideQuestionWork(runID: event.id, identity: target)
             }
         }
         let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
@@ -3796,8 +3795,10 @@ public final class FleetViewModel {
     }
 
     private func loadContextStats(for listID: SidebarEntryID, activeSessionId: String) async {
-        guard let entry = selectedEntry, entry.listID == listID, entry.activeSessionId == activeSessionId else { return }
-        let sessionId = entry.sessionId
+        let sessionId = selectedEntry?.sessionId
+        if fixtureRebirthEnabled {
+            guard selectedEntry?.listID == listID, selectedEntry?.activeSessionId == activeSessionId else { return }
+        }
         contextStatsGeneration &+= 1
         guard let statusController else {
             contextStats = nil
@@ -3807,11 +3808,13 @@ public final class FleetViewModel {
         do {
             let stats = try await statusController.contextStats(activeSessionId: activeSessionId)
             guard contextStatsGeneration == generation, selectedEntry?.listID == listID,
-                  selectedEntry?.sessionId == sessionId, selectedEntry?.activeSessionId == activeSessionId else { return }
+                  !fixtureRebirthEnabled || (selectedEntry?.sessionId == sessionId
+                      && selectedEntry?.activeSessionId == activeSessionId) else { return }
             contextStats = stats
         } catch {
             guard contextStatsGeneration == generation, selectedEntry?.listID == listID,
-                  selectedEntry?.sessionId == sessionId, selectedEntry?.activeSessionId == activeSessionId else { return }
+                  !fixtureRebirthEnabled || (selectedEntry?.sessionId == sessionId
+                      && selectedEntry?.activeSessionId == activeSessionId) else { return }
             contextStats = nil
         }
     }
@@ -5078,7 +5081,7 @@ public final class FleetViewModel {
             key: entry.key,
             sessionId: entry.sessionId,
             activeSessionId: activeSessionId,
-            durableSessionId: entry.durableSessionId
+            durableSessionId: fixtureRebirthEnabled ? entry.durableSessionId : nil
         )
 
         if !forceReconnect, currentTarget == target {
@@ -5144,7 +5147,7 @@ public final class FleetViewModel {
                 }
 
                 self.activeHandle = result.handle
-                self.rootFrameCoalescer = eventCoalescer
+                if self.fixtureRebirthEnabled { self.rootFrameCoalescer = eventCoalescer }
                 // On a resume-cursor reconnect where the daemon replays deltas rather than
                 // resending the full transcript, preserve existing items.
                 let keepExistingOnReplay = isReconnect
@@ -5275,7 +5278,12 @@ public final class FleetViewModel {
             activeHandle = nil
             currentTarget = nil
             connectionState = .offline
-            attachmentChanged()
+            if fixtureRebirthEnabled {
+                attachmentChanged()
+            } else {
+                contextStatsGeneration &+= 1
+                contextStats = nil
+            }
             heartbeatJobs = []
             heartbeatError = nil
             if let handle {
@@ -5600,6 +5608,7 @@ public final class FleetViewModel {
     }
 
     private func attachmentChanged() {
+        guard fixtureRebirthEnabled else { return }
         invalidateUndispatchedRebirths()
         rootFrameCoalescer = nil
         rebirthHasMatchingAttach = false
@@ -5627,6 +5636,7 @@ public final class FleetViewModel {
         attachGeneration += 1
         attachTask?.cancel()
         attachTask = nil
+        if !fixtureRebirthEnabled { contextStatsRefreshTask?.cancel() }
         streamingRenderFlushTask?.cancel()
         streamingRenderFlushTask = nil
         stopTracingAttachment()
@@ -5664,7 +5674,7 @@ public final class FleetViewModel {
             key: key,
             sessionId: sessionId,
             activeSessionId: activeSessionId,
-            durableSessionId: durableSessionId
+            durableSessionId: fixtureRebirthEnabled ? durableSessionId : nil
         )
         let isNewSession = loadedTarget != id || loadedSessionId != sessionId
         teardownAttachment(resetConversation: isNewSession)
@@ -5703,7 +5713,7 @@ public final class FleetViewModel {
                 return
             }
             activeHandle = result.handle
-            rootFrameCoalescer = eventCoalescer
+            if fixtureRebirthEnabled { rootFrameCoalescer = eventCoalescer }
             conversation.load(snapshot: result.snapshot)
             for message in result.snapshot.messages {
                 captureChildTerminalNotice(message: message)

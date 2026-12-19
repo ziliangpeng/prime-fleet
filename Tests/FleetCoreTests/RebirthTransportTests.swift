@@ -239,6 +239,8 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
         case wrongCommand, wrongID, typeless, contradictory, typedWithData, disconnect
     }
 
+    enum SideQuestionReply: Sendable { case ok, typelessRefusal, malformedErrorRefusal }
+
     let helloEntered = RebirthTestSignal()
     let listEntered = RebirthTestSignal()
     let promptEntered = RebirthTestSignal()
@@ -251,19 +253,21 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
     private let daemonRows: [JSONValue]
     private let listReply: ListReply
     private let promptReply: PromptReply
+    private let sideQuestionReply: SideQuestionReply
     private let attachData: JSONValue
     private let lock = NSLock()
     private var received: [JSONValue] = []
 
     init(holdHello: Bool = false, holdList: Bool = false, greeting: String? = nil,
          daemonRows: [JSONValue] = [wireRoot()], listReply: ListReply = .ok, promptReply: PromptReply = .ok,
-         attachData: JSONValue = .object([:])) throws {
+         attachData: JSONValue = .object([:]), sideQuestionReply: SideQuestionReply = .ok) throws {
         self.holdHello = holdHello
         self.holdList = holdList
         self.greeting = greeting
         self.daemonRows = daemonRows
         self.listReply = listReply
         self.promptReply = promptReply
+        self.sideQuestionReply = sideQuestionReply
         self.attachData = attachData
         try super.init(pathPrefix: "pf-rebirth")
     }
@@ -307,6 +311,19 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
             case .contradictory: response["error"] = .string("Fake error.")
             case .disconnect: shutdown(fd, SHUT_RDWR); return
             }
+        case "start_side_question":
+            switch sideQuestionReply {
+            case .ok: break
+            case .typelessRefusal:
+                response["type"] = nil
+                response["success"] = .bool(false)
+                response["error"] = .string("Fixture start refused.")
+            case .malformedErrorRefusal:
+                response["success"] = .bool(false)
+                response["error"] = .object(["detail": .string("Fixture start refused.")])
+            }
+        case "abort_side_question":
+            if sideQuestionReply != .ok { return } // No ACK for an unexpected cleanup RPC.
         case "prompt":
             promptEntered.signal()
             let selector = command["activeSessionId"]?.stringValue ?? ""

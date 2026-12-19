@@ -756,6 +756,38 @@ import Testing
         #expect(rig.vm.sideQuestions.turns.last?.errorMessage == nil)
     }
 
+    @Test(arguments: [false, true])
+    func retryInvalidatesContextOnlyForFixtureRebirth(fixtureEnabled: Bool) async throws {
+        let rig = try RebirthRig(fixtureEnabled: fixtureEnabled)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.vm.loadContextStats()
+        let original = try #require(rig.vm.contextStats)
+        await rig.attacher.holdNextAttach()
+        rig.vm.retryAttach()
+        await rig.attacher.heldAttachArrived.wait()
+        #expect(rig.vm.contextStats == (fixtureEnabled ? nil : original))
+        await rig.attacher.releaseHeldAttach.open()
+        try await waitUntil { rig.vm.connectionState == .attached }
+    }
+
+    @Test(arguments: [RebirthWireFixture.SideQuestionReply.typelessRefusal, .malformedErrorRefusal])
+    func ordinarySideQuestionCorrelatedRefusalDoesNotSendCleanupAbort(_ reply: RebirthWireFixture.SideQuestionReply) async throws {
+        let daemon = try RebirthWireFixture(sideQuestionReply: reply)
+        defer { daemon.stop() }
+        let rig = try RebirthRig(fixtureEnabled: false, wireSender: daemon.sender)
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitUntil { rig.vm.connectionState == .attached }
+        await rig.vm.submitSideQuestion("Fixture refused question")
+        #expect(rig.vm.sideQuestions.turns.last?.status == .error)
+        let expected = DaemonClient.ClientError.daemonRefusal("start_side_question",
+            reply == .typelessRefusal ? "Fixture start refused." : nil)
+        #expect(rig.vm.sideQuestions.turns.last?.errorMessage == String(describing: expected))
+        #expect(daemon.commandTypes == ["attach", "start_side_question"])
+    }
+
     @Test(arguments: [false, true], [false, true])
     func ordinaryStopAndClearKeepOriginalRouteAfterMainSessionClosed(fixtureEnabled: Bool, clear: Bool) async throws {
         let rig = try RebirthRig(fixtureEnabled: fixtureEnabled)
@@ -1025,7 +1057,7 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
-    @Test func dualDeliveryRetainsUnboundMainEchoAfterLocalACKInstanceStops() async throws {
+    @Test func delayedDedicatedTerminalRetiresUnboundMainEchoAfterLocalACKInstanceStops() async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
@@ -1035,15 +1067,19 @@ import Testing
         await rig.sender.emitSideQuestion(.running, answer: "Fixture progress")
         await rig.pushSideQuestion(.running, runID: runID)
         try await waitUntil { rig.vm.sideQuestions.turns.last?.answer == "Fixture progress" }
-        await rig.sender.dropSideQuestionStream()
-        try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .error }
         await rig.attacher.setInstanceID("fake-instance-2")
         let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
-        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
+        let recovered = RebirthRig.snapshot(root: successor)
+        let proof = try #require(recovered.rebirthEvidence)
+        #expect(proof.provesWorkerStopped(durableID: "fixture-alpha", liveID: "live-alpha", instanceID: "fake-instance-1"))
+        #expect(!proof.provesWorkerStopped(durableID: "fixture-alpha", liveID: "live-alpha"))
+        rig.vm.applyRosterSnapshot(recovered)
         try await waitUntil { rig.vm.connectionState == .attached }
         #expect(await rig.attacher.attachCount == 2)
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: runID)
+        await rig.sender.emitSideQuestion(.complete, answer: "Fixture late dedicated answer")
+        try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .complete }
+        #expect(rig.vm.sideQuestions.turns.last?.answer == "Fixture late dedicated answer")
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 

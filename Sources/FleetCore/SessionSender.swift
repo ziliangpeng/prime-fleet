@@ -340,6 +340,7 @@ public struct DaemonSessionSender: RebirthSessionSender {
 
         var client: DaemonClient?
         var startSent = false
+        var provenNotStarted = true
         do {
             try Task.checkCancellation()
             let pinned = try await connectClient(
@@ -382,6 +383,7 @@ public struct DaemonSessionSender: RebirthSessionSender {
                                                           sideQuestionId: sideQuestionId, question: question,
                                                           previousTurns: previousTurns)
             startSent = true
+            provenNotStarted = false
             let response = try await pinned.rawRequest(command, timeout: timeout)
             defer {
                 if !runs.isLive(run) { pinned.disconnect() }
@@ -390,9 +392,10 @@ public struct DaemonSessionSender: RebirthSessionSender {
                 throw DaemonClient.ClientError.unexpectedResponse(response.command)
             }
             guard response.success else {
-                // A correlated explicit refusal is definitive; permissive
-                // legacy response decoding alone cannot establish that.
-                if response.isExplicitResponse { startSent = false }
+                // Preserve ordinary transport behavior for every correlated
+                // refusal. Only its explicit wire form proves non-admission.
+                startSent = false
+                provenNotStarted = response.isExplicitResponse
                 throw DaemonClient.ClientError.daemonRefusal(response.command, response.error)
             }
             try Task.checkCancellation()
@@ -408,8 +411,8 @@ public struct DaemonSessionSender: RebirthSessionSender {
             continuation.finish(throwing: error)
             runs.finish(run)
             client?.disconnect()
-            if startSent { throw error }
-            throw SideQuestionNotStarted(underlying: error)
+            if provenNotStarted { throw SideQuestionNotStarted(underlying: error) }
+            throw error
         }
     }
 

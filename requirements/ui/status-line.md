@@ -98,6 +98,14 @@ Items that are false or empty are omitted.
   stay hidden until a distinct matching echo, a verified stop or live-ID replacement, or replacement
   of its known worker instance. An unknown instance cannot be cleared by a same-ID relaunch.
   Empty or newer history alone is not a delivery receipt.
+- **Release enablement: local BTW ACK can be attributed to the wrong worker**. If worker A
+  crashes and B takes the same live/store IDs before Fleet sees a close or new list, B can
+  accept a local start while Fleet still sees A's unchanged main attachment. The start ACK and
+  BTW frames carry no instance ID. If the main `running` echo is missed, a fresh B list can
+  retire the A-stamped marker and suppress later dedicated progress. The fixture gate can then
+  show Rebirth while the BTW still runs. Production stays hard-off. Before enablement, choose
+  and verify in isolation either unbound local ACK evidence (more conservative blocking) or a
+  daemon start ACK with a verifiable worker instance.
 - **Unknown process ownership**: a background or pre-attach local prompt or side question may
   have no verified worker-instance stamp. If it settles without a known outcome, an idle
   same-live-ID relaunch alone cannot release the veto. Matching terminal or delivery evidence,

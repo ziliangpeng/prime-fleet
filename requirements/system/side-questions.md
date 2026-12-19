@@ -82,8 +82,9 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   Main-stream observation, reaping and tombstones are Rebirth-only. They never change the
   ordinary Stop/Clear route or the dedicated stream's answer, status or history. The route keeps
   the original live ID until Clear or a local terminal outcome for the visible run. An already
-  settled run cannot recreate Rebirth work from stale dedicated frames, but those frames still
-  reach the ordinary side thread.
+  settled run cannot recreate Rebirth work from stale dedicated running frames, but those frames
+  still reach the ordinary side thread. A late dedicated terminal still settles the same run's
+  unbound main-stream evidence, even after list proof already retired its local marker.
 - The dedicated attachment filters incoming updates by `activeSessionId` and nested `event.id`.
   It ignores attach snapshots and ordinary transcript events, but handles `session_closed` and
   `session_detached` on that socket independently of the main attachment.
