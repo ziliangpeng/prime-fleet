@@ -83,19 +83,25 @@ identity plus its own single-request guard (see Interactions).
   this makes the request non-interrupting, not race-free.
 - **Busy predicate.** A Rebirth request requires a healthy matched identity plus affirmative idle
   evidence; absent list activity or an unmatched or broken attachment blocks the request
-  instead of passing as idle. Busy means any evidence of work: live attached conversation
-  work; roster working/active flags (`isStreaming`, running tools or bash, compacting, quota
-  parked); root or descendant tree activity or advertised running descendants; any queued,
+  instead of passing as idle. An attachment must supply the requested live ID on the daemon
+  response and a real snapshot header with a recognized runtime status. A synthesized ID,
+  mismatched identity, or missing or unknown status is not evidence for Rebirth. Busy means any
+  evidence of work: live attached conversation work; roster activity flags (`isStreaming`, running
+  tools or bash, compacting, quota parked); root or descendant tree activity or advertised running
+  descendants; any queued,
   steering, or follow-up entries; a wake or local send with a pending main prompt in flight;
-  model or preflight admission already underway; a recording, transcription, voice send, or
-  running side-question target on this session; or an existing Rebirth request for the durable ID.
+  model or preflight admission already underway; a recording, transcription (including a spoken
+  side question before it is submitted), voice send, or running side question on this session;
+  or an existing Rebirth request for the durable ID.
   The roster-level working helper alone is not the predicate (an attached-idle status does not
   override roster working flags here, and the helper omits the sources above), and an attach-time
   activity snapshot is not a perpetual busy veto — busy is re-evaluated from current evidence. An
   idle registered heartbeat, an unsent text draft, and saved unsent voice clips are not busy.
-  A cursor-accepted attached `rlm_child_update` reporting a running child vetoes admission even
-  if the final list already reported idle. For that attachment, only a later authoritative list
-  started after the update and proving the root and descendants idle clears the veto.
+  A fresh attach header reporting work or a cursor-accepted attached `rlm_child_update`
+  reporting a running child vetoes admission even if the final list already reported idle. For
+  that attachment, only a later authoritative list started after the observation and proving the
+  root and descendants idle supersedes it. See [side questions](side-questions.md) for live-work
+  evidence when the user clears or aborts a side question.
 - **Atomic claim.** On explicit confirmation, a single-use request token (bot name, durable ID,
   live ID) is consumed and the in-memory request guard for the durable ID is claimed in one
   main-actor transaction before the dialog dismisses or any task launches. A second activation or
@@ -121,10 +127,11 @@ identity plus its own single-request guard (see Interactions).
   before the prompt), `daemonRefusal` (a verified matching refusal that explicitly means not
   admitted), `postDispatchUnknown` (partial write, cancellation, timeout, or lost response once
   the `prompt` write is attempted), or `accepted`. Only proven non-dispatch or non-admission — a
-  pre-handshake failure, a `preAdmission` block, or a verified unadmitted refusal — or
-  authoritative removal or replacement of the active durable ID releases the guard and permits a
-  new explicit confirmation ([status line](../ui/status-line.md)); `accepted` and
-  `postDispatchUnknown` keep the request on the original identity with no auto-retry, no
+  pre-handshake failure, a `preAdmission` block, or a verified unadmitted refusal — releases the
+  guard by delivery outcome and permits a new explicit confirmation
+  ([status line](../ui/status-line.md)). [Identity](identity.md#rebirth-request-identity) owns the
+  roster transition release rule. `accepted` and `postDispatchUnknown` keep the request on the
+  original identity with no auto-retry, no
   timeout-as-success, and no parsing of assistant text. The guard is in-memory only (it cannot
   dedupe other clients or app restarts) and is retained across ACK,
   echo, turn end, worker unload or restart, transient roster failures, and tab movements; it never
@@ -147,11 +154,9 @@ identity plus its own single-request guard (see Interactions).
   the next roster replaces it with a single durable row for the same live worker.
 - **Rebirth isolation:** apply send completion state, draft restoration, and error lines only to the
   same session, never to a reborn bot replacement that reuses the row key.
-- **Rebirth requests send one prompt and nothing else:** no wake, `create`, `kill`, rename, delete,
-  or roster write; the rebirth itself is performed by the bot
-  ([session-lifecycle](session-lifecycle.md)). The request's pending bubble is ordinary send
-  bookkeeping, not the request guard. The production gate for this request path is owned by
-  [ui/status-line.md](../ui/status-line.md).
+- **Rebirth request bookkeeping:** the pending bubble is ordinary send bookkeeping, not the
+  request guard. See [session lifecycle](session-lifecycle.md) for the bot/app boundary and
+  [status line](../ui/status-line.md) for the production gate.
 
 ## 6. Unshipped approved targets
 

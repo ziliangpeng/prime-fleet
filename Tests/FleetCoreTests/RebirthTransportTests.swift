@@ -214,17 +214,20 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
     private let daemonRows: [JSONValue]
     private let listReply: ListReply
     private let promptReply: PromptReply
+    private let attachData: JSONValue
     private let lock = NSLock()
     private var received: [JSONValue] = []
 
     init(holdHello: Bool = false, holdList: Bool = false, greeting: String? = nil,
-         daemonRows: [JSONValue] = [wireRoot()], listReply: ListReply = .ok, promptReply: PromptReply = .ok) throws {
+         daemonRows: [JSONValue] = [wireRoot()], listReply: ListReply = .ok, promptReply: PromptReply = .ok,
+         attachData: JSONValue = .object([:])) throws {
         self.holdHello = holdHello
         self.holdList = holdList
         self.greeting = greeting
         self.daemonRows = daemonRows
         self.listReply = listReply
         self.promptReply = promptReply
+        self.attachData = attachData
         try super.init(pathPrefix: "pf-rebirth")
     }
 
@@ -252,6 +255,8 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
         lock.withLock { received.append(command) }
         var response: [String: JSONValue] = ["type": .string("response"), "id": id, "command": .string(type), "success": .bool(true)]
         switch type {
+        case "attach":
+            response["data"] = attachData
         case "list":
             listEntered.signal()
             if holdList { _ = listRelease.wait(timeout: .now() + 2) }

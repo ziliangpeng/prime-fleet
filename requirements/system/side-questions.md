@@ -52,6 +52,9 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 ### Separate daemon attachment
 
 - Side questions use a dedicated daemon attachment that stays open for `start_side_question`, `side_question_event`, and `abort_side_question`, independent of sidebar selection.
+- Clearing local thread history does not establish that a daemon run ended. For guards that need
+  live-work evidence ([Sending](sending.md)), keep the run tied to its original session during
+  abort and after an abort error; a terminal event retires it even if the thread is hidden.
 - The attachment filters incoming events by both `activeSessionId` and `sideQuestionId`, and ignores the attach snapshot and all main session events.
 - The daemon executes side questions without tools.
 

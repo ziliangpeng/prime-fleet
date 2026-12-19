@@ -125,11 +125,10 @@ public final class FleetViewModel {
 
     private var fixtureRebirthEnabled = false
     private var rebirthEvidence: RebirthEvidence?
-    private var rebirthRosterRevision: UInt64 = 0
-    private var rebirthAttachBusyRevision: UInt64?
+    private var rebirthHasMatchingAttach = false
+    private var rebirthAttachedWorkAt: ContinuousClock.Instant?
     private var rebirthObservedLiveTurn = false
     private var rebirthObservedCompaction = false
-    private var rebirthObservedChildWorkAt: ContinuousClock.Instant?
     private var stagedRebirth: RebirthConfirmation?
     private var rebirthOperations: [String: RebirthOperation] = [:]
     private var explicitSettingsWrites: [String: Int] = [:]
@@ -161,7 +160,11 @@ public final class FleetViewModel {
         }
     }
     private var sideQuestionsBySession: [SideQuestionSessionKey: SideQuestionSessionState] = [:]
-    private var sideQuestionRunTargets: [String: String] = [:]
+    private struct SideQuestionRunTarget {
+        let activeId: String
+        let sessionId: String
+    }
+    private var sideQuestionRunTargets: [String: SideQuestionRunTarget] = [:]
 
     private struct SideQuestionSessionKey: Hashable {
         let row: SidebarEntryID
@@ -465,6 +468,7 @@ public final class FleetViewModel {
 
     // Even a legacy clip's active retry belongs to the session that started it.
     private var transcribingVoiceClips: [String: VoiceTranscriptionAttempt] = [:]
+    private var transcribingSideQuestions: [String: Int] = [:]
     /// In-flight multi-clip batch sends keyed by durable session ID -> clip IDs being sent.
     private var inFlightVoiceBatchSends: [String: Set<String>] = [:]
     // Accepted clip IDs whose sent state has not been committed to disk yet.
@@ -1282,12 +1286,11 @@ public final class FleetViewModel {
     ) -> DaemonSessionInfo? {
         guard fixtureRebirthEnabled, !isViewingSubagentChild, visibleList.isBotList, entry.kind.isBotList,
               entry.durableSessionId == entry.sessionId, rosterFailure == nil, selectedEntry?.listID == entry.listID,
-              connectionState == .attached, activeHandle != nil,
+              connectionState == .attached, activeHandle != nil, rebirthHasMatchingAttach,
               let activeID = entry.activeSessionId, entry.isOnline,
               currentTarget == AttachTarget(list: entry.kind, key: entry.key, sessionId: entry.sessionId,
                                             activeSessionId: activeID), conversation.activeSessionId == activeID,
-              rebirthAttachBusyRevision != rebirthRosterRevision, !rebirthObservedLiveTurn,
-              !rebirthObservedCompaction, rebirthObservedChildWorkAt == nil,
+              rebirthAttachedWorkAt == nil, !rebirthObservedLiveTurn, !rebirthObservedCompaction,
               !wakeCoordinator.isWaking(entry.listID),
               !inFlightSends.contains(where: { $0.key != token && $0.value.sessionId == entry.sessionId }),
               !(pendingMessagesByEntry[entry.listID]?.contains(where: { $0.id != token }) ?? false),
@@ -1297,9 +1300,10 @@ public final class FleetViewModel {
               pendingEffortSync?.activeId != activeID,
               voiceTarget?.sessionId != entry.sessionId,
               !transcribingVoiceClips.values.contains(where: { $0.target.sessionId == entry.sessionId }),
+              transcribingSideQuestions[entry.sessionId] == nil,
               inFlightVoiceBatchSends[entry.sessionId] == nil,
               sideQuestionsBySession[SideQuestionSessionKey(entry)]?.isRunning != true,
-              !sideQuestionRunTargets.values.contains(activeID) else { return nil }
+              !sideQuestionRunTargets.values.contains(where: { $0.sessionId == entry.sessionId }) else { return nil }
         return rebirthEvidence?.idleRoot(name: entry.key, sessionId: entry.sessionId, activeSessionId: activeID)
     }
 
@@ -1880,7 +1884,7 @@ public final class FleetViewModel {
             failSideQuestion(key: key, runId: runId, message: "Connect to the session before asking a side question.")
             return
         }
-        sideQuestionRunTargets[runId] = activeId
+        sideQuestionRunTargets[runId] = SideQuestionRunTarget(activeId: activeId, sessionId: current.sessionId)
         do {
             let events = try await sender.startSideQuestion(activeSessionId: activeId, sideQuestionId: runId,
                                                             question: text, previousTurns: previous)
@@ -1904,7 +1908,8 @@ public final class FleetViewModel {
         guard let entry = selectedEntry else { return }
         let key = SideQuestionSessionKey(entry)
         let runId = sideQuestionsBySession[key]?.activeRunId
-        let activeId = runId.flatMap { sideQuestionRunTargets.removeValue(forKey: $0) }
+        // Clearing local history does not prove the daemon stopped the run.
+        let activeId = runId.flatMap { sideQuestionRunTargets[$0]?.activeId }
         sideQuestionsBySession[key]?.turns.removeAll()
         sideQuestionsBySession[key]?.isInlineCardVisible = false
         if let activeId, let runId {
@@ -1916,11 +1921,11 @@ public final class FleetViewModel {
         guard let entry = selectedEntry else { return }
         let key = SideQuestionSessionKey(entry)
         guard let runId = sideQuestionsBySession[key]?.activeRunId,
-              let activeId = sideQuestionRunTargets[runId] else { return }
+              let activeId = sideQuestionRunTargets[runId]?.activeId else { return }
         do {
             try await sender.abortSideQuestion(activeSessionId: activeId, sideQuestionId: runId)
         } catch {
-            failSideQuestion(key: key, runId: runId, message: String(describing: error))
+            failSideQuestion(key: key, runId: runId, message: String(describing: error), endRun: false)
         }
     }
 
@@ -1931,22 +1936,27 @@ public final class FleetViewModel {
         return sideQuestionsBySession.first { $0.value.activeRunId == runId }?.key ?? fallback
     }
 
-    private func failSideQuestion(key: SideQuestionSessionKey, runId: String, message: String) {
+    private func failSideQuestion(
+        key: SideQuestionSessionKey, runId: String, message: String, endRun: Bool = true
+    ) {
         let resolvedKey = sideQuestionSessionKey(forRunId: runId, fallback: key)
-        guard let turn = sideQuestionsBySession[resolvedKey]?.turns.last,
+        guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
+              let turn = sideQuestionsBySession[resolvedKey]?.turns[index],
               turn.id == runId, turn.status == .running else { return }
-        applySideQuestionEvent(SideQuestionTurn(id: runId, question: turn.question, answer: turn.answer,
-                                               status: .error, errorMessage: message), for: resolvedKey)
+        sideQuestionsBySession[resolvedKey]?.turns[index] = SideQuestionTurn(
+            id: runId, question: turn.question, answer: turn.answer, status: .error, errorMessage: message
+        )
+        if endRun { sideQuestionRunTargets.removeValue(forKey: runId) }
     }
 
     private func applySideQuestionEvent(_ event: SideQuestionTurn, for key: SideQuestionSessionKey) {
+        // A terminal event can arrive after Clear hid the thread, or after
+        // an abort error was displayed. Retire the daemon evidence either way.
+        if event.status != .running { sideQuestionRunTargets.removeValue(forKey: event.id) }
         let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
         guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
               sideQuestionsBySession[resolvedKey]?.activeRunId == event.id else { return }
         sideQuestionsBySession[resolvedKey]?.turns[index] = event
-        if event.status != .running {
-            sideQuestionRunTargets.removeValue(forKey: event.id)
-        }
     }
 
     // MARK: - Voice input actions (issue #115)
@@ -2154,6 +2164,7 @@ public final class FleetViewModel {
         // The destination shown when the recording ends is the destination
         // of that recording, even if mode or selection changes during STT.
         if isSideQuestionModeActive {
+            transcribingSideQuestions[target.sessionId, default: 0] += 1
             voiceTarget = nil
             voiceAudioURL = nil
             voiceInputState = .idle
@@ -2279,13 +2290,20 @@ public final class FleetViewModel {
     }
 
     private func transcribeSideQuestion(audioURL: URL, target: SidebarEntry) async {
+        defer {
+            let remaining = transcribingSideQuestions[target.sessionId, default: 1] - 1
+            transcribingSideQuestions[target.sessionId] = remaining > 0 ? remaining : nil
+        }
         do {
+            try Task.checkCancellation()
             guard let config = state.voiceInput else { throw VoiceInputError.notConfigured }
             let transcript = try await voiceTranscriber.transcribe(audioURL: audioURL, config: config)
+            try Task.checkCancellation()
             let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { throw VoiceInputError.emptyTranscription }
             let wakeRow = resolveLiveSideQuestionTarget(for: target)?.listID ?? target.listID
             if let wake = activeWakeTasks[wakeRow] { await wake.task.value }
+            try Task.checkCancellation()
             guard let resolvedTarget = resolveLiveSideQuestionTarget(for: target) else {
                 throw VoiceInputError.targetMissing
             }
@@ -2293,6 +2311,8 @@ public final class FleetViewModel {
                 throw VoiceInputError.sendBusy
             }
             await submitSideQuestion(text, for: resolvedTarget)
+        } catch is CancellationError {
+            return
         } catch {
             let resolvedKey = resolveLiveSideQuestionTarget(for: target).map(SideQuestionSessionKey.init)
                 ?? SideQuestionSessionKey(target)
@@ -4266,14 +4286,13 @@ public final class FleetViewModel {
         let hasAuthoritativeRows = snapshot.rowOrder != nil || snapshot.failure == nil
         if fixtureRebirthEnabled {
             rebirthEvidence = snapshot.rebirthEvidence
-            if let observedAt = rebirthObservedChildWorkAt, let listStartedAt = snapshot.rebirthListStartedAt,
+            if let observedAt = rebirthAttachedWorkAt, let listStartedAt = snapshot.rebirthListStartedAt,
                listStartedAt > observedAt, let target = currentTarget,
                snapshot.rebirthEvidence?.idleRoot(name: target.key, sessionId: target.sessionId,
                                                   activeSessionId: target.activeSessionId) != nil {
-                rebirthObservedChildWorkAt = nil
+                rebirthAttachedWorkAt = nil
             }
             if hasAuthoritativeRows, let activeIDs = snapshot.rebirthEvidence?.activeDurableIDs {
-                rebirthRosterRevision &+= 1
                 for (sessionID, operation) in rebirthOperations where !activeIDs.contains(sessionID) {
                     rebirthOperations.removeValue(forKey: sessionID)
                     forgetRebirthPendingSend(operation.token)
@@ -4942,7 +4961,7 @@ public final class FleetViewModel {
                 if frame.value["event"]?["child"]?["status"] == .string("running") {
                     // An older idle list cannot overrule work learned from this
                     // attachment while the final read/admission was suspended.
-                    rebirthObservedChildWorkAt = .now
+                    rebirthAttachedWorkAt = .now
                 }
             case "compaction_start": rebirthObservedCompaction = true
             case "compaction_end": rebirthObservedCompaction = false
@@ -5066,26 +5085,30 @@ public final class FleetViewModel {
 
     private func captureRebirthAttachHint(from snapshot: DaemonSnapshot) {
         guard fixtureRebirthEnabled else { return }
+        let state = snapshot.snapshot["state"]
+        let activity = state?["status"]?.stringValue
+        rebirthHasMatchingAttach = snapshot.hasVerifiedAttachIdentity && snapshot.activeSessionId == currentTarget?.activeSessionId
+            && (activity == "idle" || activity == "working")
+            && (state?["isStreaming"] == nil || state?["isStreaming"]?.boolValue != nil)
         let status = attachedStatus
         // A reconnect can retain the projected transcript, including its old
         // working bit. The new attach header is independent of that projection.
-        let busy = ConversationModel.snapshotIndicatesWorking(snapshot.snapshot) || status.map {
+        let busy = activity == "working" || ConversationModel.snapshotIndicatesWorking(snapshot.snapshot) || status.map {
             $0.isStreaming || $0.isRunningTools || $0.isBashRunning || $0.isCompacting || $0.isQuotaParked
                 || $0.hasRunningSubagents || $0.queuedCount > 0 || $0.steeringCount > 0 || $0.followUpCount > 0
         } == true
-        // An attach snapshot is a hint, not an idle oracle. The next successful
-        // raw list supersedes it; live frames are tracked separately.
-        rebirthAttachBusyRevision = busy ? rebirthRosterRevision : nil
+        // Only a positively idle list started after this observation can supersede it.
+        rebirthAttachedWorkAt = busy ? .now : nil
         rebirthObservedLiveTurn = false
         rebirthObservedCompaction = false
     }
 
     private func attachmentChanged() {
         invalidateUndispatchedRebirths()
-        rebirthAttachBusyRevision = nil
+        rebirthHasMatchingAttach = false
+        rebirthAttachedWorkAt = nil
         rebirthObservedLiveTurn = false
         rebirthObservedCompaction = false
-        rebirthObservedChildWorkAt = nil
         contextStatsRefreshTask?.cancel()
         contextStatsGeneration &+= 1
         contextStats = nil

@@ -536,7 +536,7 @@ public struct RosterSnapshot: Equatable, Sendable {
     public let rawSessions: [DaemonSessionInfo]
     /// Safety evidence from this refresh only, never from a last-good fallback.
     var rebirthEvidence: RebirthEvidence?
-    /// An idle list started before a live child-work frame cannot clear that frame's veto.
+    /// An idle list started before attached work was observed cannot supersede it.
     var rebirthListStartedAt: ContinuousClock.Instant?
     /// Renames the current roster implies (requirements/system/identity.md); the caller migrates its
     /// state records with `AppState.applyRenames`.

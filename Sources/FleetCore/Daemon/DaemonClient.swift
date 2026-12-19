@@ -335,7 +335,7 @@ public final class DaemonClient: @unchecked Sendable {
         }
         defer { removeEventObserver(token) }
 
-        let data = try await request(
+        let response = try await rawRequest(
             .attach(
                 activeSessionId: activeSessionId,
                 capabilities: capabilities,
@@ -343,16 +343,19 @@ public final class DaemonClient: @unchecked Sendable {
             ),
             timeout: timeout
         )
+        guard response.success else { throw ClientError.daemonRefusal(response.command, response.error) }
         let snapshotStarted = ContinuousClock.now
         lock.withLock {
-            latestState = assembler.applyAttachResponse(data)
+            latestState = assembler.applyAttachResponse(response.data ?? .null)
         }
 
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             let state = lock.withLock { latestState }
             switch state {
-            case let .completed(snapshot):
+            case var .completed(snapshot):
+                snapshot.hasVerifiedAttachIdentity = snapshot.hasVerifiedAttachIdentity
+                    && response.isExplicitResponse && response.command == "attach"
                 metrics?.record(
                     operation: .attach,
                     phase: .attachSnapshot,
