@@ -265,30 +265,27 @@ public func mergeRoster(
     sessions: [DaemonSessionInfo],
     offlineLastActivity: (String) -> Date? = { _ in nil }
 ) -> (bots: [SidebarEntry], renames: [Rename]) {
-    // Index every session under both of its ids so a bot's `fleet.json`
-    // session id finds it whichever shape the lister reported. When two rows
-    // share an id, a live worker wins over a saved (passivated) one, so a bot
-    // never shows offline just because the daemon also listed its saved row
-    // first.
-    var bySessionId: [String: DaemonSessionInfo] = [:]
-    func index(_ session: DaemonSessionInfo, under key: String) {
-        if let existing = bySessionId[key] {
-            if session.hasLiveWorker && !existing.hasLiveWorker {
-                bySessionId[key] = session
-            }
-        } else {
-            bySessionId[key] = session
-        }
+    let roots = sessions.filter { $0.rlmDepth == 0 }
+    var byDurableID: [String: [DaemonSessionInfo]] = [:]
+    for root in roots {
+        if let id = root.sessionId { byDurableID[id, default: []].append(root) }
     }
-    for session in sessions {
-        index(session, under: session.activeSessionId)
-        if let durable = session.sessionId {
-            index(session, under: durable)
-        }
-    }
+    let legacyByLiveID = Dictionary(grouping: roots.filter { $0.sessionId == nil }, by: \.activeSessionId)
+    let workersByLiveID = Dictionary(grouping: sessions.filter(\.hasLiveWorker), by: \.activeSessionId)
 
     let bots = entries.filter(\.isActive).map { entry -> SidebarEntry in
-        let session = bySessionId[entry.sessionId]
+        // Only the legacy list shape may match a bot by live ID. An explicit
+        // different durable ID identifies a different session.
+        let candidates = byDurableID[entry.sessionId] ?? legacyByLiveID[entry.sessionId] ?? []
+        let live = candidates.filter(\.hasLiveWorker)
+        let session: DaemonSessionInfo?
+        if live.count == 1, let match = live.first, workersByLiveID[match.activeSessionId]?.count == 1 {
+            session = match
+        } else if live.isEmpty, candidates.count == 1 {
+            session = candidates.first
+        } else {
+            session = nil
+        }
         let online = session?.hasLiveWorker == true
         return SidebarEntry(
             kind: SidebarListKind.botTab(for: entry.labels),
@@ -326,9 +323,7 @@ public func mergeSessions(
         guard session.rlmDepth == 0 else { continue }
         guard session.lifecycle != "archived" else { continue }
         let key = session.sessionId ?? session.activeSessionId
-        guard !excludingBotSessionIds.contains(key),
-            !excludingBotSessionIds.contains(session.activeSessionId)
-        else { continue }
+        guard !excludingBotSessionIds.contains(key) else { continue }
         guard seenKeys.insert(key).inserted else { continue }
         let name = session.name
         let derived = (name == nil) ? SessionDisplayName.from(firstMessage: session.firstMessage) : nil
@@ -686,6 +681,15 @@ public final class RosterService: @unchecked Sendable {
         self.fleetFile = fleetFile
         self.lister = lister
         self.offlineLastActivity = offlineLastActivity
+    }
+
+    /// A fresh list, not a refresh snapshot: a fallback to last good rows
+    /// must never supply a target for a destructive command.
+    func retireWorkerTarget(sessionId: String) async -> RetireWorkerTarget {
+        guard let rawLister = lister as? any RawSessionLister,
+              let response = try? await rawLister.listSessionRows(), let rows = response.raw
+        else { return .unverified }
+        return RetireWorkerTarget.resolve(sessionId: sessionId, rows: rows)
     }
 
     public func refresh() async -> RosterSnapshot {

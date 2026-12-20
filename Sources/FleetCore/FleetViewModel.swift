@@ -2932,13 +2932,13 @@ public final class FleetViewModel {
         return Task { [weak self] in
             guard let self else { return }
             defer { self.retiringBotSessionIDs.remove(sessionId) }
-            guard let entry = self.retireBotEntry(named: bot.key), entry.durableSessionId == sessionId else {
-                return
-            }
+            let target = await self.rosterService.retireWorkerTarget(sessionId: sessionId)
             do {
                 try fleetStore.verifyRetireTarget(named: bot.key, sessionId: sessionId)
-                await self.stopWorkerIfOnline(entry)
+                let stopVerified = await self.stopRetiringBot(target)
                 try fleetStore.retireBot(named: bot.key, sessionId: sessionId, at: self.now())
+                self.lifecycleError = stopVerified ? nil
+                    : "\(bot.displayName) was retired, but its worker stop could not be verified."
             } catch {
                 self.lifecycleError = String(describing: error)
                 return
@@ -3031,6 +3031,26 @@ public final class FleetViewModel {
     /// Dismiss the lifecycle error line (issue #99).
     public func dismissLifecycleError() {
         lifecycleError = nil
+    }
+
+    private func stopRetiringBot(_ target: RetireWorkerTarget) async -> Bool {
+        switch target {
+        case .offline:
+            return true
+        case .unverified:
+            return false
+        case let .live(id):
+            guard let killer else { return false }
+            do {
+                try await killer.kill(activeSessionId: id)
+                return true
+            } catch let DaemonClient.ClientError.daemonRefusal(command, reason) {
+                return command == "kill" && (reason == "Unknown active session: \(id)"
+                    || reason == "no such session: \(id)" || reason == "no such session")
+            } catch {
+                return false
+            }
+        }
     }
 
     /// Stop `entry`'s live worker with the daemon `kill` (issue #99). The

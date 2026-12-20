@@ -51,20 +51,49 @@ private func waitUntil(
     return await condition()
 }
 
-private final class FakeSessionLister: SessionLister, @unchecked Sendable {
+final class LifecycleSessionLister: RawSessionLister, @unchecked Sendable {
     private let lock = NSLock()
-    private var sessions: [DaemonSessionInfo]
+    private var raw: [JSONValue]
+    private var nextListFailure = false
 
-    init(sessions: [DaemonSessionInfo] = []) {
-        self.sessions = sessions
+    init(sessions: [DaemonSessionInfo]) {
+        raw = sessions.map(Self.wireRow)
     }
 
     func setSessions(_ sessions: [DaemonSessionInfo]) {
-        lock.withLock { self.sessions = sessions }
+        lock.withLock { raw = sessions.map(Self.wireRow) }
+    }
+
+    func failNextList() {
+        lock.withLock { nextListFailure = true }
     }
 
     func listSessions() async throws -> [DaemonSessionInfo] {
-        lock.withLock { sessions }
+        try await listSessionRows().rows
+    }
+
+    func listSessionRows() async throws -> (rows: [DaemonSessionInfo], raw: [JSONValue]?) {
+        try lock.withLock {
+            if nextListFailure {
+                nextListFailure = false
+                throw DaemonClient.ClientError.requestTimeout("list")
+            }
+            return (raw.compactMap(DaemonSessionInfo.init(value:)), raw)
+        }
+    }
+
+    private static func wireRow(_ session: DaemonSessionInfo) -> JSONValue {
+        var row: [String: JSONValue] = [
+            "activeSessionId": .string(session.activeSessionId),
+            "sessionId": .string(session.sessionId),
+            "sessionName": .string(session.name),
+            "activity": .string(session.activity),
+            "rlmDepth": .int(Int64(session.rlmDepth)),
+            "lifecycle": .string("live"),
+            "lastActivityAt": .string(session.lastActivityAt.map { ISO8601DateFormatter().string(from: $0) }),
+        ]
+        if session.hasLiveWorker { row["workerState"] = .string("ready") }
+        return .object(row)
     }
 }
 
@@ -110,7 +139,7 @@ private final class HeldRetireKiller: SessionKiller {
 @MainActor
 private func makeViewModel(
     fleetFile: FleetFile,
-    lister: FakeSessionLister,
+    lister: any SessionLister,
     killer: any SessionKiller,
     stateURL: URL,
     undoBannerDuration: TimeInterval = 5
@@ -135,6 +164,61 @@ private struct NoopSessionAttacher: SessionAttacher {
     ) async throws -> AttachResult {
         throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
     }
+}
+
+// MARK: - Raw worker identity
+
+@Suite struct RetireWorkerTargetTests {
+    @Test(arguments: ["missingDepth", "noDurableID", "child", "unknownWorkerState", "duplicateLiveID"])
+    func malformedOrAmbiguousTargetIsNeverATarget(defect: String) {
+        var row: [String: JSONValue] = [
+            "activeSessionId": .string("fake-live"),
+            "sessionId": .string("fake-durable"),
+            "workerState": .string("ready"), "lifecycle": .string("live"), "rlmDepth": .int(0),
+        ]
+        var others: [JSONValue] = []
+        switch defect {
+        case "missingDepth": row.removeValue(forKey: "rlmDepth")
+        case "noDurableID":
+            row.removeValue(forKey: "sessionId")
+            row["activeSessionId"] = .string("fake-durable")
+        case "child": row["parentSessionId"] = .string("fake-parent")
+        case "unknownWorkerState": row["workerState"] = .null
+        case "duplicateLiveID":
+            var conflictingRow = row
+            conflictingRow["sessionId"] = .string("fake-other-durable")
+            others = [.object(conflictingRow)]
+        default: Issue.record("Unexpected test case")
+        }
+        #expect(RetireWorkerTarget.resolve(sessionId: "fake-durable", rows: [.object(row)] + others) == .unverified)
+    }
+}
+
+@Test(arguments: [false, true])
+@MainActor func retireThroughFakeSocketOnlyKillsTheVerifiedWorker(collision: Bool) async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+    var sessions = [DemoSession(activeSessionId: "fake-alpha-live", sessionId: "fake-session-alpha")]
+    if collision {
+        sessions.append(DemoSession(activeSessionId: "fake-session-alpha", sessionId: "fake-other-durable"))
+    }
+    let daemon = try DemoDaemonServer(sessions: sessions)
+    defer { daemon.stop() }
+    let vm = makeViewModel(
+        fleetFile: fleetFile, lister: DaemonSessionLister(socketPath: daemon.socketPath),
+        killer: DaemonSessionKiller(socketPath: daemon.socketPath),
+        stateURL: dir.appendingPathComponent("state.json")
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.requestRetireBot("bot-alpha")
+    let bot = try #require(vm.pendingRetireBot)
+    await vm.confirmRetireBot(bot)
+
+    #expect(daemon.recordedKills() == (collision ? [] : ["fake-alpha-live"]))
+    #expect(vm.retiredBots.contains { $0.name == "bot-alpha" })
+    #expect((vm.lifecycleError != nil) == collision)
 }
 
 // MARK: - FleetStore
@@ -243,7 +327,7 @@ private struct NoopSessionAttacher: SessionAttacher {
     @Test func retiringAnOnlineBotKillsWorkerUpdatesFleetJSONAndHidesRow() async throws {
         let dir = makeTempDir()
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-        let lister = FakeSessionLister(sessions: onlineSessions())
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
         let killer = FakeSessionKiller()
         let vm = makeViewModel(
             fleetFile: fleetFile, lister: lister, killer: killer,
@@ -260,8 +344,8 @@ private struct NoopSessionAttacher: SessionAttacher {
         #expect(vm.pendingRetireBot?.key == "bot-alpha")
         await vm.confirmRetireBot(vm.pendingRetireBot)
 
-        // The live worker was killed; the offline bot-beta retire below does not.
         #expect(killer.kills() == ["live-alpha"])
+        #expect(vm.lifecycleError == nil)
         #expect(!vm.visibleEntries.contains { $0.key == "bot-alpha" })
         // The selected row moved to another active bot.
         #expect(vm.selectedKey != "bot-alpha")
@@ -276,10 +360,42 @@ private struct NoopSessionAttacher: SessionAttacher {
         #expect(FileManager.default.fileExists(atPath: fleetFile.url.appendingPathExtension("prev").path))
     }
 
+    @Test(arguments: [false, true])
+    func retireWithCollidingIDsDoesNotTargetEitherWorker(reverseList: Bool) async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let other = DaemonSessionInfo(
+            activeSessionId: "fake-session-alpha", sessionId: "fake-other-durable",
+            activity: "working", hasLiveWorker: true
+        )
+        let rows = [other, onlineSessions()[0]]
+        let lister = LifecycleSessionLister(sessions: reverseList ? Array(rows.reversed()) : rows)
+        let killer = FakeSessionKiller()
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        defer { vm.stop() }
+        await vm.refreshNow()
+        vm.setVisibleList(.sessions)
+        #expect(vm.visibleEntries.contains { $0.key == "fake-other-durable" && $0.isWorking })
+        vm.setVisibleList(.bots)
+        vm.requestRetireBot("bot-alpha")
+        let pending = try #require(vm.pendingRetireBot)
+        #expect(pending.activeSessionId == "live-alpha")
+        #expect(!pending.isWorking)
+        await vm.confirmRetireBot(pending)
+
+        #expect(killer.kills().isEmpty)
+        #expect(vm.retiredBots.contains { $0.name == "bot-alpha" })
+        #expect(vm.lifecycleError != nil)
+    }
+
     @Test func retiringAnOfflineBotSkipsTheKill() async throws {
         let dir = makeTempDir()
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-        let lister = FakeSessionLister(sessions: onlineSessions())
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
         let killer = FakeSessionKiller()
         let vm = makeViewModel(
             fleetFile: fleetFile, lister: lister, killer: killer,
@@ -293,13 +409,45 @@ private struct NoopSessionAttacher: SessionAttacher {
 
         #expect(killer.kills().isEmpty)
         #expect(!vm.visibleEntries.contains { $0.key == "bot-beta" })
+        #expect(vm.lifecycleError == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func retireUsesFreshListInsteadOfTheConfirmedRow(listUnavailable: Bool) async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
+        let killer = FakeSessionKiller()
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        defer { vm.stop() }
+        await vm.refreshNow()
+        vm.requestRetireBot("bot-alpha")
+        let pending = try #require(vm.pendingRetireBot)
+        #expect(pending.activeSessionId == "live-alpha")
+
+        // The confirmation still shows the old worker. In a fresh list its
+        // live ID names another root, and the bot has a new live ID.
+        lister.setSessions([
+            .init(activeSessionId: "live-alpha", sessionId: "fake-other-durable", hasLiveWorker: true),
+            .init(activeSessionId: "live-alpha-new", sessionId: "fake-session-alpha", hasLiveWorker: true),
+        ])
+        if listUnavailable { lister.failNextList() }
+        await vm.confirmRetireBot(pending)
+
+        #expect(killer.kills() == (listUnavailable ? [] : ["live-alpha-new"]))
+        #expect(vm.retiredBots.contains { $0.name == "bot-alpha" })
+        #expect((vm.lifecycleError != nil) == listUnavailable)
     }
 
     @Test func aClaimedRetireCannotKillAReplacementEvenWithAnUnrefreshedSidebar() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-        let lister = FakeSessionLister(sessions: onlineSessions())
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
         let killer = FakeSessionKiller()
         let vm = makeViewModel(
             fleetFile: fleetFile, lister: lister, killer: killer,
@@ -329,7 +477,7 @@ private struct NoopSessionAttacher: SessionAttacher {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-        let lister = FakeSessionLister(sessions: onlineSessions())
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
         let killer = HeldRetireKiller()
         let vm = makeViewModel(
             fleetFile: fleetFile, lister: lister, killer: killer,
@@ -368,12 +516,15 @@ private struct NoopSessionAttacher: SessionAttacher {
         #expect(!FileManager.default.fileExists(atPath: FleetStore(url: fleetFile.url).backupURL.path))
     }
 
-    @Test func aFailedKillDoesNotBlockTheRetire() async throws {
+    @Test(arguments: [false, true])
+    func aFailedKillDoesNotBlockTheRetire(workerAlreadyStopped: Bool) async throws {
         let dir = makeTempDir()
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-        let lister = FakeSessionLister(sessions: onlineSessions())
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
         let killer = FakeSessionKiller()
-        killer.setFailure(DaemonClient.ClientError.daemonRefusal("kill", "no such session"))
+        killer.setFailure(workerAlreadyStopped
+            ? DaemonClient.ClientError.daemonRefusal("kill", "Unknown active session: live-alpha")
+            : DaemonClient.ClientError.requestTimeout("kill"))
         let vm = makeViewModel(
             fleetFile: fleetFile, lister: lister, killer: killer,
             stateURL: dir.appendingPathComponent("state.json")
@@ -386,12 +537,13 @@ private struct NoopSessionAttacher: SessionAttacher {
 
         #expect(killer.kills() == ["live-alpha"])
         #expect(!vm.visibleEntries.contains { $0.key == "bot-alpha" })
+        #expect((vm.lifecycleError == nil) == workerAlreadyStopped)
     }
 
     @Test func reinstatingABotBringsTheRowBack() async throws {
         let dir = makeTempDir()
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-        let lister = FakeSessionLister(sessions: onlineSessions())
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
         let killer = FakeSessionKiller()
         let vm = makeViewModel(
             fleetFile: fleetFile, lister: lister, killer: killer,
@@ -417,7 +569,7 @@ private struct NoopSessionAttacher: SessionAttacher {
         // confirm task runs (#87 pattern): a nil confirm must retire nothing.
         let dir = makeTempDir()
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-        let lister = FakeSessionLister(sessions: onlineSessions())
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
         let killer = FakeSessionKiller()
         let vm = makeViewModel(
             fleetFile: fleetFile, lister: lister, killer: killer,
@@ -439,7 +591,7 @@ private struct NoopSessionAttacher: SessionAttacher {
     @Test func cancelRetireChangesNothing() async throws {
         let dir = makeTempDir()
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-        let lister = FakeSessionLister(sessions: onlineSessions())
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
         let killer = FakeSessionKiller()
         let vm = makeViewModel(
             fleetFile: fleetFile, lister: lister, killer: killer,
@@ -482,7 +634,7 @@ private struct NoopSessionAttacher: SessionAttacher {
     }
 
     private func makeArchiveViewModel(
-        dir: URL, killer: FakeSessionKiller, lister: FakeSessionLister,
+        dir: URL, killer: FakeSessionKiller, lister: LifecycleSessionLister,
         undoBannerDuration: TimeInterval = 5
     ) -> FleetViewModel {
         makeViewModel(
@@ -496,7 +648,7 @@ private struct NoopSessionAttacher: SessionAttacher {
     @Test func archivingAnOnlineSessionKillsWorkerHidesRowAndShowsUndo() async throws {
         let dir = makeTempDir()
         let killer = FakeSessionKiller()
-        let lister = FakeSessionLister(sessions: sessions())
+        let lister = LifecycleSessionLister(sessions: sessions())
         let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
         await vm.refreshNow()
         vm.setVisibleList(.sessions)
@@ -526,7 +678,7 @@ private struct NoopSessionAttacher: SessionAttacher {
     @Test func archivingAnOfflineSessionSkipsTheKill() async throws {
         let dir = makeTempDir()
         let killer = FakeSessionKiller()
-        let lister = FakeSessionLister(sessions: sessions())
+        let lister = LifecycleSessionLister(sessions: sessions())
         let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
         await vm.refreshNow()
         vm.setVisibleList(.sessions)
@@ -540,7 +692,7 @@ private struct NoopSessionAttacher: SessionAttacher {
     @Test func theUndoBannerDismissesItselfAfterItsWindow() async throws {
         let dir = makeTempDir()
         let killer = FakeSessionKiller()
-        let lister = FakeSessionLister(sessions: sessions())
+        let lister = LifecycleSessionLister(sessions: sessions())
         let vm = makeArchiveViewModel(
             dir: dir, killer: killer, lister: lister, undoBannerDuration: 0.05
         )
@@ -558,7 +710,7 @@ private struct NoopSessionAttacher: SessionAttacher {
     @Test func restoreFromTheFooterBringsTheSessionBack() async throws {
         let dir = makeTempDir()
         let killer = FakeSessionKiller()
-        let lister = FakeSessionLister(sessions: sessions())
+        let lister = LifecycleSessionLister(sessions: sessions())
         let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
         await vm.refreshNow()
         vm.setVisibleList(.sessions)
@@ -578,7 +730,7 @@ private struct NoopSessionAttacher: SessionAttacher {
     @Test func anArchivedSessionSurvivesRosterRefreshesAndARestart() async throws {
         let dir = makeTempDir()
         let killer = FakeSessionKiller()
-        let lister = FakeSessionLister(sessions: sessions())
+        let lister = LifecycleSessionLister(sessions: sessions())
         let stateURL = dir.appendingPathComponent("state.json")
         let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
         await vm.refreshNow()
@@ -602,7 +754,7 @@ private struct NoopSessionAttacher: SessionAttacher {
     @Test func anArchivedKeyWithoutARosterRowStillRestores() async throws {
         let dir = makeTempDir()
         let killer = FakeSessionKiller()
-        let lister = FakeSessionLister(sessions: sessions())
+        let lister = LifecycleSessionLister(sessions: sessions())
         let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
         await vm.refreshNow()
         vm.setVisibleList(.sessions)
@@ -625,7 +777,7 @@ private struct NoopSessionAttacher: SessionAttacher {
         // Archiving the selected session must not leave a dangling selection.
         let dir = makeTempDir()
         let killer = FakeSessionKiller()
-        let lister = FakeSessionLister(sessions: sessions())
+        let lister = LifecycleSessionLister(sessions: sessions())
         let vm = makeArchiveViewModel(dir: dir, killer: killer, lister: lister)
         await vm.refreshNow()
         vm.setVisibleList(.sessions)

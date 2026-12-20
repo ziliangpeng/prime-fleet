@@ -34,7 +34,7 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 | Operation | Precondition | Effect | Reversible by |
 |---|---|---|---|
 | Create session | Daemon reachable; no other create in flight | Sends daemon `create` without `sessionPath`; triggers immediate roster refresh (inserts a provisional row if the roster lags); selects and attaches the new row and focuses the composer | Archive session |
-| Retire bot | User confirms retirement | Sends best-effort daemon `kill` for any live worker; atomically writes `status = "retired"` and ISO 8601 `retired` timestamp to `fleet.json`; refreshes roster | Reinstate bot |
+| Retire bot | User confirms retirement | Attempts to stop the verified bot worker; atomically writes `status = "retired"` and ISO 8601 `retired` timestamp to `fleet.json`; refreshes roster | Reinstate bot |
 | Reinstate bot | Bot is in retired list | Atomically writes `status = "active"` and removes `retired` in `fleet.json`; refreshes roster | Retire bot |
 | Archive session | Session is in Sessions list | Sends best-effort daemon `kill` for any live root worker; records the session key in `archivedSessionKeys` (newest first); hides row from active lists; starts a 5-second Undo window | Restore session or Undo banner |
 | Restore / Archive Undo | Session key is in `archivedSessionKeys` | Removes the key from `archivedSessionKeys`, restoring list visibility | Archive session |
@@ -54,11 +54,17 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
   Retire for that ID cannot compete. The claim lasts through the kill, roster write and refresh.
   A Rebirth already handed to the writer blocks Retire until the [Sending](sending.md) guard is
   released.
-- Before calling `kill`, Retire checks that the original name and durable ID still identify one
-  active Fleet roster entry. This is a FleetFile check, not independent verification of the live
-  ID in the sidebar projection. The roster mutation checks the same Fleet identity again; a
-  removed, ambiguous, or replaced entry is left untouched. These checks are not a transaction
-  with an external roster writer or the daemon.
+- Retire requests a fresh daemon list and checks that the original name and durable ID still
+  identify one active Fleet roster entry before attempting a stop. It never uses the sidebar or
+  last good list as proof. A stop requires an exact durable-ID match to a root, a ready live
+  worker, and an explicit live ID with no conflicting live or durable aliases. A verified
+  offline root needs no stop. Missing or conflicting proof skips `kill`. A definitive
+  already-stopped reply for the target needs no further stop; an unknown result is unverified.
+- If the stop cannot be verified, the roster edit can still succeed. The app distinguishes a
+  saved retirement from an unverified worker stop (see [Lifecycle actions](../ui/sidebar/lifecycle-actions.md)).
+  The roster mutation checks the same Fleet identity again; a removed, ambiguous, or replaced
+  entry is left untouched. These checks are not a transaction with an external roster writer or
+  the daemon.
 - The app never writes session files; all session changes go through the daemon ([Invariants](../invariants.md)). The one roster write is Retire / Reinstate: an atomic `fleet.json` edit (`.prev` backup + `.tmp` + rename, preserving all unknown keys) that touches only `status` and `retired` of the named bot:
   - Retire sets `status = "retired"` and `retired` to an ISO 8601 timestamp.
   - Reinstate sets `status = "active"` and removes `retired`.

@@ -1084,7 +1084,7 @@ private struct FakeSendError: Error, CustomStringConvertible {
         {"name": "lr-b", "sessionId": "s-lb", "status": "active", "labels": ["long-running"]},
         {"name": "cron-only", "sessionId": "s-c", "status": "active", "labels": ["cron"]}
     """#)
-    let lister = StaticSessionLister(sessions: [
+    let lister = LifecycleSessionLister(sessions: [
         DaemonSessionInfo(activeSessionId: "w-b", sessionId: "s-b", hasLiveWorker: true),
         DaemonSessionInfo(activeSessionId: "w-la", sessionId: "s-la", hasLiveWorker: true),
         DaemonSessionInfo(activeSessionId: "w-lb", sessionId: "s-lb", hasLiveWorker: true),

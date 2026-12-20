@@ -72,6 +72,16 @@ disjoint bot groups using explicit `labels` IDs only (the app never adds or modi
   sessions (`archivedSessionKeys` in [persistence](persistence.md)). Ordinary drafts and live/saved
   roots are shown; subagents are never shown. The [Sidebar](../ui/sidebar.md) owns any extra display of a Sessions row in Bots; it does not change roster classification.
 
+### Session identity in the projection
+
+- A bot takes daemon state from the root whose durable ID equals its Fleet session ID. A row
+  with another durable ID cannot substitute even if its live ID equals the Fleet ID. For legacy
+  rows without a durable ID, a matching live ID is a display fallback only when there is no
+  exact durable match. An unambiguous live match takes precedence over a saved row for the same
+  session; a live ID shared by multiple workers is not projected onto a bot.
+- Sessions membership uses the daemon root's durable ID when present, otherwise its live ID.
+  A different durable session stays in Sessions even if its live ID matches a bot's durable ID.
+
 ### Refresh cadence
 
 - Re-read the roster every `3 s` while the app is active and every `15 s` otherwise.
