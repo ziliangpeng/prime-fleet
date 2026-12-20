@@ -1,0 +1,54 @@
+# Continue sending
+
+Guards the manual Continue command after a settled provider failure. Independent of the fixture Rebirth gate.
+
+| | |
+|---|---|
+| Parent | [Sending](../sending.md) |
+| Subpages | None |
+| Code | `FleetCore`: `FleetViewModel`, `SessionSender`, `DaemonClient` |
+
+## 1. Purpose and boundaries
+
+- Owns: the fixed prompt, positive idle and local-work admission, one-shot handoff, and delivery outcomes.
+- Does not own: [terminal episode evidence](../conversation-model.md#continue-failure-evidence), [attachment identity](../identity.md#continue-attachment-identity), [presentation](../../ui/conversation.md), or the daemon’s own retry policy.
+
+## 2. Model
+
+Explicitly activating Continue may send one newly authored genuine user prompt:
+
+> Continue from where you left off.
+
+Use the standard non-slash [Agent Effort](../agent-effort.md) prefix and preflight. Send a daemon `prompt` with `streamingBehavior: followUp` and `queueIfBusy: true` to the captured online root. No failed input, output, error payload, attachment, quote, draft, or agent-to-agent metadata is sent or edited. This action never invokes wake-then-send.
+
+## 3. States and transitions
+
+| State | Transition |
+|---|---|
+| Waiting for idle | A settled eligible episode needs later strict raw idle evidence and no conflicting work. |
+| Available | A qualifying sample and no veto permit explicit activation. The activation claims that specific offer before awaiting anything. |
+| Claiming | Run normal preflight and handshake, then one strict live-only `list` (`all: false`) on the sending connection. Recheck eligibility and hand off at most once. |
+| Not sent | A pre-dispatch block or correlated explicit refusal proving non-admission may allow another activation only for the same still-eligible failure. |
+| Consumed | Acceptance or uncertain delivery consumes the episode. ACK is acceptance, not completion. Partial writes, timeout, cancellation after handoff, missing or mismatched replies, and unknown refusals cannot re-arm it. A new episode may qualify independently. |
+
+## 4. Interactions and contracts
+
+- Use successful raw daemon samples with their request start time, not cached sidebar projections, row names, or an absent working indicator. Presentation uses the roster cadence independently of whether a FleetOS roster exists. The request must start after terminal and conflicting observations for the same attachment. Admission requires a correlated explicit response with valid `data.sessions` after hello and preflight.
+- Require a unique ready exact root matching both ID axes and worker instance, explicit idle activity and false work flags, no compaction or quota parking, and complete empty action lanes with no active action. Saved aliases are not candidates; a conflicting or malformed possible collision blocks. No second polling loop or descendant lookup.
+- Gate both surfaces on same-root local recording, transcription, settings, lifecycle and main send work. Track ordinary main sends through preflight, RPC and unresolved delivery across visual bubble, detach, and alias changes. Track a handed-off Continue through unresolved delivery the same way. A unique causally matched echo, conclusive settlement, or proven non-admission may retire delivery evidence. An ACK, idle list, vanished bubble or generic error alone cannot. A matching echo in the send’s own run does not cancel that run.
+- Any newer conflicting work or known root Stop invalidates the old claim. Recheck token, attachment, settings and work in the same main-actor turn as the one handoff, only with the attachment buffer drained and no known disconnect. Socket writes stay off the main actor. A stale closure or completion cannot activate or restore a different offer.
+
+## 5. Edge cases and invariants
+
+- No automatic sends, prompt or transport retry, cross-client deduplication, or persistent recovery. No wake RPC, steering, queue clearing, or model switch.
+- Idle and Stop are sampled checks, not atomic guarantees. Unexposed remote work or Stop can race validation; daemon routing can queue, rebind or wake after handoff. Fleet does not follow a replacement itself. An unqualified or unobserved failure still leaves the ordinary composer usable.
+
+## 6. Unshipped approved targets
+
+None.
+
+## 7. Related components
+
+- [Conversation pane](../../ui/conversation.md) — tail control and outcome text.
+- [Conversation model](../conversation-model.md#continue-failure-evidence) — settled provider failure evidence.
+- [Identity](../identity.md#continue-attachment-identity) — verified in-memory attachment lifetime.

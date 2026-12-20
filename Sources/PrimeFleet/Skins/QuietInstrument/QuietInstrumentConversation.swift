@@ -111,7 +111,9 @@ struct QuietInstrumentMainPaneView: View {
             spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
             onOpenSpawnLine: viewModel.openSpawnLine,
             focusState: context.focusState,
-            rebirthDialog: context.rebirthDialog
+            rebirthDialog: context.rebirthDialog,
+            continueAction: viewModel.selectedContinueAction,
+            onContinue: { viewModel.activateContinue($0) }
         )
     }
 
@@ -352,6 +354,8 @@ struct QuietInstrumentTranscriptView: View {
     /// through activity trace controls; `nil` in standalone fixtures.
     var focusState: WindowFocusState? = nil
     var rebirthDialog: RebirthDialog? = nil
+    var continueAction: ContinueAction? = nil
+    var onContinue: (ContinueAction) -> Void = { _ in }
 
     /// Pure follow/at-bottom state (issue #35).
     @State private var follow = ConversationFollowState()
@@ -452,6 +456,10 @@ struct QuietInstrumentTranscriptView: View {
                                 isWaking: isWaking,
                                 bubbleMaxWidth: bubbleMaxWidth
                             )
+                        }
+
+                        if let continueAction {
+                            QuietContinueTail(action: continueAction) { onContinue(continueAction) }
                         }
 
                         Color.clear
@@ -665,6 +673,37 @@ struct QuietInstrumentTranscriptView: View {
             .foregroundStyle(QuietInstrumentPalette.ink2)
             .padding(.bottom, 12)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+}
+
+struct QuietContinueTail: View {
+    let action: ContinueAction
+    let onActivate: () -> Void
+
+    nonisolated static func showsButton(status: ContinueAction.Status, canActivate: Bool) -> Bool {
+        status == .claiming || canActivate
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            QuietGutterTime(date: nil, dimmed: false)
+            HStack(spacing: 8) {
+                if Self.showsButton(status: action.status, canActivate: action.canActivate) {
+                    Button("Continue", action: onActivate)
+                        .disabled(!action.canActivate)
+                }
+                switch action.status {
+                case .notSent:
+                    Text("Not sent")
+                case .deliveryUnknown:
+                    Text("Delivery could not be confirmed")
+                case .available, .claiming:
+                    EmptyView()
+                }
+            }
+            .font(.callout)
+            .padding(.vertical, 4)
         }
     }
 }

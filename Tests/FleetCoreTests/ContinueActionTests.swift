@@ -1,0 +1,715 @@
+import Foundation
+import Testing
+@testable import FleetCore
+
+@MainActor
+@Suite(.timeLimit(.minutes(1))) struct ContinueActionTests {
+    @Test(arguments: [SidebarListKind.sessions, .bots])
+    func verifiedRootCanContinueWithoutEnablingRebirth(_ tab: SidebarListKind) async throws {
+        let daemon = try RebirthWireFixture(holdList: true, daemonRows: [ContinueRig.root])
+        defer { daemon.stop() }
+        let rig = try ContinueRig(tab: tab, sender: daemon.sender)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        let beforeFailure = await rig.roster.refresh()
+        try await rig.failRun(status: tab == .sessions ? 429 : 502)
+        rig.vm.applyRosterSnapshot(beforeFailure)
+        #expect(rig.vm.selectedContinueAction == nil)
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedRebirthItem == nil)
+        let action = try rig.availableAction()
+        #expect(rig.vm.conversation.items.contains { if case .error = $0 { true } else { false } })
+        let key = try #require(rig.vm.selectedKey)
+        rig.vm.setDraft("Unsent fixture draft", for: key)
+        #expect(daemon.commands.isEmpty)
+        let request = try #require(rig.vm.activateContinue(action))
+        #expect(rig.vm.selectedContinueAction?.status == .claiming)
+        #expect(rig.vm.activateContinue(action) == nil)
+        await daemon.listEntered.wait()
+        #expect(daemon.commands == [.object(["type": .string("list"), "all": .bool(false)])])
+        daemon.listRelease.signal()
+        await request.value
+        #expect(daemon.commandTypes == ["list", "prompt"])
+        let expectedTier = tab == .sessions ? "interactive" : "balanced"
+        #expect(daemon.commands.last == .object([
+            "type": .string("prompt"), "activeSessionId": .string(wireLiveID),
+            "message": .string("[agent-effort: \(expectedTier)]\nContinue from where you left off."),
+            "streamingBehavior": .string("followUp"), "queueIfBusy": .bool(true),
+        ]))
+        #expect(rig.vm.draft(for: key) == "Unsent fixture draft")
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == nil)
+        #expect(rig.vm.activateContinue(action) == nil)
+    }
+
+    @Test func sessionsWithNoFleetFileUseFreshRawListForPresentationAndAdmission() async throws {
+        let listDaemon = try RebirthWireFixture(daemonRows: [ContinueRig.root])
+        defer { listDaemon.stop() }
+        let finalDaemon = try RebirthWireFixture(daemonRows: [ContinueRig.root])
+        defer { finalDaemon.stop() }
+        let rig = try ContinueRig(sender: finalDaemon.sender)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        #expect(!FileManager.default.fileExists(atPath: rig.roster.fleetFile.url.path))
+        try await rig.failRun()
+        await rig.lister.useWireList(socketPath: listDaemon.socketPath)
+        let startedAfterFailure = ContinuousClock.now
+        let snapshot = await rig.vm.refreshNow()
+        #expect(snapshot.failure == nil)
+        #expect(snapshot.bots.isEmpty)
+        #expect(snapshot.rebirthEvidence == nil)
+        let sample = try #require(snapshot.continueSample)
+        #expect(sample.rows == [ContinueRig.root])
+        #expect(sample.startedAt >= startedAfterFailure)
+        let request = try #require(rig.vm.activateContinue(try rig.availableAction()))
+        await request.value
+        #expect(listDaemon.commandTypes == ["list"])
+        #expect(listDaemon.commands.first?["all"] == .bool(true))
+        #expect(finalDaemon.commandTypes == ["list", "prompt"])
+        #expect(finalDaemon.commands.first?["all"] == .bool(false))
+    }
+
+    @Test func harmlessSessionsAliasKeepsOneOfferOnTheSameAttachment() async throws {
+        let rig = try ContinueRig(aliasInBots: true)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let action = try rig.availableAction()
+        try #require(rig.vm.select(key: wireDurableID, in: .bots))
+        #expect(rig.vm.selectedEntry?.kind == .sessions)
+        #expect(rig.vm.connectionState == .attached)
+        #expect(try rig.availableAction().id == action.id)
+        await rig.sender.releaseList.open()
+        let task = try #require(rig.vm.activateContinue(action))
+        await task.value
+        #expect(await rig.sender.continueWrites.map(\.liveID) == [wireLiveID])
+    }
+
+    @Test func selectionDuringHelloDoesNotSendToTheOldRootOrItsSuccessor() async throws {
+        let daemon = try RebirthWireFixture(holdHello: true, daemonRows: [ContinueRig.root])
+        defer { daemon.stop() }
+        let rig = try ContinueRig(sender: daemon.sender)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let action = try rig.availableAction()
+        let request = try #require(rig.vm.activateContinue(action))
+        await daemon.helloEntered.wait()
+        defer { daemon.helloRelease.signal() }
+        #expect(daemon.commands.isEmpty)
+        rig.vm.select(ContinueRig.betaID)
+        daemon.helloRelease.signal()
+        await request.value
+        #expect(!daemon.commandTypes.contains("prompt"))
+        #expect(rig.vm.selectedContinueAction == nil)
+        #expect(rig.vm.activateContinue(action) == nil)
+    }
+
+    enum AdmissionRace: CaseIterable, Sendable {
+        case selection, childView, rebind, workerRestart, bufferedDisconnect, bufferedTurn, localStop
+    }
+
+    @Test(arguments: AdmissionRace.allCases)
+    func claimIsFencedAtHandoff(_ race: AdmissionRace) async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach(includeChild: race == .childView)
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let action = try rig.availableAction()
+        let request = try #require(rig.vm.activateContinue(action))
+        await rig.sender.listEntered.wait()
+        switch race {
+        case .selection:
+            rig.vm.select(ContinueRig.betaID)
+            try await rig.waitForRoot(ContinueRig.betaLiveID)
+        case .childView:
+            rig.vm.selectSubagentNode(ContinueRig.childLiveID)
+            try #require(rig.vm.isViewingSubagentChild)
+        case .rebind:
+            rig.attach.emit(.init(type: "session_binding", value: .object([
+                "type": .string("session_binding"), "previousActiveSessionId": .string(wireLiveID),
+                "activeSessionId": .string("fake-live-successor"), "sessionId": .string(wireDurableID),
+                "sessionFile": .string(wireRootFile),
+            ])))
+            try await rig.synchronizeRootEvents()
+        case .workerRestart:
+            await rig.lister.setRows([continueRoot(["workerInstanceId": .string("fake-instance-replacement")]), ContinueRig.beta])
+            await rig.vm.refreshNow()
+        case .bufferedDisconnect:
+            await rig.sender.setBeforeAdmission { [attach = rig.attach] in attach.disconnect() }
+        case .bufferedTurn:
+            let nextTurn = rig.makeFrame("agent_start")
+            await rig.sender.setBeforeAdmission { [attach = rig.attach] in attach.emit(nextTurn) }
+        case .localStop:
+            rig.vm.noteContinueRootStop(durableID: wireDurableID, liveID: wireLiveID)
+        }
+        await rig.sender.releaseList.open()
+        await request.value
+        #expect(await rig.sender.continueWrites == [])
+        #expect(await rig.sender.openCalls == 0)
+        #expect(rig.vm.activateContinue(action) == nil)
+        if race == .childView { rig.vm.selectSubagentNode(nil) }
+        if race == .selection {
+            rig.vm.select(wireDurableID)
+            try await rig.waitForRoot(wireLiveID)
+        }
+        if race == .bufferedTurn { try await rig.synchronizeRootEvents() }
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == nil)
+        #expect(rig.vm.activateContinue(action) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func competingPromptACKCannotRestoreCapturedContinue(ackBeforeFinalList: Bool) async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let action = try rig.availableAction()
+        let key = try #require(rig.vm.selectedKey)
+        let request = try #require(rig.vm.activateContinue(action))
+        await rig.sender.listEntered.wait()
+        let ordinary = Task { await rig.vm.sendQuickReply("Fixture competing prompt") }
+        await rig.sender.ordinaryEntered.wait()
+        #expect(rig.vm.isSending(key))
+        if ackBeforeFinalList {
+            await rig.sender.releaseOrdinary.open()
+            await ordinary.value
+        }
+        await rig.sender.releaseList.open()
+        await request.value
+        if !ackBeforeFinalList {
+            await rig.sender.releaseOrdinary.open()
+            await ordinary.value
+        }
+        #expect(!rig.vm.isSending(key))
+        #expect(rig.vm.pendingMessages(for: key).count == 1)
+        let ordinaryWrites = await rig.sender.ordinaryWrites
+        #expect(ordinaryWrites == [.init(liveID: wireLiveID, message: "[agent-effort: interactive]\nFixture competing prompt", mode: .steer)])
+        #expect(rig.vm.activateContinue(action) == nil)
+        try await rig.clearBubbleWithoutDelivery(key: key)
+        #expect(rig.vm.selectedContinueAction == nil)
+        #expect(rig.vm.activateContinue(action) == nil)
+        #expect(await rig.sender.continueWrites == [])
+    }
+
+    @Test func postACKMarkerAloneVetoesAnOtherwiseEligibleFreshEpisode() async throws {
+        let ordinaryDaemon = try RebirthWireFixture()
+        defer { ordinaryDaemon.stop() }
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.sender.setOrdinarySender(ordinaryDaemon.sender)
+        await rig.refreshAndAttach()
+        let key = try #require(rig.vm.selectedKey)
+        #expect(rig.vm.selectedContinueAction == nil) // No prior offer or claim.
+        let ordinaryWire = try await rig.acknowledgeOrdinary()
+        #expect(ordinaryDaemon.commands == [.object([
+            "type": .string("prompt"), "activeSessionId": .string(wireLiveID), "message": .string(ordinaryWire),
+            "streamingBehavior": .string("steer"), "queueIfBusy": .bool(true),
+        ])])
+        #expect(rig.vm.pendingMessages(for: key).count == 1)
+        try await rig.clearBubbleWithoutDelivery(key: key)
+        #expect(!rig.vm.isSending(key))
+        #expect(rig.vm.pendingMessages(for: key).isEmpty)
+        #expect(rig.vm.connectionState == .attached)
+        #expect(rig.vm.selectedEntry?.activeSessionId == wireLiveID)
+        try await rig.failRun(status: 502, userEcho: "Unrelated fixture prompt")
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == nil)
+        #expect(await rig.sender.continueWrites == [])
+
+        // Same worker, same raw eligibility, but the ordinary delivery is now witnessed.
+        try await rig.failRun(status: 502, userEcho: ordinaryWire)
+        await rig.vm.refreshNow()
+        await rig.sender.releaseList.open()
+        let task = try #require(rig.vm.activateContinue(try rig.availableAction()))
+        await task.value
+        #expect(await rig.sender.continueWrites.map(\.liveID) == [wireLiveID])
+    }
+
+    @Test func ordinaryPromptsOwnInRunEchoAllowsItsOwnLaterFailure() async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        let key = try #require(rig.vm.selectedKey)
+        let ordinaryWire = try await rig.acknowledgeOrdinary()
+        #expect(rig.vm.pendingMessages(for: key).count == 1)
+        try await rig.failRun(status: 429, userEcho: ordinaryWire)
+        #expect(rig.vm.pendingMessages(for: key).isEmpty)
+        await rig.vm.refreshNow()
+        await rig.sender.releaseList.open()
+        let task = try #require(rig.vm.activateContinue(try rig.availableAction()))
+        await task.value
+        #expect(await rig.sender.continueWrites.map(\.liveID) == [wireLiveID])
+    }
+
+    @Test func parkedVoiceAndSettingsWorkBlockContinue() async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        let entry = try #require(rig.vm.selectedEntry)
+        rig.vm.startVoiceRecording(for: entry)
+        guard case .recording = rig.vm.voiceInputState else {
+            Issue.record("Expected the fixture recorder to start")
+            return
+        }
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == nil)
+        rig.vm.cancelVoiceRecording()
+        let voiceSettled = try rig.availableAction()
+
+        await rig.lister.setRows([continueRoot(["isQuotaParked": .bool(true)]), ContinueRig.beta])
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == nil)
+        #expect(rig.vm.activateContinue(voiceSettled) == nil)
+        await rig.lister.setRows([ContinueRig.root, ContinueRig.beta])
+        await rig.vm.refreshNow()
+        let valid = try rig.availableAction()
+        let request = try #require(rig.vm.activateContinue(valid))
+        await rig.sender.listEntered.wait()
+        await rig.vm.setAgentEffort(.deep)
+        await rig.sender.releaseList.open()
+        await request.value
+        #expect(rig.vm.selectedContinueAction == nil)
+        #expect(await rig.sender.continueWrites.isEmpty)
+    }
+
+    @Test func continuePromptCanStartAndFailBeforeItsACKWithoutLosingTheNewOffer() async throws {
+        let firstDaemon = try RebirthWireFixture(daemonRows: [ContinueRig.root], promptReply: .hold)
+        defer { firstDaemon.stop() }
+        let sender = ContinueSwitchableSender(wire: firstDaemon.sender)
+        let rig = try ContinueRig(sender: sender)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let firstAction = try rig.availableAction()
+        let first = try #require(rig.vm.activateContinue(firstAction))
+        await firstDaemon.promptEntered.wait()
+        defer { firstDaemon.promptRelease.signal() }
+        let wire = try #require(firstDaemon.commands.last?["message"]?.stringValue)
+        try await rig.failRun(status: 502, userEcho: wire)
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == nil) // First prompt RPC remains in flight.
+        firstDaemon.promptRelease.signal()
+        await first.value
+        let nextAction = try rig.availableAction()
+        #expect(nextAction.id != firstAction.id)
+        #expect(rig.vm.activateContinue(firstAction) == nil)
+
+        let nextDaemon = try RebirthWireFixture(daemonRows: [ContinueRig.root])
+        defer { nextDaemon.stop() }
+        await sender.setWire(nextDaemon.sender)
+        let next = try #require(rig.vm.activateContinue(nextAction))
+        await next.value
+        #expect(firstDaemon.commandTypes == ["list", "prompt"])
+        #expect(nextDaemon.commandTypes == ["list", "prompt"])
+    }
+
+    enum HandoffResult: CaseIterable, Sendable {
+        case knownRefusal, lostReply, malformedReply
+
+        var wireReply: RebirthWireFixture.PromptReply {
+            switch self {
+            case .knownRefusal: .updateRestarting
+            case .lostReply: .disconnect
+            case .malformedReply: .typeless
+            }
+        }
+    }
+
+    @Test(arguments: HandoffResult.allCases)
+    func receiptControlsWhetherTheSameFailureCanBeActivatedAgain(_ outcome: HandoffResult) async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [ContinueRig.root], promptReply: outcome.wireReply)
+        defer { daemon.stop() }
+        let sender = ContinueSwitchableSender(wire: daemon.sender)
+        let rig = try ContinueRig(sender: sender)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let original = try rig.availableAction()
+        let task = try #require(rig.vm.activateContinue(original))
+        await task.value
+        #expect(daemon.commandTypes == ["list", "prompt"])
+        await rig.vm.refreshNow()
+        #expect(rig.vm.activateContinue(original) == nil)
+        let result = try #require(rig.vm.selectedContinueAction)
+        #expect(rig.vm.selectedContinueAction?.status == (outcome == .knownRefusal ? .notSent : .deliveryUnknown))
+        #expect(daemon.commandTypes == ["list", "prompt"]) // No automatic resend.
+
+        let nextDaemon = try RebirthWireFixture(daemonRows: [ContinueRig.root])
+        defer { nextDaemon.stop() }
+        await sender.setWire(nextDaemon.sender)
+        if outcome != .knownRefusal {
+            #expect(rig.vm.activateContinue(result) == nil)
+            #expect(nextDaemon.commands.isEmpty)
+            try await rig.failRun(userEcho: "Unrelated fixture prompt")
+            await rig.vm.refreshNow()
+            #expect(rig.vm.selectedContinueAction == nil) // An unrelated run cannot settle the unknown write.
+            #expect(nextDaemon.commands.isEmpty)
+            let possiblePriorWrite = try #require(daemon.commands.last?["message"]?.stringValue)
+            try await rig.failRun(userEcho: possiblePriorWrite) // A fresh failure of the witnessed prompt.
+            await rig.vm.refreshNow()
+        }
+        let retryAction = try #require(rig.vm.selectedContinueAction)
+        #expect(retryAction.canActivate)
+        let retry = try #require(rig.vm.activateContinue(retryAction))
+        await retry.value
+        #expect(nextDaemon.commandTypes == ["list", "prompt"])
+        #expect(rig.vm.selectedContinueAction == nil)
+    }
+
+    enum FinalProof: CaseIterable, Sendable {
+        case malformedEnvelope, ambiguousRows, malformedIdleRow
+    }
+
+    @Test(arguments: FinalProof.allCases)
+    func strictFinalListRejectionLeavesNoPrompt(_ shape: FinalProof) async throws {
+        let rows: [JSONValue] = switch shape {
+        case .malformedEnvelope: [ContinueRig.root]
+        case .ambiguousRows: [ContinueRig.root, continueRoot(["sessionId": .string("fake-session-collision")])]
+        case .malformedIdleRow: [continueRoot(["isQuotaParked": .string("false")])]
+        }
+        let daemon = try RebirthWireFixture(daemonRows: rows, listReply: shape == .malformedEnvelope ? .typeless : .ok)
+        defer { daemon.stop() }
+        let rig = try ContinueRig(sender: daemon.sender)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let request = try #require(rig.vm.activateContinue(try rig.availableAction()))
+        await request.value
+        #expect(daemon.commands == [.object(["type": .string("list"), "all": .bool(false)])])
+        #expect(rig.vm.selectedContinueAction?.status == .notSent)
+    }
+}
+
+private actor ContinueLatch {
+    private var opened = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if !opened { await withCheckedContinuation { waiting.append($0) } }
+    }
+
+    func open() {
+        opened = true
+        for continuation in waiting { continuation.resume() }
+        waiting.removeAll()
+    }
+}
+
+private actor ContinueTestSender: ContinueSessionSender {
+    struct Write: Equatable, Sendable {
+        let liveID: String
+        let message: String
+        let mode: SendMode
+    }
+
+    let listEntered = RebirthTestSignal()
+    let releaseList = ContinueLatch()
+    let ordinaryEntered = RebirthTestSignal()
+    let releaseOrdinary = ContinueLatch()
+    private(set) var continueWrites: [Write] = []
+    private(set) var ordinaryWrites: [Write] = []
+    private(set) var openCalls = 0
+    private var beforeAdmission: (@MainActor @Sendable () -> Void)?
+    private var ordinarySender: DaemonSessionSender?
+    let rows: [JSONValue]
+
+    init(rows: [JSONValue]) { self.rows = rows }
+
+    func setBeforeAdmission(_ callback: @escaping @MainActor @Sendable () -> Void) {
+        beforeAdmission = callback
+    }
+
+    func setOrdinarySender(_ sender: DaemonSessionSender) { ordinarySender = sender }
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        ordinaryWrites.append(.init(liveID: activeSessionId, message: message, mode: mode))
+        ordinaryEntered.signal()
+        await releaseOrdinary.wait()
+        if let ordinarySender {
+            try await ordinarySender.send(activeSessionId: activeSessionId, message: message, mode: mode)
+        }
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        openCalls += 1
+        throw DaemonClient.ClientError.connectionClosed
+    }
+
+    func sendContinue(activeSessionId: String, message: String, admit: ContinueAdmission) async -> RebirthDeliveryOutcome {
+        let sample = ContinueListSample(rows: rows, startedAt: .now)
+        listEntered.signal()
+        await releaseList.wait()
+        let beforeAdmission = self.beforeAdmission
+        let writes = await MainActor.run {
+            // No actor hop between queuing a callback and production admission.
+            beforeAdmission?()
+            var count = 0
+            _ = admit(sample) { count += 1; return true }
+            return count
+        }
+        for _ in 0..<writes {
+            continueWrites.append(.init(liveID: activeSessionId, message: message, mode: .followUp))
+        }
+        return writes == 0 ? .preAdmission : .accepted
+    }
+}
+
+private actor ContinueSwitchableSender: ContinueSessionSender {
+    private var wire: DaemonSessionSender
+
+    init(wire: DaemonSessionSender) { self.wire = wire }
+    func setWire(_ wire: DaemonSessionSender) { self.wire = wire }
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        try await wire.send(activeSessionId: activeSessionId, message: message, mode: mode)
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        throw DaemonClient.ClientError.connectionClosed
+    }
+
+    func sendContinue(activeSessionId: String, message: String, admit: ContinueAdmission) async -> RebirthDeliveryOutcome {
+        await wire.sendContinue(activeSessionId: activeSessionId, message: message, admit: admit)
+    }
+}
+
+private actor ContinueTestLister: RawSessionLister {
+    private var rows: [JSONValue]
+    private var wireLister: DaemonSessionLister?
+
+    init(rows: [JSONValue]) { self.rows = rows }
+
+    func setRows(_ rows: [JSONValue]) { self.rows = rows }
+    func useWireList(socketPath: String) { wireLister = DaemonSessionLister(socketPath: socketPath, listTimeout: 2) }
+
+    func listSessions() async throws -> [DaemonSessionInfo] { try await listSessionRows().rows }
+
+    func listSessionRows() async throws -> (rows: [DaemonSessionInfo], raw: [JSONValue]?) {
+        if let wireLister { return try await wireLister.listSessionRows() }
+        return (rows.compactMap(DaemonSessionInfo.init(value:)), rows)
+    }
+}
+
+private final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
+    private struct Callbacks: Sendable {
+        let event: @Sendable (DaemonEventFrame) -> Void
+        let disconnect: @Sendable () -> Void
+    }
+    private struct Handle: AttachedSessionHandle {
+        func startDeliveringEvents() {}
+        func detach() async {}
+    }
+    private let lock = NSLock()
+    private var root: Callbacks?
+
+    func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
+                onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+                onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
+        lock.withLock {
+            if activeSessionId == wireLiveID {
+                root = Callbacks(event: onEvent, disconnect: onDisconnect)
+            }
+        }
+        let isBeta = activeSessionId == ContinueRig.betaLiveID
+        let durableID = isBeta ? ContinueRig.betaID : wireDurableID
+        let sessionFile = isBeta ? "/tmp/fake-beta.jsonl" : wireRootFile
+        let name = isBeta ? "fixture-beta" : wireBotName
+        let attach = realRebirthAttachHeader(activeID: activeSessionId, durableID: durableID, name: name)
+        var header = attach.objectValue!
+        var state = header["state"]!.objectValue!
+        state["sessionFile"] = .string(sessionFile)
+        header["state"] = .object(state)
+        header["summary"] = continueRoot([
+            "activeSessionId": .string(activeSessionId), "sessionId": .string(durableID),
+            "sessionName": .string(name), "sessionFile": .string(sessionFile),
+        ])
+        header["lastEventCursor"] = .object(["generation": .string(ContinueRig.generation), "sequence": .int(1)])
+        header["lastEventSequence"] = .int(1)
+        var snapshot = DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: sessionFile,
+            snapshot: .object(header), messages: [], lastEventSequence: 1, lastEventGeneration: ContinueRig.generation, chunkCount: 0)
+        snapshot.hasVerifiedAttachIdentity = true
+        return AttachResult(snapshot: snapshot, handle: Handle())
+    }
+
+    func emit(_ frame: DaemonEventFrame) {
+        let callback = lock.withLock { root?.event }
+        callback?(frame)
+    }
+
+    func disconnect() {
+        let callback = lock.withLock { root?.disconnect }
+        callback?()
+    }
+}
+
+@MainActor
+private final class ContinueRig {
+    nonisolated static let generation = "fake-generation-alpha"
+    nonisolated static let betaID = "fake-session-beta"
+    nonisolated static let betaLiveID = "live-beta"
+    nonisolated static let childLiveID = "fake-live-child"
+    static let root = continueRoot()
+    static let beta = continueRoot([
+        "sessionId": .string(betaID), "activeSessionId": .string(betaLiveID),
+        "sessionName": .string("fixture-beta"), "sessionFile": .string("/tmp/fake-beta.jsonl"),
+    ])
+    static let child = continueRoot([
+        "sessionId": .string("fake-session-child"), "activeSessionId": .string(childLiveID),
+        "sessionFile": .string("/tmp/fake-child.jsonl"), "sessionName": .string("fixture-child"),
+        "rlmDepth": .int(1), "parentSessionPath": .string(wireRootFile),
+        "rlmChildId": .string("fake-child"), "taskState": .string("completed"),
+    ])
+    static let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+    let vm: FleetViewModel
+    let attach = ContinueTestAttacher()
+    let sender = ContinueTestSender(rows: [root])
+    let lister = ContinueTestLister(rows: [root, beta])
+    let roster: RosterService
+    private let folder: URL
+    private let tab: SidebarListKind
+    private var sequence: UInt64 = 1
+
+    init(tab: SidebarListKind = .sessions, sender: (any SessionSender)? = nil, aliasInBots: Bool = false) throws {
+        self.tab = tab
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("pf-continue-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fleet = FleetFile(agentDirectory: folder)
+        if tab == .bots {
+            try FileManager.default.createDirectory(at: fleet.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try RebirthWireFixture.writeRoster(rows: [wireFleetRow], to: fleet.url)
+        }
+        let store = StateStore(url: folder.appendingPathComponent("state.json"))
+        var state = AppState()
+        if aliasInBots { state.botsSessions = [wireDurableID] }
+        state.voiceInput = VoiceInputConfig(endpointURL: "https://example.invalid", model: "fake-stt")
+        try store.save(state)
+        let fixtureFolder = folder
+        roster = RosterService(fleetFile: fleet, lister: lister)
+        vm = FleetViewModel(store: store,
+            rosterService: roster, attacher: attach, sender: sender ?? self.sender,
+            voiceRecorder: ContinueTestRecorder(url: folder.appendingPathComponent("fixture.wav")), killer: nil,
+            sessionPath: { fixtureFolder.appendingPathComponent($0 + ".jsonl").path },
+            isDemoMode: false, reconnectDelay: 0, now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        vm.setVisibleList(tab)
+    }
+
+    func close() {
+        vm.stop()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    func refreshAndAttach(includeChild: Bool = false) async {
+        if includeChild { await lister.setRows([Self.root, Self.beta, Self.child]) }
+        await vm.refreshNow()
+        vm.select(tab == .bots ? wireBotName : wireDurableID)
+    }
+
+    func waitForRoot(_ id: String) async throws {
+        try await awaitContinueState { vm.connectionState == .attached && vm.conversation.activeSessionId == id }
+    }
+
+    func availableAction() throws -> ContinueAction {
+        let action = try #require(vm.selectedContinueAction)
+        try #require(action.status == .available)
+        return action
+    }
+
+    func makeFrame(_ type: String, _ fields: [String: JSONValue] = [:]) -> DaemonEventFrame {
+        sequence += 1
+        var event = fields
+        event["type"] = .string(type)
+        return .init(type: "session_event", value: .object([
+            "type": .string("session_event"), "activeSessionId": .string(wireLiveID), "event": .object(event),
+            "meta": .object(["cursor": .object(["generation": .string(Self.generation), "sequence": .int(Int64(sequence))])]),
+        ]))
+    }
+
+    func failRun(status: Int64 = 429, userEcho: String? = nil) async throws {
+        try await waitForRoot(wireLiveID)
+        attach.emit(makeFrame("agent_start"))
+        attach.emit(makeFrame("turn_start"))
+        if let userEcho {
+            let message = JSONValue.object([
+                "role": .string("user"), "content": .string(userEcho),
+                "timestamp": .double(Self.now.addingTimeInterval(1).timeIntervalSince1970 * 1_000),
+            ])
+            attach.emit(makeFrame("message_start", ["message": message]))
+            attach.emit(makeFrame("message_end", ["message": message]))
+        }
+        let error = "Fixture provider failure"
+        let message = JSONValue.object([
+            "role": .string("assistant"), "stopReason": .string("error"), "errorMessage": .string(error),
+            "content": .array([]), "diagnostics": .array([.object([
+                "type": .string("provider_stream_failure"), "details": .object(["status": .int(status)]),
+            ])]),
+        ])
+        attach.emit(makeFrame("message_end", ["message": message]))
+        attach.emit(makeFrame("turn_end", ["message": message, "toolResults": .array([])]))
+        attach.emit(makeFrame("agent_end", ["messages": .array([message])]))
+        attach.emit(makeFrame("auto_retry_end", ["attempt": .int(0), "success": .bool(false), "finalError": .string(error)]))
+        try await waitForLatestEvent()
+    }
+
+    func synchronizeRootEvents() async throws {
+        attach.emit(makeFrame("fixture_event_barrier"))
+        try await waitForLatestEvent()
+    }
+
+    private func waitForLatestEvent() async throws {
+        let expected = sequence
+        try await awaitContinueState { vm.conversation.lastEventSequence == expected }
+    }
+
+    func acknowledgeOrdinary() async throws -> String {
+        let submit = Task { await vm.sendQuickReply("Fixture ordinary prompt") }
+        await sender.ordinaryEntered.wait()
+        await sender.releaseOrdinary.open()
+        await submit.value
+        let write = try #require(await sender.ordinaryWrites.last)
+        #expect(write.liveID == wireLiveID)
+        return write.message
+    }
+
+    func clearBubbleWithoutDelivery(key: String) async throws {
+        vm.select(Self.betaID)
+        try await waitForRoot(Self.betaLiveID)
+        // The existing detached bubble heuristic accepts any newer row activity.
+        // No run, echo, or daemon delivery receipt for the ordinary input is supplied.
+        let newer = continueRoot(["lastActivityAt": .string("2023-11-14T22:13:30Z")])
+        await lister.setRows([newer, Self.beta])
+        await vm.refreshNow()
+        try #require(vm.pendingMessages(for: key).isEmpty)
+        vm.select(key)
+        try await waitForRoot(wireLiveID)
+    }
+}
+
+@MainActor
+private struct ContinueTestRecorder: VoiceRecording {
+    let url: URL
+    func startRecording() throws -> URL { url }
+    func stopRecording() throws -> URL { url }
+    func cancelRecording() {}
+}
+
+private func continueRoot(_ overrides: [String: JSONValue?] = [:]) -> JSONValue {
+    wireRoot(overrides.merging(["unfinishedActionCount": .int(0)]) { original, _ in original })
+}
+
+@MainActor
+private func awaitContinueState(_ predicate: @MainActor () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !predicate() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    try #require(predicate())
+}
