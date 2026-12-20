@@ -15,13 +15,8 @@ This is a record page, not a component page: it uses no component template and o
 
 | Decision | Chosen option |
 |---|---|
-| [Rebirth button look](#rebirth-button-look) | Mockup C: quiet `ink-3` chip beside `ctx`, always visible, amber at `>= 80%` context |
+| [Rebirth button look](#rebirth-button-look) | Mockup C |
 
 ## Rebirth button look
 
-The Rebirth button is a small chip in the status line beside the `ctx` item:
-
-- **Always visible** — not hover-only, and not conditional on high context.
-- **Quiet at rest** — `ink-3` foreground ([Visual design](visual-design.md)), no accent fill, no strong prominence.
-- **Amber at high context** — turns amber when context usage reaches `>= 80%`, reusing the warning threshold and color owned by [Status line](status-line.md).
-- Which rows offer Rebirth, and what Rebirth does, are owned by [Identity](../system/identity.md) and [Session lifecycle](../system/session-lifecycle.md); this decision fixes only the button's look and visibility.
+The product owner chose mockup C for the Rebirth button: a quiet chip beside the `ctx` item that turns amber at high context. The behaviour (placement, color tokens, threshold, which rows offer it, confirmation, sending) is owned by [Status line](status-line.md), [Identity](../system/identity.md) and [Sending](../system/sending.md); this page only records the choice.
