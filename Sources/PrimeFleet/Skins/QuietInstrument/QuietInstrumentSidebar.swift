@@ -62,7 +62,7 @@ struct QuietInstrumentSidebarView: View {
             }
         } message: {
             Text(
-                "Stops any live worker, hides the bot from active bot tabs, and keeps all files and history — 0 tokens."
+                "Hides the bot from active bot tabs and tries to stop its worker. Keeps all files and history — 0 tokens."
             )
         }
     }

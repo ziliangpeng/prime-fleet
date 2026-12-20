@@ -30,7 +30,8 @@ Footer (Sessions):       ▸ Archived (N)
 ```
 
 - **Row action button**: compact trailing icon button using SF Symbol `archivebox`, hidden at rest and shown while the row is hovered or selected on every row of every tab. Tooltip is `Retire bot` for bot rows and `Archive session` for ordinary session rows.
-- **Retire dialog** (bot tabs): confirmation dialog titled `Retire <name>?`, explaining that it stops any live worker, hides the bot from active bot tabs, and keeps all files and history (0 tokens).
+- **Retire dialog** (bot tabs): confirmation dialog titled `Retire <name>?`, explaining that it hides the bot from active bot tabs, tries to stop its worker, and keeps all files and history (0 tokens).
+- **Retire warning**: a dismissible sidebar warning says the bot was retired but its worker stop could not be verified when the roster edit succeeded without a verified stop ([Session lifecycle](../../system/session-lifecycle.md)). A verified retirement can clear a warning from a prior stop of the same durable session, but does not dismiss an unrelated lifecycle message.
 - **Undo banner**: banner with an **Undo** button shown for the archive Undo window ([Session lifecycle](../../system/session-lifecycle.md)).
 - **Recovery footers**:
   - Bottom of bot tabs (**Bots**, **Long Running**, **Cron**): collapsed `Retired (N)` disclosure row (shown when at least one retired bot exists) that expands to list retired bots, each with a **Reinstate** button.

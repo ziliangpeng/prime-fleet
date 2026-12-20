@@ -1,7 +1,6 @@
 /// Stopping a live session worker through the daemon `kill` command
-/// (issue #99). Retire Bot and Archive Session both stop the live worker
-/// first — a zero-token action, like everything else in that flow — and both
-/// ignore kill errors: a worker that already stopped is not a failure.
+/// (issue #99). Retire Bot and Archive Session can stop a live worker
+/// before updating sidebar membership, without sending prompts.
 import Foundation
 
 /// Abstraction over the daemon `kill` so `FleetViewModel` is unit-tested with
@@ -39,7 +38,11 @@ public struct DaemonSessionKiller: SessionKiller {
     public func kill(activeSessionId: String) async throws {
         let client = try await connectClient()
         defer { client.disconnect() }
-        try await client.kill(activeSessionId: activeSessionId, timeout: requestTimeout)
+        let response = try await client.rawRequest(.kill(activeSessionId: activeSessionId), timeout: requestTimeout)
+        guard response.isExplicitResponse, response.command == "kill" else {
+            throw DaemonClient.ClientError.unexpectedResponse("expected an explicit kill response")
+        }
+        guard response.success else { throw DaemonClient.ClientError.daemonRefusal("kill", response.error) }
     }
 
     private func connectClient() async throws -> DaemonClient {

@@ -509,7 +509,7 @@ import Testing
     @Test(arguments: [false, true])
     func competingRetireAndRebirthHaveOneLocalWinner(retireFirst: Bool) async throws {
         let killer = HeldRebirthKiller()
-        let rig = try RebirthRig(killer: killer)
+        let rig = try RebirthRig(killer: killer, lister: ArchiveRebirthLister(root: RebirthRig.root))
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         await rig.waitForAttachment()
