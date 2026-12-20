@@ -516,6 +516,32 @@ import Testing
         }
     }
 
+    @Test func idleReadStartedBeforeBindingCannotOfferForBufferedFailure() async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        let attach = rig.attach.holdNextRootAttachment()
+        defer { Task { await attach.release.open() } }
+        await rig.refreshAndAttach()
+        await attach.entered.wait()
+        #expect(rig.vm.connectionState == .attaching)
+        rig.emitFailedRun()
+        let idleRead = await rig.lister.holdNextRead()
+        defer { Task { await idleRead.release.open() } }
+        let preBindRead = Task { await rig.vm.refreshNow() }
+        await idleRead.entered.wait() // Raw list starts after failure receipt but before binding.
+        await attach.release.open()
+        try await rig.waitForRoot(wireLiveID)
+        try await rig.synchronizeRootEvents() // The buffered failure has now been applied.
+        await idleRead.release.open()
+        let sample = await preBindRead.value
+        #expect(sample.continueSample?.rows.first == ContinueRig.root)
+        #expect(rig.vm.conversation.items.contains { if case .error = $0 { true } else { false } })
+        #expect(rig.vm.selectedContinueAction == nil)
+        await rig.vm.refreshNow()
+        _ = try rig.availableAction()
+        #expect(await rig.sender.continueWrites.isEmpty)
+    }
+
     @Test func finalLiveOnlyListRejectsAnOtherwiseRecognizableSavedAlias() async throws {
         let saved = continueRoot([
             "activeSessionId": .string(wireDurableID), "lifecycle": .string("archived"),
@@ -757,24 +783,63 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
         let event: @Sendable (DaemonEventFrame) -> Void
         let disconnect: @Sendable () -> Void
     }
+    final class HeldRootAttachment: @unchecked Sendable {
+        let entered = RebirthTestSignal()
+        let release = ContinueLatch()
+        private let lock = NSLock()
+        private var buffered: [DaemonEventFrame] = []
+        private var delivering = false
+
+        func push(_ frame: DaemonEventFrame, onEvent: (DaemonEventFrame) -> Void) {
+            lock.withLock {
+                if delivering { onEvent(frame) } else { buffered.append(frame) }
+            }
+        }
+
+        func start(onEvent: (DaemonEventFrame) -> Void) {
+            lock.withLock {
+                for frame in buffered { onEvent(frame) }
+                buffered.removeAll()
+                delivering = true
+            }
+        }
+    }
     private struct Handle: AttachedSessionHandle {
-        func startDeliveringEvents() {}
+        var start: @Sendable () -> Void = {}
+        func startDeliveringEvents() { start() }
         func detach() async {}
     }
     private let lock = NSLock()
     private var root: Callbacks?
     private var rootAttaches = 0
+    private var nextHeldRoot: HeldRootAttachment?
 
     var rootAttachmentCount: Int { lock.withLock { rootAttaches } }
+
+    func holdNextRootAttachment() -> HeldRootAttachment {
+        lock.withLock {
+            let held = HeldRootAttachment()
+            nextHeldRoot = held
+            return held
+        }
+    }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
-        lock.withLock {
-            if activeSessionId == wireLiveID {
-                rootAttaches += 1
-                root = Callbacks(event: onEvent, disconnect: onDisconnect)
+        let held = lock.withLock { () -> HeldRootAttachment? in
+            guard activeSessionId == wireLiveID else { return nil }
+            rootAttaches += 1
+            let held = nextHeldRoot
+            nextHeldRoot = nil
+            let event: @Sendable (DaemonEventFrame) -> Void
+            if let held {
+                event = { held.push($0, onEvent: onEvent) }
+            } else {
+                event = onEvent
             }
+            root = Callbacks(event: event, disconnect: onDisconnect)
+            return held
         }
         let isBeta = activeSessionId == ContinueRig.betaLiveID
         let durableID = isBeta ? ContinueRig.betaID : wireDurableID
@@ -794,7 +859,11 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
         var snapshot = DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: sessionFile,
             snapshot: .object(header), messages: [], lastEventSequence: 1, lastEventGeneration: ContinueRig.generation, chunkCount: 0)
         snapshot.hasVerifiedAttachIdentity = true
-        return AttachResult(snapshot: snapshot, handle: Handle())
+        if let held {
+            held.entered.signal()
+            await held.release.wait()
+        }
+        return AttachResult(snapshot: snapshot, handle: Handle(start: { held?.start(onEvent: onEvent) }))
     }
 
     func emit(_ frame: DaemonEventFrame) {
@@ -897,6 +966,11 @@ final class ContinueRig {
 
     func failRun(status: Int64 = 429, userContent: JSONValue?) async throws {
         try await waitForRoot(wireLiveID)
+        emitFailedRun(status: status, userContent: userContent)
+        try await waitForLatestEvent()
+    }
+
+    func emitFailedRun(status: Int64 = 429, userContent: JSONValue? = nil) {
         attach.emit(makeFrame("agent_start"))
         attach.emit(makeFrame("turn_start"))
         if let userContent {
@@ -918,7 +992,6 @@ final class ContinueRig {
         attach.emit(makeFrame("turn_end", ["message": message, "toolResults": .array([])]))
         attach.emit(makeFrame("agent_end", ["messages": .array([message])]))
         attach.emit(makeFrame("auto_retry_end", ["attempt": .int(0), "success": .bool(false), "finalError": .string(error)]))
-        try await waitForLatestEvent()
     }
 
     func synchronizeRootEvents() async throws {

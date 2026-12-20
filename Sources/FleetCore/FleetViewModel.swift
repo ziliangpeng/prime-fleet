@@ -1603,7 +1603,8 @@ public final class FleetViewModel {
     }
 
     private func continueSampleIsFresh(_ sample: ContinueListSample, for failure: ContinueFailure) -> Bool {
-        sample.startedAt > failure.settledAt && (continueConflictAt.map { sample.startedAt > $0 } ?? true)
+        guard let boundAt = continueAttachedAt, sample.startedAt > boundAt else { return false }
+        return sample.startedAt > failure.settledAt && (continueConflictAt.map { sample.startedAt > $0 } ?? true)
     }
 
     private func noteContinueConflict() {
