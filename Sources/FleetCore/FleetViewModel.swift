@@ -569,6 +569,8 @@ public final class FleetViewModel {
     @ObservationIgnored private var rootFrameCoalescer: DaemonFrameCoalescer?
     @ObservationIgnored private var continueEpisode: ContinueEpisode?
     @ObservationIgnored private var continueAttachedAt: ContinuousClock.Instant?
+    private var continueConflictAt: ContinuousClock.Instant?
+    private var continueOfferID = UUID()
     private var continueFailure: ContinueFailure?
     private var continueOperation: ContinueOperation?
     private var continueListSample: ContinueListSample?
@@ -1466,7 +1468,7 @@ public final class FleetViewModel {
             }
         }
         guard continueIdle(root, failure: failure, entry: entry) else { return nil }
-        return ContinueAction(id: failure.id, status: .available, canActivate: true)
+        return ContinueAction(id: continueOfferID, status: .available, canActivate: true)
     }
 
     @discardableResult
@@ -1478,6 +1480,7 @@ public final class FleetViewModel {
         let operation = ContinueOperation(failureID: failure.id)
         continueOperation = operation
         let generation = attachGeneration
+        let conflictAt = continueConflictAt
         let effort = agentEffort(for: entry)
         let model = EffortModel(entry.status)
         let modelRevision = modelSwitchEvidence[root.liveID]?.revision
@@ -1485,6 +1488,7 @@ public final class FleetViewModel {
 
         let validate: @MainActor @Sendable () throws -> SidebarEntry = { [weak self] in
             guard let self, !Task.isCancelled, self.attachGeneration == generation,
+                  self.continueConflictAt == conflictAt,
                   self.continueOperation?.token == operation.token,
                   self.continueOperation?.phase == .claiming, self.continueFailure?.id == failure.id,
                   let current = self.continueTarget(root),
@@ -1506,15 +1510,13 @@ public final class FleetViewModel {
                     _ = try validate()
                 }
                 outcome = await sender.sendContinue(activeSessionId: root.liveID, message: wireMessage) { [self] sample, dispatch in
-                    guard let current = try? validate(), sample.startedAt > failure.settledAt else { return false }
-                    if root.hasDifferentWorker(in: sample.rows) {
+                    guard let current = try? validate(), continueSampleIsFresh(sample, for: failure) else { return false }
+                    if root.hasDifferentWorker(in: sample.rows, scope: .liveOnly) {
                         resetContinueAttachment()
                         return false
                     }
-                    guard let row = root.idleRow(in: sample.rows) else {
-                        if continueListSample.map({ $0.startedAt < sample.startedAt }) == true {
-                            continueListSample = nil
-                        }
+                    guard let row = root.idleRow(in: sample.rows, scope: .liveOnly) else {
+                        noteContinueConflict(startedAt: sample.startedAt)
                         return false
                     }
                     guard automaticThinkingWrites[root.liveID] == nil,
@@ -1571,7 +1573,7 @@ public final class FleetViewModel {
                               duringOwnPreflight: Bool = false) -> Bool {
         let durable = root.durableID, live = root.liveID
         func matches(_ work: LocalWorkIdentity) -> Bool { work.mayAffect(durableID: durable, liveID: live) }
-        guard rosterFailure == nil, let sample = continueListSample, sample.startedAt > failure.settledAt,
+        guard rosterFailure == nil, let sample = continueListSample, continueSampleIsFresh(sample, for: failure),
               !wakeCoordinator.isWaking(entry.listID), !standaloneWakeTargets.values.contains(where: matches),
               !inFlightSends.values.contains(where: { matches($0.identity) }),
               !continuePendingPrompts.values.contains(where: { matches($0.identity) }),
@@ -1581,23 +1583,48 @@ public final class FleetViewModel {
               explicitSettingsWrites[live] == nil, pendingEffortSync?.activeId != live,
               voiceTarget.map({ matches(LocalWorkIdentity($0)) }) != true,
               !transcribingVoiceClips.values.contains(where: { matches(LocalWorkIdentity($0.target)) }),
-              !transcribingSideQuestions.keys.contains(where: matches),
+              !transcribingSideQuestions.keys.contains(where: matches), !continueHasSideQuestionWork(root),
               !inFlightVoiceBatchSends.values.contains(where: { matches($0.identity) }),
               pendingRetireBot?.sessionId != durable, !retiringBotSessionIDs.contains(durable),
               !archivingSessionIDs.contains(durable), !archivingLiveIDs.contains(live)
         else { return false }
-        return root.idleRow(in: sample.rows) != nil
+        return root.idleRow(in: sample.rows, scope: .roster) != nil
+    }
+
+    private func continueHasSideQuestionWork(_ root: ContinueRoot) -> Bool {
+        func matches(_ work: LocalWorkIdentity) -> Bool {
+            work.matches(durableID: root.durableID, liveID: root.liveID)
+        }
+        return sideQuestionStartsInFlight.values.contains(where: matches)
+            || localSideQuestionWork.values.contains(where: { matches($0.identity) })
+            || attachedSideQuestionRuns.values.contains(where: { matches($0.identity) })
+    }
+
+    private func continueSampleIsFresh(_ sample: ContinueListSample, for failure: ContinueFailure) -> Bool {
+        sample.startedAt > failure.settledAt && (continueConflictAt.map { sample.startedAt > $0 } ?? true)
+    }
+
+    private func noteContinueConflict(startedAt: ContinuousClock.Instant) {
+        guard continueConflictAt.map({ startedAt > $0 }) ?? true else { return }
+        continueConflictAt = startedAt
+        continueOfferID = UUID()
+        if let operation = continueOperation, operation.phase == .notSent {
+            continueOperation = ContinueOperation(failureID: operation.failureID, phase: .notSent)
+        }
     }
 
     private func resetContinueAttachment() {
         continueEpisode = nil
         continueAttachedAt = nil
+        continueConflictAt = nil
         continueFailure = nil
         continueOperation = nil
     }
 
-    private func bindContinueAttachment(_ snapshot: DaemonSnapshot, target: AttachTarget) {
-        guard sender is any ContinueSessionSender, let durableID = target.durableSessionId,
+    private func bindContinueAttachment(_ snapshot: DaemonSnapshot, target: AttachTarget, durableID: String?) {
+        guard sender is any ContinueSessionSender, let durableID,
+              selectedEntry?.durableSessionId == durableID,
+              selectedEntry?.activeSessionId == target.activeSessionId,
               let root = ContinueRoot(snapshot: snapshot, durableID: durableID, liveID: target.activeSessionId)
         else { return }
         rootFrameCoalescer?.requireStrictCollapse(ContinueEpisode.canCollapse)
@@ -1628,7 +1655,7 @@ public final class FleetViewModel {
             identity: LocalWorkIdentity(durableID: send.identity.durableID, liveID: liveID),
             workerID: root?.liveID == liveID && root?.durableID == send.identity.durableID
                 ? root?.workerID : nil,
-            wireText: wireText.trimmingCharacters(in: .whitespacesAndNewlines),
+            wireText: wireText,
             dispatchedAt: now(), dispatchUptime: .now)
     }
 
@@ -1638,7 +1665,7 @@ public final class FleetViewModel {
         if continueEpisode?.acceptsLiveFrame(frame) == true, frame.sessionEventType == "message_end",
            let message = frame.value["event"]?["message"],
            let timestamp = ConversationModel.messageTimestamp(message["timestamp"]),
-           let text = ConversationModel.userEchoText(message) ?? Self.slashCommandEcho(message) {
+           let text = Self.continuePromptEchoText(message) {
             let matches = continuePendingPrompts.filter { _, pending in
                 pending.identity.liveID == root.liveID
                     && (pending.identity.durableID == nil || pending.identity.durableID == root.durableID)
@@ -1655,12 +1682,27 @@ public final class FleetViewModel {
         // Paused root tracking in a read-only child; echo bookkeeping above
         // still listens to the attached root's verified stream.
         continueEpisode?.observe(frame, admittedEcho: matchedEcho)
-        if isViewingSubagentChild { continueEpisode?.invalidate() }
+        if isViewingSubagentChild || (continueEpisode?.failure != nil && continueHasSideQuestionWork(root)) {
+            continueEpisode?.invalidate()
+        }
         let failure = continueEpisode?.failure
         if continueFailure?.id != failure?.id {
+            continueOfferID = UUID()
             continueFailure = failure
             continueOperation = nil
         }
+    }
+
+    private static func continuePromptEchoText(_ message: JSONValue) -> String? {
+        guard message["role"] == .string("user") else { return slashCommandEcho(message) }
+        let content = message["content"]
+        if let text = content?.stringValue { return text }
+        // The plain prompt has one text block, not a display projection of
+        // any image-bearing, multipart, or otherwise lossy input.
+        guard let blocks = content?.arrayValue, blocks.count == 1, let block = blocks.first,
+              let text = block["text"]?.stringValue,
+              block == .object(["type": .string("text"), "text": .string(text)]) else { return nil }
+        return text
     }
 
     // MARK: - Input, sending, waking (requirements/system/sending.md)
@@ -2296,7 +2338,8 @@ public final class FleetViewModel {
         sideQuestionRunTargets[runId] = activeId
         let identity = LocalWorkIdentity(current)
         let beforeStart = currentTarget?.activeSessionId == activeId ? rebirthAttachedInstanceID : nil
-        if fixtureRebirthEnabled {
+        noteContinueWork(identity)
+        if tracksSideQuestionWork {
             sideQuestionStartsInFlight[runId] = identity
             localSideQuestionStreams[runId] = identity
             localSideQuestionWork[runId] = ObservedWorker(identity, instanceID: nil)
@@ -2384,12 +2427,13 @@ public final class FleetViewModel {
         // an abort error was displayed. Retire the daemon evidence either way.
         // A list may retire the stamped local owner while an unbound main
         // echo of the same run still waits for this dedicated terminal.
-        if fixtureRebirthEnabled {
+        if tracksSideQuestionWork {
             if event.status != .running {
                 noteLocalSideQuestionSettlement(runID: event.id, identity: identity)
                 settleSideQuestionWork(runID: event.id, identity: identity)
             } else if !settledLocalSideQuestionStreams.contains(event.id) {
                 let owner = localSideQuestionWork[event.id]
+                if owner == nil { noteContinueWork(identity) }
                 localSideQuestionWork[event.id] = ObservedWorker(owner?.identity ?? identity, instanceID: owner?.instanceID)
             }
         }
@@ -2400,22 +2444,29 @@ public final class FleetViewModel {
         if event.status != .running { sideQuestionRunTargets.removeValue(forKey: event.id) }
     }
 
+    private var tracksSideQuestionWork: Bool { fixtureRebirthEnabled || sender is any ContinueSessionSender }
+
     private func observeAttachedSideQuestion(_ frame: DaemonEventFrame, target: AttachTarget) {
-        guard fixtureRebirthEnabled, frame.activeSessionId == target.activeSessionId,
+        guard tracksSideQuestionWork, frame.activeSessionId == target.activeSessionId,
               let event = frame.value["event"], let runID = event["id"]?.stringValue, !runID.isEmpty,
               let status = event["status"]?.stringValue.flatMap(SideQuestionStatus.init(rawValue:)) else { return }
-        let identity = attachedBTWProvenance ?? LocalWorkIdentity(durableID: target.durableSessionId,
-                                                                  liveID: target.activeSessionId)
+        let identity = sideQuestionRoute(target)
         // The broadcast contains no process stamp, even on a subscriber
         // attached before a transparent same-live-ID worker replacement.
         let key = AttachedSideQuestionKey(identity: identity, runID: runID)
         if status == .running {
+            if attachedSideQuestionRuns[key] == nil { noteContinueWork(identity) }
             attachedSideQuestionRuns[key] = ObservedWorker(identity, instanceID: nil)
         } else {
             // The dedicated stream can still drain an earlier running frame.
             noteLocalSideQuestionSettlement(runID: runID, identity: identity)
             settleSideQuestionWork(runID: runID, identity: identity)
         }
+    }
+
+    private func sideQuestionRoute(_ target: AttachTarget) -> LocalWorkIdentity {
+        let durable = continueEpisode?.root.durableID ?? target.durableSessionId
+        return attachedBTWProvenance ?? LocalWorkIdentity(durableID: durable, liveID: target.activeSessionId)
     }
 
     // A run's terminal settles all stamps of the same route; process stamps
@@ -2426,7 +2477,7 @@ public final class FleetViewModel {
     }
 
     private func noteLocalSideQuestionSettlement(runID: String, identity: LocalWorkIdentity) {
-        guard fixtureRebirthEnabled, let stream = localSideQuestionStreams[runID],
+        guard let stream = localSideQuestionStreams[runID],
               Self.sameSideQuestionRoute(stream, identity) else { return }
         settledLocalSideQuestionStreams.insert(runID)
     }
@@ -4833,8 +4884,21 @@ public final class FleetViewModel {
     @ObservationIgnored private var appliedRosterOrder: UInt64 = 0
     @ObservationIgnored private var appliedRosterRowOrder: UInt64 = 0
 
+    private func observeContinueRoster(_ sample: ContinueListSample) {
+        // A superseded roster response can still expose work that a final read
+        // started before. A later idle sample does not erase that observation.
+        guard let root = continueEpisode?.root, let boundAt = continueAttachedAt,
+              sample.startedAt > boundAt else { return }
+        if root.hasDifferentWorker(in: sample.rows, scope: .roster) {
+            resetContinueAttachment()
+        } else if root.idleRow(in: sample.rows, scope: .roster) == nil {
+            noteContinueConflict(startedAt: sample.startedAt)
+        }
+    }
+
     func applyRosterSnapshot(_ snapshot: RosterSnapshot) {
         hasLoadedRoster = true
+        if snapshot.failure == nil, let sample = snapshot.continueSample { observeContinueRoster(sample) }
         if let order = snapshot.requestOrder {
             if order > appliedRosterOrder {
                 appliedRosterOrder = order
@@ -4849,15 +4913,9 @@ public final class FleetViewModel {
         }
         let hasAuthoritativeRows = snapshot.rowOrder != nil || snapshot.failure == nil
         var replacedAttachedWorker = false
-        // Publish the raw read independently of FleetOS and last-good rows.
+        // Publish raw proof only for this successful request, never last-good rows.
         if snapshot.requestOrder == nil || snapshot.requestOrder == appliedRosterOrder {
             continueListSample = snapshot.failure == nil ? snapshot.continueSample : nil
-            if let sample = continueListSample, let root = continueEpisode?.root,
-               let boundAt = continueAttachedAt, sample.startedAt > boundAt,
-               root.hasDifferentWorker(in: sample.rows) {
-                resetContinueAttachment()
-                replacedAttachedWorker = true
-            }
         }
         if fixtureRebirthEnabled {
             rebirthEvidence = snapshot.rebirthEvidence
@@ -5392,8 +5450,11 @@ public final class FleetViewModel {
             key: entry.key,
             sessionId: entry.sessionId,
             activeSessionId: activeSessionId,
-            durableSessionId: entry.durableSessionId
+            durableSessionId: fixtureRebirthEnabled ? entry.durableSessionId : nil
         )
+        if let root = continueEpisode?.root, entry.durableSessionId != root.durableID {
+            resetContinueAttachment()
+        }
 
         if !forceReconnect, currentTarget == target {
             switch connectionState {
@@ -5424,6 +5485,7 @@ public final class FleetViewModel {
         }
 
         let cursor = isReconnect ? conversation.resumeCursor : nil
+        let continueDurableID = selectedEntry?.durableSessionId
         let attacher = self.attacher
 
         // Issue #71: frames hop to the main actor through the coalescer, not
@@ -5478,7 +5540,7 @@ public final class FleetViewModel {
                 // (issue #38); absent in older snapshots.
                 self.reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
                 self.attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
-                self.bindContinueAttachment(result.snapshot, target: target)
+                self.bindContinueAttachment(result.snapshot, target: target, durableID: continueDurableID)
                 self.captureRebirthAttachHint(from: result.snapshot)
                 self.reconcilePendingSendEvidence(from: result.snapshot, target: target)
                 self.connectionState = .attached
@@ -5577,9 +5639,8 @@ public final class FleetViewModel {
                     }
                     pruneConsumedPendingEchoes()
                 }
-                if fixtureRebirthEnabled {
-                    let closingIdentity = attachedBTWProvenance ?? LocalWorkIdentity(durableID: target.durableSessionId,
-                                                                                      liveID: target.activeSessionId)
+                if tracksSideQuestionWork {
+                    let closingIdentity = sideQuestionRoute(target)
                     attachedSideQuestionRuns = attachedSideQuestionRuns.filter {
                         !Self.sameSideQuestionRoute($0.key.identity, closingIdentity)
                     }
@@ -5995,7 +6056,7 @@ public final class FleetViewModel {
             key: key,
             sessionId: sessionId,
             activeSessionId: activeSessionId,
-            durableSessionId: durableSessionId
+            durableSessionId: fixtureRebirthEnabled ? durableSessionId : nil
         )
         let isNewSession = loadedTarget != id || loadedSessionId != sessionId
         teardownAttachment(resetConversation: isNewSession)
@@ -6041,7 +6102,7 @@ public final class FleetViewModel {
             }
             reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
             attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
-            bindContinueAttachment(result.snapshot, target: target)
+            bindContinueAttachment(result.snapshot, target: target, durableID: durableSessionId)
             captureRebirthAttachHint(from: result.snapshot)
             reconcilePendingSendEvidence(from: result.snapshot, target: target)
             connectionState = .attached

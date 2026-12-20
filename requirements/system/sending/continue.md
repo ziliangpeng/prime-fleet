@@ -33,9 +33,26 @@ Use the standard non-slash [Agent Effort](../agent-effort.md) prefix and preflig
 
 ## 4. Interactions and contracts
 
-- Use successful raw daemon samples with their request start time, not cached sidebar projections, row names, or an absent working indicator. Presentation uses the roster cadence independently of whether a FleetOS roster exists. The request must start after terminal and conflicting observations for the same attachment. Admission requires a correlated explicit response with valid `data.sessions` after hello and preflight.
-- Require a unique ready exact root matching both ID axes and worker instance, explicit idle activity and false work flags, no compaction or quota parking, and complete empty action lanes with no active action. Saved aliases are not candidates; a conflicting or malformed possible collision blocks. No second polling loop or descendant lookup.
-- Gate both surfaces on same-root local recording, transcription, settings, lifecycle and main send work. Track ordinary main sends through preflight, RPC and unresolved delivery across visual bubble, detach, and alias changes. Track a handed-off Continue through unresolved delivery the same way. A unique causally matched echo, conclusive settlement, or proven non-admission may retire delivery evidence. An ACK, idle list, vanished bubble or generic error alone cannot. A matching echo in the send’s own run does not cancel that run.
+- Use successful raw daemon samples with their request start time, not cached sidebar projections,
+  row names, or an absent working indicator. Presentation uses the roster cadence independently
+  of whether a FleetOS roster exists. Both reads must start after the terminal boundary and any
+  known conflicting read for the same attachment. A newer busy, queued or parked read invalidates
+  an outstanding claim even if a later idle read restores availability. Admission requires a
+  correlated explicit response with valid `data.sessions` after hello and preflight.
+- Require a unique ready exact root matching both ID axes and worker instance, explicit idle
+  activity and false work flags, no compaction or quota parking, and complete empty action lanes
+  with no active action. Only the roster read may ignore a recognizable saved alias that does not
+  occupy the live ID. Such an alias blocks when it appears on the live-only read; a conflicting or
+  malformed possible collision blocks either read. No second polling loop or descendant lookup.
+- Gate both surfaces on same-root local recording, transcription, settings, lifecycle and main
+  send work, and observed [side-question work](../side-questions.md#separate-daemon-attachment).
+  A running side question invalidates existing Continue evidence for that root; settlement alone
+  cannot replace it. Track ordinary main sends through preflight, RPC and unresolved delivery
+  across visual bubble, detach, and alias changes. Track a handed-off Continue through unresolved
+  delivery the same way. A unique causally matched echo of the plain text wire input (not flattened
+  display text from input with attachments), conclusive settlement, or proven non-admission may
+  retire delivery evidence. An ACK, idle list, vanished bubble or generic error alone cannot. A
+  matching echo in the send's own run does not cancel that run.
 - Any newer conflicting work or known root Stop invalidates the old claim. Recheck token, attachment, settings and work in the same main-actor turn as the one handoff, only with the attachment buffer drained and no known disconnect. Socket writes stay off the main actor. A stale closure or completion cannot activate or restore a different offer.
 
 ## 5. Edge cases and invariants

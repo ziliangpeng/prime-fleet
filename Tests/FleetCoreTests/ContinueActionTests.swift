@@ -365,6 +365,129 @@ import Testing
         #expect(rig.vm.selectedContinueAction == nil)
     }
 
+    enum RosterWork: CaseIterable, Sendable {
+        case busy, queued, parked
+
+        var row: JSONValue {
+            switch self {
+            case .busy:
+                continueRoot(["activity": .string("working"), "isSessionActive": .bool(true)])
+            case .queued:
+                continueRoot(["unfinishedActionCount": .int(1), "sessionActions": .object([
+                    "queuedCount": .int(1), "steering": .array([]),
+                    "followUps": .array([.string("Fixture queued work")]),
+                ])])
+            case .parked:
+                continueRoot(["isQuotaParked": .bool(true)])
+            }
+        }
+    }
+
+    @Test(arguments: RosterWork.allCases)
+    func newerRosterWorkFencesCapturedIdleHandoffEvenAfterIdleReturns(_ work: RosterWork) async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let offered = try rig.availableAction()
+        let request = try #require(rig.vm.activateContinue(offered))
+        await rig.sender.listEntered.wait() // Its idle read started before either roster read below.
+        await rig.lister.setRows([work.row, ContinueRig.beta])
+        let conflict = await rig.vm.refreshNow()
+        #expect(conflict.continueSample?.rows.first == work.row)
+        await rig.lister.setRows([ContinueRig.root, ContinueRig.beta])
+        let idle = await rig.vm.refreshNow()
+        #expect(idle.continueSample?.rows.first == ContinueRig.root)
+        await rig.sender.releaseList.open()
+        await request.value
+        #expect(await rig.sender.continueWrites.isEmpty)
+        #expect(rig.vm.activateContinue(offered) == nil)
+    }
+
+    @Test func finalLiveOnlyListRejectsAnOtherwiseRecognizableSavedAlias() async throws {
+        let saved = continueRoot([
+            "activeSessionId": .string(wireDurableID), "lifecycle": .string("archived"),
+            "workerState": nil, "workerInstanceId": nil,
+        ])
+        let rows = [ContinueRig.root, saved]
+        let daemon = try RebirthWireFixture(daemonRows: rows)
+        defer { daemon.stop() }
+        let rig = try ContinueRig(sender: daemon.sender)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.lister.setRows(rows)
+        await rig.vm.refreshNow() // This saved alias is allowed on all:true only.
+        let request = try #require(rig.vm.activateContinue(try rig.availableAction()))
+        await request.value
+        #expect(daemon.commands == [.object(["type": .string("list"), "all": .bool(false)])])
+    }
+
+    enum ContinueOnlyIdentityChange: CaseIterable, Sendable {
+        case workerInstance, durableSelector
+    }
+
+    @Test(arguments: ContinueOnlyIdentityChange.allCases)
+    func continueOnlyIdentityChangeDoesNotReplaceOrdinaryAttachment(_ change: ContinueOnlyIdentityChange) async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun(userEcho: "Fixture message before roster change")
+        let originalEntry = try #require(rig.vm.selectedEntry)
+        let originalItems = rig.vm.conversation.items
+        try #require(!originalItems.isEmpty)
+        #expect(rig.vm.selectedRebirthItem == nil) // Rebirth fixture gate stays off.
+
+        switch change {
+        case .workerInstance:
+            let next = continueRoot(["workerInstanceId": .string("fake-instance-successor")])
+            await rig.lister.setRows([next, ContinueRig.beta])
+            let snapshot = await rig.vm.refreshNow()
+            #expect(snapshot.continueSample?.rows.first == next)
+        case .durableSelector:
+            let row = SidebarEntry(kind: originalEntry.kind, key: originalEntry.key,
+                displayName: originalEntry.displayName, sessionId: originalEntry.sessionId,
+                hasDurableSessionId: false, activeSessionId: originalEntry.activeSessionId,
+                isOnline: true, isWorking: false)
+            let originalRoster = await rig.roster.refresh()
+            rig.vm.applyRosterSnapshot(RosterSnapshot(bots: [], sessions: [row],
+                rawSessions: originalRoster.rawSessions, renames: [], fetchedAt: ContinueRig.now))
+            #expect(rig.vm.selectedEntry?.durableSessionId == nil)
+        }
+
+        #expect(rig.vm.selectedEntry?.listID == originalEntry.listID)
+        #expect(rig.vm.selectedEntry?.sessionId == originalEntry.sessionId)
+        #expect(rig.vm.selectedEntry?.activeSessionId == originalEntry.activeSessionId)
+        #expect(rig.vm.connectionState == .attached)
+        try await rig.waitForRoot(wireLiveID)
+        #expect(rig.attach.rootAttachmentCount == 1)
+        #expect(rig.vm.conversation.items == originalItems)
+        try await rig.synchronizeRootEvents()
+    }
+
+    @Test func sameTextWithAnImageDoesNotSettleAnUnresolvedOrdinaryPrompt() async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        let key = try #require(rig.vm.selectedKey)
+        let wire = try await rig.acknowledgeOrdinary()
+        try await rig.clearBubbleWithoutDelivery(key: key)
+        try #require(rig.vm.pendingMessages(for: key).isEmpty)
+        let external = JSONValue.array([
+            .object(["type": .string("text"), "text": .string(wire)]),
+            .object(["type": .string("image"), "mimeType": .string("image/png"), "data": .string("AA==")]),
+        ])
+        try await rig.failRun(userContent: external)
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == nil)
+
+        // The exact plain-text wire block can settle the prompt, unlike the image input.
+        try await rig.failRun(userContent: .array([.object(["type": .string("text"), "text": .string(wire)])]))
+        await rig.vm.refreshNow()
+        _ = try rig.availableAction()
+    }
+
     enum FinalProof: CaseIterable, Sendable {
         case malformedEnvelope, ambiguousRows, malformedIdleRow
     }
@@ -390,7 +513,7 @@ import Testing
     }
 }
 
-private actor ContinueLatch {
+actor ContinueLatch {
     private var opened = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
@@ -405,7 +528,7 @@ private actor ContinueLatch {
     }
 }
 
-private actor ContinueTestSender: ContinueSessionSender {
+actor ContinueTestSender: ContinueSessionSender {
     struct Write: Equatable, Sendable {
         let liveID: String
         let message: String
@@ -483,7 +606,7 @@ private actor ContinueSwitchableSender: ContinueSessionSender {
     }
 }
 
-private actor ContinueTestLister: RawSessionLister {
+actor ContinueTestLister: RawSessionLister {
     private var rows: [JSONValue]
     private var wireLister: DaemonSessionLister?
 
@@ -500,7 +623,7 @@ private actor ContinueTestLister: RawSessionLister {
     }
 }
 
-private final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
+final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
     private struct Callbacks: Sendable {
         let event: @Sendable (DaemonEventFrame) -> Void
         let disconnect: @Sendable () -> Void
@@ -511,12 +634,16 @@ private final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
     }
     private let lock = NSLock()
     private var root: Callbacks?
+    private var rootAttaches = 0
+
+    var rootAttachmentCount: Int { lock.withLock { rootAttaches } }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
         lock.withLock {
             if activeSessionId == wireLiveID {
+                rootAttaches += 1
                 root = Callbacks(event: onEvent, disconnect: onDisconnect)
             }
         }
@@ -553,7 +680,7 @@ private final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
 }
 
 @MainActor
-private final class ContinueRig {
+final class ContinueRig {
     nonisolated static let generation = "fake-generation-alpha"
     nonisolated static let betaID = "fake-session-beta"
     nonisolated static let betaLiveID = "live-beta"
@@ -636,12 +763,16 @@ private final class ContinueRig {
     }
 
     func failRun(status: Int64 = 429, userEcho: String? = nil) async throws {
+        try await failRun(status: status, userContent: userEcho.map(JSONValue.string))
+    }
+
+    func failRun(status: Int64 = 429, userContent: JSONValue?) async throws {
         try await waitForRoot(wireLiveID)
         attach.emit(makeFrame("agent_start"))
         attach.emit(makeFrame("turn_start"))
-        if let userEcho {
+        if let userContent {
             let message = JSONValue.object([
-                "role": .string("user"), "content": .string(userEcho),
+                "role": .string("user"), "content": userContent,
                 "timestamp": .double(Self.now.addingTimeInterval(1).timeIntervalSince1970 * 1_000),
             ])
             attach.emit(makeFrame("message_start", ["message": message]))
@@ -708,7 +839,7 @@ private func continueRoot(_ overrides: [String: JSONValue?] = [:]) -> JSONValue 
 }
 
 @MainActor
-private func awaitContinueState(_ predicate: @MainActor () -> Bool) async throws {
+func awaitContinueState(_ predicate: @MainActor () -> Bool) async throws {
     let deadline = ContinuousClock.now + .seconds(3)
     while !predicate() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
     try #require(predicate())

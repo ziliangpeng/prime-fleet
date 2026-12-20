@@ -16,7 +16,7 @@ import Testing
         #expect(failure.settledAt == terminal.receivedAt)
         run.episode.observe(terminal)
         #expect(run.episode.failure == failure)
-        #expect(run.episode.root.idleRow(in: [Rig.idle]) == Rig.idle)
+        #expect(run.episode.root.idleRow(in: [Rig.idle], scope: .roster) == Rig.idle)
         run.start()
         run.end(assistant)
         run.retryEnd(0)
@@ -99,7 +99,7 @@ import Testing
             default: run.send("compaction_start")
             }
             run.retryEnd(0)
-            #expect(run.episode.root.idleRow(in: [Rig.idle]) == Rig.idle)
+            #expect(run.episode.root.idleRow(in: [Rig.idle], scope: .roster) == Rig.idle)
             #expect(run.episode.failure == nil)
         }
     }
@@ -179,28 +179,29 @@ import Testing
 
     @Test func strictIdleChecksExactReadyRootAndBothIDAxes() throws {
         let root = try Rig().episode.root
-        #expect(root.idleRow(in: [Rig.idle]) == Rig.idle)
+        #expect(root.idleRow(in: [Rig.idle], scope: .roster) == Rig.idle)
         let successor = Rig.changed(Rig.idle, "workerInstanceId", .string("next-worker"))
-        #expect(root.hasDifferentWorker(in: [successor]))
-        #expect(root.idleRow(in: [successor]) == nil)
-        #expect(!root.hasDifferentWorker(in: [Rig.idle, successor]))
+        #expect(root.hasDifferentWorker(in: [successor], scope: .roster))
+        #expect(root.idleRow(in: [successor], scope: .roster) == nil)
+        #expect(!root.hasDifferentWorker(in: [Rig.idle, successor], scope: .roster))
         for (key, bad) in [("activity", JSONValue.string("working")), ("workerState", nil), ("isQuotaParked", .bool(true)),
                            ("isRunningTools", .bool(true)), ("hasRunningSubagents", .bool(true)),
                            ("isBashRunning", .bool(true)), ("isCompacting", .bool(true)), ("isSessionActive", nil),
                            ("unfinishedActionCount", .int(1)), ("sessionActions", nil), ("parentSessionId", .string("fake-parent"))] {
-            #expect(root.idleRow(in: [Rig.changed(Rig.idle, key, bad)]) == nil)
+            #expect(root.idleRow(in: [Rig.changed(Rig.idle, key, bad)], scope: .roster) == nil)
         }
         for actions in [Rig.changed(Rig.actions, "active", .object([:])), Rig.changed(Rig.actions, "queuedCount", .int(1)),
                         Rig.changed(Rig.actions, "followUps", .array([.string("Fake prompt.")]))] {
-            #expect(root.idleRow(in: [Rig.changed(Rig.idle, "sessionActions", actions)]) == nil)
+            #expect(root.idleRow(in: [Rig.changed(Rig.idle, "sessionActions", actions)], scope: .roster) == nil)
         }
         let saved = Rig.changed(Rig.changed(Rig.changed(Rig.idle, "activeSessionId", .string(Rig.durable)),
                                             "workerState", nil), "workerInstanceId", nil)
-        #expect(root.idleRow(in: [saved]) == nil)
-        #expect(root.idleRow(in: [saved, Rig.idle]) == Rig.idle)
-        #expect(root.idleRow(in: [Rig.idle, Rig.idle]) == nil)
-        #expect(root.idleRow(in: [Rig.idle, .object(["sessionId": .string(" " + Rig.durable)])]) == nil)
-        #expect(root.idleRow(in: [Rig.idle, .object(["sessionId": .string(Rig.live)])]) == nil)
+        #expect(root.idleRow(in: [saved], scope: .roster) == nil)
+        #expect(root.idleRow(in: [saved, Rig.idle], scope: .roster) == Rig.idle)
+        #expect(root.idleRow(in: [saved, Rig.idle], scope: .liveOnly) == nil)
+        #expect(root.idleRow(in: [Rig.idle, Rig.idle], scope: .roster) == nil)
+        #expect(root.idleRow(in: [Rig.idle, .object(["sessionId": .string(" " + Rig.durable)])], scope: .roster) == nil)
+        #expect(root.idleRow(in: [Rig.idle, .object(["sessionId": .string(Rig.live)])], scope: .roster) == nil)
     }
 
     @Test func liveWatermarkRouteReplayAndConflictingDuplicate() throws {

@@ -61,7 +61,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 ### Continue attachment identity
 
 - A Continue attachment pins the verified durable and active session IDs, worker instance ID, local attachment identity, and raw attach cursor watermark and generation. Only an explicit root route with consistent route metadata and valid increasing cursors in that generation can supply evidence after the watermark. Selection names and inferred IDs are not proof.
-- Identity follows the canonical root while the attachment is unchanged. Merely presenting a Sessions alias in Bots or moving the same root between tabs cannot create a new action. Both live and durable axes must match when revalidating; ambiguities fail closed. [Sending](sending/continue.md) owns admission and outcomes.
+- Identity follows the canonical root while the attachment is unchanged. Merely presenting a Sessions alias in Bots or moving the same root between tabs cannot create a new action. Both live and durable axes must match when revalidating; ambiguities fail closed. A Continue-only binding failure discards the action's proof, without itself reattaching or resetting the ordinary transcript. [Sending](sending/continue.md) owns admission and outcomes.
 
 ### Rebirth request identity
 

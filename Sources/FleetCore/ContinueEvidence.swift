@@ -52,8 +52,10 @@ struct ContinueRoot: Equatable, Sendable {
         self.cursor = cursor
     }
 
-    func idleRow(in rows: [JSONValue]) -> JSONValue? {
-        guard let row = readyRow(in: rows), row["workerInstanceId"] == .string(workerID),
+    enum ListScope { case roster, liveOnly }
+
+    func idleRow(in rows: [JSONValue], scope: ListScope) -> JSONValue? {
+        guard let row = readyRow(in: rows, scope: scope), row["workerInstanceId"] == .string(workerID),
               row["activity"] == .string("idle"), row["unfinishedActionCount"] == .int(0),
               ["statusLabel", "taskState", "streamingMessage"].allSatisfy({ row[$0] == nil || row[$0] == .null }),
               ["isSessionActive", "isStreaming", "isCompacting", "isBashRunning", "isRunningTools",
@@ -63,8 +65,8 @@ struct ContinueRoot: Equatable, Sendable {
         return row
     }
 
-    func hasDifferentWorker(in rows: [JSONValue]) -> Bool {
-        guard let row = readyRow(in: rows) else { return false }
+    func hasDifferentWorker(in rows: [JSONValue], scope: ListScope) -> Bool {
+        guard let row = readyRow(in: rows, scope: scope) else { return false }
         return row["workerInstanceId"] != .string(workerID)
     }
 
@@ -80,7 +82,7 @@ struct ContinueRoot: Equatable, Sendable {
             }
     }
 
-    private func readyRow(in rows: [JSONValue]) -> JSONValue? {
+    private func readyRow(in rows: [JSONValue], scope: ListScope) -> JSONValue? {
         let ids: Set<String> = [durableID, liveID]
         var result: JSONValue?
         var sawSavedAlias = false
@@ -100,7 +102,7 @@ struct ContinueRoot: Equatable, Sendable {
             guard Self.isRoot(row), durable == .string(durableID) else { return nil }
             // all:true may contain a recognizable saved alias. It is not proof,
             // nor may it reserve the live axis or resemble a recovering worker.
-            if durableID != liveID, active == .string(durableID),
+            if scope == .roster, durableID != liveID, active == .string(durableID),
                other == nil || other == .string(durableID),
                row["workerState"] == nil, row["workerInstanceId"] == nil,
                [.string("live"), .string("draft"), .string("archived")].contains(row["lifecycle"]),
