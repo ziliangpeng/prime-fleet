@@ -418,9 +418,22 @@ public final class FleetViewModel {
     public private(set) var retiredBots: [FleetEntry] = []
     /// The archived session of the 5-second Undo banner; `nil` when none.
     public private(set) var undoBanner: ArchivedUndoBanner?
-    /// Error of the last Retire / Reinstate / Archive / Restore; shown as a
-    /// line in the sidebar (issue #99).
-    public private(set) var lifecycleError: String?
+    private enum LifecycleNotice {
+        case error(String)
+        case unverifiedRetireStop(sessionId: String, botName: String)
+
+        var text: String {
+            switch self {
+            case let .error(text): text
+            case let .unverifiedRetireStop(_, botName):
+                "\(botName) was retired, but its worker stop could not be verified."
+            }
+        }
+    }
+
+    private var lifecycleNotice: LifecycleNotice?
+    /// A dismissible lifecycle warning or error shown in the sidebar.
+    public var lifecycleError: String? { lifecycleNotice?.text }
 
     // MARK: - Dependencies & internals
 
@@ -2921,7 +2934,7 @@ public final class FleetViewModel {
               !retiringBotSessionIDs.contains(sessionId), !retireBlockedByRebirth(sessionId: sessionId)
         else { return nil }
         guard let fleetStore else {
-            lifecycleError = "Retire is unavailable (no fleet.json writer)"
+            lifecycleNotice = .error("Retire is unavailable (no fleet.json writer)")
             return nil
         }
         retiringBotSessionIDs.insert(sessionId)
@@ -2937,10 +2950,13 @@ public final class FleetViewModel {
                 try fleetStore.verifyRetireTarget(named: bot.key, sessionId: sessionId)
                 let stopVerified = await self.stopRetiringBot(target)
                 try fleetStore.retireBot(named: bot.key, sessionId: sessionId, at: self.now())
-                self.lifecycleError = stopVerified ? nil
-                    : "\(bot.displayName) was retired, but its worker stop could not be verified."
+                if !stopVerified {
+                    self.lifecycleNotice = .unverifiedRetireStop(sessionId: sessionId, botName: bot.displayName)
+                } else if case .unverifiedRetireStop(sessionId: sessionId, botName: _) = self.lifecycleNotice {
+                    self.lifecycleNotice = nil
+                }
             } catch {
-                self.lifecycleError = String(describing: error)
+                self.lifecycleNotice = .error(String(describing: error))
                 return
             }
             await self.refreshNow()
@@ -2956,13 +2972,13 @@ public final class FleetViewModel {
     /// `retired` removed (issue #99).
     public func reinstateBot(_ name: String) async {
         guard let fleetStore else {
-            lifecycleError = "Reinstate is unavailable (no fleet.json writer)"
+            lifecycleNotice = .error("Reinstate is unavailable (no fleet.json writer)")
             return
         }
         do {
             try fleetStore.reinstateBot(named: name)
         } catch {
-            lifecycleError = String(describing: error)
+            lifecycleNotice = .error(String(describing: error))
             return
         }
         await refreshNow()
@@ -3030,7 +3046,7 @@ public final class FleetViewModel {
 
     /// Dismiss the lifecycle error line (issue #99).
     public func dismissLifecycleError() {
-        lifecycleError = nil
+        lifecycleNotice = nil
     }
 
     private func stopRetiringBot(_ target: RetireWorkerTarget) async -> Bool {

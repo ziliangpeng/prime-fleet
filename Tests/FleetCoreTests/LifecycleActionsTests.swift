@@ -169,7 +169,27 @@ private struct NoopSessionAttacher: SessionAttacher {
 // MARK: - Raw worker identity
 
 @Suite struct RetireWorkerTargetTests {
-    @Test(arguments: ["missingDepth", "noDurableID", "child", "unknownWorkerState", "duplicateLiveID"])
+    @Test(arguments: ["live", "draft"])
+    func verifiedWorkerDoesNotRequireMessagesOrAllOthersToBeReady(lifecycle: String) {
+        let target: JSONValue = .object([
+            "activeSessionId": .string("fake-live"),
+            "sessionId": .string("fake-durable"),
+            "workerState": .string("ready"), "lifecycle": .string(lifecycle), "rlmDepth": .int(0),
+        ])
+        func recovering(_ id: String) -> JSONValue {
+            .object(["id": .string(id), "sessionId": .string(""), "lifecycle": .string("recovering")])
+        }
+
+        #expect(RetireWorkerTarget.resolve(sessionId: "fake-durable", rows: [target]) == .live("fake-live"))
+        #expect(RetireWorkerTarget.resolve(sessionId: "fake-durable", rows: [recovering("fake-unrelated"), target])
+            == .live("fake-live"))
+        for id in ["fake-live", "fake-durable"] {
+            #expect(RetireWorkerTarget.resolve(sessionId: "fake-durable", rows: [target, recovering(id)])
+                == .unverified)
+        }
+    }
+
+    @Test(arguments: ["missingDepth", "noDurableID", "child", "unknownWorkerState", "startingWorker", "duplicateLiveID"])
     func malformedOrAmbiguousTargetIsNeverATarget(defect: String) {
         var row: [String: JSONValue] = [
             "activeSessionId": .string("fake-live"),
@@ -184,6 +204,7 @@ private struct NoopSessionAttacher: SessionAttacher {
             row["activeSessionId"] = .string("fake-durable")
         case "child": row["parentSessionId"] = .string("fake-parent")
         case "unknownWorkerState": row["workerState"] = .null
+        case "startingWorker": row["workerState"] = .string("starting")
         case "duplicateLiveID":
             var conflictingRow = row
             conflictingRow["sessionId"] = .string("fake-other-durable")
@@ -538,6 +559,37 @@ private struct NoopSessionAttacher: SessionAttacher {
         #expect(killer.kills() == ["live-alpha"])
         #expect(!vm.visibleEntries.contains { $0.key == "bot-alpha" })
         #expect((vm.lifecycleError == nil) == workerAlreadyStopped)
+    }
+
+    @Test func verifiedRetireClearsOnlyItsOwnStopWarning() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let lister = LifecycleSessionLister(sessions: onlineSessions())
+        let killer = FakeSessionKiller()
+        killer.setFailure(DaemonClient.ClientError.requestTimeout("kill"))
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: lister, killer: killer,
+            stateURL: dir.appendingPathComponent("state.json")
+        )
+        defer { vm.stop() }
+        await vm.refreshNow()
+        vm.requestRetireBot("bot-alpha")
+        await vm.confirmRetireBot(vm.pendingRetireBot)
+        let warning = try #require(vm.lifecycleError)
+
+        vm.requestRetireBot("bot-beta")
+        await vm.confirmRetireBot(vm.pendingRetireBot)
+        #expect(vm.retiredBots.contains { $0.name == "bot-beta" })
+        #expect(vm.lifecycleError == warning)
+
+        // A verified retry of the same bot may clear its own warning.
+        await vm.reinstateBot("bot-alpha")
+        killer.setFailure(nil)
+        vm.requestRetireBot("bot-alpha")
+        await vm.confirmRetireBot(vm.pendingRetireBot)
+        #expect(killer.kills() == ["live-alpha", "live-alpha"])
+        #expect(vm.lifecycleError == nil)
     }
 
     @Test func reinstatingABotBringsTheRowBack() async throws {
