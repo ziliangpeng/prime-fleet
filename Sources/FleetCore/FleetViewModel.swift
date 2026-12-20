@@ -571,6 +571,8 @@ public final class FleetViewModel {
     @ObservationIgnored private var continueAttachedAt: ContinuousClock.Instant?
     private var continueConflictAt: ContinuousClock.Instant?
     private var continueOfferID = UUID()
+    @ObservationIgnored private var continueRosterReceivedThrough: UInt64 = 0
+    @ObservationIgnored private var continueRosterReceivedOutOfOrder: Set<UInt64> = []
     private var continueFailure: ContinueFailure?
     private var continueOperation: ContinueOperation?
     private var continueListSample: ContinueListSample?
@@ -1480,7 +1482,7 @@ public final class FleetViewModel {
         let operation = ContinueOperation(failureID: failure.id)
         continueOperation = operation
         let generation = attachGeneration
-        let conflictAt = continueConflictAt
+        let offerRevision = continueOfferID
         let effort = agentEffort(for: entry)
         let model = EffortModel(entry.status)
         let modelRevision = modelSwitchEvidence[root.liveID]?.revision
@@ -1488,7 +1490,7 @@ public final class FleetViewModel {
 
         let validate: @MainActor @Sendable () throws -> SidebarEntry = { [weak self] in
             guard let self, !Task.isCancelled, self.attachGeneration == generation,
-                  self.continueConflictAt == conflictAt,
+                  self.continueOfferID == offerRevision,
                   self.continueOperation?.token == operation.token,
                   self.continueOperation?.phase == .claiming, self.continueFailure?.id == failure.id,
                   let current = self.continueTarget(root),
@@ -1516,7 +1518,7 @@ public final class FleetViewModel {
                         return false
                     }
                     guard let row = root.idleRow(in: sample.rows, scope: .liveOnly) else {
-                        noteContinueConflict(startedAt: sample.startedAt)
+                        noteContinueConflict()
                         return false
                     }
                     guard automaticThinkingWrites[root.liveID] == nil,
@@ -1604,9 +1606,8 @@ public final class FleetViewModel {
         sample.startedAt > failure.settledAt && (continueConflictAt.map { sample.startedAt > $0 } ?? true)
     }
 
-    private func noteContinueConflict(startedAt: ContinuousClock.Instant) {
-        guard continueConflictAt.map({ startedAt > $0 }) ?? true else { return }
-        continueConflictAt = startedAt
+    private func noteContinueConflict() {
+        continueConflictAt = .now
         continueOfferID = UUID()
         if let operation = continueOperation, operation.phase == .notSent {
             continueOperation = ContinueOperation(failureID: operation.failureID, phase: .notSent)
@@ -4884,21 +4885,33 @@ public final class FleetViewModel {
     @ObservationIgnored private var appliedRosterOrder: UInt64 = 0
     @ObservationIgnored private var appliedRosterRowOrder: UInt64 = 0
 
+    private func receiveContinueRoster(order: UInt64) -> Bool {
+        guard order > continueRosterReceivedThrough,
+              continueRosterReceivedOutOfOrder.insert(order).inserted else { return false }
+        // Compact the delivered prefix without confusing a first late
+        // response with a duplicate of one already observed.
+        while continueRosterReceivedOutOfOrder.remove(continueRosterReceivedThrough + 1) != nil {
+            continueRosterReceivedThrough += 1
+        }
+        return true
+    }
+
     private func observeContinueRoster(_ sample: ContinueListSample) {
-        // A superseded roster response can still expose work that a final read
-        // started before. A later idle sample does not erase that observation.
+        // A superseded reply can still expose newer-known conflicting work.
+        // Its application time, not its request start, fences earlier reads.
         guard let root = continueEpisode?.root, let boundAt = continueAttachedAt,
               sample.startedAt > boundAt else { return }
         if root.hasDifferentWorker(in: sample.rows, scope: .roster) {
             resetContinueAttachment()
         } else if root.idleRow(in: sample.rows, scope: .roster) == nil {
-            noteContinueConflict(startedAt: sample.startedAt)
+            noteContinueConflict()
         }
     }
 
     func applyRosterSnapshot(_ snapshot: RosterSnapshot) {
         hasLoadedRoster = true
-        if snapshot.failure == nil, let sample = snapshot.continueSample { observeContinueRoster(sample) }
+        let firstReceipt = snapshot.requestOrder.map(receiveContinueRoster(order:)) ?? false
+        if firstReceipt, snapshot.failure == nil, let sample = snapshot.continueSample { observeContinueRoster(sample) }
         if let order = snapshot.requestOrder {
             if order > appliedRosterOrder {
                 appliedRosterOrder = order

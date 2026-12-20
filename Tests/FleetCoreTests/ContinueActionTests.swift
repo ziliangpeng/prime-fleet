@@ -405,6 +405,79 @@ import Testing
         #expect(rig.vm.activateContinue(offered) == nil)
     }
 
+    @Test func lateBusyRosterResponseWithdrawsOfferUntilANewReadStarts() async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        let busyRow = RosterWork.busy.row
+        await rig.lister.setRows([busyRow, ContinueRig.beta])
+        let held = await rig.lister.holdNextRead()
+        let lateRead = Task { await rig.vm.refreshNow() }
+        await held.entered.wait()
+
+        // The later-started idle read returns before the held busy read.
+        await rig.lister.setRows([ContinueRig.root, ContinueRig.beta])
+        let earlyIdle = await rig.vm.refreshNow()
+        let original = rig.vm.selectedContinueAction
+        #expect(original?.status == .available)
+        await held.release.open()
+        let lateBusy = await lateRead.value
+        #expect(lateBusy.continueSample?.rows.first == busyRow)
+        let busyStartedAt = try #require(lateBusy.continueSample?.startedAt)
+        let earlyIdleStartedAt = try #require(earlyIdle.continueSample?.startedAt)
+        #expect(busyStartedAt < earlyIdleStartedAt)
+        #expect(rig.vm.selectedContinueAction == nil)
+
+        // A read started after receipt can recover, but not the captured action.
+        await rig.vm.refreshNow()
+        let renewed = try rig.availableAction()
+        #expect(renewed.id != original?.id)
+        rig.vm.applyRosterSnapshot(lateBusy) // Re-delivery, not another raw read.
+        #expect(rig.vm.selectedContinueAction == renewed)
+        let staleRequest = rig.vm.activateContinue(try #require(original))
+        #expect(staleRequest == nil)
+        if let staleRequest {
+            await rig.sender.releaseList.open()
+            await staleRequest.value
+        }
+        #expect(await rig.sender.continueWrites.isEmpty)
+    }
+
+    @Test func lateBusyRosterResponseFencesAnAlreadyStartedFinalIdleRead() async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        let busyRow = RosterWork.busy.row
+        await rig.lister.setRows([busyRow, ContinueRig.beta])
+        let held = await rig.lister.holdNextRead()
+        defer { Task { await held.release.open() } }
+        let lateRead = Task { await rig.vm.refreshNow() }
+        await held.entered.wait()
+
+        // A newer-started busy read sets a conflict; the ensuing idle read restores the offer.
+        let earlierBusy = await rig.vm.refreshNow()
+        #expect(earlierBusy.continueSample?.rows.first == busyRow)
+        await rig.lister.setRows([ContinueRig.root, ContinueRig.beta])
+        await rig.vm.refreshNow()
+        let offered = try rig.availableAction()
+        let request = try #require(rig.vm.activateContinue(offered))
+        await rig.sender.listEntered.wait()
+
+        // The oldest busy read now arrives while the final idle read is in flight.
+        await held.release.open()
+        let lateBusy = await lateRead.value
+        await rig.sender.releaseList.open()
+        await request.value
+        #expect(lateBusy.continueSample?.rows.first == busyRow)
+        let lateBusyStartedAt = try #require(lateBusy.continueSample?.startedAt)
+        let earlierBusyStartedAt = try #require(earlierBusy.continueSample?.startedAt)
+        #expect(lateBusyStartedAt < earlierBusyStartedAt)
+        #expect(await rig.sender.continueWrites.isEmpty)
+        #expect(rig.vm.activateContinue(offered) == nil)
+    }
+
     @Test func finalLiveOnlyListRejectsAnOtherwiseRecognizableSavedAlias() async throws {
         let saved = continueRoot([
             "activeSessionId": .string(wireDurableID), "lifecycle": .string("archived"),
@@ -607,18 +680,36 @@ private actor ContinueSwitchableSender: ContinueSessionSender {
 }
 
 actor ContinueTestLister: RawSessionLister {
+    struct HeldRead: Sendable {
+        let entered = RebirthTestSignal()
+        let release = ContinueLatch()
+    }
+
     private var rows: [JSONValue]
     private var wireLister: DaemonSessionLister?
+    private var nextHeldRead: HeldRead?
 
     init(rows: [JSONValue]) { self.rows = rows }
 
     func setRows(_ rows: [JSONValue]) { self.rows = rows }
     func useWireList(socketPath: String) { wireLister = DaemonSessionLister(socketPath: socketPath, listTimeout: 2) }
 
+    func holdNextRead() -> HeldRead {
+        let held = HeldRead()
+        nextHeldRead = held
+        return held
+    }
+
     func listSessions() async throws -> [DaemonSessionInfo] { try await listSessionRows().rows }
 
     func listSessionRows() async throws -> (rows: [DaemonSessionInfo], raw: [JSONValue]?) {
         if let wireLister { return try await wireLister.listSessionRows() }
+        let rows = self.rows
+        if let held = nextHeldRead {
+            nextHeldRead = nil
+            held.entered.signal()
+            await held.release.wait()
+        }
         return (rows.compactMap(DaemonSessionInfo.init(value:)), rows)
     }
 }

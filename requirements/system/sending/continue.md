@@ -35,9 +35,10 @@ Use the standard non-slash [Agent Effort](../agent-effort.md) prefix and preflig
 
 - Use successful raw daemon samples with their request start time, not cached sidebar projections,
   row names, or an absent working indicator. Presentation uses the roster cadence independently
-  of whether a FleetOS roster exists. Both reads must start after the terminal boundary and any
-  known conflicting read for the same attachment. A newer busy, queued or parked read invalidates
-  an outstanding claim even if a later idle read restores availability. Admission requires a
+  of whether a FleetOS roster exists. Both reads must start after the terminal boundary and the
+  receipt of the latest conflicting reply for the same attachment. A busy, queued or parked reply
+  invalidates an outstanding claim on first receipt even if its request started before an already
+  observed idle read. A duplicate delivery does not create another conflict. Admission requires a
   correlated explicit response with valid `data.sessions` after hello and preflight.
 - Require a unique ready exact root matching both ID axes and worker instance, explicit idle
   activity and false work flags, no compaction or quota parking, and complete empty action lanes
