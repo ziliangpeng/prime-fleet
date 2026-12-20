@@ -6,7 +6,7 @@ tracking, session-identity guards, and wake-then-send for offline rows.
 | | |
 |---|---|
 | Parent | [system](../system.md) |
-| Subpages | None |
+| Subpages | [Continue](sending/continue.md) |
 | Code | `FleetCore`: `SessionSender`, `FleetViewModel` |
 
 ## 1. Purpose and boundaries
@@ -15,7 +15,7 @@ tracking, session-identity guards, and wake-then-send for offline rows.
   provisional and live-only rekey of in-flight sends, rebirth isolation for send results,
   wake-then-send sequencing, and confirmed Rebirth request delivery (guarded prompt, busy
   predicate, post-handshake final admission, delivery-mode and online-only exceptions, duplicate
-  admission, and outcome phases).
+  admission, and outcome phases). The separate [Continue](sending/continue.md) action has its own admission contract.
 - Does not own: composer key bindings, draft input, and error-line UI →
   [ui/composer.md](../ui/composer.md); dwell wake state machine → [waking](waking.md); Agent Effort
   wire prefixing and pre-send thinking updates → [agent-effort](agent-effort.md); pending bubble
@@ -45,9 +45,10 @@ identity plus its own single-request guard (see Interactions).
 ### Wire command and mode
 
 - Send genuine user messages through the daemon's `prompt` command with `queueIfBusy: true` and
-  `streamingBehavior: steer`.
+  `streamingBehavior: steer` by default.
 - Composer sends, quick replies, and voice transcripts all send as `steer` (delivered into any
-  running turn).
+  running turn). [Rebirth](#rebirth-requests) and [Continue](sending/continue.md) are the two
+  explicit non-steering exceptions.
 - Messages arrive at the target as genuine user messages (`role: user` without an agent header),
   never as agent-to-agent messages.
 - For non-slash prompts, Agent Effort prefixing (`[agent-effort: interactive|balanced|deep]`) and
@@ -74,9 +75,9 @@ identity plus its own single-request guard (see Interactions).
   > report the blocker; do not improvise or roll back.
 
 - **Delivery mode and online-only exception.** A Rebirth request sends with `streamingBehavior:
-  followUp` and `queueIfBusy: true` — a narrow exception to the ordinary `steer` mode, for this
-  request only. If work starts after final admission, the request queues behind the running turn
-  instead of steering into it. The app path is online-only: Fleet issues no wake RPC and never
+  followUp` and `queueIfBusy: true` — a narrow exception to the ordinary `steer` mode; see also
+  [Continue](sending/continue.md). If work starts after final admission, the request queues behind
+  the running turn instead of steering into it. The app path is online-only: Fleet issues no wake RPC and never
   uses its wake-then-send path ([waking](waking.md)); a validation failure sends nothing. After
   local admission, external lifecycle changes can still race daemon routing: the daemon can
   rebind a stale live ID, auto-wake its saved session, or switch stores under the same live ID.

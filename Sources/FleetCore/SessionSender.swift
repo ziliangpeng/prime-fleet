@@ -171,6 +171,15 @@ protocol RebirthSessionSender: SessionSender {
                      admit: RebirthAdmission) async -> RebirthDeliveryOutcome
 }
 
+/// Like Rebirth, the validated caller must submit synchronously in its
+/// MainActor admission closure. Continue has its own eligibility policy.
+typealias ContinueAdmission = @MainActor @Sendable (ContinueListSample, _ dispatch: () -> Bool) -> Bool
+
+protocol ContinueSessionSender: SessionSender {
+    func sendContinue(activeSessionId: String, message: String,
+                      admit: ContinueAdmission) async -> RebirthDeliveryOutcome
+}
+
 struct MainPromptNotStarted: Error, CustomStringConvertible {
     let underlying: any Error
     var description: String { String(describing: underlying) }
@@ -201,7 +210,7 @@ private enum SideQuestionTransportError: Error, CustomStringConvertible {
 /// `socketPath` is given), opens a short-lived `DaemonClient`, and sends
 /// `prompt` (`streamingBehavior: followUp | steer`, `queueIfBusy: true`) or
 /// `create` (`sessionPath`) — matching the terminal UI.
-public struct DaemonSessionSender: RebirthSessionSender {
+public struct DaemonSessionSender: RebirthSessionSender, ContinueSessionSender {
     public let cliPath: String
     public let socketPath: String?
     public let handshakeTimeout: TimeInterval
@@ -231,6 +240,16 @@ public struct DaemonSessionSender: RebirthSessionSender {
     }
 
     public func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        try await sendPrompt(activeSessionId: activeSessionId, message: message, mode: mode, willDispatch: nil)
+    }
+
+    func sendObservingDispatch(activeSessionId: String, message: String, mode: SendMode,
+                               willDispatch: @escaping @MainActor @Sendable () -> Void) async throws {
+        try await sendPrompt(activeSessionId: activeSessionId, message: message, mode: mode, willDispatch: willDispatch)
+    }
+
+    private func sendPrompt(activeSessionId: String, message: String, mode: SendMode,
+                            willDispatch: (@MainActor @Sendable () -> Void)?) async throws {
         let client: DaemonClient
         do {
             client = try await connectClient()
@@ -239,6 +258,7 @@ public struct DaemonSessionSender: RebirthSessionSender {
         }
         defer { client.disconnect() }
         let behavior: StreamingBehavior = (mode == .steer) ? .steer : .followUp
+        if let willDispatch { await willDispatch() }
         let response = try await client.rawRequest(
             .prompt(activeSessionId: activeSessionId, message: message, behavior: behavior, queueIfBusy: true),
             timeout: requestTimeout
@@ -284,6 +304,42 @@ public struct DaemonSessionSender: RebirthSessionSender {
             return .preAdmission
         }
 
+        return await guardedFollowUp(on: client, activeSessionId: activeSessionId, message: message,
+                                     evidence: evidence, admit: admit)
+    }
+
+    func sendContinue(activeSessionId: String, message: String,
+                      admit: ContinueAdmission) async -> RebirthDeliveryOutcome {
+        let client: DaemonClient
+        do {
+            try Task.checkCancellation()
+            client = try await connectClient()
+        } catch {
+            return .preHandshake
+        }
+        defer { client.disconnect() }
+
+        let sample: ContinueListSample
+        do {
+            try Task.checkCancellation()
+            let startedAt = ContinuousClock.now
+            let response = try await client.listResponse(all: false, timeout: requestTimeout)
+            guard let rows = response.strictSessionRows, response.errorInfo == nil || response.errorInfo == .null
+            else { return .preAdmission }
+            sample = ContinueListSample(rows: rows, startedAt: startedAt)
+        } catch {
+            return .preAdmission
+        }
+
+        return await guardedFollowUp(on: client, activeSessionId: activeSessionId, message: message,
+                                     evidence: sample, requireStrictAcknowledgement: true, admit: admit)
+    }
+
+    private func guardedFollowUp<Evidence: Sendable>(
+        on client: DaemonClient, activeSessionId: String, message: String, evidence: Evidence,
+        requireStrictAcknowledgement: Bool = false,
+        admit: @MainActor @Sendable (Evidence, _ dispatch: () -> Bool) -> Bool
+    ) async -> RebirthDeliveryOutcome {
         let receipt = await MainActor.run {
             guard !Task.isCancelled else { return nil as DaemonClient.RequestReceipt? }
             var receipt: DaemonClient.RequestReceipt?
@@ -291,7 +347,7 @@ public struct DaemonSessionSender: RebirthSessionSender {
             _ = admit(evidence) {
                 guard !dispatchStarted else { return false }
                 dispatchStarted = true
-                receipt = try? client.dispatchRebirthPrompt(activeSessionId: activeSessionId, message: message)
+                receipt = try? client.dispatchFollowUpPrompt(activeSessionId: activeSessionId, message: message)
                 return receipt != nil
             }
             // Only the actual handoff determines whether a prompt might have
@@ -302,6 +358,12 @@ public struct DaemonSessionSender: RebirthSessionSender {
         guard let response = try? await client.waitForResponse(receipt, timeout: requestTimeout),
             response.isExplicitResponse, response.command == "prompt"
         else { return .postDispatchUnknown }
+        // Continue treats cancellation after handoff as uncertain, even if
+        // a refusal is readable concurrently. Rebirth keeps its policy.
+        if requireStrictAcknowledgement {
+            guard !Task.isCancelled, !response.success || response.errorInfo == nil || response.errorInfo == .null
+            else { return .postDispatchUnknown }
+        }
         if response.success { return .accepted }
         return Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId)
             ? .daemonRefusal : .postDispatchUnknown

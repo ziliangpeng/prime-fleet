@@ -15,7 +15,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
   and lifetime table, and strict Rebirth request identity proof (active roster identity plus a
   unique exact live root whose present canonical name is the captured Fleet name) with the
   durable-ID lifetime of a captured Rebirth confirmation, request, and error, and the alias
-  lifetime around that proof (saved-row aliases and the captured live alias).
+  lifetime around that proof (saved-row aliases and the captured live alias), and Continue attachment identity.
 - Does not own: `state.json` serialization → [persistence](persistence.md); send-completion
   tracking and provisional-to-durable send rekey mechanics → [sending](sending.md); Agent Effort
   provenance and conversion mechanics → [agent-effort](agent-effort.md); voice clip rekey →
@@ -38,6 +38,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 | Pending send and wake completion | Original session identity | Rekey only when the roster confirms the same session; never complete against a replacement. |
 | Session Agent Effort and provenance | Durable session ID (verified live alias where needed) | Automatic defaults, legacy values with unknown provenance, and pending writes stay with that session; rebirth starts with the new-bot default (Balanced). |
 | Voice clips and transcription | Original durable session ID | Persist clips and follow proven provisional rekeys; no automatic move to a reborn session. |
+| Continue evidence, claim and action status | Verified root attachment (durable, live, worker, cursor and local attachment identity) | In memory only for that attachment. Never transferred to a successor. |
 | Side thread and draft | Sidebar row plus session identity | Run-time only; no cross-rebirth reuse. |
 
 ## 3. States and transitions
@@ -48,6 +49,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 | Bot rename | Roster entry lists `previousNames` | Persisted records under an old name move to the new name across all bot tabs (`Bots`, `Long Running`, `Cron`). |
 | Bot tab reclassification | Roster labels change at runtime, moving an active bot across `Bots`, `Long Running`, and `Cron` | The in-memory composer draft follows the bot row; active session-scoped runtime work (in-flight sends, pending bubbles, send/wake state, active voice/side-question targets, unread state) follows only when `sessionId` matches (preserving rebirth isolation); persisted per-tab records stay independent per tab. |
 | Bot retirement | Roster marks bot retired | Persisted records of retired bots are kept (not deleted). |
+| Continue attachment boundary | Detach, reconnect, rebind, rekey, store or worker change, reopen, replacement, retirement, archive, or effective root/child navigation | Discard the existing evidence and any undispatched claim. Returning to the same row does not revive either. |
 | Provisional rekey | Roster confirms a newly created Sessions row under its durable session ID (or replaces a live-only row with a single durable row for the same live worker) | In-flight sends ([sending](sending.md)), Effort provenance ([agent-effort](agent-effort.md)), and voice clip metadata ([voice](voice.md)) move to the confirmed durable ID. |
 
 ## 4. Interactions and contracts
@@ -55,6 +57,11 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 - Bot identity is its name; switching sidebar lists preserves each list's own selection, pins,
   manual pinned order, and send times ([persistence](persistence.md)).
 - Main composer per-row drafts are kept in memory while the app runs ([ui/composer.md](../ui/composer.md)).
+
+### Continue attachment identity
+
+- A Continue attachment pins the verified durable and active session IDs, worker instance ID, local attachment identity, and raw attach cursor watermark and generation. Only an explicit root route with consistent route metadata and valid increasing cursors in that generation can supply evidence after the watermark. Selection names and inferred IDs are not proof.
+- Identity follows the canonical root while the attachment is unchanged. Merely presenting a Sessions alias in Bots or moving the same root between tabs cannot create a new action. Both live and durable axes must match when revalidating; ambiguities fail closed. A Continue-only binding failure discards the action's proof, without itself reattaching or resetting the ordinary transcript. [Sending](sending/continue.md) owns admission and outcomes.
 
 ### Rebirth request identity
 
@@ -92,6 +99,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 ## 5. Edge cases and invariants
 
+- Continue results belong to the original attachment only, not to another selection or a row that reuses its name.
 - Records of retired bots are kept so reinstatement or history preserves prior metadata.
 - Completion of session-scoped operations (sends, wakes, Rebirth requests) is never applied to a
   reborn replacement that happens to reuse the same bot row key.

@@ -60,7 +60,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [ui/sidebar/new-session.md](ui/sidebar/new-session.md) | `+` button, quick create, options sheet, error states |
 | [ui/sidebar/lifecycle-actions.md](ui/sidebar/lifecycle-actions.md) | Row action button, retire dialog, archive and Undo banner, recovery footers |
 | [ui/sidebar/quick-search.md](ui/sidebar/quick-search.md) | Cross-tab bot/session quick-search overlay, live matching, overlay keys, focus restoration |
-| [ui/conversation.md](ui/conversation.md) | Main pane header, body states, follow-the-bottom, history window |
+| [ui/conversation.md](ui/conversation.md) | Main pane header, body states, follow-the-bottom, history window, Continue control |
 | [ui/conversation/transcript.md](ui/conversation/transcript.md) | Transcript item types, pending bubbles, spawn line, timestamps, streaming indicator |
 | [ui/conversation/activity-trace.md](ui/conversation/activity-trace.md) | Collapsed activity groups, two disclosure levels, detail cards, accessibility |
 | [ui/conversation/markdown-and-media.md](ui/conversation/markdown-and-media.md) | Markdown elements, tables, inline SVG, local images, passive-media invariant |
@@ -83,10 +83,11 @@ when behaviour, architecture, protocol, or persistence changes.
 | [system/platform.md](system/platform.md) | Targets, build, test, signing, runtime paths and overrides |
 | [system/daemon-client.md](system/daemon-client.md) | Discovery and cache, connection, attach/detach, protocol baseline |
 | [system/roster.md](system/roster.md) | Bot and session classification, row state, row fields, refresh cadence, failure rule |
-| [system/identity.md](system/identity.md) | Keys per list, rebirth, rename, provisional rekey, identity and lifetime table |
+| [system/identity.md](system/identity.md) | Keys per list, rebirth, rename, provisional rekey, identity and lifetime table, Continue attachment identity |
 | [system/persistence.md](system/persistence.md) | `state.json` schema, defaults, migration, atomic writes |
-| [system/conversation-model.md](system/conversation-model.md) | Snapshot and live events to transcript items, effort-line stripping, spawn line sources |
+| [system/conversation-model.md](system/conversation-model.md) | Snapshot and live events to transcript items, effort-line stripping, spawn line sources, Continue failure evidence |
 | [system/sending.md](system/sending.md) | Wire command, send mode, pending tracking, identity rules, wake-then-send, rebirth request delivery |
+| [system/sending/continue.md](system/sending/continue.md) | Continue prompt, sampled-idle and local-work admission, outcomes |
 | [system/waking.md](system/waking.md) | Dwell wake state machine, wake path, failure rule |
 | [system/session-lifecycle.md](system/session-lifecycle.md) | Create, retire, reinstate, archive, restore; the single roster write |
 | [system/session-controls.md](system/session-controls.md) | Model and thinking switch policy, stats, heartbeats, command catalog |

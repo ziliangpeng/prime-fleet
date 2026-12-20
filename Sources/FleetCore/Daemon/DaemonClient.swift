@@ -305,10 +305,10 @@ public final class DaemonClient: @unchecked Sendable {
     }
 
     /// A roster refresh keeps its ordinary projection even when the raw
-    /// response cannot establish strict Rebirth proof. Admission uses only
-    /// the strict rows, never the permissive fallback.
-    func listResponse(timeout: TimeInterval) async throws -> DaemonResponse {
-        let response = try await rawRequest(.list(all: true), timeout: timeout)
+    /// response cannot establish strict proof. Guarded sends use only strict
+    /// rows, never the permissive fallback; Continue requests live rows only.
+    func listResponse(all: Bool = true, timeout: TimeInterval) async throws -> DaemonResponse {
+        let response = try await rawRequest(.list(all: all), timeout: timeout)
         guard response.success else { throw ClientError.daemonRefusal(response.command, response.error) }
         return response
     }
@@ -587,7 +587,7 @@ public final class DaemonClient: @unchecked Sendable {
     /// encoding and submission are one handoff; the socket write itself stays
     /// off MainActor. The returned receipt can only await, not start, a prompt.
     @MainActor
-    func dispatchRebirthPrompt(activeSessionId: String, message: String) throws -> RequestReceipt {
+    func dispatchFollowUpPrompt(activeSessionId: String, message: String) throws -> RequestReceipt {
         try Task.checkCancellation()
         let request = try register(.prompt(
             activeSessionId: activeSessionId, message: message, behavior: .followUp, queueIfBusy: true

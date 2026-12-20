@@ -10,8 +10,9 @@ Cross-cutting rules that apply across the whole app and have no single component
   ([system/waking.md](system/waking.md)) do not read contents. The sole roster file write is Retire /
   Reinstate on `fleet.json` ([system/session-lifecycle.md](system/session-lifecycle.md)).
 - **User-initiated sends:** send only in response to a user action (typed submission, quick reply,
-  stopping and sending a voice recording, retrying its transcription, or explicitly confirming a
-  Rebirth request dialog — [system/sending.md](system/sending.md)). Wake, attach, and roster
+  stopping and sending a voice recording, retrying its transcription, explicitly confirming a
+  [Rebirth request](system/sending.md#rebirth-requests), or explicitly activating
+  [Continue](system/sending/continue.md)). Wake, attach, and roster
   refresh do not send messages by themselves.
 - **Paths:** no absolute or user-specific path is ever hard-coded.
 - **Permissions (Engineering invariant):** routine build, launch, and chat do not require

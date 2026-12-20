@@ -589,6 +589,11 @@ struct RebirthEvidence: Equatable, Sendable {
 }
 
 /// What one refresh produced, and what went wrong if anything did.
+struct ContinueListSample: Equatable, Sendable {
+    let rows: [JSONValue]
+    let startedAt: ContinuousClock.Instant
+}
+
 public struct RosterSnapshot: Equatable, Sendable {
     public let bots: [SidebarEntry]
     /// Non-bot root sessions for the Sessions sidebar list (#24).
@@ -603,6 +608,7 @@ public struct RosterSnapshot: Equatable, Sendable {
     public let rawSessions: [DaemonSessionInfo]
     /// Safety evidence from this refresh only, never from a last-good fallback.
     var rebirthEvidence: RebirthEvidence?
+    var continueSample: ContinueListSample?
     /// An idle list started before attached work was observed cannot supersede it.
     var rebirthListStartedAt: ContinuousClock.Instant?
     /// Renames the current roster implies (requirements/system/identity.md); the caller migrates its
@@ -737,6 +743,9 @@ public final class RosterService: @unchecked Sendable {
             fetchedAt: Date(),
             rebornBotNames: Set(entries.lazy.filter { $0.isActive && !$0.previousSessionIds.isEmpty }.map(\.name))
         )
+        if let daemonRows {
+            snapshot.continueSample = ContinueListSample(rows: daemonRows, startedAt: listStartedAt)
+        }
         if let fleetRows = fleet?.rows, let daemonRows {
             snapshot.rebirthEvidence = RebirthEvidence(fleetRows: fleetRows, daemonRows: daemonRows)
             snapshot.rebirthListStartedAt = listStartedAt

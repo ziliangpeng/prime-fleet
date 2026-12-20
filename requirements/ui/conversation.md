@@ -10,7 +10,8 @@ The main content pane displaying the selected root session's header, transcript 
 
 ## 1. Purpose and boundaries
 
-- Owns: main conversation header layout, conversation body states (transcript, dwell countdown, waking, wake failure), history expansion (**Show earlier messages**), and follow-the-bottom / **New messages** behavior.
+- Owns: main conversation header layout, conversation body states (transcript, dwell countdown, waking, wake failure), history expansion (**Show earlier messages**), follow-the-bottom / **New messages** behavior,
+  and the root transcript's **Continue** control.
 - Does not own: transcript item types, pending bubbles, spawn lines, and gutter timestamps → [Transcript](conversation/transcript.md).
 - Does not own: collapsed tool/thinking activity groups → [Activity trace](conversation/activity-trace.md).
 - Does not own: Markdown, tables, SVG, and local images → [Markdown and media](conversation/markdown-and-media.md).
@@ -29,6 +30,7 @@ The main content pane displaying the selected root session's header, transcript 
 |                                                          |
 |  Transcript items  OR  Wake countdown / Waking… / Error  |  Body
 |                                                          |
+|  [ Continue ] (when available)                          |  Transcript tail
 |                      [ New messages ]                    |  Jump-to-bottom pill (when scrolled up)
 +----------------------------------------------------------+
 |  Inline BTW card (when visible)                          |  (side-questions.md)
@@ -40,6 +42,7 @@ The main content pane displaying the selected root session's header, transcript 
 - **Header**: monochrome header with understated metadata ([Visual design](visual-design.md)). When the sidebar is hidden, the `sidebar.left` toggle button appears at the leading edge of the header, including when nothing is selected ([UI architecture](../ui.md)). The pin button is shown only when the selected row can be pinned in its current tab ([Sidebar](sidebar.md)).
 - **History expander**: **Show earlier messages** expands the rendered history window, including history before context compactions.
 - **Body**: renders either the session's transcript ([Transcript](conversation/transcript.md)) or a wake note when offline with no loaded history.
+- **Continue**: a native button at the main root transcript tail, after the latest failed output and above the composer. It is not a per-error or composer control. See [failure evidence](../system/conversation-model.md#continue-failure-evidence) and [sending](../system/sending/continue.md).
 - **Follow control**: **New messages** appears when the user has scrolled up and new output arrives, returning to the bottom without forcing the user away from what they are reading.
 
 ## 3. States and transitions
@@ -52,6 +55,9 @@ The main content pane displaying the selected root session's header, transcript 
 | Dwell countdown | Offline row selected and dwelling ([Waking](../system/waking.md)) | Shows live countdown note (`Waking in 1 s…`, the dwell's remaining seconds); replaces the transcript while offline with no loaded history | Dwell completes, is cancelled, or row comes online |
 | Waking | Wake in progress ([Waking](../system/waking.md)) | Shows `Waking…` | Wake succeeds and attaches, or wake fails |
 | Wake failed | Wake returns an error | Shows error note in the conversation area with a **Retry** button | User clicks **Retry** (wakes immediately) or selects another row |
+| Continue available | Sending presents an eligible action | Shows **Continue** without replacing the selectable error | Explicit activation or eligibility loss |
+| Continue pending | Activation was claimed | Shows a disabled **Continue** | Delivery outcome or identity change |
+| Continue result | Known non-delivery or uncertain delivery | Shows **Not sent** or **Delivery could not be confirmed** at the tail; the latter has no retry action | New episode or identity change |
 | Subagent child view | A child node is selected in the subagent tree | Main pane is replaced by [Subagent view](conversation/subagent-view.md) | User returns to root or switches sidebar row |
 
 ## 4. Interactions and contracts
@@ -62,9 +68,11 @@ The main content pane displaying the selected root session's header, transcript 
 | Scroll up | Transcript is following bottom | Pauses auto-follow so new output does not pull the viewport away |
 | Click **New messages** | Scrolled up with new output | Scrolls to the latest messages and resumes following bottom |
 | Click **Retry** | Wake failed | Starts the wake immediately without waiting for a dwell |
+| Activate **Continue** | The native button is available | Claims that action; does not touch the draft |
 
 ## 5. Edge cases and invariants
 
+- **Continue is distinct from wake Retry**: no Continue in wake-only or read-only child views. No new shortcut or change to follow behavior or the keyboard focus cycle. Focus, hover, and view changes do not activate the button.
 - **Pre-compaction history**: the transcript includes history before context compactions, accessible via **Show earlier messages**.
 - **Wake failure and manual-wake rules**: no auto-retry, dwell-restart rules, and the absence of manual wake controls are owned by [Waking](../system/waking.md).
 - **Voice clip visibility during load**: holding saved voice clips back until history loads is owned by [Voice](../system/voice.md); the wake countdown replaces the transcript body while offline with no loaded history.

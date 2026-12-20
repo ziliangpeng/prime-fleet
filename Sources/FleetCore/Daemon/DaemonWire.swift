@@ -320,6 +320,7 @@ public struct DaemonEventFrame: Equatable, Sendable {
     public var type: String
     public var value: JSONValue
     var receivedAt: ContinuousClock.Instant = .now
+    var firstCollapsedSequence: UInt64?
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.type == rhs.type && lhs.value == rhs.value
@@ -344,8 +345,8 @@ public struct DaemonEventFrame: Equatable, Sendable {
     /// `meta.cursor.sequence`), for reconnect cursors.
     public var eventSequence: UInt64? {
         guard let meta = value["meta"] else { return nil }
-        return meta["sequence"]?.intValue.map(UInt64.init)
-            ?? meta["cursor"]?["sequence"]?.intValue.map(UInt64.init)
+        return meta["sequence"]?.intValue.flatMap(UInt64.init(exactly:))
+            ?? meta["cursor"]?["sequence"]?.intValue.flatMap(UInt64.init(exactly:))
     }
 
     public var eventGeneration: String? { value["meta"]?["cursor"]?["generation"]?.stringValue }
@@ -543,7 +544,7 @@ public struct SnapshotAssembler: Sendable {
             let orderedMessages = chunksByIndex.keys.sorted().flatMap { chunksByIndex[$0] ?? [] }
                 + unindexedChunks.flatMap { $0 }
             let lastSeq = (end.value["lastEventSequence"] ?? data["lastEventSequence"])?
-                .intValue.map(UInt64.init)
+                .intValue.flatMap(UInt64.init(exactly:))
             let lastGen = (end.value["lastEventCursor"]?["generation"]
                 ?? data["lastEventCursor"]?["generation"])?.stringValue
             let chunkCount = Int(
@@ -565,7 +566,7 @@ public struct SnapshotAssembler: Sendable {
         let inlineMessages = snapshotHeader["messages"]?.arrayValue
             ?? data["messages"]?.arrayValue
             ?? []
-        let lastSeq = data["lastEventSequence"]?.intValue.map(UInt64.init)
+        let lastSeq = data["lastEventSequence"]?.intValue.flatMap(UInt64.init(exactly:))
         let lastGen = data["lastEventCursor"]?["generation"]?.stringValue
         var snapshot = DaemonSnapshot(
             activeSessionId: sessionId, sessionFile: sessionFile, snapshot: snapshotHeader,

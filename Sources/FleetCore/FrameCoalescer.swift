@@ -32,6 +32,7 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
     private var flushScheduled = false
     private var isFlushing = false
     private var disconnectNoted = false
+    private var strictCollapse: (@Sendable (DaemonEventFrame, DaemonEventFrame) -> Bool)?
     private var flushCount = 0
     private var deliveredFrameCount = 0
     private let deliver: @MainActor @Sendable (DaemonEventFrame, ContinuousClock.Instant, Int) -> Void
@@ -50,6 +51,11 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
     ) {
         self.deliver = deliverMeasured
         self.collapsible = collapsible
+    }
+
+    /// Install stricter validation before a verified attachment starts delivering its events.
+    func requireStrictCollapse(_ rule: @escaping @Sendable (DaemonEventFrame, DaemonEventFrame) -> Bool) {
+        lock.withLock { strictCollapse = rule }
     }
 
     // Record a callback before its MainActor disconnect handler is queued.
@@ -82,8 +88,12 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
     /// buffered one, it replaces it (order kept, older equivalent dropped).
     func enqueue(_ frame: DaemonEventFrame) {
         let scheduleFlush = lock.withLock {
-            if let last = bufferedFrames.indices.last, collapsible(bufferedFrames[last].frame, frame) {
-                bufferedFrames[last].frame = frame
+            if let last = bufferedFrames.indices.last,
+               (strictCollapse ?? collapsible)(bufferedFrames[last].frame, frame) {
+                var newest = frame
+                let prior = bufferedFrames[last].frame
+                newest.firstCollapsedSequence = prior.firstCollapsedSequence ?? prior.eventSequence
+                bufferedFrames[last].frame = newest
                 bufferedFrames[last].dropped += 1
             } else {
                 bufferedFrames.append(BufferedFrame(frame: frame, firstReceipt: frame.receivedAt))
