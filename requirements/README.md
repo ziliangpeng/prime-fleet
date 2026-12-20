@@ -74,6 +74,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [ui/inspector/subagent-tree.md](ui/inspector/subagent-tree.md) | Subagent tree rows, header counts, quiet-children disclosure, filter, tree keys |
 | [ui/keyboard.md](ui/keyboard.md) | Global shortcut registry, menus, focus cycle, Esc precedence |
 | [ui/visual-design.md](ui/visual-design.md) | Palette, status color language, tints, motion, media canvas, icon |
+| [ui/design-decisions.md](ui/design-decisions.md) | Record of explicitly chosen UI design options (links only; owns no rules) |
 
 ### System (`system/`)
 
