@@ -4899,8 +4899,13 @@ public final class FleetViewModel {
     private func observeContinueRoster(_ sample: ContinueListSample) {
         // A superseded reply can still expose newer-known conflicting work.
         // Its application time, not its request start, fences earlier reads.
-        guard let root = continueEpisode?.root, let boundAt = continueAttachedAt,
-              sample.startedAt > boundAt else { return }
+        guard let root = continueEpisode?.root, let boundAt = continueAttachedAt else { return }
+        // Pre-attachment reads cannot prove idle or replace the binding, but
+        // known work on the exact bound worker still fences an ongoing claim.
+        guard sample.startedAt > boundAt else {
+            if root.hasKnownWorkOnAttachedWorker(in: sample.rows) { noteContinueConflict() }
+            return
+        }
         if root.hasDifferentWorker(in: sample.rows, scope: .roster) {
             resetContinueAttachment()
         } else if root.idleRow(in: sample.rows, scope: .roster) == nil {

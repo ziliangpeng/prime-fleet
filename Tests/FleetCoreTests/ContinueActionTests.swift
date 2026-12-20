@@ -478,6 +478,44 @@ import Testing
         #expect(rig.vm.activateContinue(offered) == nil)
     }
 
+    @Test(arguments: [false, true])
+    func latePreAttachmentBusyReplyOnlyFencesTheMatchingWorker(_ matchingWorker: Bool) async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        let busyRow = continueRoot([
+            "activity": .string("working"), "isSessionActive": .bool(true),
+            "workerInstanceId": matchingWorker ? ContinueRig.root["workerInstanceId"] : .string("fake-predecessor"),
+        ])
+        await rig.lister.setRows([busyRow, ContinueRig.beta])
+        let held = await rig.lister.holdNextRead()
+        defer { Task { await held.release.open() } }
+        let preAttachmentRead = Task { await rig.vm.refreshNow() }
+        await held.entered.wait()
+        #expect(rig.attach.rootAttachmentCount == 0)
+
+        await rig.lister.setRows([ContinueRig.root, ContinueRig.beta])
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let offered = try rig.availableAction()
+        let request = try #require(rig.vm.activateContinue(offered))
+        await rig.sender.listEntered.wait()
+
+        await held.release.open()
+        let late = await preAttachmentRead.value
+        #expect(late.continueSample?.rows.first == busyRow)
+        await rig.sender.releaseList.open()
+        await request.value
+        #expect(await rig.sender.continueWrites.count == (matchingWorker ? 0 : 1))
+        #expect(rig.attach.rootAttachmentCount == 1)
+        if matchingWorker {
+            // The conflict is a veto, not a reason to reset the bound root.
+            await rig.vm.refreshNow()
+            #expect(rig.vm.selectedContinueAction?.canActivate == true)
+            #expect(rig.vm.activateContinue(offered) == nil)
+        }
+    }
+
     @Test func finalLiveOnlyListRejectsAnOtherwiseRecognizableSavedAlias() async throws {
         let saved = continueRoot([
             "activeSessionId": .string(wireDurableID), "lifecycle": .string("archived"),

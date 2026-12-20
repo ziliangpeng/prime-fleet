@@ -54,12 +54,14 @@ struct ContinueRoot: Equatable, Sendable {
 
     enum ListScope { case roster, liveOnly }
 
+    private static let workFlags = ["isSessionActive", "isStreaming", "isCompacting", "isBashRunning",
+                                    "isRunningTools", "hasRunningSubagents", "isQuotaParked"]
+
     func idleRow(in rows: [JSONValue], scope: ListScope) -> JSONValue? {
         guard let row = readyRow(in: rows, scope: scope), row["workerInstanceId"] == .string(workerID),
               row["activity"] == .string("idle"), row["unfinishedActionCount"] == .int(0),
               ["statusLabel", "taskState", "streamingMessage"].allSatisfy({ row[$0] == nil || row[$0] == .null }),
-              ["isSessionActive", "isStreaming", "isCompacting", "isBashRunning", "isRunningTools",
-               "hasRunningSubagents", "isQuotaParked"].allSatisfy({ row[$0] == .bool(false) }),
+              Self.workFlags.allSatisfy({ row[$0] == .bool(false) }),
               Self.actionsAreIdle(row["sessionActions"])
         else { return nil }
         return row
@@ -68,6 +70,24 @@ struct ContinueRoot: Equatable, Sendable {
     func hasDifferentWorker(in rows: [JSONValue], scope: ListScope) -> Bool {
         guard let row = readyRow(in: rows, scope: scope) else { return false }
         return row["workerInstanceId"] != .string(workerID)
+    }
+
+    func hasKnownWorkOnAttachedWorker(in rows: [JSONValue]) -> Bool {
+        guard let row = readyRow(in: rows, scope: .roster), row["workerInstanceId"] == .string(workerID)
+        else { return false }
+        let actions = row["sessionActions"]
+        return row["activity"] == .string("working")
+            || Self.workFlags.contains { row[$0] == .bool(true) }
+            || Self.isPositiveCount(row["unfinishedActionCount"])
+            || Self.isPositiveCount(actions?["queuedCount"])
+            || actions?["steering"]?.arrayValue?.isEmpty == false
+            || actions?["followUps"]?.arrayValue?.isEmpty == false
+            || actions?["active"]?.objectValue != nil
+    }
+
+    private static func isPositiveCount(_ value: JSONValue?) -> Bool {
+        guard case let .int(count) = value else { return false }
+        return count > 0
     }
 
     fileprivate static func actionsAreIdle(_ value: JSONValue?) -> Bool {

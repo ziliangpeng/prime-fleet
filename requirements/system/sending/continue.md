@@ -38,8 +38,10 @@ Use the standard non-slash [Agent Effort](../agent-effort.md) prefix and preflig
   of whether a FleetOS roster exists. Both reads must start after the terminal boundary and the
   receipt of the latest conflicting reply for the same attachment. A busy, queued or parked reply
   invalidates an outstanding claim on first receipt even if its request started before an already
-  observed idle read. A duplicate delivery does not create another conflict. Admission requires a
-  correlated explicit response with valid `data.sessions` after hello and preflight.
+  observed idle read. A reply to a request started before attach cannot prove idle or replace the
+  binding, but explicit work on the exact bound worker still vetoes. A duplicate delivery does
+  not create another conflict. Admission requires a correlated explicit response with valid
+  `data.sessions` after hello and preflight.
 - Require a unique ready exact root matching both ID axes and worker instance, explicit idle
   activity and false work flags, no compaction or quota parking, and complete empty action lanes
   with no active action. Only the roster read may ignore a recognizable saved alias that does not
