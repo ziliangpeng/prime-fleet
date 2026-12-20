@@ -19,4 +19,4 @@ This is a record page, not a component page: it uses no component template and o
 
 ## Rebirth button look
 
-The product owner chose mockup C for the Rebirth button: a quiet chip beside the `ctx` item that turns amber at high context. The behaviour (placement, color tokens, threshold, which rows offer it, confirmation, sending) is owned by [Status line](status-line.md), [Identity](../system/identity.md) and [Sending](../system/sending.md); this page only records the choice.
+The product owner chose mockup C for the Rebirth button. Its appearance and behaviour are owned by [Status line](status-line.md), [Identity](../system/identity.md) and [Sending](../system/sending.md); this page only records the choice.
