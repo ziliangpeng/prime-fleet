@@ -324,13 +324,13 @@ public enum MarkdownParser {
         return .image(alt: String(text[alt]), source: String(text[source]))
     }
 
-    private struct FenceOpen {
+    struct FenceOpen {
         let char: Character
         let length: Int
         let language: String?
     }
 
-    private static func parseFenceOpen(_ line: String) -> FenceOpen? {
+    static func parseFenceOpen(_ line: String) -> FenceOpen? {
         let (indent, rest) = stripLeadingSpaces(line, maxCount: 3)
         guard indent <= 3, let first = rest.first, first == "`" || first == "~" else {
             return nil
@@ -351,7 +351,7 @@ public enum MarkdownParser {
         return FenceOpen(char: first, length: count, language: language)
     }
 
-    private static func isFenceClose(_ line: String, char: Character, minLength: Int) -> Bool {
+    static func isFenceClose(_ line: String, char: Character, minLength: Int) -> Bool {
         let (indent, rest) = stripLeadingSpaces(line, maxCount: 3)
         guard indent <= 3 else { return false }
         var count = 0

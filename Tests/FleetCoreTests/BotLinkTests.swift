@@ -104,7 +104,7 @@ import Testing
             .bulletList([.init(text: "Ask @bot-beta")]),
             .codeBlock(language: "text", code: "  @bot-alpha"),
             .bulletList([.init(text: "Next @a")]),
-        ], ["bot-beta", "a"]),
+        ], ["bot-beta"]),
         ("- Ask @bot-beta\n\n      - @bot-alpha", [
             .bulletList([.init(text: "Ask @bot-beta")]),
             .bulletList([.init(text: "@bot-alpha")]),
@@ -139,6 +139,47 @@ import Testing
             .blockquote([.codeBlock(language: "text", code: "@bot-alpha")]),
             .paragraph("Outside @a"),
         ], []),
+        ("- Item @bot-beta\n  ```text\n  inside @bot-alpha\n```\nalso inside @bot-alpha\n```\nOutside @bot-beta", [
+            .bulletList([.init(text: "Item @bot-beta")]),
+            .codeBlock(language: "text", code: "  inside @bot-alpha"),
+            .paragraph("also inside @bot-alpha"),
+            .codeBlock(language: nil, code: "Outside @bot-beta"),
+        ], ["bot-beta"]),
+        ("- Item @bot-beta\n  ~~~text\n  inside @bot-alpha\n~~~\nalso inside @bot-alpha\n~~~\nOutside @bot-beta", [
+            .bulletList([.init(text: "Item @bot-beta")]),
+            .codeBlock(language: "text", code: "  inside @bot-alpha"),
+            .paragraph("also inside @bot-alpha"),
+            .codeBlock(language: nil, code: "Outside @bot-beta"),
+        ], ["bot-beta"]),
+        ("1. Item @bot-beta\n   ```text\n   inside @bot-alpha\n```\nalso inside @bot-alpha\n```\nOutside @bot-beta", [
+            .numberedList([.init(number: 1, text: "Item @bot-beta")]),
+            .codeBlock(language: "text", code: "   inside @bot-alpha"),
+            .paragraph("also inside @bot-alpha"),
+            .codeBlock(language: nil, code: "Outside @bot-beta"),
+        ], ["bot-beta"]),
+        ("> Quote @bot-beta\n> ~~~text\n> inside @bot-alpha\n~~~\nalso inside @bot-alpha\n~~~\nOutside @bot-beta", [
+            .blockquote([.paragraph("Quote @bot-beta"), .codeBlock(language: "text", code: "inside @bot-alpha")]),
+            .codeBlock(language: nil, code: "also inside @bot-alpha"),
+            .paragraph("Outside @bot-beta"),
+        ], []),
+        ("```text\ninside @bot-alpha\n```\nOutside @bot-beta", [
+            .codeBlock(language: "text", code: "inside @bot-alpha"), .paragraph("Outside @bot-beta"),
+        ], ["bot-beta"]),
+        ("   ```text\n   inside @bot-alpha\n   ```\nOutside @bot-beta", [
+            .codeBlock(language: "text", code: "   inside @bot-alpha"), .paragraph("Outside @bot-beta"),
+        ], []),
+        ("``` printf @bot-alpha ``` and @bot-beta\n\nOutside @bot-beta", [
+            .paragraph("``` printf @bot-alpha ``` and @bot-beta"), .paragraph("Outside @bot-beta"),
+        ], ["bot-beta", "bot-beta"]),
+        ("- ``` printf @bot-alpha ``` and @bot-beta\n\nOutside @bot-beta", [
+            .bulletList([.init(text: "``` printf @bot-alpha ``` and @bot-beta")]), .paragraph("Outside @bot-beta"),
+        ], ["bot-beta", "bot-beta"]),
+        ("> ``` printf @bot-alpha ``` and @bot-beta\n\nOutside @bot-beta", [
+            .blockquote([.paragraph("``` printf @bot-alpha ``` and @bot-beta")]), .paragraph("Outside @bot-beta"),
+        ], ["bot-beta", "bot-beta"]),
+        ("<pre><code>See @bot-alpha</code></pre> <code>See @bot-beta</code> <!-- Ask @a -->", [
+            .paragraph("<pre><code>See @bot-alpha</code></pre> <code>See @bot-beta</code> <!-- Ask @a -->"),
+        ], ["bot-alpha", "bot-beta", "a"]),
         ("- Parent\n\n    - @bot-beta", [
             .bulletList([.init(text: "Parent")]),
             .bulletList([.init(text: "@bot-beta")]),

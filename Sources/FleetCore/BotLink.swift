@@ -275,9 +275,15 @@ public struct MarkdownLinkGuards: Equatable, Sendable {
                 blocked.insert(i)
                 continue
             }
-            // A recognized top-level code block has no inline slots. Its fence
-            // does not interfere with later blocks.
-            if case .codeBlock = blocks[i] { continue }
+            if case .codeBlock = blocks[i] {
+                // The renderer can consume an indented fence as root code even
+                // when it belongs to a list. Only trust a proven root fence.
+                if let start = range.first, Self.classify(lines[start]) == .fence,
+                   !Self.isClosedRootFence(lines[range]) {
+                    uncertainFence = true
+                }
+                continue
+            }
 
             var codeLike = false
             var hasFence = false
@@ -300,6 +306,13 @@ public struct MarkdownLinkGuards: Equatable, Sendable {
         self.blocked = blocked
     }
 
+    private static func isClosedRootFence(_ lines: ArraySlice<String>) -> Bool {
+        guard lines.count > 1,
+              let first = lines.first, first.first == "`" || first.first == "~",
+              let opener = MarkdownParser.parseFenceOpen(first), let last = lines.last else { return false }
+        return MarkdownParser.isFenceClose(last, char: opener.char, minLength: opener.length)
+    }
+
     private enum LineKind { case clean, indent, fence }
 
     private static func classify(_ line: String) -> LineKind {
@@ -311,7 +324,8 @@ public struct MarkdownLinkGuards: Equatable, Sendable {
             let first = rest.drop(while: { $0 == " " || $0 == "\t" })
             let whitespace = rest[..<first.startIndex]
             if whitespace.count >= 4 || whitespace.contains("\t") { indented = true }
-            if first.hasPrefix("```") || first.hasPrefix("~~~") { return .fence }
+            if (first.hasPrefix("```") || first.hasPrefix("~~~")),
+               MarkdownParser.parseFenceOpen(String(first)) != nil { return .fence }
             guard let marker = first.first else { break }
             if marker == ">" {
                 rest = first.dropFirst()
