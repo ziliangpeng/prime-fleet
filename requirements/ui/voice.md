@@ -6,7 +6,7 @@ The composer's multi-clip toggle, Mic / Stop control, recording strip, unsent-cl
 |---|---|
 | Parent | [UI architecture](../ui.md) |
 | Subpages | None |
-| Code | `PrimeFleet`: `QuietInstrumentComposer`, `QuietInstrumentConversation`, `SideQuestionView`, `App`, `VoiceClipPlayer`, `VoiceClipTranscriptionStatus`; `FleetCore`: `VoiceInput`, `VoiceClipStore`, `FleetViewModel` |
+| Code | `PrimeFleet`: `QuietInstrumentComposer`, `QuietInstrumentConversation`, `SideQuestionView`, `App`, `VoiceClipPlayer`, `VoiceClipTranscriptionStatus`; `FleetCore`: `VoiceInput`, `VoiceClipStore`, `FleetViewModel`, `UnsentVoiceClipsPresentation` |
 
 ## 1. Purpose and boundaries
 
@@ -19,9 +19,11 @@ The composer's multi-clip toggle, Mic / Stop control, recording strip, unsent-cl
 ## 2. Model
 
 ```
-Unsent clips bar (shown when session has unsent multi-clip drafts, not in inline BTW):
+Unsent clips bar (shown when the selected session has unsent clips, not in inline BTW):
 +-------------------------------------------------------------------+
-| [Multi-clip]  2 unsent voice clips ready         [Send 2 clips]   |
+| [Unsent]  1 unsent voice clip ready                 [Send clip]   |
+| [▶]  8.4s   3d  Saved transcript preview                          |
+| [⏸]  6.0s   5m  Failed [Retry]                                    |
 +-------------------------------------------------------------------+
 
 Composer slot (idle):            [Multi] [Mic] [OK] [Send]
@@ -45,7 +47,8 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
 - **Multi-clip toggle (`Multi`)**: compact composer toggle next to Mic (hidden in inline BTW mode and while recording to BTW). Off by default (single-clip auto-send); when on, main-conversation recordings save as unsent clip drafts instead of auto-sending. It stays visible and usable during a main recording: switching it mid-recording decides the disposition of the clip in flight when Stop is pressed.
 - **Composer voice slot**: displays Mic when idle and swaps in place to a visible **Stop** control while recording; its tooltip reflects auto-send (single-clip / BTW) vs keeping an unsent clip (multi-clip), matching the `File` menu item ([Keyboard](keyboard.md)).
 - **Recording strip**: shown during an active recording; indicates whether the recording routes to `Main`, `Multi-clip (unsent)`, or `BTW` (`Cmd+B`).
-- **Unsent-clips bar**: compact bar above the composer card when the selected session has unsent multi-clip drafts (hidden in inline BTW mode). Shows the unsent count/transcription status and an explicit **Send clip** / **Send N clips** button.
+- **Unsent-clips bar**: compact card above the main composer when the selected session has unsent clips (hidden in inline BTW mode). The `Unsent` badge describes the clips, independent of the `Multi` toggle. The header shows unsent count/transcription status and an explicit **Send clip** / **Send N clips** button. The rows follow the [voice system's recording order](../system/voice.md#transcription-delivery) and each has Play/Pause, total duration, and a visible age in the [sidebar relative time format](sidebar/rows.md). A ready clip shows a literal, two-line preview with the full saved text on hover. A clip in progress shows `Transcribing…`; a failed or interrupted clip shows its status and `Retry`.
+  - The bar starts with the first three clips. For larger batches, **Show all N** reveals the full list and **Show less** returns to the first three. Only the list scrolls; the header and actions stay visible. With tight vertical space, at least one complete row remains usable in either state, and the other displayed rows remain reachable by scrolling. The draft viewport yields height and remains scrollable without changing the draft or submit behavior.
 - **Voice clip bubble**: right-aligned bubble interleaved chronologically with its owning session's transcript ([Transcript](conversation/transcript.md), [Voice system](../system/voice.md)). Each recorded clip stays a separate playable bubble in the conversation. Contains:
   - **Play/Pause** button.
   - **Clickable 24-bar waveform** supporting seek and play.
@@ -75,8 +78,10 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
 | Click Stop (second click in same slot) or `Space` / `Return` on focused Stop | Recording active | Stops recording (never discards on second click): routes to BTW if BTW is active, saves and auto-sends if `Multi` is off at Stop, or saves and transcribes as an unsent clip if `Multi` is on at Stop; returns composer to idle Mic immediately |
 | `Cmd+B` during recording | Recording active | Toggles destination between main (single- or multi-clip) and BTW without interrupting recording; updates recording strip |
 | Click `Send clip` / `Send N clips` on unsent-clips bar | The session can send its ready unsent clips ([Voice system](../system/voice.md#4-interactions-and-contracts)) | Starts the batch send and leaves the typed draft visible and unchanged |
-| Click Play/Pause or click waveform bar | Voice clip bubble visible | Plays, pauses, or seeks and plays within the 24-bar waveform |
-| Click `Retry` | Clip has a retryable failure | Starts another attempt without a new recording ([Voice system](../system/voice.md)) |
+| Click **Show all N** / **Show less** | More than three unsent clips | Expands or collapses the bar list without changing the eligible batch. This view-local state resets when the list, selected row, or session changes, when the bar is hidden, or when the batch drops to at most three clips |
+| Click Play/Pause | Voice clip row or bubble visible | Plays or pauses on the shared player; both surfaces reflect the same state |
+| Click waveform bar | Voice clip bubble visible | Seeks and plays within the 24-bar waveform |
+| Click `Retry` | Voice clip row or bubble shows a retryable failed or interrupted clip | Starts another attempt without a new recording ([Voice system](../system/voice.md#4-interactions-and-contracts)) |
 
 ## 5. Edge cases and invariants
 

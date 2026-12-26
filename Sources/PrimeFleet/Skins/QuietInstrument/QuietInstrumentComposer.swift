@@ -47,10 +47,6 @@ struct QuietInstrumentComposerView: View {
         guard !viewModel.isInlineSideQuestionComposerActive else { return [] }
         return viewModel.unsentVoiceClips(for: entry.key)
     }
-    private var canSendUnsentVoiceClips: Bool {
-        !viewModel.isInlineSideQuestionComposerActive
-            && viewModel.canSendUnsentVoiceClips(for: entry.key)
-    }
     private var composerSubmitAction: ComposerSubmitAction {
         viewModel.composerSubmitAction(for: entry.key)
     }
@@ -77,7 +73,8 @@ struct QuietInstrumentComposerView: View {
     }
 
     private var composerStack: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let clips = unsentVoiceClips
+        return VStack(alignment: .leading, spacing: 0) {
             if let error = viewModel.sendError(for: entry.key) {
                 errorRow(error) { viewModel.clearSendError(for: entry.key) }
             }
@@ -105,10 +102,12 @@ struct QuietInstrumentComposerView: View {
 
             SideQuestionInlineCard(viewModel: viewModel)
             SideQuestionComposerContext(viewModel: viewModel)
-            if !unsentVoiceClips.isEmpty {
-                unsentVoiceClipsBar
+            if !clips.isEmpty {
+                QuietUnsentVoiceClipsBar(context: context, entry: entry, clips: clips)
+                    .id(UnsentVoiceClipsBarID(list: viewModel.visibleList, row: entry.listID, session: entry.sessionId))
+                    .layoutPriority(1)
             }
-            composerCard
+            composerCard(showsUnsentClips: !clips.isEmpty)
 
             QuietInstrumentStatusLine(context: context, entry: entry)
                 .padding(.top, 6)
@@ -194,7 +193,7 @@ struct QuietInstrumentComposerView: View {
 
     // MARK: - Composer card
 
-    private var composerCard: some View {
+    private func composerCard(showsUnsentClips: Bool) -> some View {
         HStack(alignment: .bottom, spacing: 6) {
             if isRecording {
                 recordingRow
@@ -234,7 +233,11 @@ struct QuietInstrumentComposerView: View {
                         }
                     )
                     .focused(context.composerFocus, equals: .composer)
-                    .frame(height: editorHeight)
+                    .frame(
+                        minHeight: showsUnsentClips ? ComposerTextEditor.minHeight : editorHeight,
+                        idealHeight: editorHeight,
+                        maxHeight: editorHeight
+                    )
                 }
                 .frame(minWidth: 120, maxWidth: .infinity, alignment: .leading)
             }
@@ -439,62 +442,6 @@ struct QuietInstrumentComposerView: View {
         .onHover { isMultiClipHovered = $0 }
         .help(multiClipHelpText)
         .accessibilityLabel(isOn ? "Disable multi-clip voice mode" : "Enable multi-clip voice mode")
-    }
-
-    private var unsentVoiceClipsBar: some View {
-        let total = unsentVoiceClips.count
-        let readyCount = unsentVoiceClips.filter(\.isReadyToSend).count
-        let hasTranscribing = unsentVoiceClips.contains(where: \.isTranscribing)
-        let clipNoun = total == 1 ? "clip" : "clips"
-        let statusText: String = {
-            if hasTranscribing {
-                return "\(total) unsent voice \(clipNoun) · transcribing…"
-            }
-            if readyCount > 0 {
-                return "\(readyCount) unsent voice \(readyCount == 1 ? "clip" : "clips") ready"
-            }
-            return "\(total) unsent voice \(clipNoun) · retry failed clip"
-        }()
-        return HStack(spacing: 8) {
-            QuietPill(text: "Multi-clip", tone: .accent)
-            Text(statusText)
-                .font(.system(size: 11.5))
-                .foregroundStyle(QuietInstrumentPalette.ink2)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            Button {
-                guard !context.rebirthDialog.blocksMainWindow else { return }
-                let targetKey = entry.key
-                Task { await viewModel.sendUnsentVoiceClips(for: targetKey) }
-            } label: {
-                Text(readyCount > 1 ? "Send \(readyCount) clips" : "Send clip")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(QuietInstrumentPalette.accent)
-                    )
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .opacity(canSendUnsentVoiceClips ? 1 : 0.4)
-            .disabled(!canSendUnsentVoiceClips)
-            .help("Join unsent voice transcripts in recording order and send as one message")
-            .accessibilityLabel("Send unsent voice clips")
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(QuietInstrumentPalette.card)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(QuietInstrumentPalette.cardLine, lineWidth: 1)
-        )
-        .padding(.bottom, 6)
     }
 
     /// The OK quick-reply button (issue #187): sends `OK` as steer without
@@ -765,6 +712,7 @@ struct QuietInstrumentComposerView: View {
                 .font(.system(size: 11.5))
                 .textSelection(.enabled)
                 .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             Button {
                 onDismiss()
@@ -777,6 +725,171 @@ struct QuietInstrumentComposerView: View {
         }
         .foregroundStyle(QuietInstrumentPalette.red)
         .padding(.bottom, 6)
+    }
+}
+
+private struct UnsentVoiceClipsBarID: Hashable {
+    let list: SidebarListKind
+    let row: SidebarEntryID
+    let session: String
+}
+
+private struct QuietUnsentVoiceClipsBar: View {
+    let context: SkinRootContext
+    let entry: SidebarEntry
+    let clips: [VoiceClipItem]
+    @State private var isExpanded = false
+
+    private static let rowHeight: CGFloat = 34
+    private var viewModel: FleetViewModel { context.viewModel }
+
+    var body: some View {
+        let presentation = UnsentVoiceClipsPresentation(clips: clips, isExpanded: isExpanded)
+        let viewportHeight = CGFloat(min(presentation.visibleClips.count, UnsentVoiceClipsPresentation.collapsedLimit))
+            * Self.rowHeight
+        VStack(alignment: .leading, spacing: 4) {
+            header(presentation)
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(presentation.visibleClips) { clip in
+                        QuietUnsentVoiceClipRow(
+                            clip: clip,
+                            player: context.voiceClipPlayer,
+                            canPlay: { !context.rebirthDialog.blocksMainWindow },
+                            onRetry: retry
+                        )
+                        .frame(height: Self.rowHeight)
+                    }
+                }
+            }
+            .frame(minHeight: Self.rowHeight, idealHeight: viewportHeight, maxHeight: viewportHeight)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(QuietInstrumentPalette.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(QuietInstrumentPalette.cardLine, lineWidth: 1)
+        )
+        .padding(.bottom, 6)
+        .onChange(of: clips.count) { _, total in
+            if total <= UnsentVoiceClipsPresentation.collapsedLimit {
+                isExpanded = false
+            }
+        }
+    }
+
+    private func header(_ presentation: UnsentVoiceClipsPresentation) -> some View {
+        let canSend = !viewModel.isInlineSideQuestionComposerActive
+            && viewModel.canSendUnsentVoiceClips(for: entry.key)
+        return HStack(spacing: 6) {
+            QuietPill(text: UnsentVoiceClipsPresentation.badgeText, tone: .accent)
+                .fixedSize()
+            Text(presentation.statusText)
+                .font(.system(size: 11.5))
+                .foregroundStyle(QuietInstrumentPalette.ink2)
+                .lineLimit(1)
+                .help(presentation.statusText)
+                .accessibilityLabel(presentation.statusText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let title = presentation.disclosureTitle {
+                Button(title) {
+                    guard !context.rebirthDialog.blocksMainWindow else { return }
+                    isExpanded.toggle()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(QuietInstrumentPalette.accent)
+                .fixedSize()
+            }
+            Button {
+                guard !context.rebirthDialog.blocksMainWindow else { return }
+                let targetKey = entry.key
+                Task { await viewModel.sendUnsentVoiceClips(for: targetKey) }
+            } label: {
+                Text(presentation.sendButtonTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .fixedSize()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(QuietInstrumentPalette.accent)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(canSend ? 1 : 0.4)
+            .disabled(!canSend)
+            .help("Join unsent voice transcripts in recording order and send as one message")
+            .accessibilityLabel("Send unsent voice clips")
+        }
+    }
+
+    private func retry(_ clip: VoiceClipItem) {
+        guard !context.rebirthDialog.blocksMainWindow,
+            !viewModel.isInlineSideQuestionComposerActive,
+            viewModel.selectedEntry?.listID == entry.listID,
+            viewModel.selectedEntry?.sessionId == entry.sessionId
+        else { return }
+        viewModel.retryVoiceClip(clip.id, for: entry.key)
+    }
+}
+
+private struct QuietUnsentVoiceClipRow: View {
+    let clip: VoiceClipItem
+    let player: VoiceClipPlayer
+    let canPlay: () -> Bool
+    let onRetry: (VoiceClipItem) -> Void
+
+    var body: some View {
+        let isPlaying = player.playingClipID == clip.id && player.isPlaying
+        let playbackAction = isPlaying ? "Pause voice clip" : "Play voice clip"
+        HStack(spacing: 6) {
+            Button {
+                guard canPlay() else { return }
+                player.toggle(clip: clip)
+            } label: {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    .foregroundStyle(QuietInstrumentPalette.accent)
+                    .frame(width: 24, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(playbackAction)
+            .help(playbackAction)
+
+            Text(VoiceClipDurationFormat.format(clip.duration))
+                .monospacedDigit()
+                .fixedSize()
+                .accessibilityLabel(Text("Duration, \(Duration.seconds(max(0, clip.duration)).formatted(.units(allowed: [.minutes, .seconds], width: .wide)))"))
+            TimelineView(.everyMinute) { timeline in
+                Text(RelativeTime.format(clip.timestamp, relativeTo: timeline.date))
+                    .monospacedDigit()
+                    .fixedSize()
+                    .accessibilityLabel(Text("Recorded \(clip.timestamp, format: .relative(presentation: .numeric))"))
+            }
+
+            Group {
+                if clip.isReadyToSend, let transcript = clip.transcript {
+                    Text(verbatim: transcript)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .help(transcript)
+                } else {
+                    VoiceClipTranscriptionStatus(clip: clip, retryColor: QuietInstrumentPalette.accent, onRetry: onRetry)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.system(size: 11.5))
+        .foregroundStyle(QuietInstrumentPalette.ink2)
+        .accessibilityElement(children: .contain)
     }
 }
 
