@@ -35,7 +35,7 @@ Items that are false or empty are omitted.
 | Subagents (`⑂`) | `⑂ N` (running, accent), `⑂ M idle` (none running, secondary text), `⑂ 0` (dim) | Click toggles [Inspector](inspector.md) | Retained while root is offline if root has children; unopened failure tints `⑂` red (takes precedence) |
 | Heartbeats / cron | One active job: label + schedule when known; multiple jobs: count | Click opens read-only popover listing active jobs | Includes agent-owned heartbeats not flagged by the roster |
 | Queued messages | Queued count plus steering / follow-up counts | Read-only | Shown when nonzero |
-| Rebirth | Plain native button `Rebirth`, small text chip at the same scale and padding as other status controls | Click opens the rebirth confirmation dialog | Placed immediately before `ctx`; shown for an eligible selected active bot only; ink-3 when quiet, palette amber alongside `ctx` at the shared warning threshold; not presented in production until the rebirth production gate clears (see Edge cases); VoiceOver label `Rebirth <name>`, hint `Opens a confirmation dialog` |
+| Rebirth | Plain native button `Rebirth`, small text chip at the same scale and padding as other status controls | Click opens the rebirth confirmation dialog | Placed immediately before `ctx`; shown for an eligible selected active bot only; ink-3 when quiet, palette amber alongside `ctx` at the shared warning threshold; off by default (see Edge cases); VoiceOver label `Rebirth <name>`, hint `Opens a confirmation dialog` |
 | Context (`ctx`) | `ctx 103k / 300k (34%)` | Non-interactive hover bubble (~250 ms) | Warning color at `>= 80%` of window; hidden when daemon omits stats; cumulative tokens/cost never shown inline |
 | `/btw` toggle | `/btw` button | Click toggles [Side questions](side-questions.md) | Slate-teal when active, muted when inactive ([Visual design](visual-design.md)) |
 
@@ -75,12 +75,17 @@ Items that are false or empty are omitted.
 - **Older daemons**: optional stats fields degrade cleanly — missing context stats simply hide `ctx` and expose totals via the native fallback tooltip.
 - **Switch policy**: confirmation thresholds, unknown-size handling, non-destructive thinking switches, and post-switch refreshes are owned by [Session controls](../system/session-controls.md).
 - **Thinking override independence**: owned by [Agent Effort](../system/agent-effort.md).
-- **Rebirth production gate**: the Rebirth item and its request path are hard-disabled in production at both layers — the item is not presented, and final admission refuses the request even if reached — until the bot-side rebirth procedure this request delegates to is corrected and verified by that procedure's owner, including an isolated handoff verification. Production never opts in; only an isolated demo environment or unit tests exercise the full flow against fixtures ([Sending](../system/sending.md)).
+- **Rebirth opt-in**: outside demo mode, the Rebirth item and its request path are off unless
+  the `UserDefaults` Boolean `rebirthRequestsEnabled` is true. The value is read once at launch;
+  an absent or false value disables both presentation and final admission. Changing it requires
+  a relaunch. Demo mode ignores it. Enable it only where the bot-side rebirth procedure has
+  passed an isolated handoff verification. Registered heartbeats do not hide the item:
+  transferring them belongs to that procedure.
 - **Rebirth warning color**: the item shares the `ctx` warning threshold (the displayed, rounded whole percent, `>= 80%`); at or above it the button and `ctx` both use palette amber, never red. Missing stats hide only `ctx` and keep the native totals fallback tooltip; an otherwise eligible button stays quiet in that trailing group.
-- **Rebirth stats binding (fixture only)**: the warning color follows the current attachment's
-  context stats. The Rebirth gate also enables clearing or ignoring stale results when an
+- **Rebirth stats binding**: the warning color follows the current attachment's
+  context stats. The Rebirth opt-in also enables clearing or ignoring stale results when an
   attachment or session is replaced, including under the same row key, and prevents context
-  initialization from a superseded attach after delayed Effort sync. With the gate off, ordinary
+  initialization from a superseded attach after delayed Effort sync. With Rebirth off, ordinary
   context refresh behavior is unchanged.
 - **Rebirth narrow layout**: `Rebirth` and `ctx` stay unbroken, untruncated, and accessible. When the trailing group no longer fits at roughly 300 pt of actual composer width (measured after sidebar, inspector, and padding), the pair moves to a compact second control line ahead of any metadata that would squeeze their width. No whole-window breakpoint, no icon-only fallback, no larger window minimum, and no change to today's layout when there is no Rebirth item; existing controls and the `ctx` tooltip are preserved.
 - **Rebirth and a missed side-question completion**: an unstamped main-stream BTW broadcast
@@ -102,14 +107,14 @@ Items that are false or empty are omitted.
   stay hidden until a distinct matching echo, a verified stop or live-ID replacement, or replacement
   of its known worker instance. An unknown instance cannot be cleared by a same-ID relaunch.
   Empty or newer history alone is not a delivery receipt.
-- **Release enablement: local BTW ACK can be attributed to the wrong worker**. If worker A
-  crashes and B takes the same live/store IDs before Fleet sees a close or new list, B can
-  accept a local start while Fleet still sees A's unchanged main attachment. The start ACK and
-  BTW frames carry no instance ID. If the main `running` echo is missed, a fresh B list can
-  retire the A-stamped marker and suppress later dedicated progress. The fixture gate can then
-  show Rebirth while the BTW still runs. Production stays hard-off. Before enablement, choose
-  and verify in isolation either unbound local ACK evidence (more conservative blocking) or a
-  daemon start ACK with a verifiable worker instance.
+- **Accepted limitation: a local side question can be attributed to a replaced worker.** If a
+  worker crashes and a successor takes the same live and store IDs before Fleet sees a close or
+  a new list, the successor can accept a local side question while Fleet still holds the
+  predecessor's attachment. The start ACK and side-question frames carry no worker instance.
+  If the main `running` echo is also missed, a fresh list can retire the marker, and Rebirth
+  can be offered while that side question still runs. A confirmed rebirth may then end it before
+  its answer arrives; session history is kept. Fleet accepts this case instead of blocking on
+  unbound ACK evidence, which has no reliable end and could hide the action until relaunch.
 - **Unknown process ownership**: a background or pre-attach local prompt or side question may
   have no verified worker-instance stamp. If it settles without a known outcome, an idle
   same-live-ID relaunch alone cannot release the veto. Matching terminal or delivery evidence,
@@ -121,7 +126,7 @@ Items that are false or empty are omitted.
   The daemon also does not advertise restored next-turn prefixes; they cannot start a
   turn alone but can be included with the next prompt. Background auto-refine after a compaction
   can also run outside the advertised turn state without a start or end frame. Local idle does not
-  prove any of this work is absent; these limitations are separate from the production gate above.
+  prove any of this work is absent; these limitations are separate from the opt-in above.
 - **Rebirth dialog scope**: the originating bot's dialog closes without dispatching when its
   [confirmation token is invalidated](../system/identity.md#rebirth-request-identity), including
   when the selected identity changes or the attachment is lost or replaced. Dismissal restores

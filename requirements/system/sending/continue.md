@@ -1,6 +1,6 @@
 # Continue sending
 
-Guards the manual Continue command after a settled provider failure. Independent of the fixture Rebirth gate.
+Guards the manual Continue command after a settled provider failure. Independent of the Rebirth opt-in.
 
 | | |
 |---|---|

@@ -27,7 +27,7 @@ FleetOS bots.
   - Showing bot state files or question counts.
   - Notifications or Dock badges.
   - App-owned bot creation, rebirth and rename. A rebirth request instead asks the live bot
-    through the fixture-only status-line Rebirth button
+    through the opt-in status-line Rebirth button
     ([ui/status-line.md](ui/status-line.md), [system/sending.md](system/sending.md)). Retire and
     reinstate are covered in [ui/sidebar/lifecycle-actions.md](ui/sidebar/lifecycle-actions.md)
     and [system/session-lifecycle.md](system/session-lifecycle.md).

@@ -2354,7 +2354,7 @@ public final class DemoEnvironment: @unchecked Sendable {
             backgroundInterval: backgroundInterval,
             reconnectDelay: reconnectDelay
         )
-        if includeRebirthFixture { viewModel.enableFixtureRebirth() }
+        if includeRebirthFixture { viewModel.enableRebirth() }
         return viewModel
     }
 

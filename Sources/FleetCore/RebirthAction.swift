@@ -1,4 +1,4 @@
-/// Fixture-only status and opaque confirmation for a user-requested rebirth.
+/// Status and opaque confirmation for a user-requested rebirth.
 import Foundation
 
 public enum RebirthStatusItem: Equatable, Sendable {

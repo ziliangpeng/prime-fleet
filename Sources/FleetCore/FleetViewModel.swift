@@ -124,7 +124,8 @@ public final class FleetViewModel {
     }
     public let isDemoMode: Bool
 
-    private var fixtureRebirthEnabled = false
+    private static let rebirthRequestsEnabledDefaultsKey = "rebirthRequestsEnabled"
+    private var rebirthEnabled = false
     private var rebirthEvidence: RebirthEvidence?
     private var rebirthHasMatchingAttach = false
     private var rebirthVerifiedAttachedDurableID: String?
@@ -721,7 +722,7 @@ public final class FleetViewModel {
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: agentDirectory).path
         }
-        return FleetViewModel(
+        let viewModel = FleetViewModel(
             store: stateStore,
             rosterService: rosterService,
             attacher: attacher,
@@ -735,6 +736,10 @@ public final class FleetViewModel {
             turnLatencyTracer: isDemoMode ? nil : TurnLatencyTracer(),
             rpcMetrics: resolvedRPCMetrics
         )
+        if !isDemoMode, userDefaults.bool(forKey: rebirthRequestsEnabledDefaultsKey) {
+            viewModel.enableRebirth()
+        }
+        return viewModel
     }
 
     // MARK: - Computed helpers
@@ -1321,18 +1326,16 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: true)
     }
 
-    // MARK: - Fixture-only Rebirth (requirements/system/sending.md)
+    // MARK: - Rebirth (requirements/ui/status-line.md, requirements/system/sending.md)
 
-    // The production factory never opts in, even when asked to suppress metrics.
-    // Only the isolated demo and tests opt in. Do not enable for users until the
-    // installed FleetOS handoff is corrected and verified in isolation.
-    func enableFixtureRebirth() {
-        guard isDemoMode, sender is any RebirthSessionSender else { return }
-        fixtureRebirthEnabled = true
+    // Opt in before attaching so busy evidence is captured for the whole attachment.
+    func enableRebirth() {
+        guard sender is any RebirthSessionSender else { return }
+        rebirthEnabled = true
     }
 
     public var selectedRebirthItem: RebirthStatusItem? {
-        guard fixtureRebirthEnabled, let entry = selectedEntry, visibleList.isBotList,
+        guard rebirthEnabled, let entry = selectedEntry, visibleList.isBotList,
               entry.kind.isBotList, !isViewingSubagentChild else { return nil }
         switch rebirthOperations[entry.sessionId]?.phase {
         case .requesting, .dispatched: return .requesting
@@ -1400,7 +1403,7 @@ public final class FleetViewModel {
     private func rebirthIdleRoot(
         for entry: SidebarEntry, ignoring token: UUID? = nil, duringOwnPreflight: Bool = false
     ) -> DaemonSessionInfo? {
-        guard fixtureRebirthEnabled, !isViewingSubagentChild, visibleList.isBotList, entry.kind.isBotList,
+        guard rebirthEnabled, !isViewingSubagentChild, visibleList.isBotList, entry.kind.isBotList,
               entry.durableSessionId == entry.sessionId, rosterFailure == nil, selectedEntry?.listID == entry.listID,
               connectionState == .attached, activeHandle != nil, rebirthHasMatchingAttach,
               let activeID = entry.activeSessionId, entry.isOnline,
@@ -2205,7 +2208,7 @@ public final class FleetViewModel {
                 finishRebirth(rebirth, outcome: outcome)
                 guard outcome == .accepted else { throw RebirthDeliveryFailure(outcome: outcome) }
             } else {
-                if fixtureRebirthEnabled, let send = inFlightSends[pending.id] {
+                if rebirthEnabled, let send = inFlightSends[pending.id] {
                     pendingSendEvidence.append(PendingSendEvidence(
                         token: pending.id, identity: send.identity,
                         workerInstanceID: currentTarget?.activeSessionId == activeSessionId ? rebirthAttachedInstanceID : nil,
@@ -2462,7 +2465,7 @@ public final class FleetViewModel {
         if event.status != .running { sideQuestionRunTargets.removeValue(forKey: event.id) }
     }
 
-    private var tracksSideQuestionWork: Bool { fixtureRebirthEnabled || sender is any ContinueSessionSender }
+    private var tracksSideQuestionWork: Bool { rebirthEnabled || sender is any ContinueSessionSender }
 
     private func observeAttachedSideQuestion(_ frame: DaemonEventFrame, target: AttachTarget) {
         guard tracksSideQuestionWork, frame.activeSessionId == target.activeSessionId,
@@ -3528,7 +3531,7 @@ public final class FleetViewModel {
         guard let target = entry ?? selectedEntry else { return }
         noteContinueWork(LocalWorkIdentity(target))
         let key = effortKey(for: target)
-        if fixtureRebirthEnabled, let activeID = target.activeSessionId {
+        if rebirthEnabled, let activeID = target.activeSessionId {
             rebirthSettingsRevision[activeID, default: 0] &+= 1
         }
         state.chooseAgentEffort(effort, for: target)
@@ -3681,7 +3684,7 @@ public final class FleetViewModel {
     private func beginExplicitSettingsWrite(_ activeID: String) {
         noteContinueWork(LocalWorkIdentity(durableID: nil, liveID: activeID))
         explicitSettingsWrites[activeID, default: 0] += 1
-        if fixtureRebirthEnabled { rebirthSettingsRevision[activeID, default: 0] &+= 1 }
+        if rebirthEnabled { rebirthSettingsRevision[activeID, default: 0] &+= 1 }
     }
 
     private func endExplicitSettingsWrite(_ activeID: String) {
@@ -4212,7 +4215,7 @@ public final class FleetViewModel {
 
     private func loadContextStats(for listID: SidebarEntryID, activeSessionId: String) async {
         let sessionId = selectedEntry?.sessionId
-        if fixtureRebirthEnabled {
+        if rebirthEnabled {
             guard selectedEntry?.listID == listID, selectedEntry?.activeSessionId == activeSessionId else { return }
         }
         contextStatsGeneration &+= 1
@@ -4224,12 +4227,12 @@ public final class FleetViewModel {
         do {
             let stats = try await statusController.contextStats(activeSessionId: activeSessionId)
             guard contextStatsGeneration == generation, selectedEntry?.listID == listID,
-                  !fixtureRebirthEnabled || (selectedEntry?.sessionId == sessionId
+                  !rebirthEnabled || (selectedEntry?.sessionId == sessionId
                       && selectedEntry?.activeSessionId == activeSessionId) else { return }
             contextStats = stats
         } catch {
             guard contextStatsGeneration == generation, selectedEntry?.listID == listID,
-                  !fixtureRebirthEnabled || (selectedEntry?.sessionId == sessionId
+                  !rebirthEnabled || (selectedEntry?.sessionId == sessionId
                       && selectedEntry?.activeSessionId == activeSessionId) else { return }
             contextStats = nil
         }
@@ -4998,7 +5001,7 @@ public final class FleetViewModel {
         if snapshot.requestOrder == nil || snapshot.requestOrder == appliedRosterOrder {
             continueListSample = snapshot.failure == nil ? snapshot.continueSample : nil
         }
-        if fixtureRebirthEnabled {
+        if rebirthEnabled {
             rebirthEvidence = snapshot.rebirthEvidence
             if snapshot.failure == nil, let evidence = snapshot.rebirthEvidence,
                let listStartedAt = snapshot.rebirthListStartedAt {
@@ -5531,7 +5534,7 @@ public final class FleetViewModel {
             key: entry.key,
             sessionId: entry.sessionId,
             activeSessionId: activeSessionId,
-            durableSessionId: fixtureRebirthEnabled ? entry.durableSessionId : nil
+            durableSessionId: rebirthEnabled ? entry.durableSessionId : nil
         )
         if let root = continueEpisode?.root, entry.durableSessionId != root.durableID {
             resetContinueAttachment()
@@ -5634,7 +5637,7 @@ public final class FleetViewModel {
                 // session (issue #42), including rebirths and reconnects;
                 // the ⏱ item's heartbeats follow the same refresh (issue
                 // #111).
-                if refreshContextOnAttach, !self.fixtureRebirthEnabled || self.attachGeneration == generation {
+                if refreshContextOnAttach, !self.rebirthEnabled || self.attachGeneration == generation {
                     await self.loadContextStats(
                         for: SidebarEntryID(target.list, target.key),
                         activeSessionId: target.activeSessionId
@@ -5673,7 +5676,7 @@ public final class FleetViewModel {
             && ["session_replaced", "session_resynced", "session_attached", "session_detached"].contains(frame.type)
         if bindingChanged || topologyChanged {
             resetContinueAttachment()
-            if fixtureRebirthEnabled {
+            if rebirthEnabled {
                 // The replacement notice cannot establish a new attachment.
                 rebirthHasMatchingAttach = false
                 rebirthIdentityChangedAt = .now
@@ -5740,7 +5743,7 @@ public final class FleetViewModel {
             currentTarget = nil
             connectionState = .offline
             attachmentChanged()
-            if !fixtureRebirthEnabled {
+            if !rebirthEnabled {
                 contextStatsGeneration &+= 1
                 contextStats = nil
             }
@@ -5776,7 +5779,7 @@ public final class FleetViewModel {
                 _ = consumePendingEcho(message, target: target, liveCursor: cursor)
             }
         }
-        if fixtureRebirthEnabled, accepted, let type = frame.sessionEventType {
+        if rebirthEnabled, accepted, let type = frame.sessionEventType {
             switch type {
             case "agent_end": rebirthObservedLiveTurnAt = nil
             case "agent_start", "turn_start", "tool_execution_start": rebirthObservedLiveTurnAt = .now
@@ -6029,7 +6032,7 @@ public final class FleetViewModel {
     }
 
     private func captureRebirthAttachHint(from snapshot: DaemonSnapshot) {
-        guard fixtureRebirthEnabled else { return }
+        guard rebirthEnabled else { return }
         rebirthHasMatchingAttach = false
         rebirthVerifiedAttachedDurableID = nil
         rebirthAttachedInstanceID = nil
@@ -6072,7 +6075,7 @@ public final class FleetViewModel {
     private func attachmentChanged() {
         rootFrameCoalescer = nil
         resetContinueAttachment()
-        guard fixtureRebirthEnabled else { return }
+        guard rebirthEnabled else { return }
         invalidateUndispatchedRebirths()
         rebirthHasMatchingAttach = false
         rebirthVerifiedAttachedDurableID = nil
@@ -6099,7 +6102,7 @@ public final class FleetViewModel {
         attachGeneration += 1
         attachTask?.cancel()
         attachTask = nil
-        if !fixtureRebirthEnabled { contextStatsRefreshTask?.cancel() }
+        if !rebirthEnabled { contextStatsRefreshTask?.cancel() }
         streamingRenderFlushTask?.cancel()
         streamingRenderFlushTask = nil
         stopTracingAttachment()
@@ -6137,7 +6140,7 @@ public final class FleetViewModel {
             key: key,
             sessionId: sessionId,
             activeSessionId: activeSessionId,
-            durableSessionId: fixtureRebirthEnabled ? durableSessionId : nil
+            durableSessionId: rebirthEnabled ? durableSessionId : nil
         )
         let isNewSession = loadedTarget != id || loadedSessionId != sessionId
         teardownAttachment(resetConversation: isNewSession)
@@ -6191,7 +6194,7 @@ public final class FleetViewModel {
             markEntrySeen(id)
             result.handle.startDeliveringEvents()
             await syncEffortAfterAttach(activeId: activeSessionId)
-            if !fixtureRebirthEnabled || attachGeneration == generation {
+            if !rebirthEnabled || attachGeneration == generation {
                 await loadContextStats(for: id, activeSessionId: activeSessionId)
             }
             await loadHeartbeats()
