@@ -73,6 +73,9 @@ public final class WakeCoordinator {
     /// injects this after its own init.
     public var onDwellElapsed: (@MainActor (SidebarEntry) async -> Void)?
 
+    enum DwellEvent { case started, elapsed, cancelled }
+    var observeDwell: ((DwellEvent) -> Void)?
+
     public init(
         openSavedSession: @escaping @Sendable (String) async throws -> String,
         sessionPath: @escaping @Sendable (String) -> String,
@@ -146,6 +149,7 @@ public final class WakeCoordinator {
 
     /// Drop the pending dwell (it never fires afterwards).
     public func cancelDwell() {
+        if pendingDwell != nil { observeDwell?(.cancelled) }
         pendingDwell = nil
         dwellTask?.cancel()
         dwellTask = nil
@@ -157,6 +161,7 @@ public final class WakeCoordinator {
         let startedAt = now()
         let dwellID = entry.listID
         pendingDwell = PendingDwell(id: dwellID, entry: entry, startedAt: startedAt)
+        observeDwell?(.started)
         dwellRemainingSeconds = Self.remainingDwellSeconds(elapsed: 0)
         let sleep = self.sleep
         dwellTask = Task { [weak self] in
@@ -179,11 +184,11 @@ public final class WakeCoordinator {
                 // dwell that did not elapse dies instead of firing later.
                 let elapsed = self.now().timeIntervalSince(dwell.startedAt)
                 guard elapsed + 0.001 >= slept else {
-                    self.endDwell()
+                    self.endDwell(.cancelled)
                     return
                 }
                 if elapsed + 0.001 >= Self.dwellDuration {
-                    self.endDwell()
+                    self.endDwell(.elapsed)
                     await self.onDwellElapsed?(dwell.entry)
                     return
                 }
@@ -194,7 +199,8 @@ public final class WakeCoordinator {
 
     /// Clear the pending dwell without firing it (it elapsed, died or was
     /// replaced) and reset the countdown.
-    private func endDwell() {
+    private func endDwell(_ event: DwellEvent) {
+        observeDwell?(event)
         pendingDwell = nil
         dwellTask = nil
         dwellRemainingSeconds = nil

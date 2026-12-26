@@ -471,7 +471,7 @@ public struct SnapshotAssembler: Sendable {
     /// or if all streamed frames had already arrived before this call.
     public mutating func applyAttachResponse(_ data: JSONValue) -> State {
         attachData = data
-        expectedSnapshotId = data["snapshotStream"]?["id"]?.stringValue
+        expectedSnapshotId = Self.streamID(in: data)
         let queued = bufferedFrames
         bufferedFrames = []
         for frame in queued {
@@ -486,7 +486,7 @@ public struct SnapshotAssembler: Sendable {
             return currentState()
         }
         if attachData == nil {
-            if frame.activeSessionId == nil || frame.activeSessionId == requestedSessionId {
+            if Self.canBuffer(frame, for: requestedSessionId) {
                 bufferedFrames.append(frame)
             }
             return .waitingForStream
@@ -495,12 +495,54 @@ public struct SnapshotAssembler: Sendable {
         return currentState()
     }
 
+    static func streamID(in data: JSONValue) -> String? {
+        data["snapshotStream"]?["id"]?.stringValue
+    }
+
+    private static func canBuffer(_ frame: DaemonEventFrame, for sessionID: String) -> Bool {
+        frame.activeSessionId == nil || frame.activeSessionId == sessionID
+    }
+
+    private static func accepts(_ frameID: String?, streamID: String?) -> Bool {
+        guard let streamID, let frameID else { return true }
+        return frameID == streamID
+    }
+
+    enum Terminal: String {
+        case end = "session_snapshot_end"
+        case failed = "session_snapshot_failed"
+    }
+
+    /// The reader sees these frames before the polling task applies the response.
+    func bufferedTerminal(for streamID: String?) -> Terminal? {
+        var terminal: Terminal?
+        for frame in bufferedFrames {
+            switch self.terminal(in: frame, for: streamID) {
+            case .failed: return .failed
+            case .end: terminal = .end
+            case nil: break
+            }
+        }
+        return terminal
+    }
+
+    func terminal(in frame: DaemonEventFrame, for streamID: String?) -> Terminal? {
+        guard attachData != nil || Self.canBuffer(frame, for: requestedSessionId),
+              Self.accepts(frame.snapshotId, streamID: streamID) else { return nil }
+        return Terminal(rawValue: frame.type)
+    }
+
     private mutating func ingest(_ frame: DaemonEventFrame) {
-        if let expected = expectedSnapshotId,
-            let frameId = frame.snapshotId,
-            frameId != expected
-        {
+        guard Self.accepts(frame.snapshotId, streamID: expectedSnapshotId) else { return }
+        switch Terminal(rawValue: frame.type) {
+        case .end:
+            endFrame = frame
             return
+        case .failed:
+            failureReason = frame.value["error"]?.stringValue ?? "snapshot transfer failed"
+            return
+        case nil:
+            break
         }
         switch frame.type {
         case "session_snapshot_begin":
@@ -513,10 +555,6 @@ public struct SnapshotAssembler: Sendable {
             } else {
                 unindexedChunks.append(messages)
             }
-        case "session_snapshot_end":
-            endFrame = frame
-        case "session_snapshot_failed":
-            failureReason = frame.value["error"]?.stringValue ?? "snapshot transfer failed"
         default:
             break
         }

@@ -19,6 +19,10 @@ struct QuietInstrumentMainPaneView: View {
         if viewModel.isViewingSubagentChild {
             QuietInstrumentChildPaneView(context: context)
         } else if let entry = viewModel.selectedEntry {
+            let items = viewModel.conversationItems
+            let pending = viewModel.pendingMessages(for: entry.key)
+            let spinner = showsAttachingSpinner(entry, items: items, pending: pending)
+            let presentation = viewModel.conversationPresentation(showingSpinner: spinner)
             VStack(spacing: 0) {
                 if let notice = viewModel.botLinkNotice {
                     ChildFallbackNoticeView(notice: notice, onDismiss: viewModel.clearBotLinkNotice)
@@ -31,7 +35,7 @@ struct QuietInstrumentMainPaneView: View {
                     QuietHairline()
                 }
                 QuietConversationHeaderView(context: context, entry: entry)
-                conversationBody(entry)
+                conversationBody(entry, items: items, pending: pending, spinner: spinner)
                 wakeStrip(entry)
                 QuietInstrumentComposerView(
                     context: context,
@@ -40,6 +44,13 @@ struct QuietInstrumentMainPaneView: View {
                 )
             }
             .background(QuietInstrumentPalette.window)
+            .onChange(of: presentation, initial: true) { _, token in
+                viewModel.observeConversationPresentation(token)
+                if let token {
+                    DispatchQueue.main.async { viewModel.finishConversationPresentation(token) }
+                }
+            }
+            .onDisappear { viewModel.observeConversationPresentation(nil) }
         } else {
             VStack(spacing: 0) {
                 EmptyConversationSidebarHeader(viewModel: viewModel)
@@ -53,11 +64,15 @@ struct QuietInstrumentMainPaneView: View {
 
     // MARK: - Conversation body
 
-    @ViewBuilder
-    private func conversationBody(_ entry: SidebarEntry) -> some View {
-        let items = viewModel.conversationItems
-        let pending = viewModel.pendingMessages(for: entry.key)
+    private func showsAttachingSpinner(_ entry: SidebarEntry, items: [ConversationItem], pending: [PendingMessage]) -> Bool {
+        guard case .attaching = viewModel.connectionState else { return false }
+        return items.isEmpty && pending.isEmpty && !viewModel.isWaking(entry.key)
+    }
 
+    @ViewBuilder
+    private func conversationBody(
+        _ entry: SidebarEntry, items: [ConversationItem], pending: [PendingMessage], spinner: Bool
+    ) -> some View {
         switch viewModel.connectionState {
         case .none:
             quietState("Nothing selected", systemImage: "message")
@@ -69,7 +84,7 @@ struct QuietInstrumentMainPaneView: View {
                     .foregroundStyle(QuietInstrumentPalette.accent)
             }
 
-        case .attaching where items.isEmpty && pending.isEmpty && !viewModel.isWaking(entry.key):
+        case .attaching where spinner:
             VStack(spacing: 10) {
                 QuietSpinner(size: 14)
                 Text("Attaching to \(entry.displayName)…")

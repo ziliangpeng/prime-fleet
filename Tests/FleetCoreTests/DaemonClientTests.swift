@@ -12,10 +12,16 @@ import Darwin
 /// lifecycle (unique path, accept-once, idempotent single-closer stop) comes
 /// from `FakeSocketDaemon`.
 final class FakeDaemonServer: FakeSocketDaemon {
+    enum EarlySnapshotTerminal: CaseIterable, Sendable {
+        case end, failed
+    }
+
+    private let earlySnapshotTerminal: EarlySnapshotTerminal?
     private let lock = NSLock()
     private var recordedCommands: [JSONValue] = []
 
-    init() throws {
+    init(earlySnapshotTerminal: EarlySnapshotTerminal? = nil) throws {
+        self.earlySnapshotTerminal = earlySnapshotTerminal
         try super.init(pathPrefix: "pf-test")
     }
 
@@ -44,17 +50,25 @@ final class FakeDaemonServer: FakeSocketDaemon {
                 #"{"type":"response","id":"\#(id)","command":"list","success":true,"data":{"sessions":[{"activeSessionId":"fake-1","sessionName":"bot-alpha","lifecycle":"live","activity":"idle"}]}}"# + "\n"
             )
         case "attach":
-            // Deliberately coalesce response + begin + 2 chunks + end + live event
-            // into ONE write() call to verify buffered JSONL line splitting.
-            let combined = [
-                #"{"type":"response","id":"\#(id)","command":"attach","success":true,"data":{"activeSessionId":"fake-1","snapshot":{"state":{"sessionFile":"/tmp/fake-1.jsonl"},"messages":[]},"snapshotStream":{"id":"fake-1-g1-2","messageCount":2,"targetChunkBytes":524288},"lastEventSequence":2,"lastEventCursor":{"generation":"g1","sequence":2}}}"#,
+            let response = #"{"type":"response","id":"\#(id)","command":"attach","success":true,"data":{"activeSessionId":"fake-1","snapshot":{"state":{"sessionFile":"/tmp/fake-1.jsonl"},"messages":[]},"snapshotStream":{"id":"fake-1-g1-2","messageCount":2,"targetChunkBytes":524288},"lastEventSequence":2,"lastEventCursor":{"generation":"g1","sequence":2}}}"#
+            let chunks = [
                 #"{"type":"session_snapshot_begin","activeSessionId":"fake-1","snapshotId":"fake-1-g1-2","snapshot":{"state":{"sessionFile":"/tmp/fake-1.jsonl"}},"messageCount":2}"#,
                 #"{"type":"session_snapshot_chunk","activeSessionId":"fake-1","snapshotId":"fake-1-g1-2","index":0,"messages":[{"role":"user","content":"Hello from a fake bot."}]}"#,
                 #"{"type":"session_snapshot_chunk","activeSessionId":"fake-1","snapshotId":"fake-1-g1-2","index":1,"messages":[{"role":"assistant","content":[{"type":"text","text":"OK"}]}]}"#,
-                #"{"type":"session_snapshot_end","activeSessionId":"fake-1","snapshotId":"fake-1-g1-2","chunkCount":2,"lastEventSequence":2,"lastEventCursor":{"generation":"g1","sequence":2}}"#,
-                #"{"type":"session_event","activeSessionId":"fake-1","event":{"type":"turn_end"},"meta":{"sequence":3,"cursor":{"generation":"g1","sequence":3}}}"#,
-            ].joined(separator: "\n") + "\n"
-            writeAll(fd, combined)
+            ]
+            let end = #"{"type":"session_snapshot_end","activeSessionId":"fake-1","snapshotId":"fake-1-g1-2","chunkCount":2,"lastEventSequence":2,"lastEventCursor":{"generation":"g1","sequence":2}}"#
+            let liveEvent = #"{"type":"session_event","activeSessionId":"fake-1","event":{"type":"turn_end"},"meta":{"sequence":3,"cursor":{"generation":"g1","sequence":3}}}"#
+            let lines: [String]
+            switch earlySnapshotTerminal {
+            case .end:
+                lines = chunks + [end, response]
+            case .failed:
+                lines = [#"{"type":"session_snapshot_failed","activeSessionId":"fake-1","snapshotId":"fake-1-g1-2","error":"fake snapshot failure"}"#, response]
+            case nil:
+                lines = [response] + chunks + [end, liveEvent]
+            }
+            // Coalesce frames into one write to exercise buffered JSONL splitting.
+            writeAll(fd, lines.joined(separator: "\n") + "\n")
         case "prompt":
             writeAll(
                 fd,
@@ -90,12 +104,16 @@ final class FakeDaemonServer: FakeSocketDaemon {
     defer { server.stop() }
 
     let lock = NSLock()
-    var liveEvents: [DaemonEventFrame] = []
+    var liveEvents: [(frame: DaemonEventFrame, phases: Set<AttachPhase>)] = []
+    let metrics = DaemonRPCMetrics()
+    let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
+    trace.end(.queueWait)
 
-    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client")
-    try client.connect(timeout: 5) { frame in
+    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client", metrics: metrics)
+    try client.connect(timeout: 5, trace: trace) { frame in
         if frame.type == "session_event" {
-            lock.withLock { liveEvents.append(frame) }
+            let phases = Set(metrics.snapshot().attachDataPoints.map { $0.key.phase })
+            lock.withLock { liveEvents.append((frame, phases)) }
         }
     }
     defer { client.disconnect() }
@@ -107,7 +125,9 @@ final class FakeDaemonServer: FakeSocketDaemon {
     #expect(sessions.count == 1)
     #expect(sessions.first?["sessionName"]?.stringValue == "bot-alpha")
 
-    let snapshot = try await client.attach(activeSessionId: "fake-1")
+    let snapshot = try await client.attach(activeSessionId: "fake-1", trace: trace)
+    trace.end(.mainResume)
+    trace.installed()
     #expect(snapshot.activeSessionId == "fake-1")
     #expect(snapshot.sessionFile == "/tmp/fake-1.jsonl")
     #expect(snapshot.chunkCount == 2)
@@ -124,8 +144,17 @@ final class FakeDaemonServer: FakeSocketDaemon {
     }
     let received = lock.withLock { liveEvents }
     #expect(received.count == 1)
-    #expect(received.first?.sessionEventType == "turn_end")
-    #expect(received.first?.eventSequence == 3)
+    #expect(received.first?.frame.sessionEventType == "turn_end")
+    #expect(received.first?.frame.eventSequence == 3)
+    // Both measurements exist on the reader, before any following live event.
+    #expect(received.first?.phases.contains(.attachResponse) == true)
+    #expect(received.first?.phases.contains(.snapshotStream) == true)
+    let measurements = metrics.snapshot()
+    for phase: AttachPhase in [.attachResponse, .snapshotStream, .mainResume, .total] {
+        #expect(measurements.attachDataPoint(phase: phase, trigger: .selection, outcome: .ok)?.count == 1)
+    }
+    #expect(measurements.dataPoint(operation: .attach, phase: .rpc, outcome: .ok)?.count == 1)
+    #expect(measurements.dataPoint(operation: .attach, phase: .attachSnapshot, outcome: .ok)?.count == 1)
 
     _ = try await client.prompt(activeSessionId: "fake-1", message: "Hello")
     let resumed = try await client.openSavedSession(sessionPath: "/tmp/fake-1.jsonl")
@@ -145,6 +174,53 @@ final class FakeDaemonServer: FakeSocketDaemon {
     let sent = server.commands()
     #expect(!sent.isEmpty)
     #expect(sent.allSatisfy { $0["protocol"]?["version"]?.intValue == 7 })
+}
+
+@Test(arguments: FakeDaemonServer.EarlySnapshotTerminal.allCases)
+func daemonClientRecordsSnapshotTerminalBeforeAttachResponse(
+    terminal: FakeDaemonServer.EarlySnapshotTerminal
+) async throws {
+    let server = try FakeDaemonServer(earlySnapshotTerminal: terminal)
+    defer { server.stop() }
+
+    let metrics = DaemonRPCMetrics()
+    // Reader timestamps are unshifted. The offset makes a late trace.fail()
+    // from the awaiting task distinguishable even if it runs immediately.
+    let clock = ConversationTimingClock(now: { ContinuousClock.now + .seconds(1) }, after: { _, _ in })
+    let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: clock)
+    trace.end(.queueWait)
+    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client", metrics: metrics)
+    try client.connect(timeout: 5)
+    defer { client.disconnect() }
+
+    let outcome: DaemonRPCMetrics.Outcome
+    switch terminal {
+    case .end:
+        let snapshot = try await client.attach(activeSessionId: "fake-1", timeout: 5, trace: trace)
+        #expect(snapshot.chunkCount == 2)
+        #expect(snapshot.messages.count == 2)
+        trace.end(.mainResume)
+        outcome = .ok
+    case .failed:
+        do {
+            _ = try await client.attach(activeSessionId: "fake-1", timeout: 5, trace: trace)
+            Issue.record("expected snapshotFailed error")
+        } catch let DaemonClient.ClientError.snapshotFailed(reason) {
+            #expect(reason == "fake snapshot failure")
+        }
+        outcome = .snapshotFailed
+    }
+
+    let recorded = metrics.snapshot()
+    // The reader processes lines in order, so the terminal is already buffered
+    // when the response identifies its stream. Both phase boundaries are at
+    // that same reader timestamp, not the later task resume.
+    let stream = recorded.attachDataPoint(phase: .snapshotStream, trigger: .selection, outcome: outcome)
+    #expect(stream?.count == 1)
+    #expect(stream?.sumSeconds == 0)
+    if terminal == .end {
+        #expect(recorded.attachDataPoint(phase: .mainResume, trigger: .selection, outcome: .ok)?.count == 1)
+    }
 }
 
 @Test func clientRefusesASecondConnectAfterDisconnect() async throws {
@@ -273,13 +349,20 @@ final class StalledReadDaemon: FakeSocketDaemon, @unchecked Sendable {
     let server = try FakeDaemonServer()
     defer { server.stop() }
 
-    let attacher = DaemonSessionAttacher(socketPath: server.socketPath)
+    let metrics = DaemonRPCMetrics()
+    let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
+    let attacher: any SessionAttacher = DaemonSessionAttacher(socketPath: server.socketPath)
     let result = try await attacher.attach(
         activeSessionId: "fake-1",
         resumeCursor: nil,
+        trace: trace,
         onEvent: { _ in },
         onDisconnect: {}
     )
+    let measurements = metrics.snapshot()
+    #expect(measurements.attachDataPoint(phase: .queueWait, trigger: .selection, outcome: .ok)?.count == 1)
+    #expect(measurements.attachDataPoint(phase: .hello, trigger: .selection, round: .first, outcome: .ok)?.count == 1)
+    #expect(measurements.attachDataPoint(phase: .snapshotStream, trigger: .selection, outcome: .ok)?.count == 1)
     result.handle.startDeliveringEvents()
 
     let started = Date()

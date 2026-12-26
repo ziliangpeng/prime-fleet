@@ -19,7 +19,7 @@ public struct OTLPPartialSuccess: Equatable, Sendable {
 }
 
 /// Zero-dependency protobuf encoder for OTLP `ExportMetricsServiceRequest`
-/// (cumulative explicit-bucket histograms and sidebar gauge) and decoder for
+/// (cumulative histograms, a monotonic sum, and a sidebar gauge) and decoder for
 /// `ExportMetricsServiceResponse` (`partial_success`).
 public enum OTLPMetricsEncoder {
     public enum DecodeError: Error, Equatable, Sendable {
@@ -43,6 +43,10 @@ public enum OTLPMetricsEncoder {
     public static let phaseDurationMetricName = "primefleet.daemon.client.phase.duration"
     static let sidebarScopeName = "primefleet.sidebar"
     static let sidebarRowsMetricName = "primefleet.sidebar.rows"
+    static let conversationScopeName = "primefleet.conversation"
+    static let attachDurationMetricName = "primefleet.attach.phase.duration"
+    static let selectionDurationMetricName = "primefleet.selection.phase.duration"
+    static let slowAttachMetricName = "primefleet.attach.slow"
 
     /// Encodes a `DaemonRPCMetrics.Snapshot` as an OTLP binary
     /// `ExportMetricsServiceRequest`.
@@ -98,6 +102,38 @@ public enum OTLPMetricsEncoder {
         if let sample = snapshot.sidebarSample {
             resourceMetrics.writeMessage(
                 fieldNumber: 2, payload: encodeScopeMetrics(sidebarScopeName, [encodeSidebarGauge(sample)])
+            )
+        }
+
+        var conversationMetrics: [Data] = []
+        if !snapshot.attachDataPoints.isEmpty {
+            conversationMetrics.append(encodeHistogramMetric(
+                name: attachDurationMetricName,
+                description: "Duration of root conversation attach phases.",
+                unit: "s",
+                dataPoints: snapshot.attachDataPoints,
+                startTimeUnixNano: snapshot.startTimeUnixNano,
+                timeUnixNano: snapshot.timeUnixNano,
+                explicitBounds: snapshot.explicitBounds
+            ))
+        }
+        if !snapshot.selectionDataPoints.isEmpty {
+            conversationMetrics.append(encodeHistogramMetric(
+                name: selectionDurationMetricName,
+                description: "Duration of root conversation selection phases.",
+                unit: "s",
+                dataPoints: snapshot.selectionDataPoints,
+                startTimeUnixNano: snapshot.startTimeUnixNano,
+                timeUnixNano: snapshot.timeUnixNano,
+                explicitBounds: snapshot.explicitBounds
+            ))
+        }
+        if !snapshot.slowDataPoints.isEmpty {
+            conversationMetrics.append(encodeSlowAttachSum(snapshot))
+        }
+        if !conversationMetrics.isEmpty {
+            resourceMetrics.writeMessage(
+                fieldNumber: 2, payload: encodeScopeMetrics(conversationScopeName, conversationMetrics)
             )
         }
 
@@ -191,11 +227,35 @@ public enum OTLPMetricsEncoder {
         return metric.data
     }
 
-    private static func encodeHistogramMetric(
+    private static func encodeSlowAttachSum(_ snapshot: DaemonRPCMetrics.Snapshot) -> Data {
+        var sum = ProtoWriter()
+        for sample in snapshot.slowDataPoints {
+            // NumberDataPoint: attributes (7), start time (2), time (3), sfixed64 as_int (6).
+            var point = ProtoWriter()
+            for (key, value) in sample.attributes {
+                point.writeMessage(fieldNumber: 7, payload: encodeKeyValue(key: key, value: value))
+            }
+            point.writeFixed64(fieldNumber: 2, value: snapshot.startTimeUnixNano)
+            point.writeFixed64(fieldNumber: 3, value: snapshot.timeUnixNano)
+            point.writeFixed64(fieldNumber: 6, value: UInt64(bitPattern: sample.count))
+            sum.writeMessage(fieldNumber: 1, payload: point.data)
+        }
+        sum.writeVarint(fieldNumber: 2, value: aggregationTemporalityCumulative)
+        sum.writeVarint(fieldNumber: 3, value: 1) // is_monotonic
+
+        var metric = ProtoWriter()
+        metric.writeString(fieldNumber: 1, value: slowAttachMetricName)
+        metric.writeString(fieldNumber: 2, value: "Attempts still in progress at five seconds.")
+        metric.writeString(fieldNumber: 3, value: "{attempt}")
+        metric.writeMessage(fieldNumber: 7, payload: sum.data)
+        return metric.data
+    }
+
+    private static func encodeHistogramMetric<Point: OTLPHistogramPoint>(
         name: String,
         description: String,
         unit: String,
-        dataPoints: [DaemonRPCMetrics.HistogramDataPoint],
+        dataPoints: [Point],
         startTimeUnixNano: UInt64,
         timeUnixNano: UInt64,
         explicitBounds: [Double]
@@ -225,7 +285,7 @@ public enum OTLPMetricsEncoder {
     }
 
     private static func encodeHistogramDataPoint(
-        _ point: DaemonRPCMetrics.HistogramDataPoint,
+        _ point: some OTLPHistogramPoint,
         startTimeUnixNano: UInt64,
         timeUnixNano: UInt64,
         explicitBounds: [Double]

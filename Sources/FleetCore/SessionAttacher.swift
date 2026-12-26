@@ -49,6 +49,29 @@ public protocol SessionAttacher: Sendable {
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult
+
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        trace: AttachTrace?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult
+}
+
+extension SessionAttacher {
+    public func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        trace: AttachTrace?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        try await attach(
+            activeSessionId: activeSessionId, resumeCursor: resumeCursor,
+            onEvent: onEvent, onDisconnect: onDisconnect
+        )
+    }
 }
 
 /// Production `SessionAttacher`: discovers the daemon socket (unless an explicit
@@ -82,6 +105,19 @@ public struct DaemonSessionAttacher: SessionAttacher {
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
+        try await attach(
+            activeSessionId: activeSessionId, resumeCursor: resumeCursor, trace: nil,
+            onEvent: onEvent, onDisconnect: onDisconnect
+        )
+    }
+
+    public func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        trace: AttachTrace?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
         let gate = EventGate(onEvent: onEvent, onDisconnect: onDisconnect)
         let cliPath = self.cliPath
         let explicitSocketPath = self.socketPath
@@ -90,6 +126,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
 
         let client: DaemonClient = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
+                trace?.end(.queueWait)
                 do {
                     // Cached discovery + one stale-socket retry, shared with
                     // every other daemon caller (issue #183).
@@ -99,6 +136,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
                         clientId: "prime-fleet-view",
                         timeout: handshakeTimeout,
                         metrics: metrics,
+                        trace: trace,
                         onEvent: { frame in
                             guard !frame.type.hasPrefix("session_snapshot_") else { return }
                             gate.receiveEvent(frame)
@@ -118,7 +156,8 @@ public struct DaemonSessionAttacher: SessionAttacher {
             let snapshot = try await client.attach(
                 activeSessionId: activeSessionId,
                 resumeCursor: resumeCursor,
-                timeout: attachTimeout
+                timeout: attachTimeout,
+                trace: trace
             )
             let handle = DaemonAttachedHandle(
                 client: client,

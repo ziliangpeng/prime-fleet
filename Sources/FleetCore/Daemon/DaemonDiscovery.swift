@@ -20,6 +20,7 @@ public enum DaemonDiscovery {
         case cliNotFound(String)
         case cliFailed(String)
         case noDaemon
+        case timedOut
         case badReport(String)
 
         public var description: String {
@@ -28,6 +29,8 @@ public enum DaemonDiscovery {
                 return "prime-agent CLI not found (\(requested)) — set PRIME_FLEET_CLI to its absolute path"
             case let .cliFailed(output):
                 return "prime-agent status --json failed: \(output)"
+            case .timedOut:
+                return "prime-agent status --json did not finish within \(ChildProcessRunner.limitSeconds) s"
             case .noDaemon:
                 return "no Prime Agent daemon is running"
             case let .badReport(reason):
@@ -172,6 +175,20 @@ public enum DaemonDiscovery {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         metrics: DaemonRPCMetrics? = nil
     ) throws -> String {
+        try cachedSocketPath(
+            cliPath: cliPath, homeDirectory: homeDirectory, environment: environment,
+            metrics: metrics, trace: nil, round: .first
+        )
+    }
+
+    private static func cachedSocketPath(
+        cliPath: String,
+        homeDirectory: URL,
+        environment: [String: String],
+        metrics: DaemonRPCMetrics?,
+        trace: AttachTrace?,
+        round: ConnectRound
+    ) throws -> String {
         let keyStarted = ContinuousClock.now
         let key: String
         do {
@@ -187,6 +204,8 @@ public enum DaemonDiscovery {
                 outcome: outcome(for: error),
                 started: keyStarted
             )
+            trace?.begin(.discovery, round: round, at: keyStarted)
+            trace?.fail(outcome(for: error))
             throw error
         }
         if let cached = socketPathCache.path(forKey: key),
@@ -194,14 +213,21 @@ public enum DaemonDiscovery {
         {
             return cached
         }
-        let fresh = try socketPath(
-            cliPath: cliPath,
-            homeDirectory: homeDirectory,
-            environment: environment,
-            metrics: metrics
-        )
-        socketPathCache.setPath(fresh, forKey: key)
-        return fresh
+        trace?.begin(.discovery, round: round)
+        do {
+            let fresh = try socketPath(
+                cliPath: cliPath,
+                homeDirectory: homeDirectory,
+                environment: environment,
+                metrics: metrics
+            )
+            trace?.end(.discovery, round: round)
+            socketPathCache.setPath(fresh, forKey: key)
+            return fresh
+        } catch {
+            trace?.fail(AttachTrace.outcome(for: error))
+            throw error
+        }
     }
 
     /// Drop the cached socket path for `cliPath`: the next
@@ -269,52 +295,46 @@ public enum DaemonDiscovery {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         metrics: DaemonRPCMetrics? = nil,
+        trace: AttachTrace? = nil,
         onEvent: ((DaemonEventFrame) -> Void)? = nil,
         onDisconnect: (() -> Void)? = nil
     ) throws -> DaemonClient {
-        if let explicitSocketPath {
-            let client = DaemonClient(
-                socketPath: explicitSocketPath,
-                clientId: clientId,
-                metrics: metrics
+        var failureOutcome: DaemonRPCMetrics.Outcome?
+        func attempt(_ path: String, round: ConnectRound) throws -> DaemonClient {
+            let client = DaemonClient(socketPath: path, clientId: clientId, metrics: metrics)
+            try client.connect(
+                timeout: timeout, trace: trace, round: round, onEvent: onEvent, onDisconnect: onDisconnect,
+                onFailure: { failureOutcome = $0 }
             )
-            try client.connect(timeout: timeout, onEvent: onEvent, onDisconnect: onDisconnect)
             return client
         }
-        let stalePath = try cachedSocketPath(
-            cliPath: cliPath,
-            homeDirectory: homeDirectory,
-            environment: environment,
-            metrics: metrics
-        )
+
         do {
-            let client = DaemonClient(
-                socketPath: stalePath,
-                clientId: clientId,
-                metrics: metrics
+            if let explicitSocketPath {
+                return try attempt(explicitSocketPath, round: .first)
+            }
+            let stalePath = try cachedSocketPath(
+                cliPath: cliPath, homeDirectory: homeDirectory, environment: environment,
+                metrics: metrics, trace: trace, round: .first
             )
-            try client.connect(timeout: timeout, onEvent: onEvent, onDisconnect: onDisconnect)
-            return client
+            do {
+                return try attempt(stalePath, round: .first)
+            } catch {
+                invalidateCachedSocketPath(
+                    cliPath: cliPath,
+                    homeDirectory: homeDirectory,
+                    environment: environment
+                )
+                let freshPath = try cachedSocketPath(
+                    cliPath: cliPath, homeDirectory: homeDirectory, environment: environment,
+                    metrics: metrics, trace: trace, round: .second
+                )
+                guard freshPath != stalePath else { throw error }
+                return try attempt(freshPath, round: .second)
+            }
         } catch {
-            invalidateCachedSocketPath(
-                cliPath: cliPath,
-                homeDirectory: homeDirectory,
-                environment: environment
-            )
-            let freshPath = try cachedSocketPath(
-                cliPath: cliPath,
-                homeDirectory: homeDirectory,
-                environment: environment,
-                metrics: metrics
-            )
-            guard freshPath != stalePath else { throw error }
-            let client = DaemonClient(
-                socketPath: freshPath,
-                clientId: clientId,
-                metrics: metrics
-            )
-            try client.connect(timeout: timeout, onEvent: onEvent, onDisconnect: onDisconnect)
-            return client
+            trace?.fail(failureOutcome ?? AttachTrace.outcome(for: error))
+            throw error
         }
     }
 
@@ -353,19 +373,21 @@ public enum DaemonDiscovery {
         }
     }
 
-    private static func outcome(for error: DiscoveryError) -> DaemonRPCMetrics.Outcome {
+    static func outcome(for error: DiscoveryError) -> DaemonRPCMetrics.Outcome {
         switch error {
         case .cliNotFound: return .cliNotFound
         case .cliFailed: return .cliFailed
         case .noDaemon: return .noDaemon
+        case .timedOut: return .timeout
         case .badReport: return .badReport
         }
     }
 
-    private static func runStatusReport(
+    static func runStatusReport(
         cliPath: String,
         homeDirectory: URL,
-        environment: [String: String]
+        environment: [String: String],
+        runner: ChildProcessRunner = ChildProcessRunner()
     ) throws -> [JSONValue] {
         guard let executable = resolveCLI(
             cliPath: cliPath,
@@ -374,41 +396,24 @@ public enum DaemonDiscovery {
         ) else {
             throw DiscoveryError.cliNotFound(cliPath)
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["status", "--json"]
         var childEnvironment = environment
         childEnvironment["PATH"] = searchDirectories(
             homeDirectory: homeDirectory,
             environment: environment
         ).joined(separator: ":")
-        process.environment = childEnvironment
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        // Both pipes are drained concurrently (readability handlers installed
-        // right after `run` returns, before either pipe's buffer can fill):
-        // reading one pipe to EOF before the other can deadlock against a
-        // child that fills the other pipe's buffer.
-        let stdoutReader = PipeReader(handle: stdoutPipe.fileHandleForReading)
-        let stderrReader = PipeReader(handle: stderrPipe.fileHandleForReading)
+        let result: ChildProcessRunner.Output
         do {
-            try process.run()
-        } catch {
-            stdoutReader.cancel()
-            stderrReader.cancel()
-            throw DiscoveryError.cliFailed("could not run \(executable): \(error.localizedDescription)")
+            result = try runner.run(.init(executable: executable, arguments: ["status", "--json"], environment: childEnvironment))
+        } catch ChildProcessRunner.Failure.timedOut {
+            throw DiscoveryError.timedOut
+        } catch ChildProcessRunner.Failure.outputLimit {
+            throw DiscoveryError.badReport("combined output exceeded 1 MB")
+        } catch ChildProcessRunner.Failure.system(let code) {
+            throw DiscoveryError.cliFailed(String(cString: strerror(code)))
         }
-        let eof = DispatchGroup()
-        stdoutReader.start(eofGroup: eof)
-        stderrReader.start(eofGroup: eof)
-        process.waitUntilExit()
-        eof.wait()
-        let data = stdoutReader.data
-        let errData = stderrReader.data
-        guard process.terminationStatus == 0 else {
-            let combined = data.isEmpty ? errData : data
+        let data = result.stdout
+        guard result.status == 0 else {
+            let combined = data.isEmpty ? result.stderr : data
             throw DiscoveryError.cliFailed(
                 String(decoding: combined, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             )
@@ -451,51 +456,5 @@ private final class SocketPathCacheHolder: @unchecked Sendable {
 
     func removeAll() {
         lock.withLock { paths.removeAll() }
-    }
-}
-
-/// Drains one pipe on a background queue while the child process runs, so
-/// two pipes can be read at once without either filling up. `start` installs
-/// the readability handler (EOF signals the group); `cancel` drops it for a
-/// child that never ran.
-private final class PipeReader: @unchecked Sendable {
-    private let handle: FileHandle
-    private let lock = NSLock()
-    private var collected = Data()
-    private var installed = false
-
-    init(handle: FileHandle) {
-        self.handle = handle
-    }
-
-    var data: Data {
-        lock.withLock { collected }
-    }
-
-    func start(eofGroup: DispatchGroup) {
-        lock.withLock {
-            guard !installed else { return }
-            installed = true
-        }
-        eofGroup.enter()
-        handle.readabilityHandler = { [weak self] handle in
-            guard let self else { return }
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                // EOF: the child exited and closed its end.
-                handle.readabilityHandler = nil
-                eofGroup.leave()
-            } else {
-                self.lock.withLock { self.collected.append(chunk) }
-            }
-        }
-    }
-
-    func cancel() {
-        lock.withLock {
-            guard installed else { return }
-            installed = false
-        }
-        handle.readabilityHandler = nil
     }
 }

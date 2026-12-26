@@ -113,27 +113,38 @@ public final class DaemonClient: @unchecked Sendable {
     /// caller already does).
     public func connect(
         timeout: TimeInterval = DaemonClient.handshakeTimeout,
+        trace: AttachTrace? = nil,
         onEvent: ((DaemonEventFrame) -> Void)? = nil,
         onDisconnect: (() -> Void)? = nil
     ) throws {
+        try connect(timeout: timeout, trace: trace, round: .first, onEvent: onEvent, onDisconnect: onDisconnect) {
+            trace?.fail($0)
+        }
+    }
+
+    func connect(
+        timeout: TimeInterval,
+        trace: AttachTrace?,
+        round: ConnectRound,
+        onEvent: ((DaemonEventFrame) -> Void)?,
+        onDisconnect: (() -> Void)?,
+        onFailure: (DaemonRPCMetrics.Outcome) -> Void
+    ) throws {
         let socketConnectStarted = ContinuousClock.now
+        trace?.begin(.socketConnect, round: round, at: socketConnectStarted)
+        func socketFinished(_ outcome: DaemonRPCMetrics.Outcome, at ended: ContinuousClock.Instant = .now) {
+            metrics?.record(operation: .connect, phase: .socketConnect, outcome: outcome,
+                            started: socketConnectStarted, ended: ended)
+            trace?.end(.socketConnect, round: round, outcome: outcome, at: ended)
+            if outcome != .ok { onFailure(outcome) }
+        }
         if queue.sync(execute: { readerStarted }) {
-            metrics?.record(
-                operation: .connect,
-                phase: .socketConnect,
-                outcome: .protocolError,
-                started: socketConnectStarted
-            )
+            socketFinished(.protocolError)
             throw ClientError.reusedClient
         }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            metrics?.record(
-                operation: .connect,
-                phase: .socketConnect,
-                outcome: .connectFailed,
-                started: socketConnectStarted
-            )
+            socketFinished(.connectFailed)
             throw ClientError.connectFailed(socketPath)
         }
         #if canImport(Darwin)
@@ -146,12 +157,7 @@ public final class DaemonClient: @unchecked Sendable {
         let pathBytes = Array(socketPath.utf8)
         guard pathBytes.count < MemoryLayout.size(ofValue: address.sun_path) else {
             close(fd)
-            metrics?.record(
-                operation: .connect,
-                phase: .socketConnect,
-                outcome: .connectFailed,
-                started: socketConnectStarted
-            )
+            socketFinished(.connectFailed)
             throw ClientError.connectFailed(socketPath)
         }
         withUnsafeMutableBytes(of: &address.sun_path) { buffer in
@@ -167,22 +173,19 @@ public final class DaemonClient: @unchecked Sendable {
         }
         guard connected == 0 else {
             close(fd)
-            metrics?.record(
-                operation: .connect,
-                phase: .socketConnect,
-                outcome: .connectFailed,
-                started: socketConnectStarted
-            )
+            socketFinished(.connectFailed)
             throw ClientError.connectFailed(socketPath)
         }
         let handshakeStarted = ContinuousClock.now
-        metrics?.record(
-            operation: .connect,
-            phase: .socketConnect,
-            outcome: .ok,
-            started: socketConnectStarted,
-            ended: handshakeStarted
-        )
+        socketFinished(.ok, at: handshakeStarted)
+        trace?.begin(.hello, round: round, at: handshakeStarted)
+        func helloFinished(_ outcome: DaemonRPCMetrics.Outcome) {
+            let ended = ContinuousClock.now
+            metrics?.record(operation: .connect, phase: .helloHandshake, outcome: outcome,
+                            started: handshakeStarted, ended: ended)
+            trace?.end(.hello, round: round, outcome: outcome, at: ended)
+            if outcome != .ok { onFailure(outcome) }
+        }
 
         queue.sync {
             closed = false
@@ -198,44 +201,24 @@ public final class DaemonClient: @unchecked Sendable {
         do {
             helloFrame = try readLine(timeout: timeout)
         } catch ReadError.timeout {
-            metrics?.record(
-                operation: .connect,
-                phase: .helloHandshake,
-                outcome: .timeout,
-                started: handshakeStarted
-            )
+            helloFinished(.timeout)
             disconnect()
             throw ClientError.handshakeTimeout
         } catch {
-            metrics?.record(
-                operation: .connect,
-                phase: .helloHandshake,
-                outcome: .connectionClosed,
-                started: handshakeStarted
-            )
+            helloFinished(.connectionClosed)
             disconnect()
             throw ClientError.connectionClosed
         }
         guard let line = DaemonLine.decode(line: helloFrame),
             case let .hello(value) = line
         else {
-            metrics?.record(
-                operation: .connect,
-                phase: .helloHandshake,
-                outcome: .protocolError,
-                started: handshakeStarted
-            )
+            helloFinished(.protocolError)
             disconnect()
             throw ClientError.handshakeTimeout
         }
         let name = value["protocol"]?["name"]?.stringValue ?? ""
         guard name == daemonProtocolName else {
-            metrics?.record(
-                operation: .connect,
-                phase: .helloHandshake,
-                outcome: .protocolError,
-                started: handshakeStarted
-            )
+            helloFinished(.protocolError)
             disconnect()
             throw ClientError.unknownProtocol(name)
         }
@@ -256,12 +239,7 @@ public final class DaemonClient: @unchecked Sendable {
             return true
         }
         guard spawnReader else {
-            metrics?.record(
-                operation: .connect,
-                phase: .helloHandshake,
-                outcome: .protocolError,
-                started: handshakeStarted
-            )
+            helloFinished(.protocolError)
             disconnect()
             throw ClientError.reusedClient
         }
@@ -270,12 +248,7 @@ public final class DaemonClient: @unchecked Sendable {
         }
         thread.name = "fleet-daemon-reader"
         thread.start()
-        metrics?.record(
-            operation: .connect,
-            phase: .helloHandshake,
-            outcome: .ok,
-            started: handshakeStarted
-        )
+        helloFinished(.ok)
     }
 
     /// Register an additional event observer. Returns a token for `removeEventObserver`.
@@ -319,29 +292,71 @@ public final class DaemonClient: @unchecked Sendable {
         activeSessionId: String,
         capabilities: [String] = defaultAttachCapabilities,
         resumeCursor: ResumeCursor? = nil,
-        timeout: TimeInterval = DaemonClient.requestTimeout
+        timeout: TimeInterval = DaemonClient.requestTimeout,
+        trace: AttachTrace? = nil
     ) async throws -> DaemonSnapshot {
         let lock = NSLock()
         var assembler = SnapshotAssembler(activeSessionId: activeSessionId)
         var latestState: SnapshotAssembler.State = .waitingForStream
+        var tracedStreamID: String?
+
+        func finishStream(_ terminal: SnapshotAssembler.Terminal, at receivedAt: ContinuousClock.Instant) {
+            tracedStreamID = nil
+            switch terminal {
+            case .end:
+                trace?.transition(from: .snapshotStream, to: .mainResume, at: receivedAt)
+            case .failed:
+                trace?.fail(.snapshotFailed, at: receivedAt)
+            }
+        }
 
         // Register BEFORE sending `attach` so streamed snapshot frames that
         // arrive immediately after the response are never missed.
         let token = addEventObserver { frame in
             guard frame.type.hasPrefix("session_snapshot_") else { return }
             lock.withLock {
+                if let streamID = tracedStreamID, let terminal = assembler.terminal(in: frame, for: streamID) {
+                    finishStream(terminal, at: frame.receivedAt)
+                }
                 latestState = assembler.applyEvent(frame)
             }
         }
         defer { removeEventObserver(token) }
 
+        // Only the reader can separate the response and stream from the time
+        // it takes the polling task (and then the main actor) to resume.
+        let onResponse: PendingSlot.ResponseObserver? = trace.map { trace in
+            { response, receivedAt in
+                guard response.success else {
+                    trace.fail(.daemonRefusal, at: receivedAt)
+                    return
+                }
+                lock.withLock {
+                    if let streamID = SnapshotAssembler.streamID(in: response.data ?? .null) {
+                        trace.transition(from: .attachResponse, to: .snapshotStream, at: receivedAt)
+                        tracedStreamID = streamID
+                        if let terminal = assembler.bufferedTerminal(for: streamID) {
+                            // The daemon can send frames before the response. The
+                            // snapshot is not usable until the response identifies it.
+                            finishStream(terminal, at: receivedAt)
+                        }
+                    } else if assembler.bufferedTerminal(for: nil) == .failed {
+                        trace.fail(.snapshotFailed, at: receivedAt)
+                    } else {
+                        trace.transition(from: .attachResponse, to: .mainResume, at: receivedAt)
+                    }
+                }
+            }
+        }
         let response = try await rawRequest(
             .attach(
                 activeSessionId: activeSessionId,
                 capabilities: capabilities,
                 resumeCursor: resumeCursor
             ),
-            timeout: timeout
+            timeout: timeout,
+            trace: trace,
+            onResponse: onResponse
         )
         guard response.success else { throw ClientError.daemonRefusal(response.command, response.error) }
         let snapshotStarted = ContinuousClock.now
@@ -364,6 +379,7 @@ public final class DaemonClient: @unchecked Sendable {
                 )
                 return snapshot
             case let .failed(reason):
+                trace?.fail(.snapshotFailed)
                 metrics?.record(
                     operation: .attach,
                     phase: .attachSnapshot,
@@ -373,6 +389,7 @@ public final class DaemonClient: @unchecked Sendable {
                 throw ClientError.snapshotFailed(reason)
             case .waitingForStream:
                 if isClosed {
+                    trace?.fail(.connectionClosed)
                     metrics?.record(
                         operation: .attach,
                         phase: .attachSnapshot,
@@ -382,6 +399,7 @@ public final class DaemonClient: @unchecked Sendable {
                     throw ClientError.connectionClosed
                 }
                 if Date() >= deadline {
+                    trace?.fail(.timeout)
                     metrics?.record(
                         operation: .attach,
                         phase: .attachSnapshot,
@@ -393,6 +411,7 @@ public final class DaemonClient: @unchecked Sendable {
                 do {
                     try await Task.sleep(nanoseconds: 10_000_000)
                 } catch {
+                    trace?.fail(.cancelled)
                     metrics?.record(
                         operation: .attach,
                         phase: .attachSnapshot,
@@ -574,8 +593,20 @@ public final class DaemonClient: @unchecked Sendable {
         _ command: DaemonCommand,
         timeout: TimeInterval = DaemonClient.requestTimeout
     ) async throws -> DaemonResponse {
-        let request = try register(command)
-        if !writeQueue.sync(execute: { writeAll(fd: request.fd, data: request.frame) }) {
+        try await rawRequest(command, timeout: timeout, trace: nil, onResponse: nil)
+    }
+
+    private func rawRequest(
+        _ command: DaemonCommand,
+        timeout: TimeInterval,
+        trace: AttachTrace?,
+        onResponse: PendingSlot.ResponseObserver?
+    ) async throws -> DaemonResponse {
+        let request = try register(command, trace: trace, onResponse: onResponse)
+        if !writeQueue.sync(execute: {
+            trace?.begin(.attachResponse)
+            return writeAll(fd: request.fd, data: request.frame)
+        }) {
             failWrite(request)
             metrics?.record(operation: request.operation, phase: .rpc, outcome: .writeFailed, started: request.started)
             throw ClientError.connectionClosed
@@ -616,12 +647,18 @@ public final class DaemonClient: @unchecked Sendable {
         fileprivate let slot: PendingSlot
     }
 
-    private func register(_ command: DaemonCommand) throws -> RequestReceipt {
+    private func register(
+        _ command: DaemonCommand,
+        trace: AttachTrace? = nil,
+        onResponse: PendingSlot.ResponseObserver? = nil
+    ) throws -> RequestReceipt {
         let operation = DaemonRPCMetrics.Operation(command: command)
         let started = ContinuousClock.now
         return try queue.sync {
             guard !closed, socketFD >= 0 else {
                 metrics?.record(operation: operation, phase: .rpc, outcome: .connectionClosed, started: started)
+                trace?.begin(.attachResponse, at: started)
+                trace?.fail(.connectionClosed)
                 throw ClientError.connectionClosed
             }
             nextRequestId += 1
@@ -634,10 +671,12 @@ public final class DaemonClient: @unchecked Sendable {
                 frame = try JSONEncoder().encode(envelope.json)
             } catch {
                 metrics?.record(operation: operation, phase: .rpc, outcome: .protocolError, started: started)
+                trace?.begin(.attachResponse, at: started)
+                trace?.fail(.protocolError)
                 throw ClientError.connectionClosed
             }
             frame.append(0x0A)
-            let slot = PendingSlot()
+            let slot = PendingSlot(trace: trace, onResponse: onResponse)
             pending[envelope.id] = slot
             return RequestReceipt(id: envelope.id, command: command.type, operation: operation,
                                   started: started, frame: frame, fd: socketFD, slot: slot)
@@ -647,7 +686,7 @@ public final class DaemonClient: @unchecked Sendable {
     private func failWrite(_ request: RequestReceipt) {
         queue.sync {
             if pending[request.id] === request.slot { pending.removeValue(forKey: request.id) }
-            request.slot.resolve(.failure(WriteFailed()))
+            request.slot.fail(WriteFailed(), outcome: .writeFailed)
         }
     }
 
@@ -682,6 +721,7 @@ public final class DaemonClient: @unchecked Sendable {
                 let dropped: Bool = queue.sync {
                     if pending[id] === slot {
                         pending.removeValue(forKey: id)
+                        slot.trace?.fail(.timeout)
                         return true
                     }
                     return false
@@ -701,6 +741,7 @@ public final class DaemonClient: @unchecked Sendable {
             do {
                 try await Task.sleep(nanoseconds: 10_000_000)
             } catch {
+                slot.trace?.fail(.cancelled)
                 metrics?.record(
                     operation: operation,
                     phase: .rpc,
@@ -735,7 +776,7 @@ public final class DaemonClient: @unchecked Sendable {
             disconnectSink = nil
             eventTaps = [:]
             for slot in waiting.values {
-                slot.resolve(.failure(ClientError.connectionClosed))
+                slot.fail(ClientError.connectionClosed, outcome: .connectionClosed)
             }
         }
     }
@@ -768,7 +809,7 @@ public final class DaemonClient: @unchecked Sendable {
                 let slot: PendingSlot? = queue.sync {
                     pending.removeValue(forKey: response.id ?? "")
                 }
-                slot?.resolve(.success(response))
+                slot?.receive(response, at: receivedAt)
             case .event(var frame):
                 frame.receivedAt = receivedAt
                 let handlers: [(DaemonEventFrame) -> Void] = queue.sync {
@@ -816,7 +857,7 @@ public final class DaemonClient: @unchecked Sendable {
             return (waiting, sink)
         }
         for slot in waiting.values {
-            slot.resolve(.failure(ClientError.connectionClosed))
+            slot.fail(ClientError.connectionClosed, outcome: .connectionClosed)
         }
         onDisconnect?()
     }
@@ -899,13 +940,32 @@ public final class DaemonClient: @unchecked Sendable {
 /// One in-flight request: the reader thread stores the outcome, the waiting
 /// task polls for it.
 final class PendingSlot: @unchecked Sendable {
+    typealias ResponseObserver = (DaemonResponse, ContinuousClock.Instant) -> Void
+
+    let trace: AttachTrace?
     private let lock = NSLock()
     private var outcome: Result<DaemonResponse, Error>?
+    private let onResponse: ResponseObserver?
 
-    func resolve(_ result: Result<DaemonResponse, Error>) {
-        lock.lock()
-        if outcome == nil { outcome = result }
-        lock.unlock()
+    init(trace: AttachTrace?, onResponse: ResponseObserver?) {
+        self.trace = trace
+        self.onResponse = onResponse
+    }
+
+    func receive(_ response: DaemonResponse, at receivedAt: ContinuousClock.Instant) {
+        lock.withLock {
+            guard outcome == nil else { return }
+            onResponse?(response, receivedAt)
+            outcome = .success(response)
+        }
+    }
+
+    func fail(_ error: Error, outcome failure: DaemonRPCMetrics.Outcome) {
+        lock.withLock {
+            guard outcome == nil else { return }
+            trace?.fail(failure)
+            outcome = .failure(error)
+        }
     }
 
     func take() -> Result<DaemonResponse, Error>? {
