@@ -136,6 +136,17 @@ A command travels as an envelope:
 - `windowed_snapshot`, `elide_snapshot_images` — tail-window and image-elision
   optimizations Prime Fleet can adopt later.
 
+The attach transcript contains the inner role-tagged messages, both inline and
+in chunks. Their `timestamp` values are dates (Prime Fleet reads positive Unix
+milliseconds or ISO 8601 strings). The assistant message date marks the start
+of generation; the snapshot contains no assistant completion field, and
+assistant `usage` has no duration. Live finalization timestamps (on the event
+or frame `meta.emittedAt`) are not fields in the attached transcript. A
+`toolResult` date marks creation of the result message, not execution start.
+The built-in `python_repl` may include `details.durationMs`, measured kernel
+elapsed time in milliseconds, with `details.status` and `details.kernelRestarted`.
+This is specific to that result shape, not a generic tool duration field.
+
 After the snapshot, every session activity arrives as:
 
 ```json

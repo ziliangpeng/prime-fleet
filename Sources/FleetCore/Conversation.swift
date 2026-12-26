@@ -241,11 +241,11 @@ public struct ActivityGroup: Equatable, Sendable, Identifiable {
 
     /// Collapsed one-line label with the thinking and tool durations split
     /// out when known (issue #116): `ran 3 tools 2.1s · thinking 16.4s`,
-    /// `thinking 16.4s`, `thinking · ran 3 tools 2.1s`. Unknown durations are
-    /// omitted, and no trailing total is appended on top of the split.
+    /// `thinking 16.4s`, `thinking · ran 3 tools 2.1s`. A tool subtotal is
+    /// omitted unless every tool is timed. No trailing total is appended.
     public var summaryWithDurations: String {
         summaryParts(
-            toolDurationText: toolDuration.map(DurationFormat.format),
+            toolDurationText: completeToolDuration.map(DurationFormat.format),
             thinkingDurationText: thinkingDuration.map(DurationFormat.format)
         )
     }
@@ -322,6 +322,17 @@ public struct ActivityGroup: Equatable, Sendable, Identifiable {
             if case .toolCall = kind { return true }
             return false
         }
+    }
+
+    /// Tool subtotal for collapsed labels, `nil` if any tool is untimed or there are no tools.
+    public var completeToolDuration: TimeInterval? {
+        var total: TimeInterval?
+        for entry in entries {
+            guard case .toolCall = entry.kind else { continue }
+            guard let duration = entry.duration else { return nil }
+            total = (total ?? 0) + duration
+        }
+        return total
     }
 
     private func durationSum(where kindMatches: (ActivityEntry.Kind) -> Bool) -> TimeInterval? {
@@ -547,7 +558,7 @@ public struct ConversationModel: Equatable, Sendable {
         isWorking = Self.snapshotIndicatesWorking(snapshot.snapshot)
 
         for message in snapshot.messages {
-            appendTranscriptMessage(message)
+            appendTranscriptMessage(message, isFromSnapshot: true)
         }
         rebuildItems()
     }
@@ -698,6 +709,8 @@ public struct ConversationModel: Equatable, Sendable {
     private struct ActivityRecord: Equatable, Sendable {
         var id: String
         var toolCallId: String?
+        /// The original saved tool name, including an empty name. `nil` for live tools.
+        let snapshotToolName: String?
         var kind: ActivityEntry.Kind
         var title: String
         var inputText: String?
@@ -723,10 +736,12 @@ public struct ConversationModel: Equatable, Sendable {
             isRunning: Bool,
             timestamp: Date?,
             duration: TimeInterval?,
-            maxDetailLength: Int
+            maxDetailLength: Int,
+            snapshotToolName: String? = nil
         ) {
             self.id = id
             self.toolCallId = toolCallId
+            self.snapshotToolName = snapshotToolName
             self.kind = kind
             self.title = title
             let boundedInput = Self.bounded(inputText, maxDetailLength: maxDetailLength)
@@ -1117,7 +1132,7 @@ public struct ConversationModel: Equatable, Sendable {
     /// Returns whether the message added or changed anything visible (issue
     /// #71: `apply` reports this instead of diffing whole item arrays).
     @discardableResult
-    private mutating func appendTranscriptMessage(_ message: JSONValue) -> Bool {
+    private mutating func appendTranscriptMessage(_ message: JSONValue, isFromSnapshot: Bool = false) -> Bool {
         if let role = message["role"]?.stringValue {
             switch role {
             case "user":
@@ -1125,11 +1140,13 @@ public struct ConversationModel: Equatable, Sendable {
             case "assistant":
                 let baseId = nextId("assistant")
                 committedRecords.append(
-                    contentsOf: expandAssistantMessage(message, baseId: baseId, isStreaming: false, isFinal: true)
+                    contentsOf: expandAssistantMessage(
+                        message, baseId: baseId, isStreaming: false, isFinal: true, isFromSnapshot: isFromSnapshot
+                    )
                 )
                 return true
             case "toolResult":
-                applyToolResultMessage(message)
+                applyToolResultMessage(message, isFromSnapshot: isFromSnapshot)
                 return true
             case "custom":
                 return appendCustomMessage(message)
@@ -1372,7 +1389,8 @@ public struct ConversationModel: Equatable, Sendable {
         baseId: String,
         isStreaming: Bool,
         isFinal: Bool,
-        endedAt: Date? = nil
+        endedAt: Date? = nil,
+        isFromSnapshot: Bool = false
     ) -> [Record] {
         var result: [Record] = []
         let timestamp = parseTimestamp(message["timestamp"])
@@ -1498,7 +1516,8 @@ public struct ConversationModel: Equatable, Sendable {
                                 isRunning: false,
                                 timestamp: timestamp,
                                 duration: nil,
-                                maxDetailLength: maxActivityDetailLength
+                                maxDetailLength: maxActivityDetailLength,
+                                snapshotToolName: isFromSnapshot ? rawName : nil
                             )
                         )
                     )
@@ -1632,7 +1651,9 @@ public struct ConversationModel: Equatable, Sendable {
         toolName: String,
         output: String,
         isError: Bool,
-        timestamp: Date?
+        timestamp: Date?,
+        measuredHistoryDuration: TimeInterval? = nil,
+        isFromSnapshot: Bool = false
     ) {
         let resolvedName = toolName.isEmpty ? "tool" : toolName
         if let index = findToolRecordIndex(toolCallId: toolCallId),
@@ -1645,7 +1666,11 @@ public struct ConversationModel: Equatable, Sendable {
                 record.outputText = bounded.text
                 record.outputTextCapped = bounded.capped
             }
-            if let start = record.timestamp, let end = timestamp, end >= start {
+            if let snapshotToolName = record.snapshotToolName {
+                if record.duration == nil, snapshotToolName == toolName {
+                    record.duration = measuredHistoryDuration
+                }
+            } else if let start = record.timestamp, let end = timestamp, end >= start {
                 record.duration = end.timeIntervalSince(start)
             }
             committedRecords[index] = .activity(record)
@@ -1665,16 +1690,32 @@ public struct ConversationModel: Equatable, Sendable {
                     isError: isError,
                     isRunning: false,
                     timestamp: timestamp,
-                    duration: nil,
-                    maxDetailLength: maxActivityDetailLength
+                    duration: isFromSnapshot ? measuredHistoryDuration : nil,
+                    maxDetailLength: maxActivityDetailLength,
+                    snapshotToolName: isFromSnapshot ? toolName : nil
                 )
             )
         )
     }
 
-    private mutating func applyToolResultMessage(_ message: JSONValue) {
+    /// Built-in Python kernel elapsed time, not the time since the assistant started.
+    private static func measuredHistoryToolDuration(_ message: JSONValue) -> TimeInterval? {
+        guard message["role"]?.stringValue == "toolResult",
+            message["toolCallId"]?.stringValue?.isEmpty == false,
+            message["toolName"]?.stringValue == "python_repl",
+            let details = message["details"],
+            details["kernelRestarted"]?.boolValue != nil,
+            let status = details["status"]?.stringValue,
+            status == "ok" || status == "error" || status == "aborted",
+            let milliseconds = details["durationMs"]?.intValue,
+            (0...86_400_000).contains(milliseconds)
+        else { return nil }
+        return Double(milliseconds) / 1_000
+    }
+
+    private mutating func applyToolResultMessage(_ message: JSONValue, isFromSnapshot: Bool = false) {
         let callId = message["toolCallId"]?.stringValue ?? ""
-        let toolName = message["toolName"]?.stringValue ?? "tool"
+        let toolName = message["toolName"]?.stringValue ?? ""
         let output = extractContentText(message["content"])
         let isError = message["isError"]?.boolValue ?? false
         let timestamp = parseTimestamp(message["timestamp"])
@@ -1683,7 +1724,9 @@ public struct ConversationModel: Equatable, Sendable {
             toolName: toolName,
             output: output,
             isError: isError,
-            timestamp: timestamp
+            timestamp: timestamp,
+            measuredHistoryDuration: Self.measuredHistoryToolDuration(message),
+            isFromSnapshot: isFromSnapshot
         )
     }
 
