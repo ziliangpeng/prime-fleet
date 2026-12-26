@@ -402,7 +402,7 @@ struct QuietInstrumentSidebarView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .layoutPriority(1)
+        .layoutPriority(2)
     }
 
     /// The collapsed Retired (Bots) / Archived (Sessions) recovery footer
@@ -432,28 +432,39 @@ struct QuietInstrumentSidebarView: View {
                 }
 
                 if isBots ? isRetiredExpanded : isArchivedExpanded {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(entries, id: \.name) { bot in
-                            footerRow(
-                                name: bot.name,
-                                action: { Task { await viewModel.reinstateBot(bot.name) } },
-                                actionTitle: "Reinstate"
-                            )
-                        }
-                        ForEach(archived, id: \.key) { entry in
-                            footerRow(
-                                name: entry.displayName,
-                                action: { viewModel.restoreArchivedSession(entry.key) },
-                                actionTitle: "Restore"
-                            )
+                    ViewThatFits(in: .vertical) {
+                        recoveryRows(entries: entries, archived: archived)
+                        ScrollView {
+                            recoveryRows(entries: entries, archived: archived)
                         }
                     }
-                    .padding(.vertical, 2)
                 }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
+            // Claim available space before the main list, but not before the build caption.
+            .layoutPriority(1)
         }
+    }
+
+    private func recoveryRows(entries: [FleetEntry], archived: [SidebarEntry]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(entries, id: \.name) { bot in
+                footerRow(
+                    name: bot.name,
+                    action: { Task { await viewModel.reinstateBot(bot.name) } },
+                    actionTitle: "Reinstate"
+                )
+            }
+            ForEach(archived, id: \.key) { entry in
+                footerRow(
+                    name: entry.displayName,
+                    action: { viewModel.restoreArchivedSession(entry.key) },
+                    actionTitle: "Restore"
+                )
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     private func footerHeader(

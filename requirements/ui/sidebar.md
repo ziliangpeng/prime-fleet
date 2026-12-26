@@ -53,8 +53,10 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 - **Build footer**: the final row, outside the scrolling list and below any banners and recovery
   footer. Show it whenever the sidebar is visible, on every tab (including empty tabs), before
   roster load, and even if the daemon is unreachable. Use a small leading-aligned monospaced
-  single-line caption in secondary ink. Preserve its vertical space at minimum window height by
-  shrinking the flexible list first. It is passive: no actions, focus, or selection.
+  single-line caption in secondary ink. Keep it fully visible at minimum window height: the main
+  list is flexible, and expanded recovery rows scroll when they do not fit. The recovery disclosure
+  and the build caption stay outside that scroll area. The caption is passive: no actions, focus,
+  or selection.
   - **Git:** show the first seven characters of the commit and, when supported, ` - <age>` using the
     sidebar's compact relative time (for example `0123456 - 3d`). A finite future date shows `now`.
     Omit the age suffix when the date or elapsed time is unsupported. Refresh only the age every
