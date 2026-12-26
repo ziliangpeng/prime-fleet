@@ -21,6 +21,6 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Prime Fleet records short voice clips to transcribe them into messages for your sessions. Recordings are temporary and deleted right after transcription.</string>
+    <string>Prime Fleet records short voice clips to transcribe them into messages for your sessions. Voice clips are kept locally in your clip history, including after you send or discard them; the oldest may be removed when the history is full. Side-question audio is temporary and is removed after use.</string>
 </dict>
 </plist>

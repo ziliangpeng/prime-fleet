@@ -10,7 +10,7 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 
 ## 1. Purpose and boundaries
 
-- Owns: transcription endpoint configuration, audio capture and normalization format, WAV/`index.json` clip store (`VoiceClipDeliveryState` and stored `transcript`), clip ownership and legacy matching, background transcription, default single-clip auto-send delivery, multi-clip draft accumulation, discard and restore, explicit single-prompt batch delivery, duplicate-send guards, BTW temporary-audio cleanup, and voice credential invariants.
+- Owns: transcription endpoint configuration, audio capture and normalization format, WAV/`index.json` clip store (`VoiceClipDeliveryState` and stored `transcript`), clip ownership and legacy matching, background transcription, default single-clip auto-send delivery, multi-clip draft accumulation, discard and restore, explicit single-prompt batch delivery, duplicate-send guards, BTW temporary-audio cleanup, the microphone permission retention statement, and voice credential invariants.
 - Does not own: multi-clip toggle, mic/Stop composer button, recording strip, unsent-clips bar, waveform player, and clip bubble layout → [Voice UI](../ui/voice.md).
 - Does not own: `Cmd+S` / `Esc` global bindings → [Keyboard](../ui/keyboard.md).
 - Does not own: offline wake mechanics triggered on recording start → [Waking](waking.md).
@@ -82,6 +82,13 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
   - Clips included in the batch are marked `deliveryState = sent` in memory **only** after the daemon accepts the `prompt`. The app then attempts one atomic `index.json` update. If it fails, the accepted IDs stay sent in all views for the rest of the running app, including on clip reload. Later selection reloads and accepted batches retry the local write only, never the prompt. See [Voice UI](../ui/voice.md) for the local-save warning. If the app exits before saving it, those clips may appear unsent after restart; there is no exactly-once delivery guarantee across app restarts.
   - On wake, preparation, or daemon failure, all unsent clips and their transcripts remain `unsent` and any typed draft is preserved.
   - A multi-clip transcript becomes ready only after it is saved in `index.json`. A failed save keeps the WAV and clip in `unsent` without making it eligible for the batch. The local-save error survives selection reloads in the running app even if it cannot be written to the index. Retrying a failed `unsent` clip re-transcribes it and keeps it `unsent` (never auto-sends).
+
+### Microphone permission text
+
+- The `NSMicrophoneUsageDescription` string in `Info.plist` is a privacy statement and must state this page's retention facts: voice clips are kept locally in the clip store as clip history, including after they are sent or discarded (Discard and Undo change only the delivery state and never delete audio); the oldest clips may be removed only by the `voiceClipsMaxCount` cap when a new recording is saved; and only side-question (BTW) audio is temporary and removed after use.
+- Transcripts are stored in `index.json` only for multi-clip recordings, and stay there after Send or Discard until the clip is pruned. Single-clip transcripts are not stored in the clip store. The permission text must not claim that transcripts are kept in the clip history for all clips.
+- The permission text must not claim that recordings are deleted right after transcription; that is true only of side-question audio.
+- `Tests/FleetCoreTests/VoicePermissionTextTests.swift` reads the shipped `Info.plist` and this page and enforces the agreement.
 
 ## 5. Edge cases and invariants
 
