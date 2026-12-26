@@ -59,10 +59,11 @@ Use the standard non-slash [Agent Effort](../agent-effort.md) prefix and preflig
   delivery the same way. A unique causally matched echo of the plain text wire input (not flattened
   display text from input with attachments), conclusive settlement, or proven non-admission may
   retire delivery evidence. An ACK, idle list, vanished bubble or generic error alone cannot. A
-  matching echo in the send's own run does not cancel that run. With Rebirth enabled, both guards
-  use the same [pending-delivery evidence](../sending.md#4-interactions-and-contracts) for ordinary
-  and Continue prompts. One echo, including a live message's paired start and end, can settle only
-  one prompt; another identical unresolved prompt still blocks both actions.
+  matching echo in the send's own run does not cancel that run. These rules do not
+  depend on the Rebirth opt-in. Rebirth keeps its own
+  [pending-delivery evidence](../sending.md#4-interactions-and-contracts) for the same prompts;
+  settling one record never settles the other. Identical unresolved prompts are ambiguous here: an
+  echo that matches more than one retires none, so Continue can stay hidden after Rebirth recovers.
 - Any newer conflicting work or known root Stop invalidates the old claim. Recheck token, attachment, settings and work in the same main-actor turn as the one handoff, only with the attachment buffer drained and no known disconnect. Socket writes stay off the main actor. A stale closure or completion cannot activate or restore a different offer.
 
 ## 5. Edge cases and invariants

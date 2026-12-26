@@ -429,11 +429,48 @@ import Testing
         try await settleFailure(in: rig, userEcho: wireText)
         #expect(rig.vm.selectedContinueAction == nil)
         #expect(rig.vm.selectedRebirthItem == nil)
-        try await settleFailure(in: rig, userEcho: wireText)
-        _ = try rig.availableAction()
+        try await settleFailure(in: rig, userEcho: wireText, echoOffset: 2)
+        // Continue keeps its shipped rule: two identical candidates stay ambiguous.
+        #expect(rig.vm.selectedContinueAction == nil)
         #expect(rig.vm.selectedRebirthItem == .available(name: wireBotName))
         #expect(continueDaemon.commandTypes == ["list", "prompt"])
         #expect(ordinaryDaemon.commandTypes == ["prompt"])
+    }
+
+    enum BadEcho: CaseIterable, Sendable { case valid, noCursor, otherGeneration, replayed, wrongMetaRoute }
+
+    @Test(arguments: BadEcho.allCases, [false, true])
+    func unverifiedEchoNeverReoffersContinue(_ bad: BadEcho, rebirthEnabled: Bool) async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [ContinueRig.root])
+        defer { daemon.stop() }
+        let rig = try ContinueRig(tab: .bots, sender: daemon.sender, rebirthEnabled: rebirthEnabled)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await waitForChange { rig.vm.connectionState != .attaching }
+        try await settleFailure(in: rig)
+        let request = try #require(rig.vm.activateContinue(try rig.availableAction()))
+        await request.value
+        let wireText = try #require(daemon.commands.last?["message"]?.stringValue)
+        let frame = rig.makeFrame("message_end", ["message": continueHistoryMessage(wireText, at: ContinueRig.now.addingTimeInterval(1))])
+        var value = frame.value.objectValue!
+        var meta = value["meta"]!.objectValue!
+        switch bad {
+        case .valid: break
+        case .noCursor: meta = [:]
+        case .otherGeneration:
+            meta["cursor"] = .object(["generation": .string("fake-generation-beta"), "sequence": .int(1)])
+        case .replayed: value["replayed"] = .bool(true)
+        case .wrongMetaRoute: meta["activeSessionId"] = .string("fake-other-live")
+        }
+        value["meta"] = .object(meta)
+        rig.attach.emit(DaemonEventFrame(type: "session_event", value: .object(value)))
+        let barrier = rig.makeFrame("fixture_event_barrier")
+        rig.attach.emit(barrier)
+        try await waitForChange { rig.vm.conversation.lastEventSequence == barrier.eventSequence }
+        rig.vm.retryAttach() // A fresh binding, so only the ledger can hide Continue.
+        try await waitForChange { rig.vm.connectionState != .attaching }
+        try await settleFailure(in: rig)
+        #expect((rig.vm.selectedContinueAction != nil) == (bad == .valid))
     }
 
     enum ContinueRebirthRecovery: CaseIterable, Sendable { case replacement, detachedHistory }
@@ -499,8 +536,8 @@ import Testing
                  "timestamp": .double(date.timeIntervalSince1970 * 1_000)])
     }
 
-    private func settleFailure(in rig: ContinueRig, userEcho: String? = nil) async throws {
-        rig.emitFailedRun(userContent: userEcho.map(JSONValue.string))
+    private func settleFailure(in rig: ContinueRig, userEcho: String? = nil, echoOffset: TimeInterval = 1) async throws {
+        rig.emitFailedRun(userContent: userEcho.map(JSONValue.string), echoOffset: echoOffset)
         let barrier = rig.makeFrame("fixture_event_barrier")
         rig.attach.emit(barrier)
         try await waitForChange { rig.vm.conversation.lastEventSequence == barrier.eventSequence }
@@ -1159,13 +1196,13 @@ final class ContinueRig {
         try await waitForLatestEvent()
     }
 
-    func emitFailedRun(status: Int64 = 429, userContent: JSONValue? = nil) {
+    func emitFailedRun(status: Int64 = 429, userContent: JSONValue? = nil, echoOffset: TimeInterval = 1) {
         attach.emit(makeFrame("agent_start"))
         attach.emit(makeFrame("turn_start"))
         if let userContent {
             let message = JSONValue.object([
                 "role": .string("user"), "content": userContent,
-                "timestamp": .double(Self.now.addingTimeInterval(1).timeIntervalSince1970 * 1_000),
+                "timestamp": .double(Self.now.addingTimeInterval(echoOffset).timeIntervalSince1970 * 1_000),
             ])
             attach.emit(makeFrame("message_start", ["message": message]))
             attach.emit(makeFrame("message_end", ["message": message]))

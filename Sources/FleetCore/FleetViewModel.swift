@@ -1543,12 +1543,18 @@ public final class FleetViewModel {
                           EffortModel(SessionStatus(value: row)) == model else { return false }
                     let rowID = current.listID
                     let baseline = computePendingBaseline(for: rowID, text: Self.continuePrompt, effort: effort)
+                    let dispatchedAt = now()
                     guard rootFrameCoalescer?.handoffIfDrained(dispatch) == true else { return false }
                     continueOperation?.phase = .handedOff
                     inFlightSends[operation.token] = InFlightSend(row: rowID, sessionId: current.sessionId,
                         identity: LocalWorkIdentity(current), isRebirth: false)
-                    trackMainPromptDelivery(operation.token, liveID: root.liveID, wireText: wireMessage,
-                                            verifiedWorkerID: root.workerID)
+                    trackContinueDelivery(operation.token, liveID: root.liveID, wireText: wireMessage)
+                    if rebirthEnabled {
+                        pendingSendEvidence.append(PendingSendEvidence(
+                            token: operation.token, identity: LocalWorkIdentity(current), workerInstanceID: root.workerID,
+                            wireText: wireMessage, dispatchedAt: dispatchedAt, dispatchedUptime: .now
+                        ))
+                    }
                     pendingMessagesByEntry[rowID, default: []].append(PendingMessage(id: operation.token,
                         text: Self.continuePrompt, mode: .followUp, sentAt: now(),
                         baselineMatchingCount: baseline, agentEffort: effort))
@@ -1568,6 +1574,9 @@ public final class FleetViewModel {
             pruneConsumedPendingEchoes()
         } else if let index = pendingSendEvidence.firstIndex(where: { $0.token == operation.token }) {
             if outcome == .accepted { pendingSendEvidence[index].acknowledgedAt = .now }
+            if pendingSendEvidence[index].workerInstanceID != rebirthAttachedInstanceID {
+                pendingSendEvidence[index].workerInstanceID = nil
+            }
         }
         if let current = finishSend(operation.token, didWake: false) {
             switch outcome {
@@ -1602,7 +1611,6 @@ public final class FleetViewModel {
               !wakeCoordinator.isWaking(entry.listID), !standaloneWakeTargets.values.contains(where: matches),
               !inFlightSends.values.contains(where: { matches($0.identity) }),
               !continuePendingPrompts.values.contains(where: { matches($0.identity) }),
-              !pendingSendEvidence.contains(where: { matches($0.identity) }),
               pendingModelSwitch == nil, !switchingModels.contains(live),
               modelSwitchEvidence[live]?.awaitingRosterConfirmation == nil,
               duringOwnPreflight || automaticThinkingWrites[live] == nil,
@@ -1674,22 +1682,11 @@ public final class FleetViewModel {
         noteContinueWork(LocalWorkIdentity(durableID: durableID, liveID: liveID))
     }
 
-    private func trackMainPromptDelivery(_ token: UUID, liveID: String, wireText: String,
-                                         verifiedWorkerID: String? = nil) {
-        guard let send = inFlightSends[token] else { return }
-        let identity = LocalWorkIdentity(durableID: send.identity.durableID, liveID: liveID)
-        if rebirthEnabled {
-            pendingSendEvidence.append(PendingSendEvidence(
-                token: token, identity: identity,
-                workerInstanceID: verifiedWorkerID ?? (currentTarget?.activeSessionId == liveID ? rebirthAttachedInstanceID : nil),
-                wireText: wireText, dispatchedAt: now(), dispatchedUptime: .now
-            ))
-            return
-        }
-        guard sender is any ContinueSessionSender else { return }
+    private func trackContinueDelivery(_ token: UUID, liveID: String, wireText: String) {
+        guard sender is any ContinueSessionSender, let send = inFlightSends[token] else { return }
         let root = continueEpisode?.root
         continuePendingPrompts[token] = ContinuePendingPrompt(
-            identity: identity,
+            identity: LocalWorkIdentity(durableID: send.identity.durableID, liveID: liveID),
             workerID: root?.liveID == liveID && root?.durableID == send.identity.durableID
                 ? root?.workerID : nil,
             wireText: wireText,
@@ -1699,7 +1696,7 @@ public final class FleetViewModel {
     private func observeContinue(_ frame: DaemonEventFrame) {
         guard let root = continueEpisode?.root else { return }
         var matchedEcho = false
-        if !rebirthEnabled, continueEpisode?.acceptsLiveFrame(frame) == true, frame.sessionEventType == "message_end",
+        if continueEpisode?.acceptsLiveFrame(frame) == true, frame.sessionEventType == "message_end",
            let message = frame.value["event"]?["message"],
            let timestamp = ConversationModel.messageTimestamp(message["timestamp"]),
            let text = Self.continuePromptEchoText(message) {
@@ -2018,22 +2015,13 @@ public final class FleetViewModel {
     private var pendingSendEvidence: [PendingSendEvidence] = []
 
     private struct PendingEchoWitness: Hashable {
-        let timestamp: Date
+        let milliseconds: Double
         let text: String
         let isSlash: Bool
     }
-    private struct EchoCursor: Hashable {
-        let generation: String
-        let sequence: UInt64
-    }
-    private struct EchoUse {
-        var liveCursors: Set<EchoCursor> = []
-        var historyCursor: EchoCursor?
-        var hasUnsequencedWitness = false
-    }
     // Snapshot rows lack stable entry IDs. A durable store retains used
     // witnesses across worker replacements while any send can still match.
-    private var consumedPendingEchoes: [String: [PendingEchoWitness: EchoUse]] = [:]
+    private var consumedPendingEchoes: [String: Set<PendingEchoWitness>] = [:]
 
     private func currentSendTarget(_ send: InFlightSend) -> SidebarEntry? {
         guard let current = entriesByList[send.row.list]?[send.row.key],
@@ -2225,14 +2213,22 @@ public final class FleetViewModel {
                 finishRebirth(rebirth, outcome: outcome)
                 guard outcome == .accepted else { throw RebirthDeliveryFailure(outcome: outcome) }
             } else {
+                if rebirthEnabled, let send = inFlightSends[pending.id] {
+                    pendingSendEvidence.append(PendingSendEvidence(
+                        token: pending.id, identity: send.identity,
+                        workerInstanceID: currentTarget?.activeSessionId == activeSessionId ? rebirthAttachedInstanceID : nil,
+                        wireText: wireMessage,
+                        dispatchedAt: now(), dispatchedUptime: .now
+                    ))
+                }
                 willDispatch()
                 if let daemonSender = sender as? DaemonSessionSender {
                     try await daemonSender.sendObservingDispatch(activeSessionId: activeSessionId,
                         message: wireMessage, mode: mode) { [self] in
-                        trackMainPromptDelivery(pendingID, liveID: activeSessionId, wireText: wireMessage)
+                        trackContinueDelivery(pendingID, liveID: activeSessionId, wireText: wireMessage)
                     }
                 } else {
-                    trackMainPromptDelivery(pendingID, liveID: activeSessionId, wireText: wireMessage)
+                    trackContinueDelivery(pendingID, liveID: activeSessionId, wireText: wireMessage)
                     try await sender.send(activeSessionId: activeSessionId, message: wireMessage, mode: mode)
                 }
                 if let index = pendingSendEvidence.firstIndex(where: { $0.token == pending.id }) {
@@ -5782,10 +5778,7 @@ public final class FleetViewModel {
            let eventType = frame.sessionEventType, eventType == "message_start" || eventType == "message_end" {
             if let message = frame.value["event"]?["message"],
                userEcho != nil || Self.slashCommandEcho(message) != nil {
-                let cursor = frame.eventSequence.flatMap { sequence in
-                    frame.eventGeneration.map { EchoCursor(generation: $0, sequence: sequence) }
-                }
-                _ = consumePendingEcho(message, target: target, liveCursor: cursor, liveReceivedAt: frame.receivedAt)
+                consumePendingEcho(message, target: target)
             }
         }
         if rebirthEnabled, accepted, let type = frame.sessionEventType {
@@ -5972,53 +5965,34 @@ public final class FleetViewModel {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func consumePendingEcho(
-        _ message: JSONValue, target: AttachTarget, liveCursor: EchoCursor? = nil,
-        liveReceivedAt: ContinuousClock.Instant? = nil, historyCursor: EchoCursor? = nil, fromHistory: Bool = false, repeatedInSnapshot: Bool = false
-    ) -> PendingEchoWitness? {
-        guard !pendingSendEvidence.isEmpty,
-              let timestamp = ConversationModel.messageTimestamp(message["timestamp"]) else { return nil }
-        let root = continueEpisode?.root
-        let continueRoot = root?.liveID == target.activeSessionId ? root : nil
-        guard let durableID = rebirthVerifiedAttachedDurableID ?? continueRoot?.durableID,
-              let workerID = (rebirthHasMatchingAttach ? rebirthAttachedInstanceID : nil) ?? continueRoot?.workerID
-        else { return nil }
-        let slash = Self.slashCommandEcho(message)
-        guard let text = Self.continuePromptEchoText(message) else { return nil }
-        let witness = PendingEchoWitness(timestamp: timestamp, text: text, isSlash: slash != nil)
-        guard let index = pendingSendEvidence.firstIndex(where: { work in
-            work.identity.liveID == target.activeSessionId
-                && (work.identity.durableID == nil || work.identity.durableID == durableID)
-                && Self.wireMilliseconds(timestamp) >= Self.wireMilliseconds(work.dispatchedAt)
-                && (work.workerInstanceID == nil || work.workerInstanceID == workerID || inFlightSends[work.token] != nil)
-                && (slash == nil || work.isSlashPrompt)
-                && (liveReceivedAt.map { $0 >= work.dispatchedUptime } ?? true)
-                && (slash != nil ? work.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == text
-                                 : work.wireText == text)
-        }) else { return witness }
-        var used = consumedPendingEchoes[durableID]?[witness] ?? EchoUse()
-        if fromHistory {
-            if used.historyCursor != nil || used.hasUnsequencedWitness || !used.liveCursors.isEmpty {
-                if repeatedInSnapshot { pendingSendEvidence[index].ambiguousEchoObservedAt = .now }
-                return witness
-            }
-            used.historyCursor = historyCursor
-            used.hasUnsequencedWitness = historyCursor == nil
-        } else if let liveCursor, slash == nil {
-            guard !used.hasUnsequencedWitness,
-                  used.liveCursors.allSatisfy({ $0.generation == liveCursor.generation }) else { return witness }
-            if let prior = used.historyCursor {
-                guard prior.generation == liveCursor.generation, prior.sequence < liveCursor.sequence else { return witness }
-            }
-            guard used.liveCursors.insert(liveCursor).inserted else { return witness }
-        } else {
-            guard used.historyCursor == nil, !used.hasUnsequencedWitness, used.liveCursors.isEmpty else { return witness }
-            used.hasUnsequencedWitness = true
+    private func consumePendingEcho(_ message: JSONValue, target: AttachTarget, repeatedInSnapshot: Bool = false) {
+        guard rebirthHasMatchingAttach, !pendingSendEvidence.isEmpty,
+              let durableID = rebirthVerifiedAttachedDurableID,
+              let witness = Self.pendingEchoWitness(message) else { return }
+        guard let index = pendingSendEvidence.firstIndex(where: {
+            $0.identity.liveID == target.activeSessionId
+                && ($0.identity.durableID == nil || $0.identity.durableID == durableID)
+                && witness.milliseconds >= Self.wireMilliseconds($0.dispatchedAt)
+                && ($0.workerInstanceID == nil || $0.workerInstanceID == rebirthAttachedInstanceID
+                    || inFlightSends[$0.token] != nil)
+                && (!witness.isSlash || $0.isSlashPrompt)
+                && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == witness.text
+        }) else { return }
+        // A live start, its end, a replay and a history row are one message.
+        guard consumedPendingEchoes[durableID, default: []].insert(witness).inserted else {
+            if repeatedInSnapshot { pendingSendEvidence[index].ambiguousEchoObservedAt = .now }
+            return
         }
-        consumedPendingEchoes[durableID, default: [:]][witness] = used
         pendingSendEvidence.remove(at: index)
         pruneConsumedPendingEchoes()
-        return witness
+    }
+
+    private static func pendingEchoWitness(_ message: JSONValue) -> PendingEchoWitness? {
+        guard let timestamp = ConversationModel.messageTimestamp(message["timestamp"]),
+              let text = ConversationModel.userEchoText(message) ?? slashCommandEcho(message) else { return nil }
+        return PendingEchoWitness(milliseconds: wireMilliseconds(timestamp),
+                                  text: text,
+                                  isSlash: slashCommandEcho(message) != nil)
     }
 
     private func pruneConsumedPendingEchoes() {
@@ -6030,17 +6004,11 @@ public final class FleetViewModel {
     }
 
     private func reconcilePendingSendEvidence(from snapshot: DaemonSnapshot, target: AttachTarget) {
-        guard !pendingSendEvidence.isEmpty else { return }
-        let cursor = snapshot.lastEventSequence.flatMap { sequence in
-            snapshot.lastEventGeneration.map { EchoCursor(generation: $0, sequence: sequence) }
-        }
+        guard rebirthHasMatchingAttach, !pendingSendEvidence.isEmpty else { return }
         var seen: Set<PendingEchoWitness> = []
         for message in snapshot.messages {
-            guard let timestamp = ConversationModel.messageTimestamp(message["timestamp"]) else { continue }
-            guard let text = Self.continuePromptEchoText(message) else { continue }
-            let key = PendingEchoWitness(timestamp: timestamp, text: text, isSlash: Self.slashCommandEcho(message) != nil)
-            _ = consumePendingEcho(message, target: target, historyCursor: cursor, fromHistory: true,
-                                   repeatedInSnapshot: !seen.insert(key).inserted)
+            guard let witness = Self.pendingEchoWitness(message) else { continue }
+            consumePendingEcho(message, target: target, repeatedInSnapshot: !seen.insert(witness).inserted)
         }
     }
 

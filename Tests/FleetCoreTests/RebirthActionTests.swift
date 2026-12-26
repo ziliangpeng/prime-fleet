@@ -138,18 +138,26 @@ import Testing
     }
 
     private func requireAttached(_ vm: FleetViewModel) async throws {
-        while vm.connectionState == .attaching {
+        try await waitForRebirthState { vm.connectionState != .attaching }
+        try #require(vm.connectionState == .attached)
+    }
+
+    private func pushWitnessEvent(in rig: RebirthRig, _ type: String, details: [String: JSONValue]) async throws {
+        let activeID = try #require(rig.vm.selectedEntry?.activeSessionId)
+        let sequence = await rig.attacher.push(type, activeID: activeID, details: details,
+                                              cursorGeneration: "fixture-generation")
+        try await waitForRebirthState { rig.vm.conversation.lastEventSequence == sequence }
+    }
+
+    private func waitForRebirthState(until predicate: @MainActor () -> Bool) async throws {
+        while true {
+            try Task.checkCancellation()
             let changes = AsyncStream<Void>.makeStream()
             defer { changes.continuation.finish() }
-            withObservationTracking {
-                _ = vm.connectionState
-            } onChange: {
-                changes.continuation.yield(())
-            }
+            if withObservationTracking(predicate, onChange: { changes.continuation.yield(()) }) { return }
             var events = changes.stream.makeAsyncIterator()
-            _ = await events.next()
+            guard await events.next() != nil else { throw CancellationError() }
         }
-        try #require(vm.connectionState == .attached)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -1463,6 +1471,34 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func pairedEndAfterReattachIsNotASecondWitness(historyHasEcho: Bool) async throws {
+        let dispatch = Date(timeIntervalSince1970: 1_750_000_000)
+        let rig = try RebirthRig(now: { dispatch })
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await requireAttached(rig.vm)
+        let send = Task { await rig.vm.sendQuickReply("Identical fixture prompt") }
+        await rig.sender.normalSendArrived.wait()
+        await rig.sender.releaseNormalSend.open()
+        await send.value
+        await rig.vm.sendQuickReply("Identical fixture prompt")
+        let wire = try #require(await rig.sender.lastNormalWireMessage)
+        let stamp = Int64(dispatch.timeIntervalSince1970 * 1_000)
+        let echo = userPromptFixture(wire, timestamp: stamp)
+        try await pushWitnessEvent(in: rig, "message_start", details: ["message": echo])
+        if historyHasEcho { await rig.attacher.setSnapshotMessages([echo]) }
+        rig.vm.retryAttach()
+        try await requireAttached(rig.vm)
+        try await pushWitnessEvent(in: rig, "message_end", details: ["message": echo])
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == nil)
+        let second = userPromptFixture(wire, timestamp: stamp + 1)
+        try await pushWitnessEvent(in: rig, "message_end", details: ["message": second])
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
     enum QueueObservation: CaseIterable, Sendable { case removed, stillQueued, malformed, wrongWorker }
 
     @Test(arguments: QueueObservation.allCases)
@@ -1499,32 +1535,38 @@ import Testing
         #expect(await rig.sender.dispatchCount == 0)
     }
 
-    @Test(arguments: [false, true])
-    func sameMillisecondBatchedEchoesHaveSeparateLiveCursorsOrNeedIdleHistoryProof(fromHistory: Bool) async throws {
-        let rig = try RebirthRig()
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func sameMillisecondBatchedEchoesNeedIdleHistoryProof(fromHistory: Bool) async throws {
+        let dispatch = Date(timeIntervalSince1970: 1_750_000_000)
+        let rig = try RebirthRig(now: { dispatch })
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        try await waitUntil { rig.vm.connectionState == .attached }
+        try await requireAttached(rig.vm)
         let send = Task { await rig.vm.sendQuickReply("Identical fixture prompt") }
         await rig.sender.normalSendArrived.wait()
         await rig.sender.releaseNormalSend.open()
         await send.value
         await rig.vm.sendQuickReply("Identical fixture prompt")
         let wire = try #require(await rig.sender.lastNormalWireMessage)
-        let echo = userPromptFixture(wire, timestamp: try await nextWireMillisecond())
+        let echo = userPromptFixture(wire, timestamp: Int64(dispatch.timeIntervalSince1970 * 1_000))
         if fromHistory {
             await rig.attacher.setSnapshotMessages([echo, echo])
             rig.vm.setVisibleList(.sessions)
             rig.vm.setVisibleList(.bots)
-            try await waitUntil { rig.vm.connectionState == .attached }
+            try await requireAttached(rig.vm)
             #expect(rig.vm.stageRebirth() == nil)
         } else {
-            await rig.push("message_start", details: ["message": echo], cursorGeneration: "fixture-generation")
-            await rig.push("message_end", details: ["message": echo], cursorGeneration: "fixture-generation")
+            try await pushWitnessEvent(in: rig, "message_start", details: ["message": echo])
+            try await pushWitnessEvent(in: rig, "message_end", details: ["message": echo])
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
             #expect(rig.vm.stageRebirth() == nil)
-            await rig.push("message_start", details: ["message": echo], cursorGeneration: "fixture-generation")
-            await rig.push("message_end", details: ["message": echo], cursorGeneration: "fixture-generation")
+            try await pushWitnessEvent(in: rig, "message_start", details: ["message": echo])
+            try await pushWitnessEvent(in: rig, "message_end", details: ["message": echo])
+            rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+            #expect(rig.vm.stageRebirth() == nil) // Same content and millisecond: one witness.
+            await rig.attacher.setSnapshotMessages([echo, echo])
+            rig.vm.retryAttach()
+            try await requireAttached(rig.vm)
         }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
