@@ -321,10 +321,13 @@ private struct SideQuestionTurns: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     if !turn.answer.isEmpty {
-                        let blocks = turn.blocks
+                        let linkable = [.complete, .cancelled, .error].contains(turn.status)
+                        let parsed: (blocks: [MarkdownBlock], botLinkGuards: MarkdownLinkGuards?) = linkable
+                            ? MarkdownParser.parseForBotLinks(turn.answer) : (turn.blocks, nil)
                         AssistantMarkdownView(
-                            blocks: blocks,
-                            linkable: [.complete, .cancelled, .error].contains(turn.status),
+                            blocks: parsed.blocks,
+                            linkable: linkable,
+                            sourceGuards: parsed.botLinkGuards,
                             baseDirectory: workingDirectory
                         )
                         .tint(SideQuestionPalette.ink)

@@ -774,6 +774,7 @@ private struct QuietTranscriptRow: View {
             AssistantMarkdownView(
                 blocks: message.blocks,
                 linkable: message.isFinal && !message.isElided,
+                sourceGuards: message.botLinkGuards,
                 proseMaxWidth: 760,
                 baseDirectory: transcriptWorkingDirectory
             )

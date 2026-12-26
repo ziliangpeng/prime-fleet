@@ -15,6 +15,7 @@ extension EnvironmentValues {
 struct AssistantMarkdownView: View {
     let blocks: [MarkdownBlock]
     let linkable: Bool
+    let sourceGuards: MarkdownLinkGuards?
     var proseMaxWidth: CGFloat? = nil
     var baseDirectory: String? = nil
     @Environment(\.botLinkRoster) private var roster
@@ -22,7 +23,7 @@ struct AssistantMarkdownView: View {
     var body: some View {
         MarkdownBlocksView(
             blocks: blocks,
-            index: MarkdownMentionIndex.build(blocks: blocks, roster: roster, linkable: linkable),
+            index: MarkdownMentionIndex.build(blocks: blocks, roster: roster, linkable: linkable, sourceGuards: sourceGuards),
             proseMaxWidth: proseMaxWidth,
             baseDirectory: baseDirectory
         )
@@ -69,7 +70,9 @@ private struct MarkdownBlocksView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("•")
                             .foregroundStyle(.secondary)
-                        listContent(text: item.text, code: item.codeBlock, at: InlineLocation(path, .item(itemIndex)))
+                        Text(index.inline(at: InlineLocation(path, .item(itemIndex))))
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(item.depth) * 16)
                 }
@@ -83,7 +86,9 @@ private struct MarkdownBlocksView: View {
                         Text("\(item.number).")
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
-                        listContent(text: item.text, code: item.codeBlock, at: InlineLocation(path, .item(itemIndex)))
+                        Text(index.inline(at: InlineLocation(path, .item(itemIndex))))
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.leading, CGFloat(item.depth) * 16)
                 }
@@ -91,7 +96,13 @@ private struct MarkdownBlocksView: View {
             .padding(.leading, 4)
 
         case let .codeBlock(language, code):
-            codeOrDiagram(language: language, code: code)
+            if language?.lowercased() == "svg" {
+                InlineDiagramView(code: code, style: .standard) {
+                    codeBlock(language: language, code: code)
+                }
+            } else {
+                codeBlock(language: language, code: code)
+            }
 
         case let .image(alt, source):
             InlineImageView(alt: alt, source: source, baseDirectory: baseDirectory, style: .standard)
@@ -119,38 +130,9 @@ private struct MarkdownBlocksView: View {
         }
     }
 
-    @ViewBuilder
-    private func listContent(text: String, code: MarkdownListCode?, at location: InlineLocation) -> some View {
-        if let code {
-            VStack(alignment: .leading, spacing: 8) {
-                if !text.isEmpty { listText(at: location) }
-                codeOrDiagram(language: code.language, code: code.code)
-            }
-        } else {
-            listText(at: location)
-        }
-    }
-
-    private func listText(at location: InlineLocation) -> some View {
-        Text(index.inline(at: location))
-            .font(.body)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
     private func maxWidth(for block: MarkdownBlock) -> CGFloat? {
         if case .table = block { return .infinity }
         return proseMaxWidth
-    }
-
-    @ViewBuilder
-    private func codeOrDiagram(language: String?, code: String) -> some View {
-        if language?.lowercased() == "svg" {
-            InlineDiagramView(code: code, style: .standard) {
-                codeBlock(language: language, code: code)
-            }
-        } else {
-            codeBlock(language: language, code: code)
-        }
     }
 
     private func codeBlock(language: String?, code: String) -> some View {

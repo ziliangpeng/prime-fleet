@@ -129,6 +129,7 @@ public struct AssistantMessageItem: Equatable, Sendable, Identifiable {
     public let id: String
     public let text: String
     public let blocks: [MarkdownBlock]
+    public let botLinkGuards: MarkdownLinkGuards?
     public let isStreaming: Bool
     public let isFinal: Bool
     public let isElided: Bool
@@ -145,7 +146,17 @@ public struct AssistantMessageItem: Equatable, Sendable, Identifiable {
     ) {
         self.id = id
         self.text = text
-        self.blocks = blocks ?? MarkdownParser.parse(text)
+        if let blocks {
+            self.blocks = blocks
+            self.botLinkGuards = nil
+        } else if isFinal && !isElided {
+            let parsed = MarkdownParser.parseForBotLinks(text)
+            self.blocks = parsed.blocks
+            self.botLinkGuards = parsed.botLinkGuards
+        } else {
+            self.blocks = MarkdownParser.parse(text)
+            self.botLinkGuards = nil
+        }
         self.isStreaming = isStreaming
         self.isFinal = isFinal
         self.isElided = isElided

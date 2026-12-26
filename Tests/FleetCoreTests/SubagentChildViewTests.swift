@@ -454,7 +454,8 @@ private func makeViewModel(
         vm.childConversation.items.compactMap { item in
             guard case let .assistant(message) = item else { return nil }
             return MarkdownMentionIndex.build(blocks: message.blocks, roster: vm.botLinkRoster,
-                                              linkable: message.isFinal && !message.isElided).mentions.map(\.name)
+                                              linkable: message.isFinal && !message.isElided,
+                                              sourceGuards: message.botLinkGuards).mentions.map(\.name)
         }
     }
     #expect(childMentions() == [["bot-alpha"]])

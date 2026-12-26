@@ -194,8 +194,10 @@ func sideQuestionBotLinksAppearOnlyForTerminalAnswers(status: SideQuestionStatus
 }
 
 private func sideQuestionBotMentions(_ turn: SideQuestionTurn, using roster: BotLinkRoster) -> [String] {
-    MarkdownMentionIndex.build(blocks: turn.blocks, roster: roster,
-                               linkable: [.complete, .cancelled, .error].contains(turn.status)).mentions.map(\.name)
+    let parsed = MarkdownParser.parseForBotLinks(turn.answer)
+    return MarkdownMentionIndex.build(blocks: parsed.blocks, roster: roster,
+                                      linkable: [.complete, .cancelled, .error].contains(turn.status),
+                                      sourceGuards: parsed.botLinkGuards).mentions.map(\.name)
 }
 
 @Test func sideQuestionCommandExtraction() {

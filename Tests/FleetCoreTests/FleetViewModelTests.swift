@@ -1108,7 +1108,8 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
         vm.conversation.items.compactMap { item in
             guard case let .assistant(message) = item else { return nil }
             return MarkdownMentionIndex.build(blocks: message.blocks, roster: vm.botLinkRoster,
-                                              linkable: message.isFinal && !message.isElided).mentions.map(\.name)
+                                              linkable: message.isFinal && !message.isElided,
+                                              sourceGuards: message.botLinkGuards).mentions.map(\.name)
         }
     }
     await vm.refreshNow()

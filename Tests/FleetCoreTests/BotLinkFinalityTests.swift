@@ -45,7 +45,8 @@ import Testing
 
     private func links(_ model: ConversationModel) -> [[String]] {
         replies(model).map {
-            MarkdownMentionIndex.build(blocks: $0.blocks, roster: roster, linkable: $0.isFinal && !$0.isElided)
+            MarkdownMentionIndex.build(blocks: $0.blocks, roster: roster, linkable: $0.isFinal && !$0.isElided,
+                                       sourceGuards: $0.botLinkGuards)
                 .mentions.map(\.name)
         }
     }

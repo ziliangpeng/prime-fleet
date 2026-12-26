@@ -81,37 +81,85 @@ import Testing
         #expect(slot(source).mentions.map(\.name) == expected, "\(source)")
     }
 
+    // Captured from the pre-link parser. Ambiguous code stays unlinked without
+    // reclassifying the exact blocks that were already displayed.
     @Test(arguments: [
-        ("    - @bot-alpha", []),
-        ("    1. @bot-alpha", []),
-        ("- ```text\n  @bot-alpha\n  ```", []),
-        ("1. ~~~text\n   @bot-alpha\n   ~~~", []),
-        ("100. ~~~text\n     @bot-alpha\n     ~~~", []),
-        ("-     @bot-alpha\n      @bot-beta", []),
-        ("- Ask @bot-beta\n  ~~~text\n  @bot-alpha\n  ~~~\n- Next @a", ["bot-beta", "a"]),
-        ("- Ask @bot-beta\n\n      - @bot-alpha", ["bot-beta"]),
-        ("- Ask @bot-beta\n  - ```text\n    @bot-alpha\n    ```\n  - Then ask @bot-beta", ["bot-beta", "bot-beta"]),
-        ("- Ask @bot-alpha\n  - Then ask @bot-beta", ["bot-alpha", "bot-beta"]),
-        ("1. Ask @bot-alpha\n2. Then ask @bot-beta", ["bot-alpha", "bot-beta"]),
-    ] as [(String, [String])]) func listCodeNeverLinksButOrdinaryListItemsDo(_ markdown: String, _ expected: [String]) {
-        let index = MarkdownMentionIndex.build(blocks: MarkdownParser.parse(markdown), roster: roster, linkable: true)
+        ("- ```text\n  @bot-alpha\n  ```", [
+            .bulletList([.init(text: "```text\n@bot-alpha")]),
+            .codeBlock(language: nil, code: ""),
+        ], []),
+        ("1. ~~~text\n   @bot-alpha\n   ~~~", [
+            .numberedList([.init(number: 1, text: "~~~text\n@bot-alpha")]),
+            .codeBlock(language: nil, code: ""),
+        ], []),
+        ("100. ~~~text\n     @bot-alpha\n     ~~~", [
+            .numberedList([.init(number: 100, text: "~~~text\n@bot-alpha\n~~~")]),
+        ], []),
+        ("    - @bot-alpha", [.bulletList([.init(text: "@bot-alpha")])], []),
+        ("    1. @bot-alpha", [.numberedList([.init(number: 1, text: "@bot-alpha")])], []),
+        ("-     @bot-alpha\n      @bot-beta", [
+            .bulletList([.init(text: "@bot-alpha\n@bot-beta")]),
+        ], []),
+        ("- Ask @bot-beta\n  ~~~text\n  @bot-alpha\n  ~~~\n- Next @a", [
+            .bulletList([.init(text: "Ask @bot-beta")]),
+            .codeBlock(language: "text", code: "  @bot-alpha"),
+            .bulletList([.init(text: "Next @a")]),
+        ], ["bot-beta", "a"]),
+        ("- Ask @bot-beta\n\n      - @bot-alpha", [
+            .bulletList([.init(text: "Ask @bot-beta")]),
+            .bulletList([.init(text: "@bot-alpha")]),
+        ], ["bot-beta"]),
+        ("- Ask @bot-beta\n  - ```text\n    @bot-alpha\n    ```\n  - Then ask @bot-beta", [
+            .bulletList([
+                .init(text: "Ask @bot-beta"), .init(depth: 1, text: "```text\n@bot-alpha\n```"),
+                .init(depth: 1, text: "Then ask @bot-beta"),
+            ]),
+        ], []),
+        ("- Ask @bot-alpha\n  - Then ask @bot-beta", [
+            .bulletList([.init(text: "Ask @bot-alpha"), .init(depth: 1, text: "Then ask @bot-beta")]),
+        ], ["bot-alpha", "bot-beta"]),
+        ("1. Ask @bot-alpha\n2. Then ask @bot-beta", [
+            .numberedList([.init(number: 1, text: "Ask @bot-alpha"), .init(number: 2, text: "Then ask @bot-beta")]),
+        ], ["bot-alpha", "bot-beta"]),
+        ("- > Quote @bot-beta\n  > ~~~text\n  > @bot-alpha\n  > ~~~", [
+            .bulletList([.init(text: "> Quote @bot-beta\n> ~~~text\n> @bot-alpha\n> ~~~")]),
+        ], []),
+        ("| Head |\n| --- |\n    | @bot-alpha |", [
+            .table(.init(headers: ["Head"], alignments: [.none], rows: [["@bot-alpha"]])),
+        ], []),
+        ("| Head @a |\n| --- |\n| @bot-beta |\n    @bot-alpha", [
+            .table(.init(headers: ["Head @a"], alignments: [.none], rows: [["@bot-beta"]])),
+            .codeBlock(language: nil, code: "@bot-alpha"),
+        ], []),
+        ("> Safe @bot-beta\n>\n>     - @bot-alpha\n\nOutside @a", [
+            .blockquote([.paragraph("Safe @bot-beta"), .bulletList([.init(text: "@bot-alpha")])]),
+            .paragraph("Outside @a"),
+        ], ["a"]),
+        ("> ~~~text\n> @bot-alpha\n> ~~~\n\nOutside @a", [
+            .blockquote([.codeBlock(language: "text", code: "@bot-alpha")]),
+            .paragraph("Outside @a"),
+        ], []),
+        ("- Parent\n\n    - @bot-beta", [
+            .bulletList([.init(text: "Parent")]),
+            .bulletList([.init(text: "@bot-beta")]),
+        ], []),
+        ("- Parent @a\n\n    - First @bot-beta\n    - Second @bot-alpha\n- Tail @a", [
+            .bulletList([.init(text: "Parent @a")]),
+            .bulletList([.init(text: "First @bot-beta"), .init(text: "Second @bot-alpha")]),
+            .bulletList([.init(text: "Tail @a")]),
+        ], ["a", "a"]),
+    ] as [(String, [MarkdownBlock], [String])]) func unchangedBlockLayoutWithGuardedMentions(
+        _ markdown: String, _ blocks: [MarkdownBlock], _ expected: [String]
+    ) {
+        let parsed = MarkdownParser.parseForBotLinks(markdown)
+        #expect(MarkdownParser.parse(markdown) == blocks)
+        #expect(parsed.blocks == blocks)
+        let index = MarkdownMentionIndex.build(blocks: parsed.blocks, roster: roster, linkable: true,
+                                               sourceGuards: parsed.botLinkGuards)
         #expect(index.mentions.map(\.name) == expected)
     }
 
-    @Test func listFenceRemainsCodeInsideItsItem() throws {
-        let blocks = MarkdownParser.parse("- Ask @bot-beta\n  ~~~text\n  @bot-alpha\n  ~~~\n- Ask @a")
-        guard case let .bulletList(items) = blocks.first else {
-            Issue.record("Expected a bullet list")
-            return
-        }
-        try #require(items.count == 2)
-        #expect(items[0].text == "Ask @bot-beta")
-        #expect(items[0].codeBlock?.language == "text")
-        #expect(items[0].codeBlock?.code == "@bot-alpha")
-        #expect(items[1] == MarkdownBulletItem(text: "Ask @a"))
-    }
-
-    @Test(arguments: ["@a-\u{0301}", "@a_\u{0301}", "@a\u{0301}", "@a\u{20DD}"])
+    @Test(arguments: ["@a-\u{0301}", "@a_\u{0301}", "@a\u{0301}", "@a\u{20DD}", "@a@\u{0301}", "@\u{0301}@a"])
     func decoratedTokensDoNotLinkAnUndecoratedPrefix(_ mention: String) {
         #expect(slot(mention).mentions.isEmpty)
     }
@@ -127,7 +175,7 @@ import Testing
 
     @Test func indexWalksSlotsInRenderOrderAndBindsLocationsPerUse() {
         let cache = InlineMarkdownCache()
-        let blocks = MarkdownParser.parse("""
+        let parsed = MarkdownParser.parseForBotLinks("""
         Hello @bot-alpha.
 
         Hello @bot-alpha.
@@ -151,7 +199,8 @@ import Testing
 
             @a-b
         """)
-        let result = MarkdownMentionIndex.build(blocks: blocks, roster: roster, linkable: true, cache: cache)
+        let result = MarkdownMentionIndex.build(blocks: parsed.blocks, roster: roster, linkable: true,
+                                                sourceGuards: parsed.botLinkGuards, cache: cache)
         let expected: [InlineLocation] = [
             .init([0], .text), .init([1], .text), .init([2], .heading), .init([3], .item(0)), .init([3], .item(1)),
             .init([4], .item(0)), .init([5], .header(0)), .init([5], .header(1)), .init([5], .cell(0, 0)),
@@ -189,9 +238,11 @@ import Testing
         }
         let cache = InlineMarkdownCache()
         let source = "Ping @bot-alpha or @bot-beta"
-        let blocks = MarkdownParser.parse(source)
-        let initial = MarkdownMentionIndex.build(blocks: blocks, roster: roster, linkable: true, cache: cache)
-        let warm = MarkdownMentionIndex.build(blocks: blocks, roster: BotLinkRoster(names: roster.names.reversed()), linkable: true, cache: cache)
+        let parsed = MarkdownParser.parseForBotLinks(source)
+        let initial = MarkdownMentionIndex.build(blocks: parsed.blocks, roster: roster, linkable: true,
+                                                 sourceGuards: parsed.botLinkGuards, cache: cache)
+        let warm = MarkdownMentionIndex.build(blocks: parsed.blocks, roster: BotLinkRoster(names: roster.names.reversed()),
+                                              linkable: true, sourceGuards: parsed.botLinkGuards, cache: cache)
         #expect(warm.mentions == initial.mentions)
         #expect(cache.slot(source, roster: .init(), linkable: true).mentions.isEmpty)
         #expect(cache.slot(source, roster: roster, linkable: false).mentions.isEmpty)

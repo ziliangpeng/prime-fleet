@@ -178,13 +178,14 @@ private enum BotMentionScanner {
                 || earlier.unicodeScalars.first?.properties.generalCategory == .openPunctuation
         }
         return isCJKLetter(previous)
-            || (!blocked.contains(previous) && !previous.isLetter && !previous.isNumber)
+            || (!blocked.contains(previous) && !previous.unicodeScalars.contains("@")
+                && !previous.isLetter && !previous.isNumber)
     }
 
     private static func allowsSuffix(in chars: AttributedString.CharacterView, at end: AttributedString.Index) -> Bool {
         guard end != chars.endIndex else { return true }
         let next = chars[end]
-        if next == "@" || next.unicodeScalars.first.map(isMark) == true
+        if next.unicodeScalars.contains("@") || next.unicodeScalars.first.map(isMark) == true
             || (!isCJKLetter(next) && (next.isLetter || next.isNumber)) { return false }
         if next == "." {
             let afterDot = chars.index(after: end)
@@ -260,6 +261,80 @@ public struct InlineLocation: Hashable, Sendable {
     }
 }
 
+/// Link eligibility for the original source ranges, without changing displayed blocks.
+public struct MarkdownLinkGuards: Equatable, Sendable {
+    fileprivate let blocked: Set<Int>
+
+    init() { blocked = [] }
+
+    init(blocks: [MarkdownBlock], lines: [String], ranges: [Range<Int>]) {
+        var blocked: Set<Int> = []
+        var uncertainFence = false
+        for (i, range) in ranges.enumerated() {
+            if uncertainFence {
+                blocked.insert(i)
+                continue
+            }
+            // A recognized top-level code block has no inline slots. Its fence
+            // does not interfere with later blocks.
+            if case .codeBlock = blocks[i] { continue }
+
+            var codeLike = false
+            var hasFence = false
+            for line in lines[range] {
+                switch Self.classify(line) {
+                case .clean: break
+                case .indent: codeLike = true
+                case .fence: codeLike = true; hasFence = true
+                }
+            }
+            if case .table = blocks[i], range.upperBound < lines.count,
+               Self.classify(lines[range.upperBound]) == .indent {
+                codeLike = true
+            }
+            if codeLike { blocked.insert(i) }
+            // Outside a recognized top-level code block we do not infer the
+            // end of a possible fence. Suppress links in the rest of the reply.
+            if hasFence { uncertainFence = true }
+        }
+        self.blocked = blocked
+    }
+
+    private enum LineKind { case clean, indent, fence }
+
+    private static func classify(_ line: String) -> LineKind {
+        // Strip possible list and quote prefixes without classifying them as
+        // rendered blocks. Not every stripped prefix must be valid Markdown.
+        var rest = line[...]
+        var indented = false
+        while !rest.isEmpty {
+            let first = rest.drop(while: { $0 == " " || $0 == "\t" })
+            let whitespace = rest[..<first.startIndex]
+            if whitespace.count >= 4 || whitespace.contains("\t") { indented = true }
+            if first.hasPrefix("```") || first.hasPrefix("~~~") { return .fence }
+            guard let marker = first.first else { break }
+            if marker == ">" {
+                rest = first.dropFirst()
+                if rest.first == " " { rest = rest.dropFirst() }
+                continue
+            }
+            let markerEnd: Substring
+            if "-*+".contains(marker) {
+                markerEnd = first.dropFirst()
+            } else {
+                let delimiter = first.drop(while: { $0.isASCII && $0.isNumber })
+                guard delimiter.startIndex != first.startIndex,
+                      delimiter.first == "." || delimiter.first == ")" else { break }
+                markerEnd = delimiter.dropFirst()
+            }
+            guard markerEnd.first == " " || markerEnd.first == "\t" else { break }
+            if markerEnd.first == "\t" { indented = true }
+            rest = markerEnd.dropFirst()
+        }
+        return indented ? .indent : .clean
+    }
+}
+
 public struct MarkdownMentionIndex: Sendable {
     public struct Mention: Equatable, Sendable {
         public let location: InlineLocation
@@ -273,15 +348,17 @@ public struct MarkdownMentionIndex: Sendable {
 
     public func inline(at location: InlineLocation) -> AttributedString { inline[location, default: AttributedString()] }
 
-    public static func build(blocks: [MarkdownBlock], roster: BotLinkRoster, linkable: Bool) -> Self {
-        build(blocks: blocks, roster: roster, linkable: linkable, cache: .shared)
+    public static func build(blocks: [MarkdownBlock], roster: BotLinkRoster, linkable: Bool, sourceGuards: MarkdownLinkGuards?) -> Self {
+        build(blocks: blocks, roster: roster, linkable: linkable, sourceGuards: sourceGuards, cache: .shared)
     }
 
-    static func build(blocks: [MarkdownBlock], roster: BotLinkRoster, linkable: Bool, cache: InlineMarkdownCache) -> Self {
+    static func build(blocks: [MarkdownBlock], roster: BotLinkRoster, linkable: Bool,
+                      sourceGuards: MarkdownLinkGuards?, cache: InlineMarkdownCache) -> Self {
         var index = Self()
         var seen: Set<String> = []
         func add(_ text: String, _ location: InlineLocation) {
-            let slot = cache.slot(text, roster: roster, linkable: linkable)
+            let blocked = location.path.first.flatMap { sourceGuards?.blocked.contains($0) } ?? true
+            let slot = cache.slot(text, roster: roster, linkable: linkable && !blocked)
             index.inline[location] = slot.value
             for mention in slot.mentions {
                 index.mentions.append(Mention(location: location, scalarRange: mention.scalarRange, name: mention.name))
