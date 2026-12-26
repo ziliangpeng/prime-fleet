@@ -13,6 +13,7 @@ import SwiftUI
 /// selection between rows and switch lists.
 struct QuietInstrumentSidebarView: View {
     let context: SkinRootContext
+    @Environment(\.buildStamp) private var buildStamp
 
     private var viewModel: FleetViewModel { context.viewModel }
 
@@ -35,7 +36,7 @@ struct QuietInstrumentSidebarView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        QuietSidebarColumn {
             switcherRow
                 .padding(.horizontal, 12)
                 .padding(.top, 12)
@@ -47,6 +48,8 @@ struct QuietInstrumentSidebarView: View {
             banners
 
             footer
+        } caption: {
+            QuietSidebarBuildFooter(stamp: buildStamp)
         }
         .background(QuietInstrumentPalette.sidebar)
         .confirmationDialog(
@@ -391,11 +394,9 @@ struct QuietInstrumentSidebarView: View {
 
         if count > 0 {
             QuietHairline()
-            VStack(alignment: .leading, spacing: 0) {
-                footerHeader(
-                    title: "\(isBots ? "Retired" : "Archived") (\(count))",
-                    isExpanded: isBots ? isRetiredExpanded : isArchivedExpanded
-                ) {
+            let isExpanded = isBots ? isRetiredExpanded : isArchivedExpanded
+            QuietSidebarRecovery(isExpanded: isExpanded) {
+                QuietFooterHeader(title: "\(isBots ? "Retired" : "Archived") (\(count))", isExpanded: isExpanded) {
                     withAnimation(.easeOut(duration: 0.15)) {
                         if isBots {
                             isRetiredExpanded.toggle()
@@ -404,38 +405,30 @@ struct QuietInstrumentSidebarView: View {
                         }
                     }
                 }
-
-                if isBots ? isRetiredExpanded : isArchivedExpanded {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(entries, id: \.name) { bot in
-                            footerRow(
-                                name: bot.name,
-                                action: { Task { await viewModel.reinstateBot(bot.name) } },
-                                actionTitle: "Reinstate"
-                            )
-                        }
-                        ForEach(archived, id: \.key) { entry in
-                            footerRow(
-                                name: entry.displayName,
-                                action: { viewModel.restoreArchivedSession(entry.key) },
-                                actionTitle: "Restore"
-                            )
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
+            } rows: {
+                recoveryRows(entries: entries, archived: archived)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
         }
     }
 
-    private func footerHeader(
-        title: String,
-        isExpanded: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        QuietFooterHeader(title: title, isExpanded: isExpanded, action: action)
+    private func recoveryRows(entries: [FleetEntry], archived: [SidebarEntry]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(entries, id: \.name) { bot in
+                footerRow(
+                    name: bot.name,
+                    action: { Task { await viewModel.reinstateBot(bot.name) } },
+                    actionTitle: "Reinstate"
+                )
+            }
+            ForEach(archived, id: \.key) { entry in
+                footerRow(
+                    name: entry.displayName,
+                    action: { viewModel.restoreArchivedSession(entry.key) },
+                    actionTitle: "Restore"
+                )
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     /// One footer row: a hollow dot, the ink-3 name, and the mini action
@@ -468,6 +461,66 @@ struct QuietInstrumentSidebarView: View {
                 if !shown { viewModel.cancelRetireBot() }
             }
         )
+    }
+}
+
+struct QuietSidebarColumn<Content: View, Caption: View>: View {
+    @ViewBuilder let content: Content
+    @ViewBuilder let caption: Caption
+
+    var body: some View {
+        VStack(spacing: 0) {
+            content
+            caption.layoutPriority(2)
+        }
+    }
+}
+
+struct QuietSidebarRecovery<Header: View, Rows: View>: View {
+    let isExpanded: Bool
+    @ViewBuilder let header: Header
+    @ViewBuilder let rows: Rows
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            if isExpanded {
+                ViewThatFits(in: .vertical) {
+                    rows
+                    ScrollView { rows }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        // Claim available space before the main list, but not before the build caption.
+        .layoutPriority(1)
+    }
+}
+
+struct QuietSidebarBuildFooter: View {
+    let stamp: BuildStamp?
+
+    var body: some View {
+        let help = BuildStamp.help(for: stamp)
+        return Group {
+            if stamp?.showsAge == true {
+                TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                    Text(BuildStamp.label(for: stamp, now: timeline.date))
+                }
+            } else {
+                Text(BuildStamp.label(for: stamp, now: .now))
+            }
+        }
+        .font(.system(.caption2, design: .monospaced))
+        .foregroundStyle(QuietInstrumentPalette.ink2)
+        .lineLimit(1)
+        .fixedSize(horizontal: false, vertical: true)
+        .help(help)
+        .accessibilityLabel(help)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

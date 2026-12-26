@@ -19,7 +19,7 @@
 # After this, builds sign with that identity automatically and TCC preserves the
 # Microphone permission across rebuilds. Without it, behavior is unchanged (ad-hoc).
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd -P "$(dirname "$0")/.."
 for arg in "$@"; do
     if [[ "$arg" != "--install" ]]; then
         echo "usage: $0 [--install]   (unknown argument: $arg)" >&2
@@ -27,6 +27,39 @@ for arg in "$@"; do
     fi
 done
 DEST="${1:-}"
+SOURCE_ROOT="$PWD"
+
+source_git() (
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+    git "$@"
+)
+
+metadata_error() {
+    echo "Build metadata: $1" >&2
+    exit 1
+}
+
+BUILD_COMMIT="local build"
+BUILD_DIRTY=""
+# An exported tree must not inherit the enclosing repository's identity.
+if [[ -d .git || -f .git ]]; then
+    GIT_ROOT="$(source_git rev-parse --show-toplevel)" \
+        || metadata_error "unable to resolve the source checkout"
+    GIT_ROOT="$(cd -P "$GIT_ROOT" && pwd -P)" \
+        || metadata_error "unable to resolve the physical Git root"
+    if [[ "$GIT_ROOT" == "$SOURCE_ROOT" ]]; then
+        BUILD_COMMIT="$(source_git rev-parse --verify 'HEAD^{commit}')" \
+            || metadata_error "unable to read the source commit"
+        SOURCE_STATUS="$(source_git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" \
+            || metadata_error "unable to read the source checkout status"
+        if [[ -n "$SOURCE_STATUS" ]]; then
+            BUILD_DIRTY=true
+        else
+            BUILD_DIRTY=false
+        fi
+        unset SOURCE_STATUS
+    fi
+fi
 
 # Resolve the signing identity: env override > "PrimeFleet Local Dev" in the keychain > ad-hoc.
 if [[ -n "${PRIMEFLEET_CODESIGN_IDENTITY:-}" ]]; then
@@ -43,8 +76,15 @@ APP=".build/PrimeFleet.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/PrimeFleet "$APP/Contents/MacOS/PrimeFleet"
-cp Info.plist "$APP/Contents/Info.plist"
+PLIST="$APP/Contents/Info.plist"
+cp Info.plist "$PLIST"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+BUILD_DATE="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+/usr/bin/plutil -insert PrimeFleetBuildCommit -string "$BUILD_COMMIT" "$PLIST"
+if [[ -n "$BUILD_DIRTY" ]]; then
+    /usr/bin/plutil -insert PrimeFleetBuildDirty -bool "$BUILD_DIRTY" "$PLIST"
+fi
+/usr/bin/plutil -insert PrimeFleetBuildDate -date "$BUILD_DATE" "$PLIST"
 codesign --force --sign "$SIGN_IDENTITY" "$APP"
 echo "Signed with: $SIGN_IDENTITY"
 

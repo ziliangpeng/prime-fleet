@@ -20,6 +20,7 @@ final class AppRuntime {
     /// to whatever transcript is showing.
     let voiceClipPlayer = VoiceClipPlayer()
     let startupError: String?
+    let buildStamp: BuildStamp?
     private let demoEnvironment: DemoEnvironment?
     private var observers: [NSObjectProtocol] = []
     private var listToggleMonitor: ListToggleKeyMonitor?
@@ -27,6 +28,7 @@ final class AppRuntime {
     private var composerFocusMonitor: ComposerFocusKeyMonitor?
 
     init() {
+        self.buildStamp = Bundle.main.infoDictionary.flatMap(BuildStamp.init(info:))
         let args = ProcessInfo.processInfo.arguments
         let env = ProcessInfo.processInfo.environment
         let useDemo = args.contains("--fixtures")
@@ -175,9 +177,10 @@ struct PrimeFleetApp: App {
                     commandKeyMonitor: runtime.commandKeyMonitor,
                     voiceClipPlayer: runtime.voiceClipPlayer
                 )
-                    .onAppear {
-                        runtime.start()
-                    }
+                .environment(\.buildStamp, runtime.buildStamp)
+                .onAppear {
+                    runtime.start()
+                }
             } else {
                 ContentUnavailableView(
                     "Unable to start Prime Fleet",
