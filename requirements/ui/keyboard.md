@@ -47,7 +47,14 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 ### Tab focus cycle
 
-`Tab` advances through present targets in order; `Shift+Tab` reverses:
+When Accessibility › Keyboard › Full Keyboard Access is on, the window focus monitor leaves
+`Tab` and `Shift+Tab` to macOS, regardless of Keyboard navigation or whether Rebirth is
+shown. The monitor also leaves native button activation to macOS in either this mode or the
+Rebirth key-view loop below. Component-local handling inside quick search, composer popovers,
+and IME composition is unchanged.
+
+When the custom cycle applies, `Tab` advances through present targets in order and `Shift+Tab`
+reverses. Caps Lock does not change either direction.
 
 1. Composer
 2. Voice button
@@ -99,13 +106,10 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
   composer activation). The button and both dialog actions participate in native Full Keyboard
   Access and VoiceOver. Only explicit activation of the confirm action can send. `Esc` cancels;
   initial `Return` cancels or does nothing; focus alone never sends.
-- **Rebirth Tab delegation**: while a Rebirth button is visible in the status line and System
-  Settings › Keyboard › Keyboard navigation is enabled, `Tab` / `Shift+Tab` are delegated to the
-  native key-view loop — started directly from the composer so a text editor never swallows the
-  key — so the button participates through the native loop with no custom stop, and the custom
-  Space/Return handling for focused voice and activity-trace controls is off in that mode (native
-  button activation applies). The custom focus cycle above applies unchanged in every other case.
-  Accessibility Full Keyboard Access traversal is left to the OS.
+- **Rebirth Tab delegation**: with Full Keyboard Access off, a visible Rebirth button and System
+  Settings › Keyboard › Keyboard navigation enabled select the native key-view loop. The monitor
+  starts it directly when the composer has focus so the editor does not swallow the key. Rebirth
+  has no custom stop. Otherwise, with Full Keyboard Access off, the custom cycle applies.
 
 ## 6. Unshipped approved targets
 

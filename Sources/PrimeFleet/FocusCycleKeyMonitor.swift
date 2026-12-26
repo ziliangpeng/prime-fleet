@@ -7,10 +7,9 @@ import FleetCore
 ///
 /// A local `NSEvent` monitor for `.keyDown` sees each key event before
 /// `sendEvent` dispatches it, so the cycle works even while the composer
-/// `NSTextView` has focus (AppKit's key-view loop never claims the Tab) and
-/// regardless of System Settings "Keyboard navigation". The native key
-/// loop instead owns Tab when a Rebirth button is visible and Keyboard
-/// navigation is enabled, so the button needs no custom stop. Ctrl+Tab (the
+/// `NSTextView` has focus. Accessibility Full Keyboard Access owns system
+/// traversal. Separately, the native key-view loop owns Tab when a Rebirth
+/// button is visible and Keyboard navigation is enabled. Ctrl+Tab (the
 /// sidebar list toggle, #24) and any Cmd/Option combination pass through
 /// untouched, as does Tab while the composer's slash/mention popover is
 /// open or an input method has marked text: those keep their existing
@@ -34,6 +33,49 @@ final class FocusCycleKeyMonitor {
         var resignKeyObserver: (any NSObjectProtocol)?
     }
 
+    enum FocusMode {
+        case custom
+        case rebirthKeyView
+        case fullKeyboardAccess
+
+        init(fullKeyboardAccess: Bool, keyboardNavigation: Bool, hasRebirthButton: Bool) {
+            if fullKeyboardAccess {
+                self = .fullKeyboardAccess
+            } else if keyboardNavigation, hasRebirthButton {
+                self = .rebirthKeyView
+            } else {
+                self = .custom
+            }
+        }
+    }
+
+    enum TabAction: Equatable {
+        case passThrough
+        case rebirthKeyView(FocusCycleTab)
+        case custom(FocusCycleTab)
+    }
+
+    /// `nil` means this is not a Tab the window focus cycle handles.
+    static func tabAction(
+        keyCode: Int,
+        flags: NSEvent.ModifierFlags,
+        focusMode: FocusMode,
+        hasMarkedText: Bool,
+        hasActiveComposerPopover: Bool
+    ) -> TabAction? {
+        guard let tab = FocusCycleTab.kind(
+            keyCode: keyCode,
+            shift: flags.contains(.shift),
+            hasOtherModifiers: !flags.intersection([.control, .option, .command]).isEmpty
+        ) else { return nil }
+        guard !hasMarkedText, !hasActiveComposerPopover else { return .passThrough }
+        switch focusMode {
+        case .fullKeyboardAccess: return .passThrough
+        case .rebirthKeyView: return .rebirthKeyView(tab)
+        case .custom: return .custom(tab)
+        }
+    }
+
     /// Handles one key-down event: true means swallow it, false lets AppKit
     /// dispatch it as usual. The caller extracts the plain values first —
     /// `NSEvent` is not `Sendable`, so it cannot cross into this main-actor
@@ -41,8 +83,8 @@ final class FocusCycleKeyMonitor {
     static func intercept(
         in window: NSWindow,
         keyCode: Int,
-        flags: NSEvent.ModifierFlags,
-        usesNativeTab: Bool,
+        flags eventFlags: NSEvent.ModifierFlags,
+        focusMode: FocusMode,
         setAppFocus: (AppFocusTarget?) -> Void,
         focusState: WindowFocusState,
         hasComposer: () -> Bool,
@@ -58,6 +100,8 @@ final class FocusCycleKeyMonitor {
     ) -> Bool {
         // Quick search owns Tab, Esc, Up, Down, and Return while open.
         guard !focusState.isQuickSearchOpen else { return false }
+        // Caps Lock and other device flags are not shortcut modifiers.
+        let flags = eventFlags.intersection([.shift, .control, .option, .command])
         // The effective current focus (issues #123, #131), derived from
         // live AppKit state plus the reference-backed `WindowFocusState` —
         // a captured `FocusState.Binding` reads back stale or `nil` inside
@@ -108,29 +152,18 @@ final class FocusCycleKeyMonitor {
 
         let hasMarkedText = (window.firstResponder as? NSTextView)?.hasMarkedText() ?? false
 
-        // Plain Tab or Shift+Tab only: both always arrive as virtual
-        // keyCode 48 (`kVK_Tab`), so that is the only keyCode intercepted —
-        // never 25, which is `kVK_ANSI_9` (the "9"/"(" key), not the
-        // `NSBackTabCharacter` value 0x19 (issue #165). Anything else keeps
-        // its existing behavior.
-        if let tab = FocusCycleTab.kind(
+        // An input method or composer popover keeps its local Tab handling.
+        if let action = tabAction(
             keyCode: keyCode,
-            shift: flags.contains(.shift),
-            hasOtherModifiers: !flags.intersection([.control, .option, .command]).isEmpty
+            flags: eventFlags,
+            focusMode: focusMode,
+            hasMarkedText: hasMarkedText,
+            hasActiveComposerPopover: current == .composer && focusState.isComposerPopoverOpen
         ) {
-            // An active input-method session in any text field (composer,
-            // subagent filter, BTW input) or an open composer popover owns
-            // Tab (issues #94, #107).
-            if hasMarkedText {
-                return false
-            }
-            if (current == .composer || composerTextView != nil) && focusState.isComposerPopoverOpen {
-                return false
-            }
-            // Leave the Rebirth button in the native key loop, not the
-            // custom Tab cycle. A text editor would consume the native Tab
-            // as text, so start the native focus move from it directly.
-            if usesNativeTab {
+            // The Rebirth exception is AppKit key-view traversal, not
+            // Accessibility Full Keyboard Access. Only it needs an explicit
+            // focus move from the composer, whose editor would consume Tab.
+            if case let .rebirthKeyView(tab) = action {
                 focusState.clearVoiceButtonFocus()
                 focusState.clearActivityTraceFocus()
                 focusState.clearVoiceClipActionFocus()
@@ -142,6 +175,7 @@ final class FocusCycleKeyMonitor {
                 }
                 return true
             }
+            guard case let .custom(tab) = action else { return false }
             let composer = hasComposer()
             let sidebar = hasSidebar()
             let subagentTree = hasSubagentTree()
@@ -254,7 +288,7 @@ final class FocusCycleKeyMonitor {
 
         // Own activation even if the focused row disappeared before SwiftUI
         // reconciled its controls. Return must not fall through to Send.
-        if !usesNativeTab, let action = focusState.focusedVoiceClipAction,
+        if focusMode == .custom, let action = focusState.focusedVoiceClipAction,
            keyCode == 49 || keyCode == 36 || keyCode == 76
         {
             if flags.isEmpty, !hasMarkedText,
@@ -268,14 +302,14 @@ final class FocusCycleKeyMonitor {
         // Space (49) or Return (36) on the mic button: start a recording, or
         // stop the running one, transcribe, and auto-send. Swallowed so AppKit
         // never scrolls or activates the button a second time (issue #123).
-        if !usesNativeTab, current == .voiceButton, keyCode == 49 || keyCode == 36 {
+        if focusMode == .custom, current == .voiceButton, keyCode == 49 || keyCode == 36 {
             activateVoiceButton()
             return true
         }
         // Space (49) or Return (36) on a focused activity trace button: toggle
         // that group or row reliably even with Full Keyboard Access off
         // (issue #242).
-        if !usesNativeTab, current == .activityTrace,
+        if focusMode == .custom, current == .activityTrace,
            let control = focusState.focusedActivityTraceControl,
            keyCode == 49 || keyCode == 36
         {
@@ -336,13 +370,9 @@ final class FocusCycleKeyMonitor {
         activateVoiceClipAction: @escaping (VoiceClipAction) -> Void
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // `NSEvent` is not Sendable: pull the plain values out here and
-            // decide on the main actor. Only the four choice modifiers are
-            // kept: `deviceIndependentFlagsMask` also carries `.capsLock`,
-            // which would otherwise make every exact match here fail while
-            // Caps Lock is on (PR #120 review).
+            // `NSEvent` is not Sendable: extract values before entering the main actor.
             let keyCode = Int(event.keyCode)
-            let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
+            let flags = event.modifierFlags
             let swallow = MainActor.assumeIsolated {
                 // Do not intercept keys in another window, a sheet, or a modal session.
                 guard rebirthDialog?.blocksMainWindow != true,
@@ -353,7 +383,16 @@ final class FocusCycleKeyMonitor {
                     in: window,
                     keyCode: keyCode,
                     flags: flags,
-                    usesNativeTab: hasRebirthButton() && NSApp.isFullKeyboardAccessEnabled,
+                    focusMode: FocusMode(
+                        // The AppKit property below reflects Keyboard navigation, not
+                        // Accessibility > Keyboard > Full Keyboard Access. macOS has no
+                        // public getter for the latter; read its preference without writing it.
+                        fullKeyboardAccess: CFPreferencesGetAppBooleanValue(
+                            "keyboardAccessEnabled" as CFString, "com.apple.universalaccess" as CFString, nil
+                        ),
+                        keyboardNavigation: NSApp.isFullKeyboardAccessEnabled,
+                        hasRebirthButton: hasRebirthButton()
+                    ),
                     setAppFocus: setAppFocus,
                     focusState: focusState,
                     hasComposer: hasComposer,
