@@ -338,11 +338,11 @@ struct MainWindowView: View {
             isModalPresented: { isModalPresented },
             open: { openQuickSearch() },
             moveSelection: { delta in
-                let count = quickSearchState.results(in: viewModel.allSearchableEntries).count
-                quickSearchState.moveSelection(delta, resultCount: count)
+                quickSearchState.moveSelection(delta, in: viewModel.allSearchableEntries)
             },
             confirmSelection: {
                 guard let entry = quickSearchState.selectedEntry(in: viewModel.allSearchableEntries) else {
+                    if quickSearchState.highlightedEntryID != nil { dismissQuickSearch() }
                     return
                 }
                 confirmQuickSearchSelection(entry, in: viewModel.quickSearchTab(for: entry))
@@ -395,7 +395,7 @@ struct MainWindowView: View {
         appFocus = nil
         focusState.isQuickSearchOpen = true
         quickSearchFlow.isPresented = true
-        quickSearchState.open()
+        quickSearchState.open(in: viewModel.allSearchableEntries)
     }
 
     private func dismissQuickSearch(restoreFocus: Bool = true) {

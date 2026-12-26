@@ -145,61 +145,58 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
     var state = QuickSearchState()
     #expect(!state.isPresented)
 
-    state.open()
+    state.open(in: entries)
     #expect(state.isPresented)
     #expect(state.query.isEmpty)
-    #expect(state.selectedIndex == 0)
-    #expect(state.selectedEntry(in: entries)?.key == "bot-a")
+    #expect(state.highlightedEntryID == entries[0].listID)
 
-    // Move down and clamp at bottom.
-    state.moveSelection(1, resultCount: entries.count)
-    #expect(state.selectedIndex == 1)
-    #expect(state.selectedEntry(in: entries)?.key == "s-1")
+    state.moveSelection(1, in: entries)
+    #expect(state.highlightedEntryID == entries[1].listID)
+    state.moveSelection(10, in: entries)
+    #expect(state.highlightedEntryID == entries[2].listID)
+    state.moveSelection(-10, in: entries)
+    #expect(state.highlightedEntryID == entries[0].listID)
 
-    state.moveSelection(10, resultCount: entries.count)
-    #expect(state.selectedIndex == 2)
-    #expect(state.selectedEntry(in: entries)?.key == "cron-c")
+    state.moveSelection(2, in: entries)
+    state.setQuery("session", in: entries)
+    #expect(state.highlightedEntryID == entries[1].listID)
 
-    // Move up and clamp at top.
-    state.moveSelection(-10, resultCount: entries.count)
-    #expect(state.selectedIndex == 0)
-
-    // Typing a query resets selection to 0.
-    state.moveSelection(2, resultCount: entries.count)
-    #expect(state.selectedIndex == 2)
-    state.setQuery("session")
-    #expect(state.selectedIndex == 0)
-    #expect(state.selectedEntry(in: entries)?.key == "s-1")
-
-    // No matches yields nil selection and safe moveSelection.
-    state.setQuery("zzz")
-    state.moveSelection(1, resultCount: 0)
-    #expect(state.selectedIndex == 0)
+    state.setQuery("zzz", in: entries)
+    state.moveSelection(1, in: entries)
+    #expect(state.highlightedEntryID == nil)
     #expect(state.selectedEntry(in: entries) == nil)
 
-    // Dismiss clears state.
     state.dismiss()
     #expect(!state.isPresented)
     #expect(state.query.isEmpty)
-    #expect(state.selectedIndex == 0)
+    #expect(state.highlightedEntryID == nil)
 }
 
-@Test func quickSearchStateReconcilesSelectionAcrossRosterRefresh() {
-    var state = QuickSearchState(isPresented: true, query: "", selectedIndex: 1)
-    let keptID = SidebarEntryID(.sessions, "s-1")
+@Test func quickSearchConfirmKeepsHighlightedIdentityBeforeRefreshReconciliation() {
+    let alpha = SidebarEntry(kind: .bots, key: "bot-alpha", displayName: "bot-alpha")
+    let beta = SidebarEntry(kind: .bots, key: "bot-beta", displayName: "bot-beta")
+    let initial = [beta, alpha]
+    var state = QuickSearchState()
+    state.open(in: initial)
+    state.setQuery("bot-", in: initial)
+    state.moveSelection(1, in: initial)
+    #expect(state.selectedEntry(in: initial)?.listID == alpha.listID)
 
-    let refreshed = [
-        SidebarEntry(kind: .bots, key: "bot-new", displayName: "bot-new"),
-        SidebarEntry(kind: .bots, key: "bot-a", displayName: "bot-a"),
-        SidebarEntry(kind: .sessions, key: "s-1", displayName: "session-b"),
-    ]
-    state.reconcileSelection(previousSelectedID: keptID, in: refreshed)
-    #expect(state.selectedIndex == 2)
+    // The unlocked sidebar reversed before SwiftUI could reconcile the highlight.
+    let refreshed = [alpha, beta]
+    let oldIndex = state.results(in: initial).firstIndex { $0.listID == alpha.listID }!
+    #expect(state.results(in: refreshed)[oldIndex].listID == beta.listID) // Old Return target.
+    #expect(state.selectedEntry(in: refreshed)?.listID == alpha.listID)
+    #expect(state.selectedEntry(in: [beta]) == nil) // A vanished row never activates its neighbor.
 
-    // If the previously highlighted entry disappears, index clamps cleanly.
-    let shorter = [SidebarEntry(kind: .bots, key: "bot-a", displayName: "bot-a")]
-    state.reconcileSelection(previousSelectedID: keptID, in: shorter)
-    #expect(state.selectedIndex == 0)
+    state.reconcileSelection(in: refreshed)
+    #expect(state.highlightedEntryID == alpha.listID)
+    state.reconcileSelection(in: [beta])
+    #expect(state.highlightedEntryID == beta.listID)
+    state.reconcileSelection(in: [])
+    #expect(state.highlightedEntryID == nil)
+    state.reconcileSelection(in: [beta, alpha])
+    #expect(state.highlightedEntryID == beta.listID)
 }
 
 // MARK: - Keyboard gating

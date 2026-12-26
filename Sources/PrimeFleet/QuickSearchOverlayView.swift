@@ -28,7 +28,6 @@ struct QuickSearchOverlayView: View {
     let onDismiss: () -> Void
 
     @State private var focusRequestID: UInt64 = 1
-    @State private var highlightedEntryID: SidebarEntryID?
 
     private var allEntries: [SidebarEntry] {
         viewModel.allSearchableEntries
@@ -38,15 +37,10 @@ struct QuickSearchOverlayView: View {
         state.results(in: allEntries)
     }
 
-    private var highlightedIndex: Int {
-        guard !results.isEmpty else { return 0 }
-        return min(max(state.selectedIndex, 0), results.count - 1)
-    }
-
     private var queryBinding: Binding<String> {
         Binding(
             get: { state.query },
-            set: { state.setQuery($0) }
+            set: { state.setQuery($0, in: allEntries) }
         )
     }
 
@@ -87,24 +81,8 @@ struct QuickSearchOverlayView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Quick search bots and sessions")
-        .onAppear {
-            highlightedEntryID = results.indices.contains(highlightedIndex)
-                ? results[highlightedIndex].listID
-                : nil
-        }
-        .onChange(of: state.query) { _, _ in
-            highlightedEntryID = results.first?.listID
-        }
-        .onChange(of: highlightedIndex) { _, newIndex in
-            highlightedEntryID = results.indices.contains(newIndex)
-                ? results[newIndex].listID
-                : nil
-        }
-        .onChange(of: allEntries.map(\.listID)) { _, _ in
-            state.reconcileSelection(previousSelectedID: highlightedEntryID, in: results)
-            highlightedEntryID = results.indices.contains(highlightedIndex)
-                ? results[highlightedIndex].listID
-                : nil
+        .onChange(of: results.map(\.listID), initial: true) { _, _ in
+            state.reconcileSelection(in: results)
         }
     }
 
@@ -125,7 +103,7 @@ struct QuickSearchOverlayView: View {
 
             if !state.query.isEmpty {
                 Button {
-                    state.setQuery("")
+                    state.setQuery("", in: allEntries)
                     focusRequestID &+= 1
                 } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -143,6 +121,7 @@ struct QuickSearchOverlayView: View {
 
     @ViewBuilder
     private var resultsBody: some View {
+        let results = results
         if allEntries.isEmpty {
             emptyMessage("No active bots or sessions.")
         } else if results.isEmpty {
@@ -151,13 +130,13 @@ struct QuickSearchOverlayView: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     LazyVStack(spacing: 2) {
-                        ForEach(Array(results.enumerated()), id: \.element.listID) { index, entry in
+                        ForEach(results, id: \.listID) { entry in
                             let tab = viewModel.quickSearchTab(for: entry)
                             QuickSearchResultRow(
                                 entry: entry,
                                 tab: tab,
                                 tint: viewModel.rowStatusTint(for: entry),
-                                isHighlighted: index == highlightedIndex
+                                isHighlighted: entry.listID == state.highlightedEntryID
                             )
                             .id(entry.listID)
                             .contentShape(Rectangle())
@@ -169,8 +148,8 @@ struct QuickSearchOverlayView: View {
                     .padding(6)
                 }
                 .frame(maxHeight: 260)
-                .onChange(of: highlightedIndex) { _, newIndex in
-                    guard results.indices.contains(newIndex) else { return }
+                .onChange(of: results.firstIndex { $0.listID == state.highlightedEntryID }) { _, newIndex in
+                    guard let newIndex else { return }
                     proxy.scrollTo(results[newIndex].listID, anchor: .center)
                 }
             }

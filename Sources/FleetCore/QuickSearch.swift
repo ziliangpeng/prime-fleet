@@ -58,64 +58,56 @@ public enum QuickSearchMatcher {
 /// Value-type state machine for the cross-tab quick-search overlay
 /// (`requirements/ui/sidebar/quick-search.md`).
 public struct QuickSearchState: Equatable, Sendable {
-    public var isPresented: Bool
-    public var query: String
-    public var selectedIndex: Int
+    public private(set) var isPresented = false
+    public private(set) var query = ""
+    public private(set) var highlightedEntryID: SidebarEntryID?
+    private var lastHighlightedIndex = 0
 
-    public init(isPresented: Bool = false, query: String = "", selectedIndex: Int = 0) {
-        self.isPresented = isPresented
-        self.query = query
-        self.selectedIndex = max(0, selectedIndex)
-    }
+    public init() {}
 
     /// Opens the overlay with a clean query and first-row highlight.
-    public mutating func open() {
+    public mutating func open(in entries: [SidebarEntry]) {
+        self = QuickSearchState()
         isPresented = true
-        query = ""
-        selectedIndex = 0
+        highlight(at: 0, in: entries)
     }
 
     /// Dismisses the overlay and clears transient query state.
     public mutating func dismiss() {
-        isPresented = false
-        query = ""
-        selectedIndex = 0
+        self = QuickSearchState()
     }
 
     /// Updates the live query and resets the highlighted row to the top match.
-    public mutating func setQuery(_ newQuery: String) {
+    public mutating func setQuery(_ newQuery: String, in entries: [SidebarEntry]) {
         guard newQuery != query else { return }
         query = newQuery
-        selectedIndex = 0
+        let matches = results(in: entries)
+        highlight(at: 0, in: matches)
     }
 
-    /// Moves the highlighted row by `delta`, clamped to `0 ..< resultCount`.
-    public mutating func moveSelection(_ delta: Int, resultCount: Int) {
-        guard isPresented, resultCount > 0 else {
-            selectedIndex = 0
-            return
-        }
-        selectedIndex = min(max(selectedIndex + delta, 0), resultCount - 1)
+    /// Moves from the current position of the highlighted identity, not its old index.
+    public mutating func moveSelection(_ delta: Int, in entries: [SidebarEntry]) {
+        guard isPresented else { return }
+        let matches = results(in: entries)
+        let index = selectionIndex(in: matches)
+        highlight(at: index + delta, in: matches)
     }
 
-    /// Reconciles `selectedIndex` after the underlying roster changes while
-    /// open: keeps the highlight on `previousSelectedID` if still present,
-    /// otherwise clamps into bounds (or 0 when empty).
-    public mutating func reconcileSelection(
-        previousSelectedID: SidebarEntryID?,
-        in results: [SidebarEntry]
-    ) {
-        guard !results.isEmpty else {
-            selectedIndex = 0
-            return
-        }
-        if let previousSelectedID,
-           let idx = results.firstIndex(where: { $0.listID == previousSelectedID })
-        {
-            selectedIndex = idx
-        } else {
-            selectedIndex = min(max(selectedIndex, 0), results.count - 1)
-        }
+    /// Keeps the same highlighted ID after a refresh, or picks a nearby match if it vanished.
+    public mutating func reconcileSelection(in results: [SidebarEntry]) {
+        let index = selectionIndex(in: results)
+        highlight(at: index, in: results)
+    }
+
+    private func selectionIndex(in results: [SidebarEntry]) -> Int {
+        results.firstIndex { $0.listID == highlightedEntryID }
+            ?? min(lastHighlightedIndex, max(0, results.count - 1))
+    }
+
+    private mutating func highlight(at index: Int, in results: [SidebarEntry]) {
+        lastHighlightedIndex = min(max(index, 0), max(0, results.count - 1))
+        highlightedEntryID = results.indices.contains(lastHighlightedIndex)
+            ? results[lastHighlightedIndex].listID : nil
     }
 
     /// Current filtered results for `query` across `entries`.
@@ -123,12 +115,9 @@ public struct QuickSearchState: Equatable, Sendable {
         QuickSearchMatcher.results(for: query, in: entries)
     }
 
-    /// Currently highlighted result, or `nil` when there are no matches.
+    /// Resolve the highlighted identity against the latest matches, even before the view reconciles.
     public func selectedEntry(in entries: [SidebarEntry]) -> SidebarEntry? {
-        let matches = results(in: entries)
-        guard !matches.isEmpty else { return nil }
-        let clamped = min(max(selectedIndex, 0), matches.count - 1)
-        return matches[clamped]
+        results(in: entries).first { $0.listID == highlightedEntryID }
     }
 }
 
