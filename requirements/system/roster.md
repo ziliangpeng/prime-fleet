@@ -17,7 +17,8 @@ liveness, working state, activity timestamps, labels, and unread state.
 - Does not own: sidebar ordering, header layout, and `daemon unreachable` placement →
   [ui/sidebar.md](../ui/sidebar.md); row visual rendering, tints, and pills →
   [ui/sidebar/rows.md](../ui/sidebar/rows.md); identity keys, rebirth, and rename →
-  [identity](identity.md); archive persistence → [persistence](persistence.md).
+  [identity](identity.md); archive persistence → [persistence](persistence.md); Retire / Reinstate
+  roster writes → [session lifecycle](session-lifecycle.md#retiring-and-reinstating-a-bot).
 
 ## 2. Model
 

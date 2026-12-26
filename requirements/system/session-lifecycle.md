@@ -67,9 +67,14 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
   The roster mutation checks the same Fleet identity again; a removed, ambiguous, or replaced
   entry is left untouched. These checks are not a transaction with an external roster writer or
   the daemon.
-- The app never writes session files; all session changes go through the daemon ([Invariants](../invariants.md)). The one roster write is Retire / Reinstate: an atomic `fleet.json` edit (`.prev` backup + `.tmp` + rename, preserving all unknown keys) that touches only `status` and `retired` of the named bot:
+- The app never writes session files; all session changes go through the daemon ([Invariants](../invariants.md)). The one roster write is Retire / Reinstate: an atomic `fleet.json` edit that preserves unknown keys and touches only `status` and `retired` of the named bot:
   - Retire sets `status = "retired"` and `retired` to an ISO 8601 timestamp.
   - Reinstate sets `status = "active"` and removes `retired`.
+- The writer stages the replacement in the same directory and verifies it by reading back the
+  encoded bytes. It saves the original snapshot separately as `fleet.json.prev`, then atomically
+  renames the verified file over `fleet.json` without first unlinking or moving the original.
+  If staging, verification, backup, or replacement fails, the writer reports an error and leaves
+  the original `fleet.json` readable at its normal path. The backup is not the live roster.
 - Both actions refresh the roster on completion.
 
 ### Archiving and restoring a session
