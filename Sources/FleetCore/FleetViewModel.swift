@@ -581,6 +581,7 @@ public final class FleetViewModel {
     private var continuePendingPrompts: [UUID: ContinuePendingPrompt] = [:]
 
     private struct ContinuePendingPrompt {
+        let isContinue: Bool
         let identity: LocalWorkIdentity
         let workerID: String?
         let wireText: String
@@ -1416,6 +1417,9 @@ public final class FleetViewModel {
               !standaloneWakeTargets.values.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !inFlightSends.contains(where: { $0.key != token && $0.value.identity.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !pendingSendEvidence.contains(where: { $0.identity.matches(durableID: entry.sessionId, liveID: activeID) }),
+              !continuePendingPrompts.values.contains(where: {
+                  $0.isContinue && $0.identity.matches(durableID: entry.sessionId, liveID: activeID)
+              }),
               pendingModelSwitch == nil, !switchingModels.contains(activeID),
               modelSwitchEvidence[activeID]?.awaitingRosterConfirmation == nil,
               (duringOwnPreflight || automaticThinkingWrites[activeID] == nil), explicitSettingsWrites[activeID] == nil,
@@ -1547,7 +1551,7 @@ public final class FleetViewModel {
                     continueOperation?.phase = .handedOff
                     inFlightSends[operation.token] = InFlightSend(row: rowID, sessionId: current.sessionId,
                         identity: LocalWorkIdentity(current), isRebirth: false)
-                    trackContinueDelivery(operation.token, liveID: root.liveID, wireText: wireMessage)
+                    trackContinueDelivery(operation.token, liveID: root.liveID, wireText: wireMessage, isContinue: true)
                     pendingMessagesByEntry[rowID, default: []].append(PendingMessage(id: operation.token,
                         text: Self.continuePrompt, mode: .followUp, sentAt: now(),
                         baselineMatchingCount: baseline, agentEffort: effort))
@@ -1668,10 +1672,11 @@ public final class FleetViewModel {
         noteContinueWork(LocalWorkIdentity(durableID: durableID, liveID: liveID))
     }
 
-    private func trackContinueDelivery(_ token: UUID, liveID: String, wireText: String) {
+    private func trackContinueDelivery(_ token: UUID, liveID: String, wireText: String, isContinue: Bool = false) {
         guard sender is any ContinueSessionSender, let send = inFlightSends[token] else { return }
         let root = continueEpisode?.root
         continuePendingPrompts[token] = ContinuePendingPrompt(
+            isContinue: isContinue,
             identity: LocalWorkIdentity(durableID: send.identity.durableID, liveID: liveID),
             workerID: root?.liveID == liveID && root?.durableID == send.identity.durableID
                 ? root?.workerID : nil,

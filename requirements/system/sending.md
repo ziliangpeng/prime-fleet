@@ -114,7 +114,8 @@ identity plus its own single-request guard (see Interactions).
   See [side questions](side-questions.md) for live-work
   evidence when the user clears or aborts a side question. Overlapping Retire or Archive claims
   veto admission for the matching identity even after a row changes; see [session lifecycle](session-lifecycle.md)
-  for their lifetime.
+  for their lifetime. Unresolved delivery of a handed-off [Continue](sending/continue.md) prompt
+  is also a same-root veto for both presentation and final admission.
 - **Atomic claim.** On explicit confirmation, a single-use request token (bot name, durable ID,
   live ID) is consumed and the in-memory request guard for the durable ID is claimed in one
   main-actor transaction before the dialog dismisses or any task launches. A second activation or
@@ -198,7 +199,7 @@ identity plus its own single-request guard (see Interactions).
   same session, never to a reborn bot replacement that reuses the row key.
 - **Rebirth request bookkeeping:** the pending bubble is ordinary send bookkeeping, not the
   request guard. See [session lifecycle](session-lifecycle.md) for the bot/app boundary and
-  [status line](../ui/status-line.md) for the production gate.
+  [status line](../ui/status-line.md#5-edge-cases-and-invariants) for the Rebirth opt-in.
 
 ## 6. Unshipped approved targets
 

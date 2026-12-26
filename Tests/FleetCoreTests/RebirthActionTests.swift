@@ -160,6 +160,7 @@ import Testing
         try await requireAttached(rig.vm)
         #expect(rig.vm.selectedRebirthItem == nil)
         #expect(rig.vm.stageRebirth() == nil)
+        // An unstaged token is rejected before the busy or final admission checks.
         let forged = RebirthConfirmation(name: "bot-alpha", sessionId: "fixture-alpha", activeSessionId: "live-alpha",
             row: .init(.bots, "bot-alpha"), attachmentGeneration: 0)
         #expect(rig.vm.confirmRebirth(forged) == nil)

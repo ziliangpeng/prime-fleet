@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Testing
 @testable import FleetCore
 
@@ -365,6 +366,60 @@ import Testing
         #expect(rig.vm.selectedContinueAction == nil)
     }
 
+    @Test(arguments: [true, false])
+    func unresolvedContinueBlocksRebirthAfterTheRPCSettles(acknowledged: Bool) async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [ContinueRig.root], promptReply: acknowledged ? .ok : .disconnect)
+        defer { daemon.stop() }
+        let rig = try ContinueRig(tab: .bots, sender: daemon.sender, rebirthEnabled: true)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        await waitForChange { rig.vm.connectionState != .attaching }
+        try #require(rig.vm.connectionState == .attached)
+
+        func settleFailedRun(userEcho: String? = nil) async {
+            rig.emitFailedRun(userContent: userEcho.map(JSONValue.string))
+            let barrier = rig.makeFrame("fixture_event_barrier")
+            rig.attach.emit(barrier)
+            await waitForChange { rig.vm.conversation.lastEventSequence == barrier.eventSequence }
+            await rig.vm.refreshNow()
+        }
+
+        await settleFailedRun()
+        try #require(rig.vm.selectedRebirthItem == .available(name: wireBotName))
+        let rebirth = try #require(rig.vm.stageRebirth())
+        let action = try rig.availableAction()
+        let request = try #require(rig.vm.activateContinue(action))
+        await request.value
+        try #require(daemon.commandTypes == ["list", "prompt"])
+        let wireText = try #require(daemon.commands.last?["message"]?.stringValue)
+        #expect(rig.vm.sendingEntries.isEmpty)
+        #expect(rig.vm.selectedContinueAction?.status == (acknowledged ? nil : .deliveryUnknown))
+        await rig.vm.refreshNow()
+
+        #expect(rig.vm.selectedRebirthItem == nil)
+        try #require(rig.vm.isStagingRebirth(rebirth))
+        let blocked = rig.vm.confirmRebirth(rebirth)
+        #expect(blocked == nil)
+        await blocked?.value
+        #expect(rig.vm.stageRebirth() == nil)
+        #expect(daemon.commandTypes == ["list", "prompt"])
+
+        await settleFailedRun(userEcho: wireText)
+        #expect(rig.vm.selectedRebirthItem == .available(name: wireBotName))
+        #expect(rig.vm.stageRebirth() != nil)
+        #expect(daemon.commandTypes == ["list", "prompt"])
+    }
+
+    private func waitForChange(until predicate: @MainActor () -> Bool) async {
+        while true {
+            let changes = AsyncStream<Void>.makeStream()
+            defer { changes.continuation.finish() }
+            if withObservationTracking(predicate, onChange: { changes.continuation.yield(()) }) { return }
+            var events = changes.stream.makeAsyncIterator()
+            _ = await events.next()
+        }
+    }
+
     enum RosterWork: CaseIterable, Sendable {
         case busy, queued, parked
 
@@ -574,7 +629,7 @@ import Testing
         let originalEntry = try #require(rig.vm.selectedEntry)
         let originalItems = rig.vm.conversation.items
         try #require(!originalItems.isEmpty)
-        #expect(rig.vm.selectedRebirthItem == nil) // Rebirth fixture gate stays off.
+        #expect(rig.vm.selectedRebirthItem == nil) // Rebirth stays off without opting in.
 
         switch change {
         case .workerInstance:
@@ -905,7 +960,8 @@ final class ContinueRig {
     private let tab: SidebarListKind
     private var sequence: UInt64 = 1
 
-    init(tab: SidebarListKind = .sessions, sender: (any SessionSender)? = nil, aliasInBots: Bool = false) throws {
+    init(tab: SidebarListKind = .sessions, sender: (any SessionSender)? = nil, aliasInBots: Bool = false,
+         rebirthEnabled: Bool = false) throws {
         self.tab = tab
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("pf-continue-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -926,6 +982,7 @@ final class ContinueRig {
             voiceRecorder: ContinueTestRecorder(url: folder.appendingPathComponent("fixture.wav")), killer: nil,
             sessionPath: { fixtureFolder.appendingPathComponent($0 + ".jsonl").path },
             isDemoMode: false, reconnectDelay: 0, now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        if rebirthEnabled { vm.enableRebirth() }
         vm.setVisibleList(tab)
     }
 
