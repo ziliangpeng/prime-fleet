@@ -6,11 +6,11 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 |---|---|
 | Parent | [UI architecture](../ui.md) |
 | Subpages | [Rows](sidebar/rows.md), [New session](sidebar/new-session.md), [Lifecycle actions](sidebar/lifecycle-actions.md), [Quick search](sidebar/quick-search.md) |
-| Code | `PrimeFleet`: `QuietInstrumentSidebar`, `PinnedSortButton`, `SidebarVisibilityButton`; `FleetCore`: `Ordering`, `SidebarList` |
+| Code | `PrimeFleet`: `QuietInstrumentSidebar`, `BuildStamp`, `PinnedSortButton`, `SidebarVisibilityButton`; `FleetCore`: `Ordering`, `SidebarList` |
 
 ## 1. Purpose and boundaries
 
-- Owns: sidebar header layout (4-tab `B/S/L/C` list switcher, per-tab yellow/green/total counts, tooltips and accessibility labels, `+` placement, sidebar toggle placement), sidebar sections, which sessions are shown in Bots, pin/unpin ordering, drag-to-reorder within Pinned, one-time Pinned sort, Recent sort order, and `daemon unreachable` display.
+- Owns: sidebar header layout (4-tab `B/S/L/C` list switcher, per-tab yellow/green/total counts, tooltips and accessibility labels, `+` placement, sidebar toggle placement), sidebar sections, which sessions are shown in Bots, pin/unpin ordering, drag-to-reorder within Pinned, one-time Pinned sort, Recent sort order, `daemon unreachable` display, and the build footer.
 - Does not own: individual row anatomy, tints, badges, and context menu → [Rows](sidebar/rows.md).
 - Does not own: new-session creation flow and options sheet → [New session](sidebar/new-session.md).
 - Does not own: retire, archive, Undo banner, and recovery footers → [Lifecycle actions](sidebar/lifecycle-actions.md).
@@ -38,6 +38,8 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 +-------------------------------------------+
 | ▸ Retired (N)  /  ▸ Archived (N)          |  Recovery footer (when non-empty)
 +-------------------------------------------+
+| 0123456 - 3d                              |  Build footer
++-------------------------------------------+
 ```
 
 - **Header**: the `sidebar.left` visibility toggle (moves to the leading edge of the conversation header when the sidebar is hidden; see [UI architecture](../ui.md)), a compact 4-tab segmented control switching between **B** (Bots), **S** (Sessions), **L** (Long Running), and **C** (Cron), and the `+` new-session button ([New session](sidebar/new-session.md)).
@@ -48,6 +50,22 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 - **Sessions section** (Bots only, between Pinned and Recent): opted-in Sessions rows, sorted by the Recent activity and tie-break rules, regardless of their pins in Sessions. The section is shown only when it has a row.
 - **Recent section** (below): all unpinned rows native to the active list, sorted by `lastActivityAt` newest first.
 - **Recovery footer**: collapsed disclosure row for retired bots or archived sessions ([Lifecycle actions](sidebar/lifecycle-actions.md)).
+- **Build footer**: the final row, outside the scrolling list and below any banners and recovery
+  footer. Show it whenever the sidebar is visible, on every tab (including empty tabs), before
+  roster load, and even if the daemon is unreachable. Use a small leading-aligned monospaced
+  single-line caption in secondary ink. Preserve its vertical space at minimum window height by
+  shrinking the flexible list first. It is passive: no actions, focus, or selection.
+  - **Git:** show the first seven characters of the commit and, when supported, ` - <age>` using the
+    sidebar's compact relative time (for example `0123456 - 3d`). A finite future date shows `now`.
+    Omit the age suffix when the date or elapsed time is unsupported. Refresh only the age every
+    30 seconds while shown. Append ` (dirty)` for a dirty checkout, whether or not age is available.
+  - **Local:** show the literal defined in the [platform schema](../system/platform.md#build-and-test),
+    without age or a dirty claim. If provenance is unavailable, show `dev` instead.
+  - **Help and accessibility:** use the same full text for both. For Git, show `Commit: <full hash>`,
+    `Built: <UTC ISO 8601 timestamp>` (or `Built: unavailable`), and `Worktree: clean` or
+    `Worktree: dirty`, in that order on separate lines. For local provenance, show the commit as
+    unavailable with the schema literal in parentheses, followed by the `Built:` line. For
+    unavailable provenance use `Build stamp unavailable`. The help hit area is only the caption.
 
 ## 3. States and transitions
 
@@ -96,3 +114,4 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 - [Roster](../system/roster.md) — bot and session classification and refresh cadence.
 - [Identity](../system/identity.md) — list keys, rebirth, and rename.
 - [Persistence](../system/persistence.md) — persisted sidebar state in `state.json`.
+- [Platform](../system/platform.md) — build stamp source, validation, and launch snapshot.

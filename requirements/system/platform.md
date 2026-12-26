@@ -7,12 +7,12 @@ and runtime path resolution.
 |---|---|
 | Parent | [system](../system.md) |
 | Subpages | None |
-| Code | `Package.swift`, `scripts/`, `FleetCore`: `Paths` |
+| Code | `Package.swift`, `scripts/`, `FleetCore`: `Paths`, `PrimeFleet`: `AppRuntime`, `BuildStamp` |
 
 ## 1. Purpose and boundaries
 
 - Owns: platform target, Swift Package targets, build and test commands, code-signing identity
-  selection, and runtime path resolution with environment overrides.
+  selection, build stamp generation and validation, and runtime path resolution with environment overrides.
 - Does not own: permission and hard-coded path invariants → [invariants](../invariants.md); daemon
   socket discovery → [daemon-client](daemon-client.md); `state.json` schema →
   [persistence](persistence.md).
@@ -43,6 +43,18 @@ None.
 - Tests use Swift Testing (`import Testing`).
 - `scripts/build.sh [--install]` builds release, assembles and signs `PrimeFleet.app`, and with
   `--install` copies it to `~/Applications/`.
+- Write the build stamp only to the assembled bundle's `Info.plist` before signing. Do not change
+  the source plist, `CFBundleShortVersionString`, or `CFBundleVersion`.
+
+| Key | Plist type | Value |
+|---|---|---|
+| `PrimeFleetBuildCommit` | String | Full lowercase hex Git commit ID (40 or 64 characters), from the source's own checkout only, or `local build` when there is no own checkout. |
+| `PrimeFleetBuildDirty` | Boolean | From the source's own checkout only: `true` if pre-build Git status shows staged, unstaged, or nonignored untracked changes; `false` otherwise. Omit this key for local builds. |
+| `PrimeFleetBuildDate` | Date | UTC assembly time at second precision (including for local builds). |
+
+- Resolve Git metadata before compilation. Never use the SHA or status of an enclosing repository
+  when building a source export. Fail the build if the source's Git marker cannot be resolved, its
+  own checkout metadata cannot be read, or the stamp cannot be written.
 
 ### Signing identity selection
 
@@ -68,6 +80,13 @@ None.
 
 - No absolute or user-specific path is ever hard-coded ([invariants](../invariants.md)).
 - Optional signing setup is not a runtime prerequisite ([invariants](../invariants.md)).
+- Capture one immutable snapshot from the bundle at process launch. Replacing the bundle on disk
+  does not change the running process's stamp. Provenance is unavailable if the commit and dirty
+  flag do not match one of the forms in the schema above. The date is validated independently: it
+  must be a native Date with finite Unix seconds in `[0, 253402300800)` (1970 through the end of 9999
+  UTC); otherwise the date is unavailable without invalidating provenance.
+- The stamp adds no runtime Git or repository lookup, network access, or telemetry fields. It does
+  not store user, host, checkout path, branch, remote, or status-file names.
 
 ## 6. Unshipped approved targets
 
@@ -79,3 +98,4 @@ None.
 - [invariants](../invariants.md) — permissions, path, and fake-data invariants.
 - [daemon-client](daemon-client.md) — uses the resolved `prime-agent` CLI path and `fleet-daemon-probe`.
 - [persistence](persistence.md) — owns the `state.json` schema stored at the app state path.
+- [sidebar](../ui/sidebar.md) — displays the running build stamp.

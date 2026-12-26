@@ -13,6 +13,7 @@ import SwiftUI
 /// selection between rows and switch lists.
 struct QuietInstrumentSidebarView: View {
     let context: SkinRootContext
+    @Environment(\.buildStamp) private var buildStamp
 
     private var viewModel: FleetViewModel { context.viewModel }
 
@@ -47,6 +48,8 @@ struct QuietInstrumentSidebarView: View {
             banners
 
             footer
+
+            buildFooter
         }
         .background(QuietInstrumentPalette.sidebar)
         .confirmationDialog(
@@ -378,6 +381,29 @@ struct QuietInstrumentSidebarView: View {
     }
 
     // MARK: - Footer
+
+    private var buildFooter: some View {
+        let help = BuildStamp.help(for: buildStamp)
+        return Group {
+            if buildStamp?.showsAge == true {
+                TimelineView(.periodic(from: .now, by: 30)) { timeline in
+                    Text(BuildStamp.label(for: buildStamp, now: timeline.date))
+                }
+            } else {
+                Text(BuildStamp.label(for: buildStamp, now: .now))
+            }
+        }
+        .font(.system(.caption2, design: .monospaced))
+        .foregroundStyle(QuietInstrumentPalette.ink2)
+        .lineLimit(1)
+        .fixedSize(horizontal: false, vertical: true)
+        .help(help)
+        .accessibilityLabel(help)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .layoutPriority(1)
+    }
 
     /// The collapsed Retired (Bots) / Archived (Sessions) recovery footer
     /// (issue #99): a chevron header row that toggles expansion, then the
