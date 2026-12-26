@@ -245,10 +245,72 @@ private struct NoopSessionAttacher: SessionAttacher {
 // MARK: - FleetStore
 
 @Suite struct FleetStoreTests {
+    private enum FailedWriteStep: String, CaseIterable, Sendable {
+        case stage, verification, swap
+    }
+
+    @Test(arguments: FailedWriteStep.allCases)
+    private func writeFailureLeavesTheOriginalRosterReadable(at step: FailedWriteStep) throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rosterURL = writeFleetJSON(dir, payload: demoFleetJSON).url
+        let original = try Data(contentsOf: rosterURL)
+        let earlierBackup = Data("fake earlier backup".utf8)
+        let backup = rosterURL.appendingPathExtension("prev")
+        try earlierBackup.write(to: backup)
+        var steps = FleetStore.WriteSteps()
+        let write = steps.stage
+        steps.stage = { data, staged in
+            // Check before any write: moving the roster away and restoring it in catch is not atomic.
+            let stillLive = try? Data(contentsOf: rosterURL)
+            #expect(stillLive == original)
+            switch step {
+            case .stage:
+                try Data(data.prefix(4)).write(to: staged)
+                throw CocoaError(.fileWriteOutOfSpace)
+            case .verification:
+                try Data(data.prefix(4)).write(to: staged)
+            case .swap:
+                try write(data, staged)
+            }
+        }
+        let replace = steps.replace
+        steps.replace = { staged, live in
+            #expect(step == .swap)
+            let stillLive = try? Data(contentsOf: live)
+            #expect(stillLive == original)
+            let snapshot = try? Data(contentsOf: backup)
+            #expect(snapshot == original)
+            let replacement = try? FleetFile(url: staged).load()
+            #expect(replacement?.first { $0.name == "bot-alpha" }?.status == "retired")
+            // Force the actual rename to fail without touching the live path.
+            try FileManager.default.removeItem(at: staged)
+            try replace(staged, live)
+        }
+        let store = FleetStore(url: rosterURL, writeSteps: steps)
+
+        do {
+            try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha", at: isoDate("2026-02-03T04:05:06Z"))
+            Issue.record("Expected a write failure")
+        } catch FleetStoreError.writeFailed {
+            // The failure reaches the lifecycle caller.
+        }
+
+        let saved = try Data(contentsOf: rosterURL)
+        #expect(saved == original)
+        let savedBackup = try Data(contentsOf: backup)
+        #expect(savedBackup == (step == .swap ? original : earlierBackup))
+        let contents = try FileManager.default.contentsOfDirectory(atPath: rosterURL.deletingLastPathComponent().path)
+        #expect(Set(contents) == ["fleet.json", "fleet.json.prev"])
+    }
+
     @Test func retireWritesStatusTimestampAndBackupAtomically() throws {
         let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
         let store = FleetStore(url: fleetFile.url)
+        let original = try Data(contentsOf: fleetFile.url)
+        try Data("fake earlier backup".utf8).write(to: store.backupURL)
 
         try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha", at: isoDate("2026-02-03T04:05:06Z"))
 
@@ -266,8 +328,7 @@ private struct NoopSessionAttacher: SessionAttacher {
 
         // The .prev backup holds the pre-retire file; no .tmp is left behind.
         let backup = try Data(contentsOf: fleetFile.url.appendingPathExtension("prev"))
-        let backupRoot = try JSONDecoder().decode(JSONValue.self, from: backup)
-        #expect(backupRoot["bots"]?[0]?["status"]?.stringValue == "active")
+        #expect(backup == original)
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("fleet").path)
             .filter { $0.hasSuffix(".tmp") }
         #expect(leftovers.isEmpty)

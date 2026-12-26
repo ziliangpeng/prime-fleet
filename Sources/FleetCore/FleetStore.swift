@@ -1,8 +1,6 @@
-/// The fleet roster file `fleet.json` as a *writer* (issue #99): retiring and
-/// reinstating a bot edits the file in place, preserving every key the fleet
-/// layer owns that Prime Fleet does not know about. All writes are atomic:
-/// the previous file is kept as `<file>.prev`, the new content lands in
-/// `<file>.tmp`, and a rename swaps it in — a crash never leaves a torn file.
+/// The fleet roster writer for Retire Bot and Reinstate. The original stays
+/// readable while a verified temporary file and a separate backup are written.
+import Darwin
 import Foundation
 
 public enum FleetStoreError: Error, CustomStringConvertible, Equatable, Sendable {
@@ -35,10 +33,27 @@ public enum FleetStoreError: Error, CustomStringConvertible, Equatable, Sendable
 /// on every bot entry — round-trip untouched, so a newer fleet layer keeps
 /// working; only `status` and `retired` of the named bot change.
 public struct FleetStore: Sendable {
+    struct WriteSteps: Sendable {
+        var stage: @Sendable (Data, URL) throws -> Void = {
+            try $0.write(to: $1, options: .withoutOverwriting)
+        }
+        var replace: @Sendable (URL, URL) throws -> Void = { staged, roster in
+            guard Darwin.rename(staged.path, roster.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+    }
+
     public let url: URL
+    private let writeSteps: WriteSteps
 
     public init(url: URL) {
+        self.init(url: url, writeSteps: WriteSteps())
+    }
+
+    init(url: URL, writeSteps: WriteSteps) {
         self.url = url
+        self.writeSteps = writeSteps
     }
 
     /// Default location: `<agent dir>/fleet/fleet.json`.
@@ -50,14 +65,12 @@ public struct FleetStore: Sendable {
         )
     }
 
-    /// The backup path of the file as it was before the last write.
+    /// The separate backup of the roster snapshot prepared for replacement.
     public var backupURL: URL { url.appendingPathExtension("prev") }
-    /// The staging path the atomic write renames into place.
-    var temporaryURL: URL { url.appendingPathExtension("tmp") }
 
     /// Refuse stale confirmations before the live worker is stopped.
     func verifyRetireTarget(named name: String, sessionId: String) throws {
-        let (_, bots) = try loadRoster()
+        let (_, bots, _) = try loadRoster()
         _ = try activeBotIndex(in: bots, named: name, sessionId: sessionId)
     }
 
@@ -79,23 +92,19 @@ public struct FleetStore: Sendable {
         }
     }
 
-    private func loadRoster() throws -> (JSONValue, [JSONValue]) {
-        let root: JSONValue
-        if FileManager.default.fileExists(atPath: url.path) {
-            guard let data = try? Data(contentsOf: url),
-                let loaded = try? JSONDecoder().decode(JSONValue.self, from: data)
-            else {
-                throw FleetStoreError.unreadable("cannot read or parse the file")
-            }
-            root = loaded
-        } else {
-            // A missing file retires nothing; say so instead of creating one.
+    private func loadRoster() throws -> (JSONValue, [JSONValue], Data) {
+        // A missing file retires nothing; say so instead of creating one.
+        guard FileManager.default.fileExists(atPath: url.path) else {
             throw FleetStoreError.unreadable("the file does not exist")
+        }
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+            throw FleetStoreError.unreadable("cannot read or parse the file")
         }
         guard let bots = root["bots"]?.arrayValue else {
             throw FleetStoreError.unreadable("no \"bots\" array")
         }
-        return (root, bots)
+        return (root, bots, data)
     }
 
     private func activeBotIndex(in bots: [JSONValue], named name: String, sessionId: String) throws -> Int {
@@ -118,7 +127,7 @@ public struct FleetStore: Sendable {
         expectedDurableID: String? = nil,
         _ change: (inout [String: JSONValue]) -> Void
     ) throws {
-        let (root, originalBots) = try loadRoster()
+        let (root, originalBots, originalData) = try loadRoster()
         var bots = originalBots
         let index: Int
         if let sessionId = expectedDurableID {
@@ -136,29 +145,25 @@ public struct FleetStore: Sendable {
 
         var rootFields = root.objectValue ?? [:]
         rootFields["bots"] = .array(bots)
-        try writeAtomically(.object(rootFields))
+        try writeAtomically(.object(rootFields), replacing: originalData)
     }
 
-    /// `.prev` backup, `.tmp` staging, rename into place (issue #99). A
-    /// stale `.tmp` is removed first so the rename cannot fail on it.
-    private func writeAtomically(_ value: JSONValue) throws {
+    private func writeAtomically(_ value: JSONValue, replacing originalData: Data) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data: Data
+        let staged = url.appendingPathExtension("\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: staged) }
         do {
-            data = try encoder.encode(value)
-        } catch {
-            throw FleetStoreError.writeFailed("encoding failed: \(error)")
-        }
-        let manager = FileManager.default
-        do {
-            try? manager.removeItem(at: backupURL)
-            if manager.fileExists(atPath: url.path) {
-                try manager.moveItem(at: url, to: backupURL)
+            let data = try encoder.encode(value)
+            try writeSteps.stage(data, staged)
+            guard try Data(contentsOf: staged) == data else {
+                throw FleetStoreError.writeFailed("temporary file verification failed")
             }
-            try? manager.removeItem(at: temporaryURL)
-            try data.write(to: temporaryURL)
-            try manager.moveItem(at: temporaryURL, to: url)
+            try originalData.write(to: backupURL, options: .atomic)
+            // One same-directory rename replaces the live path without unlinking it first.
+            try writeSteps.replace(staged, url)
+        } catch let error as FleetStoreError {
+            throw error
         } catch {
             throw FleetStoreError.writeFailed(String(describing: error))
         }
