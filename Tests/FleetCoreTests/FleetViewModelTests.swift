@@ -2040,6 +2040,31 @@ private actor TimedTestAttacher: SessionAttacher {
     }
 }
 
+private struct TimedHeartbeatController: SessionStatusController {
+    struct Pending: Sendable {
+        let liveID: String
+        let completion: CheckedContinuation<Void, Never>
+    }
+
+    private let calls = AsyncStream<Pending>.makeStream()
+    var requests: AsyncStream<Pending> { calls.stream }
+
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] {
+        await withCheckedContinuation { completion in
+            calls.continuation.yield(Pending(liveID: activeSessionId, completion: completion))
+        }
+        return []
+    }
+
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel] { [] }
+    func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
+        AvailableModel(provider: provider, id: modelId)
+    }
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {}
+    func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
+    func contextStats(activeSessionId: String) async throws -> ContextStats? { nil }
+}
+
 @MainActor private struct RootTimingFixture {
     let vm: FleetViewModel
     let lister: FakeSessionLister
@@ -2047,9 +2072,11 @@ private actor TimedTestAttacher: SessionAttacher {
     let sink: TimingExportSink
     let metrics: DaemonRPCMetrics
     let dir: URL
-    let time = TimingClock()
+    let time: TimingClock
 
-    init(online: Bool = true, exporter: Bool = true, sender: any SessionSender = QuickReplySender()) throws {
+    init(online: Bool = true, exporter: Bool = true, sender: any SessionSender = QuickReplySender(),
+         time: TimingClock = TimingClock(), statusController: (any SessionStatusController)? = nil) throws {
+        self.time = time
         dir = makeTempDir("pf-root-timing")
         let fleet = writeFleetJSON(dir, botsJSON: #"""
             {"name": "bot-alpha", "sessionId": "fake-alpha", "status": "active"},
@@ -2066,9 +2093,17 @@ private actor TimedTestAttacher: SessionAttacher {
             : DaemonRPCMetrics()
         let store = StateStore(url: dir.appendingPathComponent("state.json"))
         try store.save(AppState(selected: "bot-alpha"))
+        let clock = time.clock
+        let origin = clock.now()
+        let epoch = Date(timeIntervalSince1970: 1_700_000_000)
+        let sessionDir = dir
         vm = FleetViewModel(store: store, rosterService: RosterService(fleetFile: fleet, lister: lister),
-                            attacher: attacher, sender: sender, killer: nil, reconnectDelay: 0, rpcMetrics: metrics)
-        vm.conversationTimingClock = time.clock
+                            attacher: attacher, sender: sender, statusController: statusController,
+                            killer: nil, sessionPath: { sessionDir.appendingPathComponent("\($0).jsonl").path },
+                            reconnectDelay: 0,
+                            now: { epoch.addingTimeInterval(DaemonRPCMetrics.elapsedSeconds(from: origin, to: clock.now())) },
+                            sleep: { time.advance(.seconds($0)) }, rpcMetrics: metrics)
+        vm.conversationTimingClock = clock
     }
 
     func observeSpinner() {
@@ -2194,6 +2229,75 @@ private extension TimedTestAttacher.Pending {
     await wake.value
     fixture.present()
     #expect(fixture.metrics.snapshot().attachDataPoint(phase: .total, trigger: .wake, outcome: .ok)?.count == 1)
+}
+
+@Test @MainActor func timedOfflineSelectionRecordsDwellWakeAndWakePostAttach() async throws {
+    let time = TimingClock()
+    let sender = QuickReplySender(beforeOpenReturns: { time.advance(.seconds(2)) })
+    let status = TimedHeartbeatController()
+    let fixture = try RootTimingFixture(online: false, sender: sender, time: time, statusController: status)
+    let vm = fixture.vm
+    defer { vm.stop(); try? FileManager.default.removeItem(at: fixture.dir) }
+    var attaches = fixture.attacher.requests.makeAsyncIterator()
+    var heartbeats = status.requests.makeAsyncIterator()
+    await vm.refreshNow()
+    vm.select("bot-beta")
+    #expect(vm.isDwellingWake("bot-beta"))
+
+    // The injected dwell sleep advances the clock by one tick. The open
+    // advances it separately, and reaching attach means that wake has ended.
+    let attach = try #require(await attaches.next())
+    #expect(attach.liveID == "woken-beta")
+    let opened = fixture.metrics.snapshot()
+    let dwell = opened.selectionDataPoint(phase: .dwell, start: .offline, outcome: .ok)
+    #expect(dwell?.count == 1)
+    #expect(dwell?.sumSeconds == WakeCoordinator.dwellDuration)
+    let wake = opened.selectionDataPoint(phase: .wake, start: .offline, outcome: .ok)
+    #expect(wake?.count == 1)
+    #expect(wake?.sumSeconds == 2)
+
+    attach.succeed(withTranscript: true)
+    let heartbeat = try #require(await heartbeats.next())
+    #expect(heartbeat.liveID == attach.liveID)
+    #expect(vm.connectionState == .attached)
+    #expect(fixture.metrics.snapshot().attachDataPoint(phase: .postAttach, trigger: .wake, outcome: .ok) == nil)
+    time.advance(.seconds(3))
+    heartbeat.completion.resume()
+    try #require(await timingState { !vm.isSelectedEntryWaking })
+    let postAttach = fixture.metrics.snapshot().attachDataPoint(phase: .postAttach, trigger: .wake, outcome: .ok)
+    #expect(postAttach?.count == 1)
+    #expect(postAttach?.sumSeconds == 3)
+}
+
+@Test @MainActor func timedRootAttachRecordsPostAttachAfterHeartbeatRefresh() async throws {
+    let status = TimedHeartbeatController()
+    let fixture = try RootTimingFixture(statusController: status)
+    let vm = fixture.vm
+    defer { vm.stop(); try? FileManager.default.removeItem(at: fixture.dir) }
+    var attaches = fixture.attacher.requests.makeAsyncIterator()
+    var heartbeats = status.requests.makeAsyncIterator()
+    await vm.refreshNow()
+    let attach = try #require(await attaches.next())
+
+    // The online selection fetches heartbeats even before its snapshot arrives.
+    // Release that fetch first so only the post-install fetch remains in flight.
+    let selectionHeartbeat = try #require(await heartbeats.next())
+    #expect(selectionHeartbeat.liveID == attach.liveID)
+    selectionHeartbeat.completion.resume()
+    try #require(await timingState { !vm.isFetchingHeartbeats })
+    fixture.time.advance(.seconds(1))
+    attach.succeed(withTranscript: true)
+
+    let heartbeat = try #require(await heartbeats.next())
+    #expect(heartbeat.liveID == attach.liveID)
+    #expect(vm.connectionState == .attached)
+    #expect(fixture.metrics.snapshot().attachDataPoint(phase: .postAttach, trigger: .selection, outcome: .ok) == nil)
+    fixture.time.advance(.seconds(2))
+    heartbeat.completion.resume()
+    try #require(await timingState { !vm.isFetchingHeartbeats })
+    let postAttach = fixture.metrics.snapshot().attachDataPoint(phase: .postAttach, trigger: .selection, outcome: .ok)
+    #expect(postAttach?.count == 1)
+    #expect(postAttach?.sumSeconds == 2)
 }
 
 @Test @MainActor func successfulSelectionReportsTranscriptOnlyOnceAcrossReconnect() async throws {

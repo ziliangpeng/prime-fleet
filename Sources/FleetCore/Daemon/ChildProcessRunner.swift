@@ -105,6 +105,7 @@ struct ChildProcessRunner: Sendable {
         private let slot: Slot
         private var pid: pid_t?
         private var cancelExitWatch: (@Sendable () -> Void)?
+        private var exitEventReceived = false
         private var status: Int32?
         private var stopping = false
         private var reads: [DispatchSourceRead?] = [nil, nil]
@@ -125,7 +126,7 @@ struct ChildProcessRunner: Sendable {
             do {
                 let launched = try launch(command).get()
                 pid = launched
-                cancelExitWatch = calls.watchExit(launched, queue) { self.checkExit() }
+                cancelExitWatch = calls.watchExit(launched, queue) { self.handleExitEvent() }
                 if !slot.pending { stop() } else { checkExit() }
             } catch let failure as Failure {
                 fail(failure)
@@ -232,8 +233,25 @@ struct ChildProcessRunner: Sendable {
             cancelExitWatch = nil
         }
 
-        private func checkExit() {
-            guard !childRemains(), let status, !stopping, slot.pending else { return }
+        private func handleExitEvent() {
+            guard !exitEventReceived else { return }
+            exitEventReceived = true
+            checkExit(reprobeIfRunning: true)
+        }
+
+        private func checkExit(reprobeIfRunning: Bool = false) {
+            if childRemains() {
+                // Darwin's exit notification can arrive before waitpid can
+                // reap. There may be no further pipe events, even after KILL.
+                if reprobeIfRunning {
+                    clock.schedule(clock.now() + .milliseconds(1)) { [weak self] in
+                        guard let self else { return }
+                        self.queue.async { self.checkExit(reprobeIfRunning: true) }
+                    }
+                }
+                return
+            }
+            guard let status, !stopping, slot.pending else { return }
             for index in reads.indices { drain(index) }
             closeReaders()
             slot.finish(.success(Output(stdout: output[0], stderr: output[1], status: status)))

@@ -254,6 +254,16 @@ private final class FakeStatusChild: @unchecked Sendable {
         }
     }
 
+    func deliverEarlyExitEvent() {
+        lock.withLock {
+            if let owner, let onExit { owner.async(execute: onExit) }
+        }
+    }
+
+    func becomeWaitable(status: Int32) {
+        lock.withLock { exitStatus = status }
+    }
+
     func nextReapErrors(_ errors: [Int32]) {
         lock.withLock { nextProbeErrors = errors }
     }
@@ -359,6 +369,45 @@ private final class FakeStatusChild: @unchecked Sendable {
             #expect(output.status == 0)
             try child.expectClosedOnce()
             child.expectSignals([], reaped: true)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func earlyExitEventReprobesUntilWaitableEvenWithClosedPipes(stopping: Bool) async throws {
+        try await onTestThread {
+            let child = FakeStatusChild()
+            defer { child.cleanup() }
+            let completion = startRunner(child.runner)
+            try child.waitForWatch()
+            FakeStatusChild.Pipe.allCases.forEach(child.closeWriter)
+            try child.expectClosedOnce()
+
+            if stopping {
+                child.clock.advance(.seconds(10))
+                try completion.expectFailure(.timedOut)
+                try child.waitForKillTimer()
+                child.clock.advance(.seconds(1))
+                try child.waitForSignal(SIGKILL)
+            }
+
+            let existingTimers = stopping ? 2 : 1
+            child.deliverEarlyExitEvent()
+            try #require(child.clock.scheduled.waitFor { $0.count == existingTimers + 1 })
+            child.clock.advance(.milliseconds(1))
+            try #require(child.clock.scheduled.waitFor { $0.count == existingTimers + 2 })
+            if !stopping { #expect(completion.values.isEmpty) }
+            child.becomeWaitable(status: stopping ? SIGKILL : 0)
+            child.clock.advance(.milliseconds(1))
+            try child.waitForOwner()
+            if stopping {
+                try completion.expectFailure(.timedOut)
+            } else {
+                let output = try completion.result().get()
+                #expect(output.status == 0)
+                #expect(output.stdout == FakeStatusChild.Pipe.stdout.bytes)
+                #expect(output.stderr == FakeStatusChild.Pipe.stderr.bytes)
+            }
+            child.expectSignals(stopping ? [SIGTERM, SIGKILL] : [], reaped: true)
         }
     }
 

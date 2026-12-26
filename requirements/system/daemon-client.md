@@ -47,7 +47,8 @@ and polite detach.
 - Launch with `posix_spawn`, null stdin, only standard descriptors passed to the child, and a reset
   signal mask and dispositions. A single owner queue exclusively launches, drains, signals and reaps
   this child, never the daemon or any process group. It checks `waitpid` before signalling and can
-  never signal a reaped child. On abort, close the pipes, send TERM and send KILL after 1 s if the
+  never signal a reaped child. If an exit notification arrives before the child is waitable, the
+  owner rechecks until it can reap. On abort, close the pipes, send TERM and send KILL after 1 s if the
   child remains. A late launch after timeout still follows this cleanup.
 - Output is not complete until the child exits. At exit, drain the nonblocking pipes only until EOF
   or no bytes are available, even when a descendant still holds the pipes. Each reader has one
