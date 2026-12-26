@@ -87,3 +87,4 @@ None.
 - [Visual design](visual-design.md) — slate-teal BTW accent vs iris composer accent.
 - [Side questions system](../system/side-questions.md) — wire protocol and runtime-only isolation.
 - [Persistence](../system/persistence.md) — `sideQuestionLayoutMode` storage.
+- [Markdown and media](conversation/markdown-and-media.md) — bot links in answers.

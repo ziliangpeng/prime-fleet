@@ -109,6 +109,7 @@ public final class FleetViewModel {
     /// Which sidebar list is visible; persisted in `state.sidebarList` (#24).
     public private(set) var visibleList: SidebarListKind
     public private(set) var rosterFailure: RosterFailure?
+    public private(set) var botLinkNotice: String?
     public private(set) var hasLoadedRoster: Bool = false
     public private(set) var conversation: ConversationModel = ConversationModel()
     public private(set) var connectionState: ConversationConnectionState = .none
@@ -791,6 +792,10 @@ public final class FleetViewModel {
         }
     }
 
+    public var botLinkRoster: BotLinkRoster {
+        BotLinkRoster(names: activeBots.filter { $0.kind.isBotList }.map(\.key))
+    }
+
     /// Visible rows in sidebar order. A projected session is included only in its first tab (Bots).
     public var allSearchableEntries: [SidebarEntry] {
         var seen: Set<SidebarEntryID> = []
@@ -807,6 +812,20 @@ public final class FleetViewModel {
     public func selectSearchResult(_ entry: SidebarEntry, in tab: SidebarListKind) -> Bool {
         guard presentedEntry(forKey: entry.key, in: tab)?.listID == entry.listID else { return false }
         return select(key: entry.key, in: tab)
+    }
+
+    @discardableResult
+    public func openBotLink(named name: String) -> Bool {
+        guard let list = SidebarListKind.botLists.first(where: { presentedEntry(forKey: name, in: $0)?.kind == $0 }) else {
+            botLinkNotice = "\(name) is not in the sidebar."
+            return false
+        }
+        clearBotLinkNotice()
+        return select(key: name, in: list)
+    }
+
+    public func clearBotLinkNotice() {
+        botLinkNotice = nil
     }
 
     /// Number of visible (non-retired / non-archived) rows in `list`.
@@ -1169,6 +1188,7 @@ public final class FleetViewModel {
     }
 
     private func activateSelection(_ entry: SidebarEntry?, changedTab: Bool = false) {
+        clearBotLinkNotice()
         // A tab change may keep the canonical row and attached worker.
         invalidateUndispatchedRebirths()
         if let entry { markEntrySeen(entry.listID) }
@@ -2412,8 +2432,9 @@ public final class FleetViewModel {
         guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
               let turn = sideQuestionsBySession[resolvedKey]?.turns[index],
               turn.id == runId, turn.status == .running else { return }
+        let displayError = turn.answer.isEmpty ? message : "\(message) The side question finished in this view."
         sideQuestionsBySession[resolvedKey]?.turns[index] = SideQuestionTurn(
-            id: runId, question: turn.question, answer: turn.answer, status: .error, errorMessage: message
+            id: runId, question: turn.question, answer: turn.answer, status: .error, errorMessage: displayError
         )
         sideQuestionRunTargets.removeValue(forKey: runId)
     }

@@ -261,14 +261,14 @@ private func defaultRows() -> [DaemonSessionInfo] {
     ]
 }
 
-private func fakeSnapshot(sessionId: String, messages: [JSONValue] = []) -> DaemonSnapshot {
+private func fakeSnapshot(sessionId: String, messages: [JSONValue] = [], working: Bool = false) -> DaemonSnapshot {
     DaemonSnapshot(
         activeSessionId: sessionId,
         sessionFile: "/tmp/pf-child/\(sessionId).jsonl",
         snapshot: .object([
             "state": .object([
-                "status": .string("idle"),
-                "isStreaming": .bool(false),
+                "status": .string(working ? "working" : "idle"),
+                "isStreaming": .bool(working),
             ]),
         ]),
         messages: messages,
@@ -393,6 +393,95 @@ private func makeViewModel(
     #expect(vm.childConnectionState == .none)
     #expect(attacher.recordedAttachedIds().count == attachedCountBefore)
     vm.stop()
+}
+
+@Test @MainActor func botLinkFromViewedChildReturnsToSameRootWithoutReattaching() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let sender = FakeChildSender()
+    let vm = makeViewModel(dir: dir, lister: FakeChildLister(sessions: defaultRows()), attacher: attacher, sender: sender)
+    defer { vm.stop() }
+    let fleetURL = dir.appendingPathComponent("fleet/fleet.json")
+    let fleetBefore = try Data(contentsOf: fleetURL)
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let stateURL = dir.appendingPathComponent("state.json")
+    let stateBefore = try Data(contentsOf: stateURL)
+    let attachedBefore = attacher.recordedAttachedIds()
+
+    #expect(vm.openBotLink(named: "bot-alpha"))
+    #expect(!vm.isViewingSubagentChild)
+    #expect(vm.selectedKey == "bot-alpha")
+    try #require(await waitUntil { attacher.latestHandle(for: "sub-1")?.isDetached() == true })
+    #expect(vm.connectionState == .attached)
+    #expect(vm.childConnectionState == .none)
+    #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
+
+    #expect(!vm.openBotLink(named: "bot-missing"))
+    #expect(vm.botLinkNotice != nil)
+    #expect(vm.openBotLink(named: "bot-alpha"))
+    #expect(vm.botLinkNotice == nil)
+    #expect(attacher.recordedAttachedIds() == attachedBefore)
+    #expect(sender.recordedSends().isEmpty)
+    #expect(try Data(contentsOf: stateURL) == stateBefore)
+    #expect(try Data(contentsOf: fleetURL) == fleetBefore)
+}
+
+@Test @MainActor func botLinkBusyChildHistoryLinksWhileLiveTextWaitsForEndAndCloseClearsTranscript() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeChildLister(sessions: defaultRows())
+    let history = "History mentions @bot-alpha."
+    let live = "Live reply mentions @bot-alpha."
+    let partial = "An unfinished note about @bot-alpha."
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage(history)], working: true),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    #expect(vm.childConversation.isWorking)
+    func childMentions() -> [[String]] {
+        vm.childConversation.items.compactMap { item in
+            guard case let .assistant(message) = item else { return nil }
+            return MarkdownMentionIndex.build(blocks: message.blocks, roster: vm.botLinkRoster,
+                                              linkable: message.isFinal && !message.isElided).mentions.map(\.name)
+        }
+    }
+    #expect(childMentions() == [["bot-alpha"]])
+
+    let handle = try #require(attacher.latestHandle(for: "sub-1"))
+    func frame(type: String, text: String, sequence: Int) -> DaemonEventFrame {
+        sessionEventFrame(sessionId: "sub-1", sequence: sequence,
+                          event: .object(["type": .string(type), "message": assistantMessage(text)]))
+    }
+    handle.push(frame(type: "message_update", text: live, sequence: 2))
+    try #require(await waitUntil { childMentions().count == 2 })
+    #expect(childMentions() == [["bot-alpha"], []])
+    handle.push(frame(type: "message_end", text: live, sequence: 3))
+    try #require(await waitUntil { childMentions() == [["bot-alpha"], ["bot-alpha"]] })
+
+    handle.push(frame(type: "message_update", text: partial, sequence: 4))
+    try #require(await waitUntil { childMentions().count == 3 })
+    #expect(childMentions() == [["bot-alpha"], ["bot-alpha"], []])
+    let rows = defaultRows().filter { $0.activeSessionId != "sub-1" } + [
+        childRow(id: "sub-1", parentFile: "/tmp/pf-child/root-1.jsonl", depth: 1, online: false, taskState: "completed"),
+    ]
+    lister.setSessions(rows)
+    handle.push(DaemonEventFrame(type: "session_closed", value: .object(["activeSessionId": .string("sub-1")])))
+    try #require(await waitUntil { vm.childConversation.items.isEmpty && vm.viewedSubagentChild?.workerLoaded == false })
+    let node = try #require(vm.viewedSubagentChild)
+    #expect(vm.subagentAnswerPreview(for: node) == live)
+    #expect(vm.childConnectionState == .none)
 }
 
 @Test @MainActor func switchingSidebarRootsDetachesTheViewedChild() async throws {

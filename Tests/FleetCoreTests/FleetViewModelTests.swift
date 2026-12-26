@@ -847,6 +847,308 @@ private struct NoopSessionSender: SessionSender {
     vm.stop()
 }
 
+// MARK: - Bot-link navigation
+
+private actor BotLinkRPCRecorder: SessionSender, SessionStatusController {
+    private(set) var calls: [String] = []
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        calls.append("send:\(activeSessionId)")
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        calls.append("open:\(sessionPath)")
+        return "fake-woken"
+    }
+
+    func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
+                           previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
+        calls.append("btw:\(activeSessionId)")
+        return AsyncThrowingStream { $0.finish() }
+    }
+
+    func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws {
+        calls.append("abortBTW:\(activeSessionId)")
+    }
+
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
+        calls.append("models:\(activeSessionId)")
+        return []
+    }
+
+    func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
+        calls.append("model:\(activeSessionId)")
+        return AvailableModel(provider: provider, id: modelId)
+    }
+
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {
+        calls.append("thinking:\(activeSessionId)")
+    }
+
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] {
+        calls.append("heartbeats:\(activeSessionId)")
+        return []
+    }
+
+    func subagents(activeSessionId: String) async throws -> [SubagentChild] {
+        calls.append("subagents:\(activeSessionId)")
+        return []
+    }
+
+    func contextStats(activeSessionId: String) async throws -> ContextStats? {
+        calls.append("context:\(activeSessionId)")
+        return nil
+    }
+
+    func slashCommands(activeSessionId: String) async throws -> [SkillCommand] {
+        calls.append("skills:\(activeSessionId)")
+        return []
+    }
+}
+
+@MainActor
+private struct BotLinkSelectionFixture {
+    let directory = makeTempDir("pf-bot-link")
+    let vm: FleetViewModel
+    let fleetFile: FleetFile
+    let store: StateStore
+    let originalFleet: Data
+    let attacher: FakeSessionAttacher
+    let recorder = BotLinkRPCRecorder()
+
+    init() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let previous = now.addingTimeInterval(-10)
+        let sessionIds = ["fake-alpha", "fake-beta", "fake-gamma", "bot-projected"]
+        let sessions = sessionIds.map { id in
+            DaemonSessionInfo(activeSessionId: "live-\(id)", sessionId: id, activity: "idle",
+                              hasLiveWorker: true, lastActivityAt: now)
+        }
+        let snapshots = Dictionary(uniqueKeysWithValues: sessions.map {
+            ($0.activeSessionId, fakeSnapshot(sessionId: $0.activeSessionId))
+        })
+        attacher = FakeSessionAttacher(snapshots: snapshots)
+        fleetFile = writeFleetJSON(directory, botsJSON: #"""
+            {"name":"bot-alpha","sessionId":"fake-alpha","status":"active"},
+            {"name":"bot-beta","sessionId":"fake-beta","status":"active","labels":["long-running"],"previousNames":["bot-former"]},
+            {"name":"bot-gamma","sessionId":"fake-gamma","status":"active","labels":["cron"]},
+            {"name":"bot-retired","sessionId":"fake-retired","status":"retired"}
+            """#)
+        originalFleet = try Data(contentsOf: fleetFile.url)
+        store = StateStore(url: directory.appendingPathComponent("state.json"))
+        try store.save(AppState(
+            lastSeenAt: ["bot-alpha": previous],
+            selected: "bot-alpha",
+            sessionsList: SidebarListState(selected: "bot-projected"),
+            longRunningList: SidebarListState(lastSeenAt: ["bot-beta": previous]),
+            cronList: SidebarListState(lastSeenAt: ["bot-gamma": previous]),
+            sidebarList: .sessions,
+            botsSessions: ["bot-projected"]
+        ))
+        vm = FleetViewModel(
+            store: store, rosterService: RosterService(fleetFile: fleetFile, lister: FakeSessionLister(sessions: sessions)),
+            attacher: attacher, sender: recorder, statusController: recorder, killer: nil, now: { now }
+        )
+    }
+
+    func start() async throws {
+        await vm.refreshNow()
+        try await waitForAttachment(activeID: "live-bot-projected", callCount: 4)
+    }
+
+    func waitForAttachment(activeID: String, callCount: Int) async throws {
+        try #require(await waitUntil { vm.connectionState == .attached && vm.conversation.activeSessionId == activeID })
+        // Let both the proactive selection fetches and the post-attach fetches finish.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await recorder.calls.count < callCount, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(await recorder.calls.count == callCount)
+    }
+
+    func close() {
+        vm.stop()
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+@Test @MainActor func botLinkNavigationMatchesSelectionAcrossBotTabs() async throws {
+    let targets: [(name: String, list: SidebarListKind, activeID: String)] = [
+        ("bot-alpha", .bots, "live-fake-alpha"),
+        ("bot-beta", .longRunning, "live-fake-beta"),
+        ("bot-gamma", .cron, "live-fake-gamma"),
+    ]
+    for (name, list, activeID) in targets {
+        let link = try BotLinkSelectionFixture()
+        defer { link.close() }
+        let normal = try BotLinkSelectionFixture()
+        defer { normal.close() }
+        try await link.start()
+        try await normal.start()
+        #expect(link.vm.botLinkRoster.names == ["bot-alpha", "bot-beta", "bot-gamma"])
+        #expect(link.vm.tabCounts(for: list).attention == 1)
+
+        #expect(link.vm.openBotLink(named: name))
+        #expect(normal.vm.select(key: name, in: list))
+        try await link.waitForAttachment(activeID: activeID, callCount: 8)
+        try await normal.waitForAttachment(activeID: activeID, callCount: 8)
+
+        #expect(link.vm.visibleList == list)
+        #expect(link.vm.visibleList == normal.vm.visibleList)
+        #expect(link.vm.selectedEntry?.listID == SidebarEntryID(list, name))
+        #expect(link.vm.selectedEntry?.listID == normal.vm.selectedEntry?.listID)
+        #expect(link.vm.state == normal.vm.state)
+        #expect(!link.vm.isUnread(name))
+        let attaches = link.attacher.calls()
+        #expect(attaches.map(\.activeSessionId) == ["live-bot-projected", activeID])
+        #expect(attaches.map(\.activeSessionId) == normal.attacher.calls().map(\.activeSessionId))
+        #expect(attaches.map(\.resumeCursor) == normal.attacher.calls().map(\.resumeCursor))
+        // The two proactive status requests are independent tasks, so compare their call multisets.
+        let calls = await link.recorder.calls.sorted()
+        #expect(calls == ["context:live-bot-projected", "heartbeats:live-bot-projected",
+                          "context:\(activeID)", "heartbeats:\(activeID)"].flatMap { [$0, $0] }.sorted())
+        #expect(calls == (await normal.recorder.calls.sorted()))
+        #expect(try Data(contentsOf: link.store.url) == Data(contentsOf: normal.store.url))
+        #expect(try Data(contentsOf: link.fleetFile.url) == link.originalFleet)
+        #expect(try Data(contentsOf: normal.fleetFile.url) == normal.originalFleet)
+    }
+}
+
+@Test @MainActor func botLinkRejectsProjectedSessionWithoutSelectionOrWrites() async throws {
+    let fixture = try BotLinkSelectionFixture()
+    defer { fixture.close() }
+    try await fixture.start()
+    fixture.vm.setVisibleList(.bots)
+    try await fixture.waitForAttachment(activeID: "live-fake-alpha", callCount: 8)
+    #expect(fixture.vm.visibleEntries.contains { $0.key == "bot-projected" && $0.kind == .sessions })
+    let stateBefore = try Data(contentsOf: fixture.store.url)
+    let callsBefore = await fixture.recorder.calls
+    let attachesBefore = fixture.attacher.calls().count
+    #expect(!fixture.vm.openBotLink(named: "bot-projected"))
+    #expect(fixture.vm.visibleList == .bots)
+    #expect(fixture.vm.selectedKey == "bot-alpha")
+    #expect(fixture.vm.botLinkNotice == "bot-projected is not in the sidebar.")
+    #expect(await fixture.recorder.calls == callsBefore)
+    #expect(fixture.attacher.calls().count == attachesBefore)
+    #expect(try Data(contentsOf: fixture.store.url) == stateBefore)
+    #expect(try Data(contentsOf: fixture.fleetFile.url) == fixture.originalFleet)
+
+    fixture.vm.clearBotLinkNotice()
+    #expect(fixture.vm.botLinkNotice == nil)
+    #expect(!fixture.vm.openBotLink(named: "bot-projected"))
+    fixture.vm.setVisibleList(.sessions)
+    #expect(fixture.vm.botLinkNotice == nil)
+}
+
+@Test(arguments: [false, true]) @MainActor
+func botLinkRejectsCapturedNameAfterRetireOrRename(rename: Bool) async throws {
+    let fixture = try BotLinkSelectionFixture()
+    defer { fixture.close() }
+    try await fixture.start()
+    let captured = "bot-beta"
+    #expect(fixture.vm.botLinkRoster.names.contains(captured))
+    let bot = rename
+        ? #"{"name":"bot-epsilon","sessionId":"fake-beta","status":"active","labels":["long-running"],"previousNames":["bot-beta"]}"#
+        : #"{"name":"bot-beta","sessionId":"fake-beta","status":"retired","labels":["long-running"]}"#
+    let replacement = Data(#"{"version":1,"bots":[{"name":"bot-alpha","sessionId":"fake-alpha","status":"active"},"#.utf8)
+        + Data(bot.utf8) + Data("]}".utf8)
+    try replacement.write(to: fixture.fleetFile.url)
+    await fixture.vm.refreshNow()
+    #expect(fixture.vm.botLinkRoster.names == (rename ? ["bot-alpha", "bot-epsilon"] : ["bot-alpha"]))
+    let stateBefore = try Data(contentsOf: fixture.store.url)
+    let callsBefore = await fixture.recorder.calls
+    let attachesBefore = fixture.attacher.calls().count
+    let selectedBefore = fixture.vm.selectedEntry?.listID
+    #expect(!fixture.vm.openBotLink(named: captured))
+    #expect(fixture.vm.botLinkNotice == "bot-beta is not in the sidebar.")
+    #expect(fixture.vm.visibleList == .sessions)
+    #expect(fixture.vm.selectedEntry?.listID == selectedBefore)
+    #expect(await fixture.recorder.calls == callsBefore)
+    #expect(fixture.attacher.calls().count == attachesBefore)
+    #expect(try Data(contentsOf: fixture.store.url) == stateBefore)
+    #expect(try Data(contentsOf: fixture.fleetFile.url) == replacement)
+}
+
+// Exercise the synthetic replay-only compatibility path. This does not imply
+// that the Rust daemon replays historical assistant ends on reconnect.
+@Test(arguments: [false, true]) @MainActor
+func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: Bool) async throws {
+    let dir = makeTempDir("pf-bot-link-replay")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name":"bot-alpha","sessionId":"fake-alpha","status":"active"}"#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-alpha", hasLiveWorker: true),
+    ])
+    func message(_ text: String) -> JSONValue {
+        .object(["role": .string("assistant"), "content": .array([
+            .object(["type": .string("text"), "text": .string(text)]),
+        ])])
+    }
+    func frame(_ type: String, sequence: Int64, message text: String? = nil) -> DaemonEventFrame {
+        var event: [String: JSONValue] = ["type": .string(type)]
+        if let text { event["message"] = message(text) }
+        return DaemonEventFrame(type: "session_event", value: .object([
+            "activeSessionId": .string("live-alpha"),
+            "event": .object(event),
+            "meta": .object(["sequence": .int(sequence), "cursor": .object(["generation": .string("g1"), "sequence": .int(sequence)])]),
+        ]))
+    }
+    let history = "History mentions @bot-alpha."
+    let live = "An answer mentions @bot-alpha."
+    let attacher = FakeSessionAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha", messages: [message(history)], working: true, sequence: 1),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister), attacher: attacher,
+        sender: BotLinkRPCRecorder(), killer: nil, reconnectDelay: 0
+    )
+    defer { vm.stop() }
+    func mentions() -> [[String]] {
+        vm.conversation.items.compactMap { item in
+            guard case let .assistant(message) = item else { return nil }
+            return MarkdownMentionIndex.build(blocks: message.blocks, roster: vm.botLinkRoster,
+                                              linkable: message.isFinal && !message.isElided).mentions.map(\.name)
+        }
+    }
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached })
+    #expect(mentions() == [["bot-alpha"]])
+    let original = try #require(attacher.latestHandle(for: "live-alpha"))
+    original.sendEvent(frame("message_update", sequence: 2, message: live))
+    try #require(await waitUntil { mentions() == [["bot-alpha"], []] })
+
+    attacher.setSnapshot(fakeSnapshot(sessionId: "live-alpha", sequence: 2), for: "live-alpha")
+    original.triggerDisconnect()
+    try #require(await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached })
+    #expect(attacher.calls().last?.resumeCursor?.sequence == 2)
+    #expect(attacher.calls().last?.resumeCursor?.generation == "g1")
+    #expect(mentions() == [["bot-alpha"], []])
+    let replay = try #require(attacher.latestHandle(for: "live-alpha"))
+    if replaysEnd {
+        replay.sendEvent(frame("message_end", sequence: 3, message: live))
+        try #require(await waitUntil { mentions() == [["bot-alpha"], ["bot-alpha"]] })
+    } else {
+        replay.sendEvent(frame("agent_end", sequence: 3))
+        try #require(await waitUntil { vm.conversation.resumeCursor?.sequence == 3 })
+        #expect(mentions() == [["bot-alpha"], []])
+    }
+
+    // An offline roster update also retains the loaded conversation. The
+    // next online attach can load persisted history (rather than replay).
+    lister.setSessions([])
+    await vm.refreshNow()
+    #expect(vm.connectionState == .offline)
+    #expect(mentions() == [["bot-alpha"], replaysEnd ? ["bot-alpha"] : []])
+    attacher.setSnapshot(fakeSnapshot(sessionId: "live-alpha", messages: [message(history), message(live)], sequence: 4),
+                         for: "live-alpha")
+    lister.setSessions([DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-alpha", hasLiveWorker: true)])
+    await vm.refreshNow()
+    try #require(await waitUntil { attacher.calls().count == 3 && vm.connectionState == .attached })
+    #expect(attacher.calls().last?.resumeCursor == nil)
+    #expect(mentions() == [["bot-alpha"], ["bot-alpha"]])
+}
+
 // MARK: - Offline bot, auto-attach on online, live streaming, reconnect, daemon error
 
 @Test @MainActor func offlineBotTransitionsToAttachedAndStreamsLiveEventsAndReconnects() async throws {

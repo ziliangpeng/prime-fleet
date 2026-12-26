@@ -133,8 +133,20 @@ public final class DemoDaemonServer: @unchecked Sendable {
     private var sessions: [String: DemoSession] = [:]
     private var savedSessions: [String: DemoSession] = [:]
     private var sequenceBySession: [String: UInt64] = [:]
-    private var clientFDs: Set<Int32> = []
-    private var attachments: [String: Set<Int32>] = [:]
+    // Serialize writes and connection changes so an old run never writes to
+    // a new client that happens to have the same fd number.
+    private let sideQuestionQueue = DispatchQueue(label: "pf-demo-daemon-writer")
+    private var connections: [UUID: Int32] = [:]
+    private var attachments: [String: Set<UUID>] = [:]
+    private struct DemoSideRun {
+        let activeSessionId: String
+        let connection: UUID
+        let question: String
+        var lastSentAnswer = ""
+        var terminal = false
+    }
+    private var runs: [String: DemoSideRun] = [:]
+    private var sideQuestionWrites: [String: [(status: String, answer: String)]] = [:]
     private var attachCursors: [ResumeCursor?] = []
     private var sends: [RecordedSend] = []
     private var creates: [String] = []
@@ -224,9 +236,8 @@ public final class DemoDaemonServer: @unchecked Sendable {
         )
     }
 
-    /// Tear the server down. Every fd is closed exactly once by a single
-    /// owner, so a fd number can never be double-closed after a concurrently
-    /// running test reused it (the root cause of the flakes in #37).
+    /// Tear the server down. The accept loop exits before its listening fd
+    /// is closed, and each serving thread closes its own client fd (#37).
     public func stop() {
         let firstStop: Bool = lock.withLock {
             if stopped { return false }
@@ -235,14 +246,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
         }
         guard firstStop else { return }
 
-        // Adopt every client fd: their serve threads then reclaim nothing and
-        // close nothing (see `serveClient`); shutdown wakes their blocked reads.
-        let fdsToClose: [Int32] = lock.withLock {
-            let fds = Array(clientFDs)
-            clientFDs.removeAll()
-            attachments.removeAll()
-            return fds
-        }
+        disconnectAllClients()
         // Wake the accept thread and wait until it can no longer call
         // accept() on this fd; only then is closing the listening socket safe.
         // A blocked accept() is not woken by shutdown() on macOS, so a
@@ -252,10 +256,6 @@ public final class DemoDaemonServer: @unchecked Sendable {
         wakeAcceptLoop()
         if acceptExited.wait(timeout: .now() + 2) == .success {
             close(listenFD)
-        }
-        for fd in fdsToClose {
-            shutdown(fd, Int32(SHUT_RDWR))
-            close(fd)
         }
         unlink(socketPath)
     }
@@ -284,15 +284,19 @@ public final class DemoDaemonServer: @unchecked Sendable {
     }
 
     public func removeSession(activeSessionId: String) {
-        lock.withLock {
-            sessions.removeValue(forKey: activeSessionId)
+        sideQuestionQueue.sync {
+            _ = lock.withLock { sessions.removeValue(forKey: activeSessionId) }
             attachments.removeValue(forKey: activeSessionId)
         }
     }
 
     /// Broadcast a `session_event` to every client currently attached to `activeSessionId`.
     public func pushEvent(activeSessionId: String, event: JSONValue) {
-        let (targets, seq): ([Int32], UInt64) = lock.withLock {
+        sideQuestionQueue.sync { broadcastEvent(activeSessionId: activeSessionId, event: event) }
+    }
+
+    private func broadcastEvent(activeSessionId: String, event: JSONValue) {
+        let seq: UInt64 = lock.withLock {
             let nextSeq = (sequenceBySession[activeSessionId] ?? 0) + 1
             sequenceBySession[activeSessionId] = nextSeq
             if var s = sessions[activeSessionId] {
@@ -304,7 +308,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 }
                 sessions[activeSessionId] = s
             }
-            return (Array(attachments[activeSessionId] ?? []), nextSeq)
+            return nextSeq
         }
         let frame: JSONValue = .object([
             "type": .string("session_event"),
@@ -319,25 +323,32 @@ public final class DemoDaemonServer: @unchecked Sendable {
             ]),
         ])
         guard let line = encodeLine(frame) else { return }
-        for fd in targets {
+        for token in attachments[activeSessionId] ?? [] {
+            guard let fd = connections[token] else { continue }
             writeAll(fd: fd, text: line)
         }
     }
 
-    /// Force-close every connected client socket (simulates a daemon drop for
-    /// reconnect tests). Adopts the fds under the lock, so the serve threads
-    /// close nothing and each fd is closed exactly once, here (#37).
+    /// Simulate a daemon drop. Invalidate each token before shutdown wakes
+    /// its reader. Only the serve thread closes its fd, after the last read.
     public func disconnectAllClients() {
-        let fds: [Int32] = lock.withLock {
-            let list = Array(clientFDs)
-            clientFDs.removeAll()
+        sideQuestionQueue.sync {
+            let fds = Array(connections.values)
+            connections.removeAll()
             attachments.removeAll()
-            return list
+            runs.removeAll()
+            for fd in fds {
+                shutdown(fd, Int32(SHUT_RDWR))
+            }
         }
-        for fd in fds {
-            shutdown(fd, Int32(SHUT_RDWR))
-            close(fd)
-        }
+    }
+
+    public func recordedSideQuestionWrites() -> [String: [(status: String, answer: String)]] {
+        sideQuestionQueue.sync { sideQuestionWrites }
+    }
+
+    func connectedClientFDs() -> Set<Int32> {
+        sideQuestionQueue.sync { Set(connections.values) }
     }
 
     public func recordedAttachCursors() -> [ResumeCursor?] {
@@ -405,13 +416,12 @@ public final class DemoDaemonServer: @unchecked Sendable {
     /// attached client, as the real daemon does when a session's cron jobs
     /// change (issue #38).
     public func pushHeartbeatsChanged() {
-        let targets: [Int32] = lock.withLock {
-            Array(clientFDs)
-        }
-        let frame: JSONValue = .object(["type": .string("heartbeats_changed")])
-        guard let line = encodeLine(frame) else { return }
-        for fd in targets {
-            writeAll(fd: fd, text: line)
+        sideQuestionQueue.sync {
+            let frame: JSONValue = .object(["type": .string("heartbeats_changed")])
+            guard let line = encodeLine(frame) else { return }
+            for fd in connections.values {
+                writeAll(fd: fd, text: line)
+            }
         }
     }
 
@@ -453,49 +463,52 @@ public final class DemoDaemonServer: @unchecked Sendable {
             var noSigPipe: Int32 = 1
             _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             #endif
-            let shouldServe: Bool = lock.withLock {
-                if stopped { return false }
-                clientFDs.insert(clientFD)
+            let token = UUID()
+            let shouldServe = sideQuestionQueue.sync {
+                guard !lock.withLock({ stopped }) else { return false }
+                connections[token] = clientFD
                 return true
             }
             if !shouldServe {
                 close(clientFD)
                 return
             }
-            let thread = Thread { [weak self] in self?.serveClient(fd: clientFD) }
+            let thread = Thread { [weak self] in
+                guard let self else {
+                    close(clientFD)
+                    return
+                }
+                self.serveClient(fd: clientFD, token: token)
+            }
             thread.name = "pf-demo-daemon-client"
             thread.start()
         }
     }
 
-    private func serveClient(fd: Int32) {
+    private func serveClient(fd: Int32, token: UUID) {
         defer {
-            // Single-owner close: only the thread that reclaims the fd from
-            // `clientFDs` closes it. If stop()/disconnectAllClients() already
-            // adopted the fd, it closes it instead — a double close could hit
-            // a fd number another concurrently running test just reused (#37).
-            let stillMine: Bool = lock.withLock {
-                let mine = clientFDs.remove(fd) != nil
-                for key in Array(attachments.keys) {
-                    attachments[key]?.remove(fd)
-                }
-                return mine
-            }
-            if stillMine {
+            sideQuestionQueue.sync {
+                connections.removeValue(forKey: token)
+                removeAttachments(for: token)
+                runs = runs.filter { $0.value.connection != token }
                 close(fd)
             }
         }
 
-        let hello: JSONValue = .object([
-            "type": .string("daemon_hello"),
-            "protocol": .object([
-                "name": .string(daemonProtocolName),
-                "version": .int(Int64(daemonProtocolVersion)),
-            ]),
-            "serverCapabilities": .array([.string("chunked_snapshot")]),
-        ])
-        guard let helloLine = encodeLine(hello) else { return }
-        writeAll(fd: fd, text: helloLine)
+        let greeted = sideQuestionQueue.sync {
+            guard connections[token] != nil else { return false }
+            let hello: JSONValue = .object([
+                "type": .string("daemon_hello"),
+                "protocol": .object([
+                    "name": .string(daemonProtocolName),
+                    "version": .int(Int64(daemonProtocolVersion)),
+                ]),
+                "serverCapabilities": .array([.string("chunked_snapshot"), .string("side_question_transcript")]),
+            ])
+            guard let helloLine = encodeLine(hello) else { return false }
+            return writeAll(fd: fd, text: helloLine)
+        }
+        guard greeted else { return }
 
         var buffer = [UInt8]()
         var chunk = [UInt8](repeating: 0, count: 4096)
@@ -503,11 +516,11 @@ public final class DemoDaemonServer: @unchecked Sendable {
             while let nl = buffer.firstIndex(of: 0x0A) {
                 let line = String(decoding: buffer[..<nl], as: UTF8.self)
                 buffer.removeSubrange(...nl)
-                handleLine(line, fd: fd)
+                sideQuestionQueue.sync {
+                    guard connections[token] != nil else { return }
+                    handleLine(line, fd: fd, token: token)
+                }
             }
-            // Read only while this server still owns the fd, so a closed (and
-            // possibly reused) fd number is never read from (#37).
-            guard lock.withLock({ !stopped && clientFDs.contains(fd) }) else { return }
             let count = read(fd, &chunk, chunk.count)
             if count < 0 && errno == EINTR { continue }
             guard count > 0 else { break }
@@ -515,7 +528,13 @@ public final class DemoDaemonServer: @unchecked Sendable {
         }
     }
 
-    private func handleLine(_ line: String, fd: Int32) {
+    private func removeAttachments(for token: UUID) {
+        for key in Array(attachments.keys) {
+            attachments[key]?.remove(token)
+        }
+    }
+
+    private func handleLine(_ line: String, fd: Int32, token: UUID) {
         guard let data = line.data(using: .utf8),
             let envelope = try? JSONDecoder().decode(JSONValue.self, from: data),
             let id = envelope["id"]?.stringValue,
@@ -619,7 +638,6 @@ public final class DemoDaemonServer: @unchecked Sendable {
             let lookup: (DemoSession, UInt64)? = lock.withLock {
                 attachCursors.append(resumeCursor)
                 guard let session = sessions[activeId] else { return nil }
-                attachments[activeId, default: []].insert(fd)
                 let seq = sequenceBySession[activeId] ?? UInt64(max(1, session.messages.count))
                 return (session, seq)
             }
@@ -635,6 +653,8 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 return
             }
 
+            let firstAttachment = attachments[activeId, default: []].isEmpty
+            attachments[activeId, default: []].insert(token)
             let snapshotId = "\(activeId)-demo-g1-\(lastSeq)"
             let status = session.status ?? SessionStatus()
             let actions = JSONValue.object([
@@ -711,25 +731,19 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 ]),
             ]
             let combined = frames.compactMap(encodeLine).joined()
-            writeAll(fd: fd, text: combined)
-
-            if enablePeriodicDemoEvents && session.activity == "working" {
-                scheduleDemoLiveStream(activeSessionId: activeId)
-            }
-            if enablePeriodicDemoEvents {
+            if writeAll(fd: fd, text: combined), enablePeriodicDemoEvents, firstAttachment {
+                if session.activity == "working" {
+                    scheduleDemoLiveStream(activeSessionId: activeId)
+                }
                 scheduleDemoChildUpdate(activeSessionId: activeId)
             }
 
         case "detach":
             let activeId = cmd["activeSessionId"]?.stringValue
-            lock.withLock {
-                if let activeId {
-                    attachments[activeId]?.remove(fd)
-                } else {
-                    for key in Array(attachments.keys) {
-                        attachments[key]?.remove(fd)
-                    }
-                }
+            if let activeId {
+                attachments[activeId]?.remove(token)
+            } else {
+                removeAttachments(for: token)
             }
             let response: JSONValue = .object([
                 "type": .string("response"),
@@ -941,14 +955,14 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 if let encoded = encodeLine(response) {
                     writeAll(fd: fd, text: encoded)
                 }
-                pushEvent(
+                broadcastEvent(
                     activeSessionId: activeId,
                     event: .object([
                         "type": .string("message_start"),
                         "message": userMessage,
                     ])
                 )
-                pushEvent(
+                broadcastEvent(
                     activeSessionId: activeId,
                     event: .object([
                         "type": .string("message_end"),
@@ -1199,6 +1213,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 writeAll(fd: fd, text: encoded)
             }
 
+        case "start_side_question", "abort_side_question":
+            handleSideQuestion(id: id, type: type, command: cmd, token: token, fd: fd)
+
         case "kill":
             // Issue #99: stop the session's live worker. The session keeps
             // its row (like the real daemon's `list all`, which keeps saved
@@ -1252,6 +1269,86 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 writeAll(fd: fd, text: encoded)
             }
         }
+    }
+
+    private func handleSideQuestion(id: String, type: String, command: JSONValue, token: UUID, fd: Int32) {
+        let activeId = command["activeSessionId"]?.stringValue ?? ""
+        let runId = command["sideQuestionId"]?.stringValue ?? ""
+        let success: JSONValue = .object([
+            "type": .string("response"),
+            "id": .string(id),
+            "command": .string(type),
+            "success": .bool(true),
+            "data": .object([:]),
+        ])
+        guard let reply = encodeLine(success) else { return }
+        if type == "abort_side_question" {
+            if let run = runs[runId], run.activeSessionId == activeId, run.connection == token {
+                writeSideQuestionEvent(runId: runId, token: token, answer: run.lastSentAnswer, status: "cancelled")
+            }
+            writeAll(fd: fd, text: reply)
+            return
+        }
+
+        guard attachments[activeId]?.contains(token) == true,
+              !runId.isEmpty, runs[runId] == nil,
+              let question = command["question"]?.stringValue else {
+            if let line = encodeLine(refusal(id, type, "invalid demo side question")) {
+                writeAll(fd: fd, text: line)
+            }
+            return
+        }
+        runs[runId] = DemoSideRun(activeSessionId: activeId, connection: token, question: question)
+        guard writeAll(fd: fd, text: reply) else {
+            runs.removeValue(forKey: runId)
+            return
+        }
+
+        let finalAnswer = """
+        Ask @bot-alpha about the fake table.
+
+        ## From @bot-beta
+
+        | Bot |
+        | --- |
+        | @bot-gamma |
+
+        See [example](https://example.com).
+        """
+        let frames: [(Double, String, String)] = [
+            (0.4, "running", "Ask @bot-alpha about"),
+            (0.8, "running", "Ask @bot-alpha about the fake table.\n\nThen ping"),
+            (1.6, "complete", finalAnswer),
+        ]
+        let start = DispatchTime.now()
+        for (delay, status, answer) in frames {
+            sideQuestionQueue.asyncAfter(deadline: start + delay) { [weak self] in
+                self?.writeSideQuestionEvent(runId: runId, token: token, answer: answer, status: status)
+            }
+        }
+    }
+
+    private func writeSideQuestionEvent(runId: String, token: UUID, answer: String, status: String) {
+        guard var run = runs[runId], run.connection == token, !run.terminal,
+              let fd = connections[token] else { return }
+        let frame: JSONValue = .object([
+            "type": .string("side_question_event"),
+            "activeSessionId": .string(run.activeSessionId),
+            "event": .object([
+                "id": .string(runId),
+                "question": .string(run.question),
+                "answer": .string(answer),
+                "status": .string(status),
+            ]),
+        ])
+        guard let line = encodeLine(frame), writeAll(fd: fd, text: line) else { return }
+        sideQuestionWrites[runId, default: []].append((status, answer))
+        if status == "running" {
+            run.lastSentAnswer = answer
+        } else {
+            run.terminal = true
+        }
+        runs[runId] = run
     }
 
     private func recordStatusCommand(_ type: String, _ cmd: JSONValue) {
@@ -1452,9 +1549,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
     }
 
     private func scheduleDemoLiveStream(activeSessionId: String) {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) { [weak self] in
+        sideQuestionQueue.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self, !self.lock.withLock({ self.stopped }) else { return }
-            self.pushEvent(
+            self.broadcastEvent(
                 activeSessionId: activeSessionId,
                 event: .object([
                     "type": .string("tool_execution_start"),
@@ -1464,9 +1561,9 @@ public final class DemoDaemonServer: @unchecked Sendable {
                     "timestamp": .string(self.isoString(Date())),
                 ])
             )
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self.sideQuestionQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self, !self.lock.withLock({ self.stopped }) else { return }
-                self.pushEvent(
+                self.broadcastEvent(
                     activeSessionId: activeSessionId,
                     event: .object([
                         "type": .string("tool_execution_end"),
@@ -1477,24 +1574,36 @@ public final class DemoDaemonServer: @unchecked Sendable {
                         "timestamp": .string(self.isoString(Date())),
                     ])
                 )
-                self.pushEvent(
-                    activeSessionId: activeSessionId,
-                    event: .object([
-                        "type": .string("message_update"),
-                        "message": .object([
-                            "role": .string("assistant"),
-                            "content": .array([
-                                .object([
-                                    "type": .string("text"),
-                                    "text": .string("Live update from **bot-beta**: demo check finished cleanly."),
-                                ]),
-                            ]),
-                            "timestamp": .string(self.isoString(Date())),
-                        ]),
-                    ])
-                )
+                if activeSessionId == "fake-session-beta" {
+                    let handoff = "Handing off to @bot-alpha"
+                    let final = handoff + ".\n\nNext step"
+                    self.broadcastDemoAssistantText(handoff, type: "message_update", activeSessionId: activeSessionId)
+                    let start = DispatchTime.now()
+                    for (delay, type) in [(0.8, "message_update"), (1.6, "message_end")] {
+                        self.sideQuestionQueue.asyncAfter(deadline: start + delay) { [weak self] in
+                            guard let self, !self.lock.withLock({ self.stopped }) else { return }
+                            self.broadcastDemoAssistantText(final, type: type, activeSessionId: activeSessionId)
+                        }
+                    }
+                } else {
+                    self.broadcastDemoAssistantText("Live update from **bot-beta**: demo check finished cleanly.", type: "message_update", activeSessionId: activeSessionId)
+                }
             }
         }
+    }
+
+    private func broadcastDemoAssistantText(_ text: String, type: String, activeSessionId: String) {
+        broadcastEvent(
+            activeSessionId: activeSessionId,
+            event: .object([
+                "type": .string(type),
+                "message": .object([
+                    "role": .string("assistant"),
+                    "content": .array([.object(["type": .string("text"), "text": .string(text)])]),
+                    "timestamp": .string(isoString(Date())),
+                ]),
+            ])
+        )
     }
 
     private func scheduleDemoReply(
@@ -1571,31 +1680,24 @@ public final class DemoDaemonServer: @unchecked Sendable {
         return String(decoding: data, as: UTF8.self) + "\n"
     }
 
+    /// Invoked only by the writer queue, which also owns shutdown and close.
     @discardableResult
     private func writeAll(fd: Int32, text: String) -> Bool {
         let bytes = Array(text.utf8)
-        // Write only while this server still owns the fd, and hold the lock
-        // across the write: a concurrent stop()/disconnectAllClients() then
-        // cannot adopt, close and have the fd number reused mid-write. All
-        // writes are small JSONL lines to a local socket, so the write never
-        // blocks meaningfully and the lock is not held long (#37).
-        return lock.withLock {
-            guard clientFDs.contains(fd) else { return false }
-            return bytes.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return true }
-                var offset = 0
-                while offset < raw.count {
-                    let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
-                    if n > 0 {
-                        offset += n
-                    } else if n < 0 && errno == EINTR {
-                        continue
-                    } else {
-                        return false
-                    }
+        return bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
                 }
-                return true
             }
+            return true
         }
     }
 }
@@ -1676,6 +1778,17 @@ public enum DemoFixtures {
         | bot-alpha | online | idle |
         | bot-beta | online | working |
         | bot-gamma | offline | saved |
+        | @bot-gamma | online | link test |
+
+        Ask @bot-beta about it, not `@bot-gamma` or @bot-retired; mail user@example.com.
+
+        ## Status from @bot-gamma
+
+        > Handoff noted by @bot-beta
+
+        ```text
+        @bot-beta
+        ```
         """
 
         let alphaMessages: [JSONValue] = [
@@ -1904,7 +2017,7 @@ public enum DemoFixtures {
                             .object([
                                 "type": .string("text"),
                                 "text": .string(
-                                    "Two fake highlights so far; the third is still being collected. All data is mock."
+                                    "Two fake highlights so far; the third is still being collected. All data is mock.\n\nReport goes to @bot-gamma."
                                 ),
                             ]),
                         ]),

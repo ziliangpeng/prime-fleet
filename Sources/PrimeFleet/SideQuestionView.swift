@@ -321,14 +321,19 @@ private struct SideQuestionTurns: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     if !turn.answer.isEmpty {
-                        MarkdownBlocksView(blocks: turn.blocks, baseDirectory: workingDirectory)
-                            .tint(SideQuestionPalette.ink)
-                            .padding(.leading, 8)
-                            .overlay(alignment: .leading) {
-                                RoundedRectangle(cornerRadius: 1)
-                                    .fill(SideQuestionPalette.accent)
-                                    .frame(width: 2)
-                            }
+                        let blocks = turn.blocks
+                        AssistantMarkdownView(
+                            blocks: blocks,
+                            linkable: [.complete, .cancelled, .error].contains(turn.status),
+                            baseDirectory: workingDirectory
+                        )
+                        .tint(SideQuestionPalette.ink)
+                        .padding(.leading, 8)
+                        .overlay(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(SideQuestionPalette.accent)
+                                .frame(width: 2)
+                        }
                     }
                     if turn.status == .running && turn.answer.isEmpty {
                         Text("Thinking…")

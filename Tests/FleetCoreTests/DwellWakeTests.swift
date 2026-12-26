@@ -359,6 +359,41 @@ private func onlineBot(name: String, sessionId: String) -> DaemonSessionInfo {
     #expect(vm.wakeError(for: "bot-gamma") == nil)
 }
 
+@Test @MainActor func botLinkToOfflineBotWaitsForTheNormalDwellAndNeverSends() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = FakeSender()
+    let clock = MutableClock()
+    let gate = GateSleep()
+    let vm = makeApp(
+        dir: dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active", "labels": ["cron"]}
+            """#,
+        sessions: [onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha")],
+        sender: sender, clock: clock, gate: gate
+    )
+    defer { vm.stop() }
+    let fleetURL = dir.appendingPathComponent("fleet/fleet.json")
+    let fleetBefore = try Data(contentsOf: fleetURL)
+    await vm.refreshNow()
+    #expect(vm.openBotLink(named: "bot-gamma"))
+    #expect(vm.visibleList == .cron)
+    #expect(vm.selectedKey == "bot-gamma")
+    #expect(vm.connectionState == .offline)
+    #expect(vm.isDwellingWake("bot-gamma"))
+    #expect(sender.recordedOpens().isEmpty)
+
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration)
+    gate.openGate()
+    try #require(await waitUntil { vm.connectionState == .attached })
+    let expectedPath = AgentPaths.transcriptURL(sessionId: "fake-session-gamma", agentDirectory: dir).path
+    #expect(sender.recordedOpens() == [expectedPath])
+    #expect(sender.recordedSends().isEmpty)
+    #expect(try Data(contentsOf: fleetURL) == fleetBefore)
+}
+
 @Test @MainActor func theDwellCountsDownThroughTheViewModel() async throws {
     // Issue #97: the view model exposes the live countdown the conversation
     // area renders; it is gone once the wake starts. With the 1 s dwell

@@ -20,6 +20,10 @@ struct QuietInstrumentMainPaneView: View {
             QuietInstrumentChildPaneView(context: context)
         } else if let entry = viewModel.selectedEntry {
             VStack(spacing: 0) {
+                if let notice = viewModel.botLinkNotice {
+                    ChildFallbackNoticeView(notice: notice, onDismiss: viewModel.clearBotLinkNotice)
+                    QuietHairline()
+                }
                 if let notice = viewModel.childViewNotice {
                     ChildFallbackNoticeView(notice: notice) {
                         viewModel.clearChildViewNotice()
@@ -767,8 +771,13 @@ private struct QuietTranscriptRow: View {
         case let .user(message):
             QuietUserBubble(text: message.text, bubbleMaxWidth: bubbleMaxWidth)
         case let .assistant(message):
-            MarkdownBlocksView(blocks: message.blocks, proseMaxWidth: 760, baseDirectory: transcriptWorkingDirectory)
-                .padding(.vertical, 4)
+            AssistantMarkdownView(
+                blocks: message.blocks,
+                linkable: message.isFinal && !message.isElided,
+                proseMaxWidth: 760,
+                baseDirectory: transcriptWorkingDirectory
+            )
+            .padding(.vertical, 4)
         case let .activityGroup(group):
             QuietActivityGroupView(
                 group: group,
@@ -1626,8 +1635,7 @@ private struct QuietActivityEntryRow: View {
     }
 }
 
-/// The one-line notice after a viewed child disappeared from the roster and
-/// the view fell back to its parent (issue #51).
+/// A dismissible notice above the current conversation.
 struct ChildFallbackNoticeView: View {
     let notice: String
     let onDismiss: () -> Void
@@ -1648,6 +1656,7 @@ struct ChildFallbackNoticeView: View {
                 Image(systemName: "xmark")
                     .font(.caption2)
             }
+            .accessibilityLabel("Dismiss")
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 16)

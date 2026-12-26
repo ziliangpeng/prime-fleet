@@ -63,7 +63,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [ui/conversation.md](ui/conversation.md) | Main pane header, body states, follow-the-bottom, history window, Continue control |
 | [ui/conversation/transcript.md](ui/conversation/transcript.md) | Transcript item types, pending bubbles, spawn line, timestamps, streaming indicator |
 | [ui/conversation/activity-trace.md](ui/conversation/activity-trace.md) | Collapsed activity groups, two disclosure levels, detail cards, accessibility |
-| [ui/conversation/markdown-and-media.md](ui/conversation/markdown-and-media.md) | Markdown elements, tables, inline SVG, local images, passive-media invariant |
+| [ui/conversation/markdown-and-media.md](ui/conversation/markdown-and-media.md) | Markdown elements, bot links, tables, inline SVG, local images, passive-media invariant |
 | [ui/conversation/subagent-view.md](ui/conversation/subagent-view.md) | Child header and breadcrumb, task card, read-only footer, summary page |
 | [ui/composer.md](ui/composer.md) | Editor keys, send button, quick reply, quote, draft restore |
 | [ui/composer/popovers.md](ui/composer/popovers.md) | Slash command popover and bot mention popover |

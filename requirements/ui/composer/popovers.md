@@ -69,7 +69,7 @@ Inline completion popovers directly above the composer for slash commands (`/`) 
 - **Offline slash commands**: while the row is offline, `/model` and `/thinking` remain listed with an offline note; accepting them shows a brief inline error instead of failing silently.
 - **Read-only thinking models**: `/thinking` offers the same selectable levels as the status line and cannot set a level on a read-only model ([Status line](../status-line.md)).
 - **IME safety**: none of the popover keys (`↑`, `↓`, `Tab`, `Enter`, `Esc`) are intercepted while an input method has active marked text.
-- **Plain-text mentions**: `@<bot-name>` is plain text with no special wire protocol or routing.
+- **Plain-text mentions**: `@<bot-name>` is plain text with no special wire protocol or routing. See [Markdown and media](../conversation/markdown-and-media.md) for how mentions render in replies.
 
 ## 6. Unshipped approved targets
 
