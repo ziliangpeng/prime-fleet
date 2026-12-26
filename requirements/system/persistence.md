@@ -1,18 +1,18 @@
 # Persistence
 
-Owns the `state.json` file format, top-level keys, defaults, version 1 migration, and atomic write
-guarantees.
+Owns the `state.json` file format, top-level keys, defaults, version 1 migration, corrupt-file
+recovery, and atomic write guarantees.
 
 | | |
 |---|---|
 | Parent | [system](../system.md) |
 | Subpages | None |
-| Code | `FleetCore`: `Store`, `Ordering` |
+| Code | `FleetCore`: `Store`, `Ordering`; `PrimeFleet`: `AppRuntime` |
 
 ## 1. Purpose and boundaries
 
 - Owns: `state.json` schema, safe defaults for optional keys, version 1 → version 2 migration, and
-  atomic file persistence.
+  corrupt-file recovery, and atomic file persistence.
 - Does not own: `state.json` file path and `$PRIME_FLEET_STATE` override → [platform](platform.md);
   identity keys and rename migration semantics → [identity](identity.md); unread/seen semantics →
   [roster](roster.md); Effort keys' business rules → [agent-effort](agent-effort.md); voice config
@@ -80,7 +80,8 @@ Omit `longRunning` and `cron` when all their fields are at their defaults. An un
 
 | File state on load | Behaviour |
 |---|---|
-| Missing or corrupt `state.json` | Load empty default state; never crash. |
+| Missing `state.json` | Load empty default state without making a backup or showing an error. |
+| `state.json` is readable but cannot be decoded as app state (and is not recognized as a newer schema) | Copy the original bytes to a sibling backup and load empty default state. Show a dismissible error once per app run. The error identifies the backup, or says the original is still in place if the backup failed. |
 | Version 1 (flat top-level `pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Read into the `bots` list without losing data and use the [tab default](#tab-object) for its lock mode; the usual first save rewrites in the unified version 2 object form. |
 | Version 2 with missing optional fields | Apply safe defaults. Older version 2 files, including files without `longRunning` or `cron`, keep their existing state and use the [tab default](#tab-object) wherever the lock key is absent. No migration write is needed just to add the lock mode. |
 
@@ -103,7 +104,9 @@ Earlier schemas are not covered even if they also use version 2. A Bots/Sessions
 
 - All writes to `state.json` are atomic.
 - Activity-only changes to the displayed order add no state-file writes; existing writes for other state are unchanged.
-- A missing or corrupt `state.json` degrades to empty state without crashing.
+- A save may replace corrupt state only after its original bytes are safely backed up. If the
+  backup fails, the save fails without changing the original. Later saves neither remove recovery
+  copies nor replace an earlier copy with different corrupt bytes.
 - Optional fields always have safe defaults.
 
 ## 6. Unshipped approved targets

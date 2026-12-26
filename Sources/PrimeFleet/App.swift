@@ -1,6 +1,24 @@
 import AppKit
 import FleetCore
+import Observation
 import SwiftUI
+
+@MainActor
+@Observable
+final class StateRecoveryAlert {
+    private(set) var recovery: StateStore.CorruptStateRecovery?
+    private var didReport = false
+
+    func report(_ recovery: StateStore.CorruptStateRecovery) {
+        guard !didReport else { return }
+        didReport = true
+        self.recovery = recovery
+    }
+
+    func dismiss() {
+        recovery = nil
+    }
+}
 
 /// Owns the app-wide `FleetViewModel`, optional `--fixtures` demo server, and
 /// foreground/background notification hooks.
@@ -10,6 +28,7 @@ final class AppRuntime {
     let newSessionFlow = NewSessionFlow()
     let quickSearchFlow = QuickSearchFlow()
     let rebirthDialog = RebirthDialog()
+    let stateRecoveryAlert = StateRecoveryAlert()
     /// Tracks the Command modifier for the sidebar's Cmd+1…9 badges. Owned
     /// here for the whole app lifetime, so the monitor is installed once,
     /// not on every sidebar view init (#62).
@@ -34,6 +53,9 @@ final class AppRuntime {
         let useDemo = args.contains("--fixtures")
             || args.contains("--demo")
             || env["PRIME_FLEET_DEMO"] == "1"
+        let reportCorruption: @Sendable (StateStore.CorruptStateRecovery) -> Void = { [stateRecoveryAlert] recovery in
+            Task { @MainActor in stateRecoveryAlert.report(recovery) }
+        }
 
         if useDemo {
             do {
@@ -42,7 +64,7 @@ final class AppRuntime {
                     includeRebirthFixture: true
                 )
                 self.demoEnvironment = demo
-                self.viewModel = demo.makeViewModel()
+                self.viewModel = demo.makeViewModel(onCorruptState: reportCorruption)
                 self.startupError = nil
             } catch {
                 // Never fall back to the real daemon when demo mode fails to start.
@@ -52,7 +74,10 @@ final class AppRuntime {
             }
         } else {
             self.demoEnvironment = nil
-            self.viewModel = FleetViewModel.makeProduction(isDemoMode: false)
+            self.viewModel = FleetViewModel.makeProduction(
+                stateStore: StateStore(url: StateStore.defaultURL(), onCorruptState: reportCorruption),
+                isDemoMode: false
+            )
             self.startupError = nil
         }
 
@@ -178,6 +203,23 @@ struct PrimeFleetApp: App {
                     voiceClipPlayer: runtime.voiceClipPlayer
                 )
                 .environment(\.buildStamp, runtime.buildStamp)
+                .alert(
+                    "Saved State Could Not Be Read",
+                    isPresented: Binding(
+                        get: { runtime.stateRecoveryAlert.recovery != nil },
+                        set: { if !$0 { runtime.stateRecoveryAlert.dismiss() } }
+                    ),
+                    presenting: runtime.stateRecoveryAlert.recovery
+                ) { _ in
+                    Button("OK", role: .cancel) {}
+                } message: { recovery in
+                    switch recovery {
+                    case .backedUp(let backup):
+                        Text("A copy of the original file was saved at \(backup.path).")
+                    case .backupFailed(let source):
+                        Text("The original file at \(source.path) could not be backed up. Prime Fleet won’t replace it until a backup succeeds.")
+                    }
+                }
                 .onAppear {
                     runtime.start()
                 }
