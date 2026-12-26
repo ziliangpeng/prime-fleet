@@ -4,13 +4,16 @@ import Testing
 // The microphone permission text (issue #334, `requirements/system/voice.md`
 // "Microphone permission text"): the `NSMicrophoneUsageDescription` shipped
 // in `Info.plist` must state the voice clip retention facts the requirements
-// page states — clips and transcripts are kept locally as clip history,
-// unsent drafts stay until sent or discarded, only side-question audio is
-// temporary — and must not claim recordings are deleted right after
-// transcription. The agreement test reads the two real repository files; the
-// negative controls run the same checker over fake texts (the pre-fix
-// wording and hand-made variants), so a checker that approves anything fails
-// them. No real recordings, paths, or session data are involved.
+// page states — clips are kept locally as clip history even after they are
+// sent or discarded, the oldest may be removed when the history is full,
+// only side-question audio is temporary — and must not claim that recordings
+// are deleted right after transcription or that transcripts are kept in the
+// clip history (transcripts are stored only for multi-clip drafts). The
+// agreement test reads the two real repository files; the negative controls
+// run the same checker over fake texts (the pre-fix wording and hand-made
+// variants, including the transcript claim the round-1 PR made), so a
+// checker that approves anything fails them. No real recordings, paths, or
+// session data are involved.
 
 /// One retention fact: the phrase the shipped permission text must contain,
 /// and the anchor phrase that must remain in `requirements/system/voice.md`,
@@ -23,18 +26,23 @@ private struct RetentionFact {
 
 private let retentionFacts: [RetentionFact] = [
     RetentionFact(
-        name: "clips and transcripts are kept locally as clip history",
-        plistPhrase: "kept locally",
+        name: "voice clips are kept locally as clip history",
+        plistPhrase: "kept locally in your clip history",
         requirementsAnchor: "kept locally in the clip store as clip history"
     ),
     RetentionFact(
-        name: "unsent drafts stay until sent or discarded",
-        plistPhrase: "send or discard",
-        requirementsAnchor: "until they are sent or discarded"
+        name: "clips are kept even after they are sent or discarded",
+        plistPhrase: "after you send or discard them",
+        requirementsAnchor: "including after they are sent or discarded"
+    ),
+    RetentionFact(
+        name: "the oldest clips may be removed when the history is full",
+        plistPhrase: "the oldest may be removed when the history is full",
+        requirementsAnchor: "only by the `voiceClipsMaxCount` cap"
     ),
     RetentionFact(
         name: "only side-question audio is temporary",
-        plistPhrase: "side-question",
+        plistPhrase: "side-question audio is temporary",
         requirementsAnchor: "only side-question (BTW) audio is temporary"
     ),
 ]
@@ -45,6 +53,10 @@ private let forbiddenClaims: [(phrase: String, requirementsAnchor: String)] = [
     (
         "deleted right after transcription",
         "must not claim that recordings are deleted right after transcription"
+    ),
+    (
+        "and their transcripts",
+        "must not claim that transcripts are kept in the clip history"
     ),
 ]
 
@@ -114,19 +126,30 @@ private func readVoiceRequirements() throws -> String {
         let text = "Prime Fleet records short voice clips to transcribe them into messages "
             + "for your sessions. Recordings are temporary and deleted right after transcription."
         let violations = permissionTextViolations(plistText: text, requirements: try! readVoiceRequirements())
-        #expect(violations.contains("permission text does not state that clips and transcripts are kept locally as clip history"))
-        #expect(violations.contains("permission text does not state that unsent drafts stay until sent or discarded"))
-        #expect(violations.contains("permission text does not state that only side-question audio is temporary"))
+        for fact in retentionFacts {
+            #expect(violations.contains("permission text does not state that \(fact.name)"))
+        }
         #expect(violations.contains("permission text makes the forbidden claim: deleted right after transcription"))
     }
 
     // Negative control: stating every fact does not excuse the false
     // deletion claim (a hand-made variant, fake).
     @Test func falseDeletionClaimAloneIsRejected() {
-        let text = "Voice clips are kept locally; unsent clips stay until you send or discard "
-            + "them; side-question audio is temporary. Recordings are deleted right after transcription."
+        let text = "Voice clips are kept locally in your clip history, including after you "
+            + "send or discard them; the oldest may be removed when the history is full; "
+            + "side-question audio is temporary. Recordings are deleted right after transcription."
         let violations = permissionTextViolations(plistText: text, requirements: try! readVoiceRequirements())
         #expect(violations == ["permission text makes the forbidden claim: deleted right after transcription"])
+    }
+
+    // Negative control: the round-1 PR wording claimed clips and their
+    // transcripts are both kept in clip history; transcripts are stored only
+    // for multi-clip drafts (a fake copy of that wording).
+    @Test func transcriptClaimIsRejected() {
+        let text = "Voice clips and their transcripts are kept locally in your clip history. "
+            + "Side-question audio is temporary."
+        let violations = permissionTextViolations(plistText: text, requirements: try! readVoiceRequirements())
+        #expect(violations.contains("permission text makes the forbidden claim: and their transcripts"))
     }
 
     // Negative control: the correct permission text still fails against a

@@ -49,13 +49,9 @@ does not need to re-render the icon.
 
 ## Voice recordings
 
-The microphone permission text matches the retention rules in
-[Voice](requirements/system/voice.md): main-conversation voice clips and their transcripts are
-kept locally in the [configured voice clips
-directory](requirements/system/voice.md#configuration-and-storage) as clip history — sending or
-discarding a clip never deletes its audio, and the oldest clips are pruned only by the
-`voiceClipsMaxCount` cap when a new recording is saved. Unsent multi-clip drafts stay until they
-are sent or discarded. Only side-question (BTW) audio is temporary and is removed after use.
+Voice clips are kept locally as clip history, including after they are sent or discarded, and
+only side-question audio is temporary. The exact retention rules and the microphone permission
+text are owned by [Voice](requirements/system/voice.md#microphone-permission-text).
 
 ## Deployment and rollback
 

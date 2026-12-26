@@ -85,7 +85,8 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 
 ### Microphone permission text
 
-- The `NSMicrophoneUsageDescription` string in `Info.plist` is a privacy statement and must state this page's retention facts: main-conversation voice clips and their transcripts are kept locally in the clip store as clip history (ordinary history is subject to the cap; Discard and Undo change only the delivery state and never delete audio), unsent multi-clip drafts stay until they are sent or discarded, and only side-question (BTW) audio is temporary and removed after use.
+- The `NSMicrophoneUsageDescription` string in `Info.plist` is a privacy statement and must state this page's retention facts: voice clips are kept locally in the clip store as clip history, including after they are sent or discarded (Discard and Undo change only the delivery state and never delete audio); the oldest clips may be removed only by the `voiceClipsMaxCount` cap when a new recording is saved; and only side-question (BTW) audio is temporary and removed after use.
+- Transcripts are stored in the clip store only for multi-clip drafts (the stored `transcript` in `index.json`); the permission text must not claim that transcripts are kept in the clip history — the sent text lives in session history, not the clip store.
 - The permission text must not claim that recordings are deleted right after transcription; that is true only of side-question audio.
 - `Tests/FleetCoreTests/VoicePermissionTextTests.swift` reads the shipped `Info.plist` and this page and enforces the agreement.
 
