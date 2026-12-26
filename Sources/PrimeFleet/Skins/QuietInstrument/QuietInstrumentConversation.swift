@@ -1432,7 +1432,7 @@ private struct QuietActivityGroupView: View {
                 Text(group.toolCount == 1 ? "1 tool" : "\(group.toolCount) tools")
                 .fontWeight(.medium)
                 .foregroundStyle(QuietInstrumentPalette.ink)
-            if let toolDuration = group.toolDuration {
+            if let toolDuration = group.completeToolDuration {
                 part = part + Text(" (\(DurationFormat.format(toolDuration)))")
             }
             parts.append(part)

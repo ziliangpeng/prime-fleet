@@ -54,6 +54,25 @@ Outputs:
 - Pending bubbles reconcile against the stripped clean text and the wire tier.
 - Unknown tags and tags appearing later in the message are left intact.
 
+### Timing in loaded history
+
+- A saved `toolResult` can supply measured kernel elapsed time only with a nonempty
+  `toolCallId`, exact `toolName: python_repl`, Boolean `details.kernelRestarted`, and
+  `details.status` of `ok`, `error`, or `aborted`. If the result pairs by ID with a saved
+  call, that call's original name must also be exactly `python_repl`. An unpaired
+  result can supply a measurement only for its own row.
+- Read `details.durationMs` as an integral JSON number from 0 through 86,400,000 ms,
+  inclusive, and convert it to seconds. Zero is measured time. The 24-hour limit is
+  a display guard, not a daemon timeout. Invalid or missing measurements leave the
+  time unknown. Do not subtract message timestamps or infer time from text or other tools.
+- After attach, accepted execution events and results can update running state and output
+  without deriving time from timestamps on snapshot-origin rows. A later qualifying
+  `toolResult` can fill a missing measurement on such a row but cannot replace one
+  already recorded. This does not change the calculation for live-created rows.
+- Loaded thinking rows have no duration. A real assistant end time from the daemon is
+  required: neither later message dates nor measured kernel time identify that end.
+  The current history projection does not infer it.
+
 ### Continue failure evidence
 
 - Use ordered root events from the verified live [attachment](identity.md#continue-attachment-identity), not attach snapshots, history, replay, or the rendered error rows. The terminal assistant messages must have `stopReason: error` and a single unambiguous numeric HTTP `429` or `502` in `provider_stream_failure` diagnostic `details.status`. Do not infer status from other diagnostics, error text, RPC errors, or `message_end`. Normal error projection stays unchanged.
@@ -90,3 +109,4 @@ None.
 - [subagents](subagents.md) — supplies the single-source status for spawn lines.
 - [diagnostics](diagnostics.md) — compares turn latency against the unstripped wire echo.
 - [ui/conversation/transcript.md](../ui/conversation/transcript.md) — renders projected items and spawn lines.
+- [Activity trace](../ui/conversation/activity-trace.md) — displays row times and collapsed summaries.

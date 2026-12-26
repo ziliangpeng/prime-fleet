@@ -226,7 +226,7 @@ private func firstThinkingEntry(of model: ConversationModel) -> ActivityEntry? {
     #expect(group.entries.count == 7)
     #expect(group.toolCount == 2)
     #expect(group.summary == "ran 2 tools · 1 subagent reply · 2 agent messages · 1 heartbeat · thinking")
-    #expect(group.duration == 5.0) // 2s + 3s
+    #expect(group.duration == nil) // These calls have only message timestamps.
 
     let bashEntry = group.entries[1]
     #expect(bashEntry.kind == .toolCall(name: "bash"))
@@ -947,6 +947,321 @@ final class FakeConversationDaemon: FakeSocketDaemon {
         return
     }
     #expect(historyGroup.summaryWithDurations == "thinking")
+}
+
+private func fakeHistoryAssistant(
+    callId: String = "fake-call-1",
+    name: String = "python_repl",
+    timestampField: String = #", "timestamp": 1767225600000"#
+) throws -> JSONValue {
+    try json(#"""
+    {
+      "role": "assistant",
+      "content": [
+        {"type": "thinking", "thinking": "Fake reasoning."},
+        {"type": "toolCall", "id": "\#(callId)", "name": "\#(name)", "arguments": {}}
+      ]\#(timestampField)
+    }
+    """#)
+}
+
+private func fakeHistoryToolResult(
+    callId: String = "fake-call-1",
+    toolName: String = "python_repl",
+    details: String = #"{"status":"ok","kernelRestarted":false,"durationMs":200}"#,
+    timestampField: String = #", "timestamp": 1767225660200"#,
+    isError: Bool = false,
+    text: String = "Fake result."
+) throws -> JSONValue {
+    try json(#"""
+    {
+      "role": "toolResult", "toolCallId": "\#(callId)", "toolName": "\#(toolName)",
+      "content": [{"type": "text", "text": "\#(text)"}], "isError": \#(isError),
+      "details": \#(details)\#(timestampField)
+    }
+    """#)
+}
+
+private func firstActivityGroup(of model: ConversationModel) throws -> ActivityGroup {
+    let groups = model.items.compactMap { item -> ActivityGroup? in
+        if case let .activityGroup(group) = item { return group }
+        return nil
+    }
+    return try #require(groups.first)
+}
+
+@Test func historyUsesMeasuredKernelTimeNotAssistantSpan() throws {
+    let assistant = try fakeHistoryAssistant()
+    let result = try fakeHistoryToolResult()
+    let model = ConversationModel(snapshot: makeSnapshot(messages: [assistant, result]))
+    let group = try firstActivityGroup(of: model)
+    #expect(group.toolCount == 1)
+    #expect(group.entries.count == 2)
+    let tool = group.entries[1]
+    #expect(tool.toolCallId == "fake-call-1")
+    #expect(tool.kind == .toolCall(name: "python_repl"))
+    #expect(tool.detail.contains("Fake result."))
+    #expect(tool.timestamp == Date(timeIntervalSince1970: 1_767_225_600))
+    #expect(tool.duration == 0.2)
+    #expect(ActivityTraceAccessibility.entryLabel(for: tool).hasSuffix(", <1s"))
+    #expect(group.entries[0].duration == nil)
+    #expect(group.thinkingDuration == nil)
+    #expect(group.completeToolDuration == 0.2)
+}
+
+@Test(arguments: [
+    ("ok", "0", 0.0),
+    ("error", "86400000", 86_400.0),
+    ("aborted", "200.0", 0.2),
+])
+func historyMeasuresValidKernelDetailsWithoutTimestamps(status: String, duration: String, seconds: Double) throws {
+    let assistant = try fakeHistoryAssistant(timestampField: "")
+    let result = try fakeHistoryToolResult(
+        details: #"{"status":"\#(status)","kernelRestarted":true,"durationMs":\#(duration)}"#,
+        timestampField: "",
+        isError: status == "error"
+    )
+    let group = try firstActivityGroup(of: ConversationModel(snapshot: makeSnapshot(messages: [assistant, result])))
+    let tool = try #require(group.entries.last)
+    #expect(tool.kind == .toolCall(name: "python_repl"))
+    #expect(tool.timestamp == nil)
+    #expect(tool.duration == seconds)
+    #expect(tool.isError == (status == "error"))
+    if seconds == 0 {
+        #expect(ActivityTraceAccessibility.entryLabel(for: tool).hasSuffix(", <1s"))
+    }
+}
+
+@Test(arguments: ["-1", "0.5", "true", #""200""#, "86400001", "null"])
+func historyRejectsInvalidKernelMilliseconds(_ duration: String) throws {
+    let assistant = try fakeHistoryAssistant()
+    let result = try fakeHistoryToolResult(
+        details: #"{"status":"ok","kernelRestarted":false,"durationMs":\#(duration)}"#
+    )
+    let group = try firstActivityGroup(of: ConversationModel(snapshot: makeSnapshot(messages: [assistant, result])))
+    #expect(group.toolCount == 1)
+    #expect(group.toolDuration == nil)
+    #expect(try #require(group.entries.last).detail.contains("Fake result."))
+}
+
+@Test(arguments: [
+    #"{"status":"ok","kernelRestarted":false}"#,
+    #"{"status":"ok","durationMs":200}"#,
+    #"{"status":"ok","kernelRestarted":0,"durationMs":200}"#,
+    #"{"kernelRestarted":false,"durationMs":200}"#,
+    #"{"status":"unknown","kernelRestarted":false,"durationMs":200}"#,
+])
+func historyRejectsIncompleteOrUnrecognizedKernelDetails(_ details: String) throws {
+    let assistant = try fakeHistoryAssistant()
+    let result = try fakeHistoryToolResult(details: details)
+    let group = try firstActivityGroup(of: ConversationModel(snapshot: makeSnapshot(messages: [assistant, result])))
+    #expect(group.toolCount == 1)
+    #expect(group.toolDuration == nil)
+}
+
+@Test(arguments: [
+    ("bash", "bash"), ("bash", "python_repl"), ("python_repl", "bash"),
+    ("", "python_repl"), ("python_repl", ""), ("Python_repl", "python_repl"),
+])
+func historyRequiresExactPythonNamesOnPairedRows(callName: String, resultName: String) throws {
+    let assistant = try fakeHistoryAssistant(name: callName)
+    let result = try fakeHistoryToolResult(toolName: resultName)
+    let group = try firstActivityGroup(of: ConversationModel(snapshot: makeSnapshot(messages: [assistant, result])))
+    #expect(group.toolCount == 1)
+    let tool = try #require(group.entries.last)
+    #expect(tool.kind == .toolCall(name: callName.isEmpty ? "tool" : callName))
+    #expect(tool.duration == nil)
+    #expect(tool.detail.contains("Fake result."))
+}
+
+@Test func historyTimesOnlyOwnRowForNamedOrphanResult() throws {
+    let assistant = try fakeHistoryAssistant()
+    let orphan = try fakeHistoryToolResult(callId: "fake-orphan")
+    let noId = try fakeHistoryToolResult(callId: "")
+    let group = try firstActivityGroup(of: ConversationModel(snapshot: makeSnapshot(messages: [assistant, orphan, noId])))
+    #expect(group.toolCount == 3)
+    let tools = Dictionary(uniqueKeysWithValues: group.entries.compactMap { entry -> (String, ActivityEntry)? in
+        guard case .toolCall = entry.kind else { return nil }
+        return (entry.toolCallId ?? "", entry)
+    })
+    #expect(try #require(tools["fake-call-1"]).duration == nil)
+    #expect(try #require(tools["fake-orphan"]).duration == 0.2)
+    #expect(try #require(tools["fake-orphan"]).timestamp == Date(timeIntervalSince1970: 1_767_225_660.2))
+    #expect(try #require(tools[""]).duration == nil)
+}
+
+@Test(arguments: [
+    #"{"role":"user","content":"Fake follow-up.","timestamp":1767225662000}"#,
+    #"{"role":"assistant","content":[{"type":"text","text":"Fake reply."}],"timestamp":1767225602000}"#,
+])
+func historyDoesNotInferThinkingTimeFromFollowingMessages(_ later: String) throws {
+    let assistant = try json(#"{"role":"assistant","timestamp":1767225600000,"content":[{"type":"thinking","thinking":"Fake reasoning."},{"type":"text","text":"Fake answer."}]}"#)
+    let model = ConversationModel(snapshot: makeSnapshot(messages: [assistant, try json(later)]))
+    #expect(try #require(firstThinkingEntry(of: model)).duration == nil)
+}
+
+@Test func historyGroupOmitsPartialToolSubtotalInCollapsedAndVoiceOverLabels() throws {
+    let assistant = try fakeHistoryAssistant()
+    let measured = try fakeHistoryToolResult()
+    let unmeasured = try fakeHistoryToolResult(callId: "fake-other", toolName: "bash")
+    let model = ConversationModel(snapshot: makeSnapshot(messages: [assistant, measured, unmeasured]))
+    let group = try firstActivityGroup(of: model)
+    #expect(group.toolCount == 2)
+    #expect(group.entries.map(\.duration) == [nil, 0.2, nil])
+    #expect(group.toolDuration == 0.2)
+    #expect(group.duration == 0.2)
+    #expect(group.completeToolDuration == nil)
+    #expect(group.summary == "ran 2 tools · thinking")
+    #expect(group.summaryWithDurations == group.summary)
+    #expect(ActivityTraceAccessibility.groupLabel(for: group) == "Activity trace, ran 2 tools · thinking")
+    #expect(ActivityTraceAccessibility.entryLabel(for: group.entries[1]).hasSuffix(", <1s"))
+
+    let secondMeasured = try fakeHistoryToolResult(
+        callId: "fake-other", details: #"{"status":"ok","kernelRestarted":false,"durationMs":1800}"#
+    )
+    let allTimedModel = ConversationModel(snapshot: makeSnapshot(messages: [assistant, measured, secondMeasured]))
+    let allTimed = try firstActivityGroup(of: allTimedModel)
+    #expect(allTimed.completeToolDuration == 2.0)
+    #expect(allTimed.summaryWithDurations == "ran 2 tools 2s · thinking")
+    #expect(ActivityTraceAccessibility.groupLabel(for: allTimed) == "Activity trace, ran 2 tools 2s · thinking")
+
+    let allUnknown = try firstActivityGroup(of: ConversationModel(snapshot: makeSnapshot(messages: [assistant, unmeasured])))
+    #expect(allUnknown.toolCount == 2)
+    #expect(allUnknown.completeToolDuration == nil)
+    #expect(allUnknown.summaryWithDurations == allUnknown.summary)
+    #expect(ActivityTraceAccessibility.groupLabel(for: allUnknown) == "Activity trace, ran 2 tools · thinking")
+}
+
+@Test func historyMeasurementMatchesBetweenInlineAndIndexedChunkAttach() throws {
+    let assistant = try fakeHistoryAssistant()
+    let result = try fakeHistoryToolResult()
+    var inlineAssembler = SnapshotAssembler(activeSessionId: "fake-session-1")
+    var chunkAssembler = SnapshotAssembler(activeSessionId: "fake-session-1")
+    let inline = inlineAssembler.applyAttachResponse(.object([
+        "activeSessionId": .string("fake-session-1"),
+        "snapshot": .object(["messages": .array([assistant, result])]),
+    ]))
+    let waiting = chunkAssembler.applyAttachResponse(try json(#"{"activeSessionId":"fake-session-1","snapshotStream":{"id":"fake-snapshot-1","messageCount":2}}"#))
+    #expect(waiting == .waitingForStream)
+
+    func frame(_ type: String, _ fields: [String: JSONValue]) -> DaemonEventFrame {
+        let envelope: [String: JSONValue] = [
+            "type": .string(type), "snapshotId": .string("fake-snapshot-1"), "activeSessionId": .string("fake-session-1"),
+        ]
+        return DaemonEventFrame(type: type, value: .object(envelope.merging(fields) { original, _ in original }))
+    }
+    _ = chunkAssembler.applyEvent(frame("session_snapshot_begin", ["snapshot": .object([:])]))
+    _ = chunkAssembler.applyEvent(frame("session_snapshot_chunk", ["index": .int(1), "messages": .array([result])]))
+    _ = chunkAssembler.applyEvent(frame("session_snapshot_chunk", ["index": .int(0), "messages": .array([assistant])]))
+    let chunk = chunkAssembler.applyEvent(frame("session_snapshot_end", ["chunkCount": .int(2)]))
+
+    guard case let .completed(inlineSnapshot) = inline, case let .completed(chunkSnapshot) = chunk else {
+        Issue.record("Expected both attach forms to complete.")
+        return
+    }
+    #expect(inlineSnapshot.chunkCount == 0)
+    #expect(chunkSnapshot.chunkCount == 2)
+    let inlineModel = ConversationModel(snapshot: inlineSnapshot)
+    let chunkModel = ConversationModel(snapshot: chunkSnapshot)
+    #expect(inlineModel.items == chunkModel.items)
+    let group = try firstActivityGroup(of: chunkModel)
+    #expect(group.toolCount == 1)
+    #expect(group.completeToolDuration == 0.2)
+    #expect(group.thinkingDuration == nil)
+}
+
+@Test func snapshotToolCanGainMeasurementWithoutBeingRetimedByLiveFrames() throws {
+    let assistant = try fakeHistoryAssistant()
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [assistant]))
+    let original = try #require(firstActivityGroup(of: model).entries.last)
+    let start = try json(#"{"type":"tool_execution_start","toolCallId":"fake-call-1","toolName":"python_repl","timestamp":1767225660000}"#)
+    let end = try json(#"{"type":"tool_execution_end","toolCallId":"fake-call-1","toolName":"python_repl","timestamp":1767225660200,"result":{"content":[{"type":"text","text":"Fake execution output."}]}}"#)
+    let unmeasured = try fakeHistoryToolResult(details: "{}", text: "Fake unmeasured output.")
+    let conflict = try fakeHistoryToolResult(
+        details: #"{"status":"ok","kernelRestarted":false,"durationMs":800}"#,
+        text: "Fake conflicting output."
+    )
+    let measured = try fakeHistoryToolResult()
+    func messageEnd(_ result: JSONValue) -> JSONValue {
+        .object(["type": .string("message_end"), "message": result])
+    }
+
+    let started = model.apply(sessionEventFrame(sequence: 2, event: start))
+    #expect(started)
+    #expect(try #require(firstActivityGroup(of: model).entries.last).isRunning)
+    let ended = model.apply(sessionEventFrame(sequence: 3, event: end))
+    #expect(ended)
+    let settled = try #require(firstActivityGroup(of: model).entries.last)
+    #expect(!settled.isRunning)
+    #expect(settled.detail.contains("Fake execution output."))
+    #expect(settled.duration == nil)
+    let appliedUnmeasured = model.apply(sessionEventFrame(sequence: 4, event: messageEnd(unmeasured)))
+    #expect(appliedUnmeasured)
+    #expect(try #require(firstActivityGroup(of: model).entries.last).duration == nil)
+
+    let appliedMeasured = model.apply(sessionEventFrame(sequence: 5, event: messageEnd(measured)))
+    #expect(appliedMeasured)
+    let timed = try #require(firstActivityGroup(of: model).entries.last)
+    #expect(timed.detail.contains("Fake result."))
+    #expect(timed.duration == 0.2)
+    let appliedDuplicate = model.apply(sessionEventFrame(sequence: 5, event: messageEnd(conflict)))
+    #expect(!appliedDuplicate)
+    #expect(try #require(firstActivityGroup(of: model).entries.last) == timed)
+
+    let acceptedLateEnd = model.apply(sessionEventFrame(sequence: 6, event: end))
+    #expect(acceptedLateEnd)
+    #expect(try #require(firstActivityGroup(of: model).entries.last).duration == 0.2)
+    let acceptedLateUnmeasured = model.apply(sessionEventFrame(sequence: 7, event: messageEnd(unmeasured)))
+    #expect(acceptedLateUnmeasured)
+    #expect(try #require(firstActivityGroup(of: model).entries.last).duration == 0.2)
+    let acceptedLateConflict = model.apply(sessionEventFrame(sequence: 8, event: messageEnd(conflict)))
+    #expect(acceptedLateConflict)
+    let group = try firstActivityGroup(of: model)
+    let retained = try #require(group.entries.last)
+    #expect(retained.id == original.id)
+    #expect(retained.timestamp == original.timestamp)
+    #expect(retained.detail.contains("Fake conflicting output."))
+    #expect(retained.duration == 0.2)
+    #expect(group.toolCount == 1)
+    #expect(group.thinkingDuration == nil)
+}
+
+@Test func snapshotToolDoesNotGetTimingIdentityFromLiveStart() throws {
+    let assistant = try fakeHistoryAssistant(name: "")
+    let result = try fakeHistoryToolResult()
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [assistant]))
+    let start = try json(#"{"type":"tool_execution_start","toolCallId":"fake-call-1","toolName":"python_repl"}"#)
+    let started = model.apply(sessionEventFrame(sequence: 2, event: start))
+    #expect(started)
+    let settled = model.apply(sessionEventFrame(sequence: 3, event: .object(["type": .string("message_end"), "message": result])))
+    #expect(settled)
+    let group = try firstActivityGroup(of: model)
+    let tool = try #require(group.entries.last)
+    #expect(group.toolCount == 1)
+    #expect(tool.kind == .toolCall(name: "python_repl"))
+    #expect(tool.duration == nil)
+    #expect(tool.detail.contains("Fake result."))
+}
+
+@Test func liveCreatedToolRetainsLegacyTimingBesideSnapshotTool() throws {
+    let saved = try fakeHistoryToolResult(callId: "fake-saved", details: "{}")
+    let assistant = try fakeHistoryAssistant()
+    let result = try fakeHistoryToolResult()
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [saved]))
+    let committedAssistant = model.apply(sessionEventFrame(sequence: 2, event: assistantMessageEndEvent(
+        message: assistant, eventTimestamp: "2026-01-01T00:01:00Z"
+    )))
+    #expect(committedAssistant)
+    let appliedResult = model.apply(sessionEventFrame(sequence: 3, event: .object(["type": .string("message_end"), "message": result])))
+    #expect(appliedResult)
+    let group = try firstActivityGroup(of: model)
+    #expect(group.toolCount == 2)
+    #expect(group.entries.first?.duration == nil)
+    let duration = try #require(group.entries.last?.duration)
+    #expect(abs(duration - 60.2) < 0.001) // Live-created rows remain on the compatibility path.
+    #expect(group.thinkingDuration == 60.0)
+    #expect(group.completeToolDuration == nil)
+    #expect(group.summaryWithDurations == "ran 2 tools · thinking 1m")
 }
 
 @Test func activityGroupSummarySplitsThinkingAndToolDurations() {

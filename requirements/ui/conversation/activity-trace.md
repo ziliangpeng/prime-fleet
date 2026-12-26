@@ -6,7 +6,7 @@ Two-level disclosure UI for collapsing non-text activity (tool calls, tool resul
 |---|---|
 | Parent | [Conversation pane](../conversation.md) |
 | Subpages | None |
-| Code | `FleetCore`: `ActivityTraceDisclosure`; `PrimeFleet`: `QuietInstrumentConversation`, `QuietInstrumentChildView` |
+| Code | `FleetCore`: `ActivityTraceDisclosure`, `Conversation`; `PrimeFleet`: `QuietInstrumentConversation`, `QuietInstrumentChildView` |
 
 ## 1. Purpose and boundaries
 
@@ -33,15 +33,15 @@ Level 1 (group open — compact single-line rows):
 ```
 
 - **Group scope**: collapses everything between two visible messages that is not user or assistant text — tool calls, tool results, subagent replies, heartbeats, messages from other agents, and thinking — in both root transcripts and read-only child transcripts.
-- **Level 1 (group header)**: full-width button (`▸ ran N tools`) that toggles only the compact single-line event list. When thinking and tool durations are known, the collapsed summary shows thinking time separately from tool time.
-- **Level 2 (row disclosure)**: each eligible row shows a single-line title, leading `⌘` (tool) or `✦` (thinking) glyph (other event glyphs unchanged), timing, error indicators, and a quiet trailing chevron in a fixed-width slot so durations stay aligned.
+- **Level 1 (group header)**: full-width button (`▸ ran N tools`) that toggles only the compact single-line event list. The collapsed summary shows the full tool count and a numeric tool subtotal only if there is at least one tool row and every tool row has a duration. The thinking segment is separate.
+- **Level 2 (row disclosure)**: each eligible row shows a single-line title, leading `⌘` (tool) or `✦` (thinking) glyph (other event glyphs unchanged), timing, error indicators, and a quiet trailing chevron in a fixed-width slot so durations stay aligned. Individual tool rows show known durations and leave unknown times blank. Thinking rows from loaded history stay untimed. See [Conversation model](../../system/conversation-model.md#timing-in-loaded-history) for timing sources.
 - **Detail card**: rendered outside the row button so selecting text never toggles the row; detail text is truncated to a sane length.
 
 ## 3. States and transitions
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Group collapsed | Default on first render, or user activates open group header | Single line `▸ ran N tools` with separate thinking and tool durations when known | User activates group header |
+| Group collapsed | Default on first render, or user activates open group header | Single line `▸ ran N tools` with separate thinking and tool segments, timed as described above | User activates group header |
 | Group open | User activates collapsed group header | Compact single-line rows; first open shows compact rows only (no auto-opening for errors or newly arrived rows, no bulk expand-all); reopening in the same session restores previously opened rows | User activates group header or switches sessions |
 | Row open (running) | User opens a row while still streaming before detail arrives | Shows a running placeholder inside the detail card and updates in place while streaming | User closes row or switches sessions |
 | Row open (finished) | User opens a finished row with non-empty detail | Shows truncated selectable detail card outside the row button; multiple rows may be open at once | User closes row or switches sessions |
@@ -63,7 +63,7 @@ Level 1 (group open — compact single-line rows):
 - **Session-scoped in-memory state**: closing and reopening a group within the same session restores its opened rows; switching sessions clears disclosure state, and nothing persists to disk.
 - **Alignment**: the fixed-width trailing chevron slot keeps row durations aligned across expandable and non-interactive rows.
 - **Visual tokens**: hover and keyboard focus use the interface's existing palette tokens ([Visual design](../visual-design.md)).
-- **Accessibility**: group and row buttons expose kind, title, duration, and expanded/collapsed state to assistive technology.
+- **Accessibility**: group and row buttons expose kind, title, duration, and expanded/collapsed state to assistive technology. VoiceOver follows the same timing rules as the visible labels: a partial tool subtotal is not announced, and unknown row times are omitted.
 
 ## 6. Unshipped approved targets
 
