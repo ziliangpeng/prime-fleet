@@ -107,11 +107,13 @@ private func guiEnvironment(home: URL) -> [String: String] {
 }
 
 @Test func discoveryThrowsClearErrorWhenCLIMissingEverywhere() throws {
-    // Empty temp home + minimal GUI PATH: nothing executable anywhere.
+    // Use a unique bare name so a host's installed CLI is never run.
     let home = makeTempHome()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let missing = "fake-agent-missing-\(UUID().uuidString)"
     do {
         _ = try DaemonDiscovery.statusReport(
-            cliPath: "prime-agent",
+            cliPath: missing,
             homeDirectory: home,
             environment: guiEnvironment(home: home)
         )
@@ -121,7 +123,7 @@ private func guiEnvironment(home: URL) -> [String: String] {
             Issue.record("unexpected error: \(error)")
             return
         }
-        #expect(requested == "prime-agent")
+        #expect(requested == missing)
         #expect(String(describing: error).contains("prime-agent CLI not found"))
         #expect(String(describing: error).contains("PRIME_FLEET_CLI"))
     } catch {
@@ -171,5 +173,77 @@ private func guiEnvironment(home: URL) -> [String: String] {
         }
     } catch {
         Issue.record("unexpected error: \(error)")
+    }
+}
+
+
+@Test func discoveryReportsTheTimeoutAndUsesTheTimeoutMetricOutcome() throws {
+    let home = makeTempHome()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let executable = try makeFakeCLI(home: home, statusLine: "exit 99")
+    var runner = ChildProcessRunner()
+    // Deliver the deadline before the owner starts, without running even the
+    // fake CLI or waiting ten seconds of wall time.
+    runner.clock.schedule = { _, expire in expire() }
+    runner.calls.spawn = { _, _, _ in
+        Issue.record("must not spawn after the deadline")
+        return .failure(.system(EIO))
+    }
+
+    do {
+        _ = try DaemonDiscovery.runStatusReport(
+            cliPath: executable.path, homeDirectory: home,
+            environment: guiEnvironment(home: home), runner: runner
+        )
+        Issue.record("expected timedOut error")
+    } catch let error as DaemonDiscovery.DiscoveryError {
+        guard case .timedOut = error else {
+            Issue.record("unexpected error: \(error)")
+            return
+        }
+        #expect(error.description == "prime-agent status --json did not finish within 10 s")
+        #expect(DaemonDiscovery.outcome(for: error) == .timeout)
+    }
+}
+
+@Test func discoveryRejectsOversizedOutputBeforeParsing() throws {
+    let home = makeTempHome()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let executable = try makeFakeCLI(home: home, statusLine: """
+        /bin/dd if=/dev/zero bs=1024 count=768 2>/dev/null
+        exec /bin/dd if=/dev/zero bs=1024 count=768 >&2
+        """)
+
+    do {
+        _ = try DaemonDiscovery.statusReport(
+            cliPath: executable.path, homeDirectory: home, environment: guiEnvironment(home: home)
+        )
+        Issue.record("expected oversized output error")
+    } catch let error as DaemonDiscovery.DiscoveryError {
+        guard case let .badReport(reason) = error else {
+            Issue.record("unexpected error: \(error)")
+            return
+        }
+        #expect(reason.contains("combined output"))
+        #expect(DaemonDiscovery.outcome(for: error) == .badReport)
+    }
+}
+
+@Test(arguments: ["printf 'fake status error\\n' >&2; exit 7", "kill -TERM $$"])
+func discoveryMapsNonzeroOrSignalExitToCLIFailure(statusLine: String) throws {
+    let home = makeTempHome()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let executable = try makeFakeCLI(home: home, statusLine: statusLine)
+    do {
+        _ = try DaemonDiscovery.statusReport(
+            cliPath: executable.path, homeDirectory: home, environment: guiEnvironment(home: home)
+        )
+        Issue.record("expected cliFailed error")
+    } catch let error as DaemonDiscovery.DiscoveryError {
+        guard case .cliFailed = error else {
+            Issue.record("unexpected error: \(error)")
+            return
+        }
+        #expect(DaemonDiscovery.outcome(for: error) == .cliFailed)
     }
 }

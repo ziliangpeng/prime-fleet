@@ -93,13 +93,16 @@ private struct WireMessage {
 
     func attributes(_ field: Int) throws -> [String: String] {
         var result: [String: String] = [:]
+        var orderedKeys: [String] = []
         for attribute in try embedded(field) {
             #expect(Set(attribute.fields.keys) == [1, 2])
             let key = try attribute.text(1)
+            orderedKeys.append(key)
             let value = try #require(attribute.embedded(2).only)
             #expect(Set(value.fields.keys) == [1])
             #expect(result.updateValue(try value.text(1), forKey: key) == nil)
         }
+        #expect(orderedKeys == orderedKeys.sorted())
         return result
     }
 }
@@ -108,11 +111,19 @@ private extension Array {
     var only: Element? { count == 1 ? self[0] : nil }
 }
 
+struct OTLPConversationPoint: Hashable {
+    let attributes: [String: String]
+    let count: UInt64
+    var sumSeconds: Double? = nil
+}
+
 /// Validate the relevant ResourceMetrics / ScopeMetrics / Metric / data point
 /// structures with no production parser or metric constants.
+@discardableResult
 func checkOTLP(
-    _ body: Data, gauge: Bool, histograms: Set<String>, gaugeTime: UInt64? = nil, expectZeros: Bool = false
-) throws {
+    _ body: Data, gauge: Bool, histograms: Set<String>, gaugeTime: UInt64? = nil, expectZeros: Bool = false,
+    conversation: Set<String> = []
+) throws -> [String: Set<OTLPConversationPoint>] {
     let request = try WireMessage(body)
     #expect(Set(request.fields.keys) == [1])
     let group = try #require(request.embedded(1).only)
@@ -124,9 +135,10 @@ func checkOTLP(
     #expect(resourceLabels["service.name"] == "primefleet")
 
     let scopes = try group.embedded(2)
-    #expect(scopes.count == (gauge ? 1 : 0) + (histograms.isEmpty ? 0 : 1))
+    #expect(scopes.count == (gauge ? 1 : 0) + (histograms.isEmpty ? 0 : 1) + (conversation.isEmpty ? 0 : 1))
     var seen = Set<String>()
     var gaugePoints = Set<[String: String]>()
+    var conversationPoints: [String: Set<OTLPConversationPoint>] = [:]
     for scope in scopes {
         #expect(Set(scope.fields.keys) == [1, 2])
         let scopeInfo = try #require(scope.embedded(1).only)
@@ -151,8 +163,30 @@ func checkOTLP(
                     let count = try point.word(6)
                     if expectZeros { #expect(count == 0) }
                 }
+            } else if name == "primefleet.attach.slow" {
+                #expect(scopeName == "primefleet.conversation")
+                #expect(Set(metric.fields.keys) == [1, 2, 3, 7])
+                #expect(try metric.text(3) == "{attempt}")
+                let sum = try #require(metric.embedded(7).only)
+                #expect(Set(sum.fields.keys) == [1, 2, 3])
+                #expect(try sum.integer(2) == 2) // cumulative
+                #expect(try sum.integer(3) == 1) // monotonic
+                let points = try sum.embedded(1)
+                #expect(!points.isEmpty)
+                for point in points {
+                    #expect(Set(point.fields.keys) == [2, 3, 6, 7])
+                    try checkCumulativeTimes(point)
+                    let labels = try point.attributes(7)
+                    checkConversationAttributes(name, labels)
+                    let count = try point.word(6)
+                    #expect(Int64(bitPattern: count) > 0)
+                    conversationPoints[name, default: []].insert(.init(attributes: labels, count: count))
+                }
+                #expect(conversationPoints[name]?.count == points.count)
             } else {
-                #expect(scopeName == "primefleet.daemon_client")
+                let isConversation = name == "primefleet.attach.phase.duration"
+                    || name == "primefleet.selection.phase.duration"
+                #expect(scopeName == (isConversation ? "primefleet.conversation" : "primefleet.daemon_client"))
                 #expect(Set(metric.fields.keys) == [1, 2, 3, 9])
                 #expect(try metric.text(3) == "s")
                 let histogram = try #require(metric.embedded(9).only)
@@ -162,28 +196,83 @@ func checkOTLP(
                 #expect(!points.isEmpty)
                 for point in points {
                     #expect(Set(point.fields.keys) == [2, 3, 4, 5, 6, 7, 9])
-                    let start = try point.word(2)
-                    #expect(start > 0)
-                    #expect(try point.word(3) >= start)
+                    try checkCumulativeTimes(point)
                     let bounds = try point.packedWords(7).map(Double.init(bitPattern:))
                     #expect(bounds == [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
                                        0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60])
                     let buckets = try point.packedWords(6)
                     #expect(buckets.count == bounds.count + 1)
-                    #expect(try point.word(4) == buckets.reduce(0, +))
-                    #expect(try Double(bitPattern: point.word(5)) >= 0)
-                    let keys = Set(try point.attributes(9).keys).subtracting(["error.type"])
-                    #expect(keys == (name == "rpc.client.call.duration"
-                        ? ["rpc.system.name", "rpc.method"]
-                        : ["primefleet.daemon.operation", "primefleet.daemon.phase"]))
+                    let count = try point.word(4)
+                    let seconds = try Double(bitPattern: point.word(5))
+                    #expect(count > 0)
+                    #expect(count == buckets.reduce(0, +))
+                    #expect(seconds >= 0)
+                    let labels = try point.attributes(9)
+                    if isConversation {
+                        checkConversationAttributes(name, labels)
+                        conversationPoints[name, default: []].insert(.init(
+                            attributes: labels, count: count, sumSeconds: seconds
+                        ))
+                    } else {
+                        let keys = Set(labels.keys).subtracting(["error.type"])
+                        #expect(keys == (name == "rpc.client.call.duration"
+                            ? ["rpc.system.name", "rpc.method"]
+                            : ["primefleet.daemon.operation", "primefleet.daemon.phase"]))
+                    }
                 }
+                if isConversation { #expect(conversationPoints[name]?.count == points.count) }
             }
         }
     }
-    let expectedNames = gauge ? histograms.union(["primefleet.sidebar.rows"]) : histograms
+    let requestedMetrics = histograms.union(conversation)
+    let expectedNames = gauge ? requestedMetrics.union(["primefleet.sidebar.rows"]) : requestedMetrics
     #expect(seen == expectedNames)
     let expectedGaugePoints = Set(["bots", "sessions", "long_running", "cron"].flatMap { category in
         ["total", "visible", "online", "running", "unread"].map { ["category": category, "measure": $0] }
     })
     #expect(gaugePoints == (gauge ? expectedGaugePoints : []))
+    return conversationPoints
+}
+
+private func checkCumulativeTimes(_ point: WireMessage) throws {
+    let start = try point.word(2)
+    #expect(start > 0)
+    #expect(try point.word(3) >= start)
+}
+
+private func checkConversationAttributes(_ name: String, _ labels: [String: String]) {
+    var keys: Set<String> = []
+    if name != "primefleet.attach.slow", let error = labels["error.type"] {
+        keys.insert("error.type")
+        #expect(["timeout", "connection_closed", "write_failed", "connect_failed", "protocol_error",
+                 "daemon_refusal", "snapshot_failed", "cancelled", "cli_not_found", "cli_failed", "no_daemon",
+                 "bad_report"].contains(error))
+    }
+    switch name {
+    case "primefleet.attach.phase.duration", "primefleet.attach.slow":
+        keys.formUnion(["primefleet.attach.phase", "primefleet.attach.trigger"])
+        let phase = labels["primefleet.attach.phase"] ?? ""
+        let trigger = labels["primefleet.attach.trigger"] ?? ""
+        let connectPhases = ["discovery", "socket_connect", "hello"]
+        let attachPhases = connectPhases + ["queue_wait", "attach_response", "snapshot_stream", "main_resume",
+                                           "load", "total", "present", "attaching_visible", "post_attach"]
+        #expect(["selection", "user_retry", "roster", "reconnect", "wake"].contains(trigger))
+        #expect(attachPhases.contains(phase) || (name == "primefleet.attach.slow" && phase == "wake" && trigger == "wake"))
+        if name == "primefleet.attach.phase.duration", connectPhases.contains(phase) {
+            keys.insert("primefleet.connect.round")
+            #expect(["first", "second"].contains(labels["primefleet.connect.round"] ?? ""))
+        }
+    case "primefleet.selection.phase.duration":
+        keys.formUnion(["primefleet.selection.phase", "primefleet.selection.start"])
+        let phase = labels["primefleet.selection.phase"] ?? ""
+        #expect(["first_roster", "dwell", "wake", "visible_total", "live_total"].contains(phase))
+        #expect(["launch", "online", "offline"].contains(labels["primefleet.selection.start"] ?? ""))
+        if ["visible_total", "live_total"].contains(phase), let result = labels["primefleet.selection.result"] {
+            keys.insert("primefleet.selection.result")
+            #expect(["transcript", "empty", "offline_idle"].contains(result))
+        }
+    default:
+        Issue.record("unexpected conversation metric")
+    }
+    #expect(Set(labels.keys) == keys)
 }

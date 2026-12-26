@@ -1,9 +1,69 @@
 import Foundation
 
-/// Bounded, content-free in-memory cumulative explicit-bucket histogram
-/// aggregator for Prime Agent daemon client RPC and connection-phase
-/// measurements and the latest sidebar inventory, with an optional opt-in
-/// OTLP/HTTP protobuf exporter.
+enum AttachPhase: String, CaseIterable, Sendable {
+    case queueWait = "queue_wait"
+    case discovery
+    case socketConnect = "socket_connect"
+    case hello
+    case attachResponse = "attach_response"
+    case snapshotStream = "snapshot_stream"
+    case mainResume = "main_resume"
+    case load
+    case total
+    case present
+    case attachingVisible = "attaching_visible"
+    case postAttach = "post_attach"
+    case wake
+
+    fileprivate var usesConnectRound: Bool {
+        self == .discovery || self == .socketConnect || self == .hello
+    }
+}
+
+enum AttachTrigger: String, CaseIterable, Sendable {
+    case selection
+    case userRetry = "user_retry"
+    case roster
+    case reconnect
+    case wake
+}
+
+enum ConnectRound: String, CaseIterable, Sendable {
+    case first
+    case second
+}
+
+enum SelectionPhase: String, CaseIterable, Sendable {
+    case firstRoster = "first_roster"
+    case dwell
+    case wake
+    case visibleTotal = "visible_total"
+    case liveTotal = "live_total"
+
+    fileprivate var isTotal: Bool { self == .visibleTotal || self == .liveTotal }
+}
+
+enum SelectionStart: String, CaseIterable, Sendable {
+    case launch
+    case online
+    case offline
+}
+
+enum SelectionResult: String, CaseIterable, Sendable {
+    case transcript
+    case empty
+    case offlineIdle = "offline_idle"
+}
+
+protocol OTLPHistogramPoint {
+    var attributes: [(String, String)] { get }
+    var count: UInt64 { get }
+    var sumSeconds: Double { get }
+    var bucketCounts: [UInt64] { get }
+}
+
+/// Bounded, content-free in-memory aggregator for daemon client, conversation
+/// timing, and sidebar metrics, with an optional opt-in OTLP/HTTP exporter.
 ///
 /// Records only closed finite enum labels and monotonic `ContinuousClock`
 /// durations in seconds — never payloads, paths, IDs, UUIDs, or free-text
@@ -109,7 +169,7 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
     }
 
     /// Immutable cumulative histogram state for one attribute set.
-    public struct HistogramDataPoint: Equatable, Sendable {
+    public struct HistogramDataPoint: Equatable, Sendable, OTLPHistogramPoint {
         public let operation: Operation
         public let phase: Phase
         public let outcome: Outcome
@@ -140,6 +200,78 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
         }
     }
 
+    struct SlowSeries: Hashable, Comparable, Sendable {
+        let phase: AttachPhase
+        let trigger: AttachTrigger
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            (lhs.phase.rawValue, lhs.trigger.rawValue) < (rhs.phase.rawValue, rhs.trigger.rawValue)
+        }
+
+        var attributes: [(String, String)] {
+            [("primefleet.attach.phase", phase.rawValue), ("primefleet.attach.trigger", trigger.rawValue)]
+        }
+    }
+
+    protocol ConversationSeries: Hashable, Comparable, Sendable {
+        var attributes: [(String, String)] { get }
+    }
+
+    struct AttachSeries: ConversationSeries {
+        let phase: AttachPhase
+        let trigger: AttachTrigger
+        let round: ConnectRound?
+        let outcome: Outcome
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            (lhs.phase.rawValue, lhs.trigger.rawValue, lhs.round?.rawValue ?? "", lhs.outcome.rawValue)
+                < (rhs.phase.rawValue, rhs.trigger.rawValue, rhs.round?.rawValue ?? "", rhs.outcome.rawValue)
+        }
+
+        var attributes: [(String, String)] {
+            var attrs: [(String, String)] = outcome == .ok ? [] : [("error.type", outcome.rawValue)]
+            attrs.append(contentsOf: SlowSeries(phase: phase, trigger: trigger).attributes)
+            if let round { attrs.append(("primefleet.connect.round", round.rawValue)) }
+            return attrs
+        }
+    }
+
+    struct SelectionSeries: ConversationSeries {
+        let phase: SelectionPhase
+        let start: SelectionStart
+        let result: SelectionResult?
+        let outcome: Outcome
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            (lhs.phase.rawValue, lhs.start.rawValue, lhs.result?.rawValue ?? "", lhs.outcome.rawValue)
+                < (rhs.phase.rawValue, rhs.start.rawValue, rhs.result?.rawValue ?? "", rhs.outcome.rawValue)
+        }
+
+        var attributes: [(String, String)] {
+            var attrs: [(String, String)] = outcome == .ok ? [] : [("error.type", outcome.rawValue)]
+            attrs.append(("primefleet.selection.phase", phase.rawValue))
+            if let result { attrs.append(("primefleet.selection.result", result.rawValue)) }
+            attrs.append(("primefleet.selection.start", start.rawValue))
+            return attrs
+        }
+    }
+
+    struct ConversationHistogramDataPoint<Key: ConversationSeries>: Equatable, Sendable, OTLPHistogramPoint {
+        let key: Key
+        let count: UInt64
+        let sumSeconds: Double
+        let bucketCounts: [UInt64]
+
+        var attributes: [(String, String)] { key.attributes }
+    }
+
+    struct SlowDataPoint: Equatable, Sendable {
+        let key: SlowSeries
+        let count: Int64
+
+        var attributes: [(String, String)] { key.attributes }
+    }
+
     struct SidebarSample: Equatable, Sendable {
         let inventory: SidebarInventory
         let timeUnixNano: UInt64
@@ -154,11 +286,16 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
         public let rpcDataPoints: [HistogramDataPoint]
         public let phaseDataPoints: [HistogramDataPoint]
         let sidebarSample: SidebarSample?
+        let attachDataPoints: [ConversationHistogramDataPoint<AttachSeries>]
+        let selectionDataPoints: [ConversationHistogramDataPoint<SelectionSeries>]
+        let slowDataPoints: [SlowDataPoint]
 
         public var isEmpty: Bool {
             rpcDataPoints.isEmpty && phaseDataPoints.isEmpty && sidebarSample == nil
+                && attachDataPoints.isEmpty && selectionDataPoints.isEmpty && slowDataPoints.isEmpty
         }
 
+        /// All daemon RPC and daemon lifecycle points.
         public var allDataPoints: [HistogramDataPoint] {
             rpcDataPoints + phaseDataPoints
         }
@@ -172,6 +309,25 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
             return list.first {
                 $0.operation == operation && $0.phase == phase && $0.outcome == outcome
             }
+        }
+
+        func attachDataPoint(
+            phase: AttachPhase, trigger: AttachTrigger, round: ConnectRound? = nil, outcome: Outcome
+        ) -> ConversationHistogramDataPoint<AttachSeries>? {
+            let key = AttachSeries(phase: phase, trigger: trigger, round: round, outcome: outcome)
+            return attachDataPoints.first { $0.key == key }
+        }
+
+        func selectionDataPoint(
+            phase: SelectionPhase, start: SelectionStart, result: SelectionResult? = nil, outcome: Outcome
+        ) -> ConversationHistogramDataPoint<SelectionSeries>? {
+            let key = SelectionSeries(phase: phase, start: start, result: result, outcome: outcome)
+            return selectionDataPoints.first { $0.key == key }
+        }
+
+        func slowDataPoint(phase: AttachPhase, trigger: AttachTrigger) -> SlowDataPoint? {
+            let key = SlowSeries(phase: phase, trigger: trigger)
+            return slowDataPoints.first { $0.key == key }
         }
     }
 
@@ -199,6 +355,9 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
     private let monotonicNow: @Sendable () -> ContinuousClock.Instant
     private let lock = NSLock()
     private var series: [SeriesKey: MutableHistogram] = [:]
+    private var attachSeries: [AttachSeries: MutableHistogram] = [:]
+    private var selectionSeries: [SelectionSeries: MutableHistogram] = [:]
+    private var slowSeries: [SlowSeries: Int64] = [:]
     private var lastSnapshotTimeUnixNano: UInt64
     private var latestSidebarSample: (sample: SidebarSample, observedAt: ContinuousClock.Instant)?
     @MainActor private var lastSidebarObservation: ContinuousClock.Instant?
@@ -251,7 +410,10 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
                     explicitBounds: Self.explicitBounds,
                     rpcDataPoints: [],
                     phaseDataPoints: [],
-                    sidebarSample: nil
+                    sidebarSample: nil,
+                    attachDataPoints: [],
+                    selectionDataPoints: [],
+                    slowDataPoints: []
                 )
             }
         )
@@ -323,6 +485,38 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
         }
     }
 
+    func recordAttach(
+        phase: AttachPhase, trigger: AttachTrigger, round: ConnectRound? = nil, outcome: Outcome, seconds: Double
+    ) {
+        // Wake-open is a selection duration, or an attach slow count, not an attach duration.
+        guard phase != .wake, !phase.usesConnectRound || round != nil else { return }
+        let key = AttachSeries(phase: phase, trigger: trigger, round: phase.usesConnectRound ? round : nil,
+                               outcome: outcome)
+        lock.withLock { attachSeries[key, default: MutableHistogram()].observe(seconds) }
+    }
+
+    func recordSelection(
+        phase: SelectionPhase, start: SelectionStart, result: SelectionResult? = nil, outcome: Outcome, seconds: Double
+    ) {
+        let key = SelectionSeries(phase: phase, start: start, result: phase.isTotal ? result : nil, outcome: outcome)
+        lock.withLock { selectionSeries[key, default: MutableHistogram()].observe(seconds) }
+    }
+
+    func recordSlow(phase: AttachPhase, trigger: AttachTrigger) {
+        guard phase != .wake || trigger == .wake else { return }
+        let key = SlowSeries(phase: phase, trigger: trigger)
+        lock.withLock { slowSeries[key, default: 0] += 1 }
+    }
+
+    private static func conversationPoints<Key: ConversationSeries>(
+        _ series: [Key: MutableHistogram]
+    ) -> [ConversationHistogramDataPoint<Key>] {
+        series.sorted { $0.key < $1.key }.map { key, hist in
+            ConversationHistogramDataPoint(key: key, count: hist.count, sumSeconds: hist.sumSeconds,
+                                           bucketCounts: hist.bucketCounts)
+        }
+    }
+
     /// Called only after the main actor applies a successful roster. The export
     /// worker reads the completed batch without calling back to the main actor.
     @MainActor
@@ -387,7 +581,10 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
                 explicitBounds: Self.explicitBounds,
                 rpcDataPoints: rpcPoints,
                 phaseDataPoints: phasePoints,
-                sidebarSample: sidebarSample
+                sidebarSample: sidebarSample,
+                attachDataPoints: Self.conversationPoints(attachSeries),
+                selectionDataPoints: Self.conversationPoints(selectionSeries),
+                slowDataPoints: slowSeries.sorted { $0.key < $1.key }.map { SlowDataPoint(key: $0.key, count: $0.value) }
             )
         }
     }

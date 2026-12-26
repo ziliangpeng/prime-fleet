@@ -211,6 +211,9 @@ struct DaemonSocketCacheTests {
         let fixture = try makeFixture()
         let home = fixture.cli.deletingLastPathComponent()
         let environment = guiEnvironment(home: home)
+        let metrics = DaemonRPCMetrics()
+        let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
+        trace.end(.queueWait)
 
         // Seed the cache with a path whose file exists but nothing listens
         // on (a daemon that restarted elsewhere, leaving a stale file).
@@ -232,11 +235,17 @@ struct DaemonSocketCacheTests {
             clientId: "test-cache-retry",
             timeout: 5,
             homeDirectory: home,
-            environment: environment
+            environment: environment,
+            trace: trace
         )
         defer { client.disconnect() }
         #expect(client.socketPath == server.socketPath)
         #expect(cliInvocationCount(fixture.countFile) == 2)
+        #expect(metrics.snapshot().attachDataPoints.count == 5)
+        expectTrace(metrics, .socketConnect, .first, .connectFailed)
+        expectTrace(metrics, .discovery, .second)
+        expectTrace(metrics, .socketConnect, .second)
+        expectTrace(metrics, .hello, .second)
         removeFile(atPath: stale)
     }
 
@@ -245,6 +254,9 @@ struct DaemonSocketCacheTests {
         let fixture = try makeFixture()
         let home = fixture.cli.deletingLastPathComponent()
         let environment = guiEnvironment(home: home)
+        let metrics = DaemonRPCMetrics()
+        let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
+        trace.end(.queueWait)
 
         // The CLI keeps reporting the same dead path: re-discovery cannot
         // help, so the original connect error surfaces instead of a second
@@ -260,7 +272,8 @@ struct DaemonSocketCacheTests {
                 clientId: "test-cache-same-path",
                 timeout: 5,
                 homeDirectory: home,
-                environment: environment
+                environment: environment,
+                trace: trace
             )
             Issue.record("expected connect to fail against the dead socket")
         } catch let error as DaemonClient.ClientError {
@@ -271,6 +284,11 @@ struct DaemonSocketCacheTests {
         }
         // One discovery for the cache seed, one for the invalidation retry.
         #expect(cliInvocationCount(fixture.countFile) == 2)
+        let points = metrics.snapshot().attachDataPoints
+        #expect(points.count == 4)
+        expectTrace(metrics, .socketConnect, .first, .connectFailed)
+        expectTrace(metrics, .discovery, .second)
+        expectTrace(metrics, .total, nil, .connectFailed)
         removeFile(atPath: stale)
     }
 
@@ -279,6 +297,9 @@ struct DaemonSocketCacheTests {
         let fixture = try makeFixture()
         let home = fixture.cli.deletingLastPathComponent()
         let environment = guiEnvironment(home: home)
+        let metrics = DaemonRPCMetrics()
+        let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
+        trace.end(.queueWait)
 
         let server = try FakeSocketDaemon(pathPrefix: "pf-sockcache")
         defer { server.stop() }
@@ -291,11 +312,15 @@ struct DaemonSocketCacheTests {
             clientId: "test-cache-explicit",
             timeout: 5,
             homeDirectory: home,
-            environment: environment
+            environment: environment,
+            trace: trace
         )
         defer { client.disconnect() }
         #expect(client.socketPath == server.socketPath)
         #expect(cliInvocationCount(fixture.countFile) == 0)
+        #expect(metrics.snapshot().attachDataPoints.count == 3)
+        expectTrace(metrics, .socketConnect, .first)
+        expectTrace(metrics, .hello, .first)
 
         // Proof the cache stayed empty: the first cached lookup still runs
         // the CLI.
@@ -306,6 +331,15 @@ struct DaemonSocketCacheTests {
         #expect(discovered == stale)
         #expect(cliInvocationCount(fixture.countFile) == 1)
         removeFile(atPath: stale)
+    }
+
+    private func expectTrace(
+        _ metrics: DaemonRPCMetrics, _ phase: AttachPhase, _ round: ConnectRound?,
+        _ outcome: DaemonRPCMetrics.Outcome = .ok, sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect(metrics.snapshot().attachDataPoint(phase: phase, trigger: .selection, round: round,
+                                                  outcome: outcome)?.count == 1,
+                sourceLocation: sourceLocation)
     }
 
     @Test func rpcMetricsSkipsDiscoveryCacheHitsAndRecordsStaleRetry() async throws {

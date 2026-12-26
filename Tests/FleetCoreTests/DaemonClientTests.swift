@@ -90,12 +90,16 @@ final class FakeDaemonServer: FakeSocketDaemon {
     defer { server.stop() }
 
     let lock = NSLock()
-    var liveEvents: [DaemonEventFrame] = []
+    var liveEvents: [(frame: DaemonEventFrame, phases: Set<AttachPhase>)] = []
+    let metrics = DaemonRPCMetrics()
+    let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
+    trace.end(.queueWait)
 
-    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client")
-    try client.connect(timeout: 5) { frame in
+    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client", metrics: metrics)
+    try client.connect(timeout: 5, trace: trace) { frame in
         if frame.type == "session_event" {
-            lock.withLock { liveEvents.append(frame) }
+            let phases = Set(metrics.snapshot().attachDataPoints.map { $0.key.phase })
+            lock.withLock { liveEvents.append((frame, phases)) }
         }
     }
     defer { client.disconnect() }
@@ -107,7 +111,9 @@ final class FakeDaemonServer: FakeSocketDaemon {
     #expect(sessions.count == 1)
     #expect(sessions.first?["sessionName"]?.stringValue == "bot-alpha")
 
-    let snapshot = try await client.attach(activeSessionId: "fake-1")
+    let snapshot = try await client.attach(activeSessionId: "fake-1", trace: trace)
+    trace.end(.mainResume)
+    trace.installed()
     #expect(snapshot.activeSessionId == "fake-1")
     #expect(snapshot.sessionFile == "/tmp/fake-1.jsonl")
     #expect(snapshot.chunkCount == 2)
@@ -124,8 +130,17 @@ final class FakeDaemonServer: FakeSocketDaemon {
     }
     let received = lock.withLock { liveEvents }
     #expect(received.count == 1)
-    #expect(received.first?.sessionEventType == "turn_end")
-    #expect(received.first?.eventSequence == 3)
+    #expect(received.first?.frame.sessionEventType == "turn_end")
+    #expect(received.first?.frame.eventSequence == 3)
+    // Both measurements exist on the reader, before any following live event.
+    #expect(received.first?.phases.contains(.attachResponse) == true)
+    #expect(received.first?.phases.contains(.snapshotStream) == true)
+    let measurements = metrics.snapshot()
+    for phase: AttachPhase in [.attachResponse, .snapshotStream, .mainResume, .total] {
+        #expect(measurements.attachDataPoint(phase: phase, trigger: .selection, outcome: .ok)?.count == 1)
+    }
+    #expect(measurements.dataPoint(operation: .attach, phase: .rpc, outcome: .ok)?.count == 1)
+    #expect(measurements.dataPoint(operation: .attach, phase: .attachSnapshot, outcome: .ok)?.count == 1)
 
     _ = try await client.prompt(activeSessionId: "fake-1", message: "Hello")
     let resumed = try await client.openSavedSession(sessionPath: "/tmp/fake-1.jsonl")
@@ -273,13 +288,20 @@ final class StalledReadDaemon: FakeSocketDaemon, @unchecked Sendable {
     let server = try FakeDaemonServer()
     defer { server.stop() }
 
-    let attacher = DaemonSessionAttacher(socketPath: server.socketPath)
+    let metrics = DaemonRPCMetrics()
+    let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
+    let attacher: any SessionAttacher = DaemonSessionAttacher(socketPath: server.socketPath)
     let result = try await attacher.attach(
         activeSessionId: "fake-1",
         resumeCursor: nil,
+        trace: trace,
         onEvent: { _ in },
         onDisconnect: {}
     )
+    let measurements = metrics.snapshot()
+    #expect(measurements.attachDataPoint(phase: .queueWait, trigger: .selection, outcome: .ok)?.count == 1)
+    #expect(measurements.attachDataPoint(phase: .hello, trigger: .selection, round: .first, outcome: .ok)?.count == 1)
+    #expect(measurements.attachDataPoint(phase: .snapshotStream, trigger: .selection, outcome: .ok)?.count == 1)
     result.handle.startDeliveringEvents()
 
     let started = Date()

@@ -462,6 +462,28 @@ public final class FleetViewModel {
     private let now: @Sendable () -> Date
     private let turnLatencyTracer: TurnLatencyTracer?
     @ObservationIgnored let rpcMetrics: DaemonRPCMetrics?
+    @ObservationIgnored var conversationTimingClock = ConversationTimingClock()
+    @ObservationIgnored private var firstRosterStarted: ContinuousClock.Instant?
+    @ObservationIgnored private var hasRecordedFirstRoster = false
+    @ObservationIgnored private var hasTimedSelection = false
+    @ObservationIgnored private var timedSelectionIdentity: TimedSelectionIdentity?
+    @ObservationIgnored private var selectionTiming: SelectionTiming?
+    @ObservationIgnored private var attemptTiming: AttachTrace?
+    @ObservationIgnored private var wakeTiming: AttachTrace?
+    @ObservationIgnored private var observedSpinner: AttachTrace?
+    private var timingPresentationRevision: UInt64 = 0
+
+    private enum TimedSelectionIdentity: Equatable {
+        case durable(String)
+        case live(String)
+        case row(SidebarEntryID, String)
+
+        init(_ entry: SidebarEntry) {
+            if let durable = entry.durableSessionId { self = .durable(durable) }
+            else if let live = entry.activeSessionId { self = .live(live) }
+            else { self = .row(entry.listID, entry.sessionId) }
+        }
+    }
     @ObservationIgnored private var waitingTurnTraces: [WaitingTurnTrace] = []
     @ObservationIgnored private var activeTurnTrace: ActiveTurnTrace?
     @ObservationIgnored private var finishedTracedTurnInAgentRun = false
@@ -621,7 +643,7 @@ public final class FleetViewModel {
         self.attacher = attacher
         self.sender = sender
         self.turnLatencyTracer = turnLatencyTracer
-        self.rpcMetrics = rpcMetrics
+        self.rpcMetrics = isDemoMode ? nil : rpcMetrics
         self.voiceRecorder = voiceRecorder
         self.voiceTranscriber = voiceTranscriber
         // The clip store follows the loaded state's voice clip settings
@@ -661,6 +683,17 @@ public final class FleetViewModel {
         // and Retry use.
         wakeCoordinator.onDwellElapsed = { [weak self] entry in
             await self?.wake(list: entry.kind, key: entry.key)
+        }
+        if timingMetrics != nil {
+            firstRosterStarted = conversationTimingClock.now()
+            wakeCoordinator.observeDwell = { [weak self] event in
+                guard let timing = self?.selectionTiming else { return }
+                switch event {
+                case .started: timing.begin(.dwell)
+                case .elapsed: timing.end(.dwell)
+                case .cancelled: timing.end(.dwell, outcome: .cancelled)
+                }
+            }
         }
     }
 
@@ -1021,6 +1054,9 @@ public final class FleetViewModel {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        if timingMetrics != nil, firstRosterStarted == nil, !hasRecordedFirstRoster {
+            firstRosterStarted = conversationTimingClock.now()
+        }
         let flag = activityFlag
         let fg = foregroundInterval
         let bg = backgroundInterval
@@ -1044,6 +1080,7 @@ public final class FleetViewModel {
         isStarted = false
         refresher?.stop()
         refresher = nil
+        stopConversationTiming()
         teardownChildAttachment(resetConversation: false)
         teardownAttachment(resetConversation: false)
         rpcMetrics?.stopExporting()
@@ -1061,6 +1098,7 @@ public final class FleetViewModel {
         isStarted = false
         refresher?.stop()
         refresher = nil
+        stopConversationTiming()
         teardownChildAttachment(resetConversation: false, detachTimeout: detachTimeout)
         teardownAttachment(resetConversation: false, detachTimeout: detachTimeout)
         rpcMetrics?.flushAndStopBlocking(timeout: metricsFlushTimeout)
@@ -1201,6 +1239,7 @@ public final class FleetViewModel {
         if let entry { markEntrySeen(entry.listID) }
         // The new presentation gets a full dwell even if the canonical row is unchanged.
         if changedTab { wakeCoordinator.cancelDwell() }
+        updateSelectionTiming(entry)
         wakeCoordinator.select(entry: entry)
         syncStatusActionState()
         syncVoiceClipsForSelection()
@@ -1236,6 +1275,7 @@ public final class FleetViewModel {
     private func syncRepairedSelection(previous: SidebarEntryID?) {
         guard selectedEntry?.listID != previous else { return }
         // Like a roster repair, fallback here is not an explicit offline selection.
+        updateSelectionTiming(selectedEntry, passive: true)
         wakeCoordinator.rosterRefreshed(selectedEntry: selectedEntry)
         if let entry = selectedEntry { markEntrySeen(entry.listID) }
         syncStatusActionState()
@@ -1323,7 +1363,7 @@ public final class FleetViewModel {
 
     /// Retry attaching to the selected online row.
     public func retryAttach() {
-        syncAttachmentForSelection(forceReconnect: true)
+        syncAttachmentForSelection(forceReconnect: true, trigger: .userRetry)
     }
 
     // MARK: - Rebirth (requirements/ui/status-line.md, requirements/system/sending.md)
@@ -3157,7 +3197,7 @@ public final class FleetViewModel {
         // The coordinator opens the saved session and records the roster
         // overlay state; the view model applies it to its fresh row and
         // attaches when the row is selected.
-        let wokenId = try await wakeCoordinator.wake(entry: entry)
+        let wokenId = try await openTimedWake(entry)
         onOpened(wokenId)
         // A roster refresh may have updated, moved across bot tabs, or replaced
         // the row while the open was in flight. Apply the live ID only to the same session.
@@ -5246,10 +5286,12 @@ public final class FleetViewModel {
         // A dwell of a row that came online (or vanished) ends here; a row
         // still offline keeps counting (the timer is not restarted, and a
         // failed wake never auto-restarts, #83).
+        updateSelectionTiming(selectedEntry, passive: true)
         wakeCoordinator.rosterRefreshed(selectedEntry: selectedEntry)
 
         syncStatusActionState()
-        syncAttachmentForSelection(forceReconnect: replacedAttachedWorker)
+        syncAttachmentForSelection(forceReconnect: replacedAttachedWorker, trigger: .roster)
+        if snapshot.failure == nil { recordFirstRoster() }
 
         // A failed refresh can project an unseen last-good row set above, but
         // isn't a new observation. The metrics sink only builds counts when due.
@@ -5509,9 +5551,146 @@ public final class FleetViewModel {
         return changed
     }
 
+    // MARK: - Root conversation timing
+
+    private var timingMetrics: DaemonRPCMetrics? {
+        guard let rpcMetrics, rpcMetrics.exporter != nil else { return nil }
+        return rpcMetrics
+    }
+
+    private func recordFirstRoster() {
+        guard let started = firstRosterStarted, let metrics = timingMetrics else { return }
+        hasRecordedFirstRoster = true
+        firstRosterStarted = nil
+        metrics.recordSelection(phase: .firstRoster, start: .launch, outcome: .ok,
+                                seconds: DaemonRPCMetrics.elapsedSeconds(from: started, to: conversationTimingClock.now()))
+    }
+
+    private func updateSelectionTiming(_ entry: SidebarEntry?, passive: Bool = false) {
+        guard let metrics = timingMetrics else { return }
+        let identity = entry.map(TimedSelectionIdentity.init)
+        guard identity != timedSelectionIdentity else { return }
+        selectionTiming?.cancel()
+        wakeTiming?.cancel()
+        wakeTiming = nil
+        timedSelectionIdentity = identity
+        selectionTiming = nil
+        if let entry {
+            let start: SelectionStart = !hasTimedSelection ? .launch : (entry.isOnline ? .online : .offline)
+            hasTimedSelection = true
+            let selection = SelectionTiming(metrics: metrics, clock: conversationTimingClock, start: start)
+            selectionTiming = selection
+            if passive, !entry.isOnline { selection.installed(.offlineIdle) }
+        }
+        timingPresentationRevision &+= 1
+    }
+
+    private func openTimedWake(_ entry: SidebarEntry) async throws -> String {
+        guard let metrics = timingMetrics, timedSelectionIdentity == TimedSelectionIdentity(entry)
+            else { return try await wakeCoordinator.wake(entry: entry) }
+        let selection = selectionTiming
+        selection?.begin(.wake)
+        wakeTiming?.cancel()
+        let trace = AttachTrace(metrics: metrics, trigger: .wake, clock: conversationTimingClock, wakeOnly: true)
+        wakeTiming = trace
+        defer { if wakeTiming === trace { wakeTiming = nil } }
+        do {
+            let liveID = try await wakeCoordinator.wake(entry: entry)
+            trace.finishWake()
+            selection?.end(.wake)
+            return liveID
+        } catch {
+            let outcome = AttachTrace.outcome(for: error)
+            trace.fail(outcome)
+            selection?.fail(outcome)
+            throw error
+        }
+    }
+
+    private func beginAttachTiming(_ trigger: AttachTrigger) -> AttachTrace? {
+        guard let metrics = timingMetrics else { return nil }
+        cancelAttachTiming()
+        selectionTiming?.hasStartedAttach = true
+        let trace = AttachTrace(metrics: metrics, trigger: trigger, clock: conversationTimingClock)
+        attemptTiming = trace
+        timingPresentationRevision &+= 1
+        return trace
+    }
+
+    private func cancelAttachTiming() {
+        guard let trace = attemptTiming else { return }
+        trace.cancel()
+        attemptTiming = nil
+        timingPresentationRevision &+= 1
+    }
+
+    private func stopConversationTiming() {
+        guard let metrics = timingMetrics else { return }
+        if let started = firstRosterStarted {
+            metrics.recordSelection(phase: .firstRoster, start: .launch, outcome: .cancelled,
+                                    seconds: DaemonRPCMetrics.elapsedSeconds(from: started, to: conversationTimingClock.now()))
+            firstRosterStarted = nil
+            hasRecordedFirstRoster = true
+        }
+        selectionTiming?.cancel()
+        selectionTiming = nil
+        timedSelectionIdentity = nil
+        wakeTiming?.cancel()
+        wakeTiming = nil
+        observedSpinner = nil
+    }
+
+    private func recordInstalledConversation(_ trace: AttachTrace?, selection: SelectionTiming?) {
+        guard let trace else { return }
+        trace.end(.load)
+        trace.installed()
+        selection?.installed(conversation.items.isEmpty ? .empty : .transcript)
+        timingPresentationRevision &+= 1
+    }
+
+    private func recordAttachFailure(_ error: any Error, trace: AttachTrace?, selection: SelectionTiming?) {
+        guard let trace else { return }
+        let outcome = AttachTrace.outcome(for: error)
+        trace.fail(outcome)
+        selection?.fail(trace.failureOutcome ?? outcome)
+    }
+
+    /// The root view supplies the same spinner eligibility it renders. A key
+    /// change is observed even when two attempts reuse one view instance.
+    public func conversationPresentation(showingSpinner: Bool) -> ConversationPresentation? {
+        guard timingMetrics != nil else { return nil }
+        _ = timingPresentationRevision
+        let attached: Bool
+        if case .attached = connectionState { attached = true } else { attached = false }
+        return ConversationPresentation(
+            attempt: attached ? attemptTiming?.id : nil,
+            selection: selectionTiming?.readyToPresent == true ? selectionTiming?.id : nil,
+            spinner: showingSpinner ? attemptTiming?.id : nil
+        )
+    }
+
+    public func observeConversationPresentation(_ presentation: ConversationPresentation?) {
+        guard timingMetrics != nil else { return }
+        if observedSpinner?.id != presentation?.spinner {
+            observedSpinner?.end(.attachingVisible)
+            observedSpinner = nil
+            if let trace = attemptTiming, trace.id == presentation?.spinner {
+                trace.begin(.attachingVisible)
+                observedSpinner = trace
+            }
+        }
+    }
+
+    public func finishConversationPresentation(_ presentation: ConversationPresentation) {
+        guard !isViewingSubagentChild else { return }
+        if let trace = attemptTiming, trace.id == presentation.attempt { trace.end(.present) }
+        if let selection = selectionTiming, selection.id == presentation.selection { selection.presented() }
+    }
+
     // MARK: - Attachment & streaming
 
-    private func syncAttachmentForSelection(forceReconnect: Bool, refreshContextOnAttach: Bool = true) {
+    private func syncAttachmentForSelection(forceReconnect: Bool, refreshContextOnAttach: Bool = true,
+                                            trigger: AttachTrigger = .selection) {
         guard let entry = selectedEntry else {
             teardownAttachment(resetConversation: true)
             loadedTarget = nil
@@ -5560,10 +5739,16 @@ public final class FleetViewModel {
         loadedSessionId = entry.sessionId
         currentTarget = target
 
-        beginAttach(target: target, isReconnect: false, refreshContextOnAttach: refreshContextOnAttach)
+        // The first attach belongs to the selection, even when its row was
+        // restored by the roster. Subsequent poll-driven attempts are roster retries.
+        let startTrigger = trigger == .roster && selectionTiming?.hasStartedAttach == false ? .selection : trigger
+        beginAttach(target: target, isReconnect: false, refreshContextOnAttach: refreshContextOnAttach, trigger: startTrigger)
     }
 
-    private func beginAttach(target: AttachTarget, isReconnect: Bool, refreshContextOnAttach: Bool = true) {
+    private func beginAttach(target: AttachTarget, isReconnect: Bool, refreshContextOnAttach: Bool = true,
+                             trigger: AttachTrigger) {
+        let trace = beginAttachTiming(trigger)
+        let selection = selectionTiming
         attachmentChanged()
         attachGeneration += 1
         let generation = attachGeneration
@@ -5592,6 +5777,7 @@ public final class FleetViewModel {
                 let result = try await attacher.attach(
                     activeSessionId: target.activeSessionId,
                     resumeCursor: cursor,
+                    trace: trace,
                     onEvent: { frame in
                         eventCoalescer.enqueue(frame)
                     },
@@ -5608,6 +5794,7 @@ public final class FleetViewModel {
                     return
                 }
 
+                trace?.beginLoad()
                 self.activeHandle = result.handle
                 self.rootFrameCoalescer = eventCoalescer
                 // On a resume-cursor reconnect where the daemon replays deltas rather than
@@ -5636,6 +5823,7 @@ public final class FleetViewModel {
                 self.reconnectAttempts = 0
                 self.reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
                 self.markEntrySeen(SidebarEntryID(target.list, target.key))
+                self.recordInstalledConversation(trace, selection: selection)
                 result.handle.startDeliveringEvents()
                 await self.syncEffortAfterAttach(activeId: target.activeSessionId)
                 // The context item follows the (possibly new) attached
@@ -5649,10 +5837,12 @@ public final class FleetViewModel {
                     )
                 }
                 await self.loadHeartbeats()
+                trace?.end(.postAttach)
             } catch {
                 guard let self, self.attachGeneration == generation, !Task.isCancelled else {
                     return
                 }
+                self.recordAttachFailure(error, trace: trace, selection: selection)
                 if isReconnect {
                     self.scheduleReconnect(
                         generation: generation,
@@ -5938,7 +6128,7 @@ public final class FleetViewModel {
             }
             guard let self, self.attachGeneration == generation, !Task.isCancelled else { return }
             guard self.currentTarget == target else { return }
-            self.beginAttach(target: target, isReconnect: true)
+            self.beginAttach(target: target, isReconnect: true, trigger: .reconnect)
         }
     }
 
@@ -6079,6 +6269,7 @@ public final class FleetViewModel {
         resetConversation: Bool,
         detachTimeout: TimeInterval? = nil
     ) {
+        cancelAttachTiming()
         attachmentChanged()
         attachGeneration += 1
         attachTask?.cancel()
@@ -6128,6 +6319,8 @@ public final class FleetViewModel {
         loadedTarget = id
         loadedSessionId = sessionId
         currentTarget = target
+        let trace = beginAttachTiming(.wake)
+        let selection = selectionTiming
         attachGeneration += 1
         let generation = attachGeneration
         connectionState = .attaching
@@ -6145,6 +6338,7 @@ public final class FleetViewModel {
             let result = try await attacher.attach(
                 activeSessionId: activeSessionId,
                 resumeCursor: nil,
+                trace: trace,
                 onEvent: { frame in
                     eventCoalescer.enqueue(frame)
                 },
@@ -6159,6 +6353,7 @@ public final class FleetViewModel {
                 await result.handle.detach()
                 return
             }
+            trace?.beginLoad()
             activeHandle = result.handle
             rootFrameCoalescer = eventCoalescer
             conversation.load(snapshot: result.snapshot)
@@ -6173,16 +6368,19 @@ public final class FleetViewModel {
             connectionState = .attached
             reconcilePendingMessages(for: id)
             markEntrySeen(id)
+            recordInstalledConversation(trace, selection: selection)
             result.handle.startDeliveringEvents()
             await syncEffortAfterAttach(activeId: activeSessionId)
             if !rebirthEnabled || attachGeneration == generation {
                 await loadContextStats(for: id, activeSessionId: activeSessionId)
             }
             await loadHeartbeats()
+            trace?.end(.postAttach)
         } catch {
             // Do not abort the send if pre-send attach failed; the post-wake roster
             // refresh or user retry will attach cleanly.
             if attachGeneration == generation, currentTarget == target {
+                recordAttachFailure(error, trace: trace, selection: selection)
                 pendingEffortSync = nil
                 connectionState = .error(String(describing: error))
             }

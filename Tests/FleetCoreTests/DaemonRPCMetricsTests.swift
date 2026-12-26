@@ -658,17 +658,33 @@ private final class LoopbackHTTPTestServer: @unchecked Sendable {
     defer { failServer.stop() }
     let failMetrics = DaemonRPCMetrics()
     let failClient = DaemonClient(socketPath: failServer.socketPath, metrics: failMetrics)
-    try failClient.connect(timeout: 2)
+    let clock = ConversationTimingClock(after: { _, _ in })
+    let trace = AttachTrace(metrics: failMetrics, trigger: .selection, clock: clock)
+    trace.end(.queueWait)
+    try failClient.connect(timeout: 2, trace: trace)
     defer { failClient.disconnect() }
 
     do {
-        _ = try await failClient.attach(activeSessionId: "fake-1", timeout: 2)
+        _ = try await failClient.attach(activeSessionId: "fake-1", timeout: 2, trace: trace)
         Issue.record("expected snapshotFailed")
     } catch DaemonClient.ClientError.snapshotFailed {}
     let failSnap = failMetrics.snapshot()
     #expect(failSnap.dataPoint(operation: .attach, phase: .attachSnapshot, outcome: .snapshotFailed)?.count == 1)
     let encoded = OTLPMetricsEncoder.encode(failSnap)
-    #expect(encoded.range(of: Data("secret-error-text-must-not-leak".utf8)) == nil)
+    let attachMetric = "primefleet.attach.phase.duration"
+    let traced = try checkOTLP(encoded, gauge: false,
+                              histograms: ["rpc.client.call.duration", "primefleet.daemon.client.phase.duration"],
+                              conversation: [attachMetric])
+    let phases = try #require(traced[attachMetric])
+    #expect(Set(phases.compactMap { $0.attributes["primefleet.attach.phase"] })
+        == ["queue_wait", "socket_connect", "hello", "attach_response", "snapshot_stream", "total"])
+    for phase in ["snapshot_stream", "total"] {
+        #expect(phases.contains { $0.attributes["primefleet.attach.phase"] == phase
+            && $0.attributes["error.type"] == "snapshot_failed" && $0.count == 1 })
+    }
+    for forbidden in ["fake-1", "/tmp/fake-1.jsonl", "snap-fail", "secret-error-text-must-not-leak", failServer.socketPath] {
+        #expect(encoded.range(of: Data(forbidden.utf8)) == nil)
+    }
 }
 
 @Test func rpcMetricsRecordsUncachedDiscoveryOutcomes() async throws {
@@ -865,8 +881,15 @@ private actor InventorySessionLister: SessionLister {
     }
     #expect(sample.timeUnixNano == 1_797_000_000_000_000_000)
     #expect(await exporter.exportNow() == .retryableHTTPStatus(503, retryAfter: 90))
-    let gaugeOnlyRequest = try #require(transport.requests.first?.body)
-    try checkOTLP(gaugeOnlyRequest, gauge: true, histograms: [], gaugeTime: sample.timeUnixNano, expectZeros: true)
+    let selectionMetric = "primefleet.selection.phase.duration"
+    let firstRequest = try #require(transport.requests.first?.body)
+    let firstSelectionPoints = try checkOTLP(firstRequest, gauge: true, histograms: [],
+                                             gaugeTime: sample.timeUnixNano, expectZeros: true,
+                                             conversation: [selectionMetric])
+    let firstRoster = try #require(firstSelectionPoints[selectionMetric]?.first)
+    #expect(firstSelectionPoints[selectionMetric]?.count == 1)
+    #expect(firstRoster.count == 1)
+    #expect(firstRoster.attributes == ["primefleet.selection.phase": "first_roster", "primefleet.selection.start": "launch"])
 
     // A changed successful roster is applied to the UI, but sampling is not yet due.
     clock.advance(by: 59)
@@ -884,14 +907,18 @@ private actor InventorySessionLister: SessionLister {
     #expect(fallback.sessions.count == 1)
     #expect(metrics.snapshot().sidebarSample == sample)
     #expect(await exporter.exportNow() == .success)
-    #expect(transport.requests.last?.body == gaugeOnlyRequest)
+    let reexport = try #require(transport.requests.last?.body)
+    let reexportedSelectionPoints = try checkOTLP(reexport, gauge: true, histograms: [],
+                                                  gaugeTime: sample.timeUnixNano, expectZeros: true,
+                                                  conversation: [selectionMetric])
+    #expect(reexportedSelectionPoints == firstSelectionPoints)
 
     clock.advance(by: 90)
     metrics.record(operation: .list, phase: .rpc, outcome: .ok, durationSeconds: 0.02)
     #expect(metrics.snapshot().sidebarSample == nil)
     #expect(await exporter.exportNow() == .success)
     let histogramOnly = try #require(transport.requests.last?.body)
-    try checkOTLP(histogramOnly, gauge: false, histograms: ["rpc.client.call.duration"])
+    try checkOTLP(histogramOnly, gauge: false, histograms: ["rpc.client.call.duration"], conversation: [selectionMetric])
 
     await lister.setResult(.success([DaemonSessionInfo(activeSessionId: "fake-root", lifecycle: "draft")]))
     #expect(await vm.refreshNow().failure == nil)
@@ -899,7 +926,8 @@ private actor InventorySessionLister: SessionLister {
     #expect(metrics.snapshot().sidebarSample?.inventory[.sessions].visible == 1)
     #expect(await exporter.exportNow() == .success)
     let mixed = try #require(transport.requests.last?.body)
-    try checkOTLP(mixed, gauge: true, histograms: ["rpc.client.call.duration"], gaugeTime: 1_797_000_180_000_000_000)
+    try checkOTLP(mixed, gauge: true, histograms: ["rpc.client.call.duration"], gaugeTime: 1_797_000_180_000_000_000,
+                  conversation: [selectionMetric])
     #expect(await lister.calls == 5)
     #expect(transport.requests.count == 4)
 }
@@ -942,7 +970,8 @@ private actor InventorySessionLister: SessionLister {
     #expect(sample.inventory[.sessions].visible == 1)
     #expect(await metrics.exporter?.exportNow() == .success)
     let body = try #require(transport.requests.first?.body)
-    try checkOTLP(body, gauge: true, histograms: [], gaugeTime: sample.timeUnixNano)
+    try checkOTLP(body, gauge: true, histograms: [], gaugeTime: sample.timeUnixNano,
+                  conversation: ["primefleet.selection.phase.duration"])
     for forbidden in [
         "bot-alpha", "fake-custom-label", "fake-bot-active-id", "fake-bot-durable-id",
         "fake-session-active-id", "fake-session-durable-id", "fake-session-display-name",
@@ -1035,6 +1064,98 @@ private actor InventorySessionLister: SessionLister {
     #expect(okPoint2.sumSeconds > okPoint.sumSeconds)
     for i in 0..<19 {
         #expect(okPoint2.bucketCounts[i] >= okPoint.bucketCounts[i])
+    }
+}
+
+// MARK: - Conversation timing metrics
+
+@Test(arguments: ["primefleet.attach.phase.duration", "primefleet.selection.phase.duration", "primefleet.attach.slow"])
+func conversationMetricExportsOnItsOwn(_ name: String) async throws {
+    let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:4318/v1/metrics"))
+    let transport = StubOTLPTransport { _, _ in OTLPHTTPResponse(statusCode: 200) }
+    let clock = MutableClock(Date(timeIntervalSince1970: 1_797_000_000))
+    let metrics = DaemonRPCMetrics(endpoint: endpoint, transport: transport, now: clock.now)
+    let exporter = try #require(metrics.exporter)
+    #expect(metrics.snapshot().isEmpty)
+    #expect(await exporter.exportNow() == .skippedEmpty)
+
+    let expected: Set<OTLPConversationPoint>
+    switch name {
+    case "primefleet.attach.phase.duration":
+        metrics.recordAttach(phase: .socketConnect, trigger: .userRetry, round: .first, outcome: .connectFailed,
+                             seconds: 0.025)
+        metrics.recordAttach(phase: .socketConnect, trigger: .userRetry, round: .second, outcome: .ok, seconds: 0.25)
+        metrics.recordAttach(phase: .total, trigger: .userRetry, round: .first, outcome: .ok, seconds: 5.0)
+        metrics.recordAttach(phase: .total, trigger: .userRetry, outcome: .ok, seconds: 10.0)
+        expected = [
+            .init(attributes: ["primefleet.attach.phase": "socket_connect", "primefleet.attach.trigger": "user_retry",
+                               "primefleet.connect.round": "first", "error.type": "connect_failed"], count: 1,
+                  sumSeconds: 0.025),
+            .init(attributes: ["primefleet.attach.phase": "socket_connect", "primefleet.attach.trigger": "user_retry",
+                               "primefleet.connect.round": "second"], count: 1, sumSeconds: 0.25),
+            .init(attributes: ["primefleet.attach.phase": "total", "primefleet.attach.trigger": "user_retry"], count: 2,
+                  sumSeconds: 15),
+        ]
+        let point = try #require(metrics.snapshot().attachDataPoint(phase: .total, trigger: .userRetry, outcome: .ok))
+        #expect(point.bucketCounts[14] == 1)
+        #expect(point.bucketCounts[15] == 1)
+    case "primefleet.selection.phase.duration":
+        metrics.recordSelection(phase: .wake, start: .offline, result: .transcript, outcome: .ok, seconds: 2.5)
+        metrics.recordSelection(phase: .visibleTotal, start: .launch, result: .offlineIdle, outcome: .ok, seconds: 0.5)
+        metrics.recordSelection(phase: .liveTotal, start: .online, outcome: .cancelled, seconds: 0.25)
+        expected = [
+            .init(attributes: ["primefleet.selection.phase": "wake", "primefleet.selection.start": "offline"],
+                  count: 1, sumSeconds: 2.5),
+            .init(attributes: ["primefleet.selection.phase": "visible_total", "primefleet.selection.start": "launch",
+                               "primefleet.selection.result": "offline_idle"], count: 1, sumSeconds: 0.5),
+            .init(attributes: ["primefleet.selection.phase": "live_total", "primefleet.selection.start": "online",
+                               "error.type": "cancelled"], count: 1, sumSeconds: 0.25),
+        ]
+    default:
+        metrics.recordSlow(phase: .mainResume, trigger: .selection)
+        metrics.recordSlow(phase: .mainResume, trigger: .selection)
+        metrics.recordSlow(phase: .wake, trigger: .wake)
+        expected = [
+            .init(attributes: ["primefleet.attach.phase": "main_resume", "primefleet.attach.trigger": "selection"],
+                  count: 2),
+            .init(attributes: ["primefleet.attach.phase": "wake", "primefleet.attach.trigger": "wake"], count: 1),
+        ]
+    }
+
+    #expect(!metrics.snapshot().isEmpty)
+    #expect(await exporter.exportNow() == .success)
+    clock.advance(by: 60)
+    #expect(await exporter.exportNow() == .success)
+    #expect(transport.requests.count == 2)
+    for request in transport.requests {
+        let points = try checkOTLP(request.body, gauge: false, histograms: [], conversation: [name])
+        #expect(points == [name: expected])
+    }
+}
+
+@Test func attachTimingSeriesCardinalityIsBelowOneThousand() {
+    let metrics = DaemonRPCMetrics()
+    for phase in AttachPhase.allCases {
+        for trigger in AttachTrigger.allCases {
+            for round in [nil] + ConnectRound.allCases.map(Optional.some) {
+                for outcome in DaemonRPCMetrics.Outcome.allCases {
+                    metrics.recordAttach(phase: phase, trigger: trigger, round: round, outcome: outcome, seconds: 1)
+                }
+            }
+        }
+    }
+    let points = metrics.snapshot().attachDataPoints
+    #expect(points.count == 975) // (9 ordinary phases + 3 connect phases * 2 rounds) * 5 triggers * 13 outcomes
+    #expect(!points.contains { $0.key.phase == .wake })
+    for point in points {
+        switch point.key.phase {
+        case .discovery, .socketConnect, .hello:
+            #expect(point.key.round != nil)
+            #expect(point.count == 1)
+        default:
+            #expect(point.key.round == nil)
+            #expect(point.count == 3)
+        }
     }
 }
 
@@ -1182,7 +1303,8 @@ private actor InventorySessionLister: SessionLister {
     defaults.set("http://localhost:\(receiver.port)/v1/metrics", forKey: DaemonRPCMetrics.endpointDefaultsKey)
     #expect(try await refreshAndFlush() == off)
     let body = try #require(receiver.requests.first?.body)
-    try checkOTLP(body, gauge: true, histograms: Set(["rpc.client.call.duration", "primefleet.daemon.client.phase.duration"]))
+    try checkOTLP(body, gauge: true, histograms: ["rpc.client.call.duration", "primefleet.daemon.client.phase.duration"],
+                  conversation: ["primefleet.selection.phase.duration"])
     #expect(receiver.requests.count == 1)
 
     // Exercise the same fixture factory used by the app, not the production factory's demo flag.

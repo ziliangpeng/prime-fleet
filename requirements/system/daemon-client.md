@@ -7,7 +7,7 @@ and polite detach.
 |---|---|
 | Parent | [system](../system.md) |
 | Subpages | None |
-| Code | `FleetCore`: `Daemon/` (`DaemonClient`, `DaemonDiscovery`) |
+| Code | `FleetCore`: `Daemon/` (`DaemonClient`, `DaemonDiscovery`, `ChildProcessRunner`) |
 
 ## 1. Purpose and boundaries
 
@@ -40,6 +40,20 @@ and polite detach.
 ### Discovery and caching
 
 - Discover the daemon's public local socket through `prime-agent status --json`.
+- One discovery has a 10 s awake-monotonic deadline between resolving the executable and receiving
+  complete output. Parsing at most 1 MiB of combined stdout and stderr is outside the deadline.
+  The caller gets a timeout even if launch is still blocked; cleanup never holds up the caller or quit.
+  This bounds each discovery, not a whole connection (socket recovery can discover twice).
+- Launch with `posix_spawn`, null stdin, only standard descriptors passed to the child, and a reset
+  signal mask and dispositions. A single owner queue exclusively launches, drains, signals and reaps
+  this child, never the daemon or any process group. It checks `waitpid` before signalling and can
+  never signal a reaped child. On abort, close the pipes, send TERM and send KILL after 1 s if the
+  child remains. A late launch after timeout still follows this cleanup.
+- Output is not complete until the child exits. At exit, drain the nonblocking pipes only until EOF
+  or no bytes are available, even when a descendant still holds the pipes. Each reader has one
+  closure path. More than 1 MiB of combined output is a bad report; launch or abnormal exit fails.
+- On discovery timeout the roster retains last-good rows and reports daemon unreachability. An
+  attach reports the error with Retry. See [OTLP metrics](diagnostics/otlp-metrics.md) for timing.
 - All production app connections share `DaemonDiscovery`'s thread-safe, process-wide cache, keyed
   by resolved CLI executable path.
 - Reuse a cached path only while its socket file exists.
