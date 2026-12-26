@@ -890,30 +890,36 @@ private struct FakeSendError: Error, CustomStringConvertible {
 
 // MARK: - Independent per-tab VM state & actions across B/S/L/C
 
-@Test @MainActor func perTabPinOrderSortSelectionShortcutsAndSendTimesStayIndependentAcrossReload() async throws {
+@Test @MainActor func perTabPinOrderLockSelectionShortcutsAndSendTimesStayIndependentAcrossReload() async throws {
     let dir = makeTempDir("pf-bslc-pertab")
     defer { try? FileManager.default.removeItem(at: dir) }
 
     let t1 = isoDate("2026-01-01T00:01:00Z")
     let t2 = isoDate("2026-01-01T00:02:00Z")
     let t3 = isoDate("2026-01-01T00:03:00Z")
+    let t4 = isoDate("2026-01-01T00:04:00Z")
     let sentTime = isoDate("2026-01-01T00:10:00Z")
 
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-b1", "sessionId": "s-b1", "status": "active"},
+        {"name": "bot-b2", "sessionId": "s-b2", "status": "active"},
         {"name": "bot-l1", "sessionId": "s-l1", "status": "active", "labels": ["long-running"]},
         {"name": "bot-l2", "sessionId": "s-l2", "status": "active", "labels": ["long-running"]},
         {"name": "bot-c1", "sessionId": "s-c1", "status": "active", "labels": ["cron"]},
         {"name": "bot-c2", "sessionId": "s-c2", "status": "active", "labels": ["cron"]}
     """#)
-    let lister = StaticSessionLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "w-b1", sessionId: "s-b1", hasLiveWorker: true, lastActivityAt: t1),
-        DaemonSessionInfo(activeSessionId: "w-s1", sessionId: "s-plain1", name: "plain-1", hasLiveWorker: true, lastActivityAt: t2),
-        DaemonSessionInfo(activeSessionId: "w-l1", sessionId: "s-l1", hasLiveWorker: true, lastActivityAt: t1),
-        DaemonSessionInfo(activeSessionId: "w-l2", sessionId: "s-l2", hasLiveWorker: true, lastActivityAt: t3),
-        DaemonSessionInfo(activeSessionId: "w-c1", sessionId: "s-c1", hasLiveWorker: true, lastActivityAt: t2),
-        DaemonSessionInfo(activeSessionId: "w-c2", sessionId: "s-c2", hasLiveWorker: true, lastActivityAt: t1),
-    ])
+    func sessions(b1Activity: Date, b2Activity: Date, l1Activity: Date) -> [DaemonSessionInfo] {
+        [
+            DaemonSessionInfo(activeSessionId: "w-b1", sessionId: "s-b1", hasLiveWorker: true, lastActivityAt: b1Activity),
+            DaemonSessionInfo(activeSessionId: "w-b2", sessionId: "s-b2", hasLiveWorker: true, lastActivityAt: b2Activity),
+            DaemonSessionInfo(activeSessionId: "w-s1", sessionId: "s-plain1", name: "plain-1", hasLiveWorker: true, lastActivityAt: t2),
+            DaemonSessionInfo(activeSessionId: "w-l1", sessionId: "s-l1", hasLiveWorker: true, lastActivityAt: l1Activity),
+            DaemonSessionInfo(activeSessionId: "w-l2", sessionId: "s-l2", hasLiveWorker: true, lastActivityAt: t3),
+            DaemonSessionInfo(activeSessionId: "w-c1", sessionId: "s-c1", hasLiveWorker: true, lastActivityAt: t2),
+            DaemonSessionInfo(activeSessionId: "w-c2", sessionId: "s-c2", hasLiveWorker: true, lastActivityAt: t1),
+        ]
+    }
+    let lister = StaticSessionLister(sessions: sessions(b1Activity: t1, b2Activity: t2, l1Activity: t1))
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
     let sender = ControlledSender()
 
@@ -926,36 +932,49 @@ private struct FakeSendError: Error, CustomStringConvertible {
     )
     await vm.refreshNow()
 
-    // B stays unpinned; Sessions menu noun is "Session".
-    #expect(vm.pinnedEntries.isEmpty)
+    #expect(vm.isPinnedOrderLocked)
+    vm.pin("bot-b1")
+    vm.pin("bot-b2")
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-b1", "bot-b2"])
+    vm.select(atSidebarIndex: 0)
+    vm.togglePinnedOrderLock(for: .bots)
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-b2", "bot-b1"])
+    #expect(vm.selectedKey == "bot-b1")
+
     vm.setVisibleList(.sessions)
+    #expect(vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.isEmpty)
     #expect(vm.goToMenuTitle(position: 1) == "Go to Session 1 — plain-1")
 
-    // L: pin both rows, reorder manually, then sort pinned by lastActivityAt (t3 > t1).
     vm.setVisibleList(.longRunning)
+    #expect(vm.isPinnedOrderLocked)
     #expect(vm.goToMenuTitle(position: 1).hasPrefix("Go to Bot 1 —"))
     vm.pin("bot-l1")
     vm.pin("bot-l2")
     #expect(vm.pinnedEntries.map(\.key) == ["bot-l1", "bot-l2"])
-    #expect(vm.shortcutNumber(for: vm.pinnedEntries[0]) == 1)
-    #expect(vm.shortcutNumber(for: vm.pinnedEntries[1]) == 2)
+    #expect(vm.pinnedEntries.map { vm.shortcutNumber(for: $0) } == [1, 2])
 
     vm.movePinned(fromOffsets: IndexSet(integer: 1), toOffset: 0)
     #expect(vm.pinnedEntries.map(\.key) == ["bot-l2", "bot-l1"])
-
-    // Move back, then test sortPinnedByLastActivity (newest t3 first -> bot-l2, bot-l1).
     vm.movePinned(fromOffsets: IndexSet(integer: 1), toOffset: 0)
     #expect(vm.pinnedEntries.map(\.key) == ["bot-l1", "bot-l2"])
-    vm.sortPinnedByLastActivity()
-    #expect(vm.pinnedEntries.map(\.key) == ["bot-l2", "bot-l1"])
 
+    vm.togglePinnedOrderLock(for: .longRunning)
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-l2", "bot-l1"])
     vm.select(atSidebarIndex: 1)
+    #expect(vm.selectedKey == "bot-l1")
+    vm.togglePinnedOrderLock(for: .longRunning)
+    #expect(vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-l2", "bot-l1"])
     #expect(vm.selectedKey == "bot-l1")
     vm.setDraft("ping long", for: "bot-l1")
     await vm.sendMessage(for: "bot-l1")
 
     // C: independent pin, unpin, selection, and shortcut indexing.
     vm.setVisibleList(.cron)
+    #expect(vm.isPinnedOrderLocked)
     #expect(vm.pinnedEntries.isEmpty)
     #expect(vm.goToMenuTitle(position: 1).hasPrefix("Go to Bot 1 —"))
     vm.pin("bot-c2")
@@ -965,34 +984,66 @@ private struct FakeSendError: Error, CustomStringConvertible {
     vm.unpin("bot-c2")
     #expect(vm.pinnedEntries.isEmpty)
     vm.pin("bot-c1")
+
+    // Both hidden tabs get newer activity, but only the unlocked one reorders.
+    lister.setSessions(sessions(b1Activity: t4, b2Activity: t2, l1Activity: t4))
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-b1", "bot-b2"])
+    #expect(vm.selectedKey == "bot-b1")
+    vm.setVisibleList(.longRunning)
+    #expect(vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-l2", "bot-l1"])
+    #expect(vm.selectedKey == "bot-l1")
+    vm.setVisibleList(.cron)
+    #expect(vm.selectedKey == "bot-c1")
     vm.stop()
 
-    // Reload into a fresh FleetViewModel and verify zero cross-tab leakage.
     let persisted = store.load()
-    #expect(persisted.listState(.bots).pinned.isEmpty)
+    let bots = persisted.listState(.bots)
+    #expect(!bots.pinnedOrderLocked)
+    #expect(bots.pinned == ["bot-b1", "bot-b2"])
+    #expect(bots.selected == "bot-b1")
+    #expect(bots.lastSentAt["bot-l1"] == nil)
+    #expect(persisted.sessionsList.pinnedOrderLocked)
     #expect(persisted.sessionsList.pinned.isEmpty)
+    #expect(persisted.sessionsList.selected == "s-plain1")
+    #expect(persisted.longRunningList.pinnedOrderLocked)
     #expect(persisted.longRunningList.pinned == ["bot-l2", "bot-l1"])
     #expect(persisted.longRunningList.selected == "bot-l1")
     #expect(persisted.longRunningList.lastSentAt["bot-l1"] == sentTime)
-    #expect(persisted.listState(.bots).lastSentAt["bot-l1"] == nil)
+    #expect(persisted.cronList.pinnedOrderLocked)
     #expect(persisted.cronList.pinned == ["bot-c1"])
     #expect(persisted.cronList.selected == "bot-c1")
 
+    // Fresh roster puts B's displayed order at odds with its saved manual order.
+    lister.setSessions(sessions(b1Activity: t4, b2Activity: t4.addingTimeInterval(60), l1Activity: t4))
     let reloaded = FleetViewModel(
         store: store,
         rosterService: RosterService(fleetFile: fleetFile, lister: lister),
         attacher: NoopAttacher(),
-        sender: sender
+        sender: sender,
+        now: { sentTime }
     )
     defer { reloaded.stop() }
     await reloaded.refreshNow()
     #expect(reloaded.visibleList == .cron)
-    #expect(reloaded.pinnedEntries.map(\.key) == ["bot-c1"])
+    #expect(reloaded.isPinnedOrderLocked)
+    #expect(reloaded.visibleEntries.map(\.key) == ["bot-c1", "bot-c2"])
+    #expect(reloaded.selectedKey == "bot-c1")
     reloaded.setVisibleList(.longRunning)
+    #expect(reloaded.isPinnedOrderLocked)
     #expect(reloaded.pinnedEntries.map(\.key) == ["bot-l2", "bot-l1"])
     #expect(reloaded.selectedKey == "bot-l1")
+    reloaded.setVisibleList(.sessions)
+    #expect(reloaded.isPinnedOrderLocked)
+    #expect(reloaded.visibleEntries.map(\.key) == ["s-plain1"])
+    #expect(reloaded.selectedKey == "s-plain1")
     reloaded.setVisibleList(.bots)
-    #expect(reloaded.pinnedEntries.isEmpty)
+    #expect(!reloaded.isPinnedOrderLocked)
+    #expect(reloaded.pinnedEntries.map(\.key) == ["bot-b2", "bot-b1"])
+    #expect(reloaded.selectedKey == "bot-b1")
 }
 
 // MARK: - End-to-end rename migration via FleetViewModel on L and C

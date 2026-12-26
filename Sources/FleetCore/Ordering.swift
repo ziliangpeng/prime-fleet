@@ -38,6 +38,7 @@ public enum SendMode: String, Codable, Sendable {
 /// sessions by session id, so the two lists never read each other's records.
 public struct SidebarListState: Equatable, Sendable {
     public var pinned: [String]
+    public var pinnedOrderLocked: Bool
     public var lastSentAt: [String: Date]
     public var lastSeenAt: [String: Date]
     public var selected: String?
@@ -46,15 +47,17 @@ public struct SidebarListState: Equatable, Sendable {
         pinned: [String] = [],
         lastSentAt: [String: Date] = [:],
         lastSeenAt: [String: Date] = [:],
-        selected: String? = nil
+        selected: String? = nil,
+        pinnedOrderLocked: Bool = true
     ) {
         self.pinned = pinned
+        self.pinnedOrderLocked = pinnedOrderLocked
         self.lastSentAt = lastSentAt
         self.lastSeenAt = lastSeenAt
         self.selected = selected
     }
 
-    /// Pins a row; a newly pinned row goes to the end of Pinned (requirements/ui/sidebar.md).
+    /// Appends a pin to the saved manual order (requirements/ui/sidebar.md).
     public mutating func pin(_ key: String) {
         guard !pinned.contains(key) else { return }
         pinned.append(key)
@@ -106,17 +109,29 @@ public struct SidebarListState: Equatable, Sendable {
 }
 
 extension SidebarListState: Codable {
-    /// Tolerates missing keys (the file is user-editable) but stays strict about wrong types.
+    /// A missing or malformed lock preference means locked. Other keys retain their existing types.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         pinned = try c.decodeIfPresent([String].self, forKey: .pinned) ?? []
         lastSentAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSentAt) ?? [:]
         lastSeenAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSeenAt) ?? [:]
         selected = try c.decodeIfPresent(String.self, forKey: .selected)
+        pinnedOrderLocked = (try? c.decodeIfPresent(Bool.self, forKey: .pinnedOrderLocked)) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(pinned, forKey: .pinned)
+        try c.encode(lastSentAt, forKey: .lastSentAt)
+        try c.encode(lastSeenAt, forKey: .lastSeenAt)
+        try c.encodeIfPresent(selected, forKey: .selected)
+        if !pinnedOrderLocked {
+            try c.encode(false, forKey: .pinnedOrderLocked)
+        }
     }
 
     enum CodingKeys: String, CodingKey {
-        case pinned, lastSentAt, lastSeenAt, selected
+        case pinned, lastSentAt, lastSeenAt, selected, pinnedOrderLocked
     }
 }
 
@@ -163,8 +178,9 @@ public struct AppState: Equatable, Sendable {
     public static let currentVersion = 2
 
     public var version: Int
-    /// Pinned bots in the user's display order (legacy bots-list field).
+    /// Pinned bots in saved manual order (legacy bots-list field).
     public var pinned: [String]
+    public var pinnedOrderLocked: Bool
     /// Time of the last successful send from this app, per bot name.
     public var lastSentAt: [String: Date]
     /// Time the user last viewed the bot, per bot name.
@@ -228,6 +244,7 @@ public struct AppState: Equatable, Sendable {
         lastSentAt: [String: Date] = [:],
         lastSeenAt: [String: Date] = [:],
         selected: String? = nil,
+        pinnedOrderLocked: Bool = true,
         wakePrompt: String? = nil,
         sessionsList: SidebarListState = SidebarListState(),
         longRunningList: SidebarListState = SidebarListState(),
@@ -245,6 +262,7 @@ public struct AppState: Equatable, Sendable {
     ) {
         self.version = version
         self.pinned = pinned
+        self.pinnedOrderLocked = pinnedOrderLocked
         self.lastSentAt = lastSentAt
         self.lastSeenAt = lastSeenAt
         self.selected = selected
@@ -299,12 +317,14 @@ extension AppState: Codable {
             lastSentAt = bots.lastSentAt
             lastSeenAt = bots.lastSeenAt
             selected = bots.selected
+            pinnedOrderLocked = bots.pinnedOrderLocked
         } else {
             // Legacy flat Bots-list fields (state version 1).
             pinned = try c.decodeIfPresent([String].self, forKey: .pinned) ?? []
             lastSentAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSentAt) ?? [:]
             lastSeenAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSeenAt) ?? [:]
             selected = try c.decodeIfPresent(String.self, forKey: .selected)
+            pinnedOrderLocked = true
         }
         wakePrompt = try c.decodeIfPresent(String.self, forKey: .wakePrompt)
         sessionsList = try c.decodeIfPresent(SidebarListState.self, forKey: .sessionsList)
@@ -344,10 +364,7 @@ extension AppState: Codable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(Self.currentVersion, forKey: .version)
         try c.encodeIfPresent(wakePrompt, forKey: .wakePrompt)
-        try c.encode(
-            SidebarListState(pinned: pinned, lastSentAt: lastSentAt, lastSeenAt: lastSeenAt, selected: selected),
-            forKey: .botsList
-        )
+        try c.encode(listState(.bots), forKey: .botsList)
         try c.encode(sessionsList, forKey: .sessionsList)
         if longRunningList != SidebarListState() {
             try c.encode(longRunningList, forKey: .longRunningList)
@@ -432,7 +449,8 @@ public extension AppState {
         switch list {
         case .bots:
             return SidebarListState(
-                pinned: pinned, lastSentAt: lastSentAt, lastSeenAt: lastSeenAt, selected: selected
+                pinned: pinned, lastSentAt: lastSentAt, lastSeenAt: lastSeenAt,
+                selected: selected, pinnedOrderLocked: pinnedOrderLocked
             )
         case .sessions:
             return sessionsList
@@ -451,6 +469,7 @@ public extension AppState {
             lastSentAt = state.lastSentAt
             lastSeenAt = state.lastSeenAt
             selected = state.selected
+            pinnedOrderLocked = state.pinnedOrderLocked
         case .sessions:
             sessionsList = state
         case .longRunning:
@@ -460,7 +479,7 @@ public extension AppState {
         }
     }
 
-    /// Pins a bot; a newly pinned bot goes to the end of Pinned (requirements/ui/sidebar.md).
+    /// Appends a bot pin to the saved manual order (requirements/ui/sidebar.md).
     mutating func pin(_ name: String) {
         var list = listState(.bots)
         list.pin(name)
@@ -507,17 +526,16 @@ public extension AppState {
     }
 }
 
-/// One-time rewrite of the pinned keys. Keys with no matching visible row
-/// follow the sorted rows in their original order.
-func pinnedKeysByLastActivity(_ keys: [String], in entries: [SidebarEntry]) -> [String] {
-    let byKey = sidebarEntriesByKey(entries)
-    let visible = keys.compactMap { byKey[$0] }
-    guard visible.count >= 2 else { return keys }
-    return visible.sorted(by: hasNewerActivity).map(\.key) + keys.filter { byKey[$0] == nil }
+/// Replaces the visible slots with a permutation of their keys, leaving absent slots in place.
+func pinnedKeysReplacingVisibleOrder(_ keys: [String], with visible: [String]) -> [String] {
+    let visibleKeys = Set(visible)
+    var nextVisible = visible.makeIterator()
+    return keys.map { key in
+        visibleKeys.contains(key) ? (nextVisible.next() ?? key) : key
+    }
 }
 
-/// Pure ordering function (requirements/ui/sidebar.md), shared by both lists (#24): Pinned in user
-/// order, then Recent by the last activity shown on each row.
+/// Pure ordering shared by all tabs: Pinned in manual or activity order, then Recent by activity.
 public func orderSidebar(_ entries: [SidebarEntry], state: SidebarListState) -> SidebarSections {
     let byKey = sidebarEntriesByKey(entries)
     let pinned = state.pinned.compactMap { byKey[$0] }
@@ -525,7 +543,10 @@ public func orderSidebar(_ entries: [SidebarEntry], state: SidebarListState) -> 
     let recent = entries
         .filter { !pinnedKeys.contains($0.key) }
         .sorted(by: hasNewerActivity)
-    return SidebarSections(pinned: pinned, recent: recent)
+    return SidebarSections(
+        pinned: state.pinnedOrderLocked ? pinned : pinned.sorted(by: hasNewerActivity),
+        recent: recent
+    )
 }
 
 private func sidebarEntriesByKey(_ entries: [SidebarEntry]) -> [String: SidebarEntry] {

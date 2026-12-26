@@ -16,7 +16,8 @@ guarantees.
 - Does not own: `state.json` file path and `$PRIME_FLEET_STATE` override → [platform](platform.md);
   identity keys and rename migration semantics → [identity](identity.md); unread/seen semantics →
   [roster](roster.md); Effort keys' business rules → [agent-effort](agent-effort.md); voice config
-  rules → [voice](voice.md); side-question layout rules → [side-questions](side-questions.md).
+  rules → [voice](voice.md); side-question layout rules → [side-questions](side-questions.md);
+  pinned ordering and lock interactions → [Sidebar](../ui/sidebar.md).
 
 ## 2. Model
 
@@ -29,7 +30,8 @@ Example version 2 document:
     "pinned": ["bot-alpha", "bot-beta"],
     "lastSentAt": { "bot-alpha": "2026-01-01T00:00:00Z" },
     "lastSeenAt": { "bot-beta": "2026-01-01T00:00:00Z" },
-    "selected": "bot-alpha"
+    "selected": "bot-alpha",
+    "pinnedOrderLocked": false
   },
   "sessions": {
     "pinned": ["session-42"],
@@ -49,10 +51,10 @@ Example version 2 document:
 | Key | Type | Default | Owner |
 |---|---|---|---|
 | `version` | integer | `2` | This page |
-| `bots` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Empty lists/maps, `selected: null` | This page; pins and timestamps use bot names. `selected` is a bot name or the durable ID of a session shown in Bots ([identity](identity.md), [Sidebar](../ui/sidebar.md)). |
-| `sessions` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Empty lists/maps, `selected: null` | This page; keyed by durable session ID ([identity](identity.md)) |
-| `longRunning` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`, optional) | Empty lists/maps, `selected: null` (omitted when empty) | This page; keyed by bot name ([identity](identity.md)) |
-| `cron` | object (`pinned`, `lastSentAt`, `lastSeenAt`, `selected`, optional) | Empty lists/maps, `selected: null` (omitted when empty) | This page; keyed by bot name ([identity](identity.md)) |
+| `bots` | [Tab object](#tab-object) | Empty lists/maps, `selected: null` | This page; pins and timestamps use bot names. `selected` is a bot name or the durable ID of a session shown in Bots ([identity](identity.md), [Sidebar](../ui/sidebar.md)). |
+| `sessions` | [Tab object](#tab-object) | Empty lists/maps, `selected: null` | This page; keyed by durable session ID ([identity](identity.md)) |
+| `longRunning` | [Tab object](#tab-object) (optional) | Empty lists/maps, `selected: null` | This page; keyed by bot name ([identity](identity.md)) |
+| `cron` | [Tab object](#tab-object) (optional) | Empty lists/maps, `selected: null` | This page; keyed by bot name ([identity](identity.md)) |
 | `botsSessions` | array of durable session IDs (optional) | `[]` (omitted when empty) | This page; [Sidebar](../ui/sidebar.md) owns membership rules |
 | `sidebarList` | `"bots"` \| `"sessions"` \| `"longRunning"` \| `"cron"` | `"bots"` | This page ([ui/sidebar.md](../ui/sidebar.md)) |
 | `sidebarVisible` | boolean | `true` | This page ([ui](../ui.md)) |
@@ -64,25 +66,43 @@ Example version 2 document:
 | `voiceClipsDirectory`, `voiceInput` | string / object | `voice-clips/` next to `state.json` / unset | [voice](voice.md) |
 | `voiceClipsMaxCount` | integer (optional) | Unset (active in shipped code until Target T3 ships) | [voice](voice.md) |
 
+### Tab object
+
+Each tab object contains `pinned`, `lastSentAt`, `lastSeenAt`, optional `selected`, and this shared optional key:
+
+| Key | Type | Default | Encoding |
+|---|---|---|---|
+| `pinnedOrderLocked` | boolean (optional, nested in the tab only) | `true` (locked) when absent, `null`, or the wrong type | Write `false` for unlocked; omit when locked. |
+
+Omit `longRunning` and `cron` when all their fields are at their defaults. An unlocked tab is nondefault and its object is written even when it has no pins, timestamps, or selection. `bots` and `sessions` are written even at defaults. The lock key does not change other tab fields' types or encoding.
+
 ## 3. States and transitions
 
 | File state on load | Behaviour |
 |---|---|
 | Missing or corrupt `state.json` | Load empty default state; never crash. |
-| Version 1 (flat top-level `pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Read into the `bots` list without losing data; first save rewrites in the unified version 2 object form. |
-| Version 2 with missing optional fields | Apply safe defaults so older files (such as pre-Sessions files) continue to work. |
+| Version 1 (flat top-level `pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Read into the `bots` list without losing data and use the [tab default](#tab-object) for its lock mode; the usual first save rewrites in the unified version 2 object form. |
+| Version 2 with missing optional fields | Apply safe defaults. Older version 2 files, including files without `longRunning` or `cron`, keep their existing state and use the [tab default](#tab-object) wherever the lock key is absent. No migration write is needed just to add the lock mode. |
+
+Rollback is supported to the immediately preceding version 2 schema: the four-tab schema that understands all existing fields except the lock mode.
+
+| Rollback action | Behaviour |
+|---|---|
+| Older build reads the file | Ignores the extra nested key and shows the saved manual order. Reading alone does not remove the key. |
+| Older build saves the file | Drops the lock key, including on an automatic selection or seen-state save. On re-upgrade, the mode uses the [tab default](#tab-object); the older build's supported state remains usable. |
+
+Earlier schemas are not covered even if they also use version 2. A Bots/Sessions-only reader may reject `longRunning` or `cron` as the active tab and load empty state. Its writer can drop the Long Running and Cron objects even when it accepts the active tab. The future-version backup does not protect saves between schemas with the same version number.
 
 ## 4. Interactions and contracts
 
-- All four sidebar tabs (`bots`, `sessions`, `longRunning`, `cron`) use the same object structure (`pinned`, `lastSentAt`,
-  `lastSeenAt`, `selected`).
-- Pins, manual pinned order, send times, `sidebarList`, and `sidebarVisible` persist across app
-  restarts.
+- Pins, manual pinned order, the per-tab lock mode, send times, `sidebarList`, and `sidebarVisible` persist across app restarts.
+- A mode change and any saved-order change it makes are written together in one atomic save via the existing `StateStore.save` path. [Sidebar](../ui/sidebar.md) owns the visible order and the interactions that commit it.
 - `archivedSessionKeys` stores archived roots by durable identity, newest first.
 
 ## 5. Edge cases and invariants
 
 - All writes to `state.json` are atomic.
+- Activity-only changes to the displayed order add no state-file writes; existing writes for other state are unchanged.
 - A missing or corrupt `state.json` degrades to empty state without crashing.
 - Optional fields always have safe defaults.
 

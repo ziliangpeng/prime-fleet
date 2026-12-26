@@ -744,6 +744,8 @@ public final class FleetViewModel {
         sectionsByList[visibleList]?.pinned ?? []
     }
 
+    public var isPinnedOrderLocked: Bool { state.listState(visibleList).pinnedOrderLocked }
+
     /// Recent rows of the visible list (requirements/ui/sidebar.md).
     public var recentEntries: [SidebarEntry] {
         sectionsByList[visibleList]?.recent ?? []
@@ -1236,7 +1238,7 @@ public final class FleetViewModel {
         syncAttachmentForSelection(forceReconnect: false)
     }
 
-    /// Pin a row of the visible list (appends to the end of Pinned and persists; requirements/ui/sidebar.md).
+    /// Pin a row of the visible list and persist its membership (requirements/ui/sidebar.md).
     public func pin(_ key: String) {
         guard let entry = presentedEntry(forKey: key, in: visibleList), canPin(entry) else { return }
         mutateVisibleListState { $0.pin(key) }
@@ -1266,9 +1268,9 @@ public final class FleetViewModel {
     /// Drag-reorder within the visible Pinned section, preserving any retired
     /// keys in the list's pinned records (requirements/ui/sidebar.md; requirements/system/persistence.md).
     public func movePinned(fromOffsets source: IndexSet, toOffset destination: Int) {
-        let list = visibleList
-        var visible = pinnedEntries.map(\.key)
-        guard !visible.isEmpty, !source.isEmpty else { return }
+        let currentOrder = pinnedEntries.map(\.key)
+        guard currentOrder.count >= 2, !source.isEmpty else { return }
+        var visible = currentOrder
         let sortedSource = source.sorted().filter { visible.indices.contains($0) }
         guard !sortedSource.isEmpty else { return }
 
@@ -1283,31 +1285,24 @@ public final class FleetViewModel {
         let clamped = min(max(adjustedDestination, 0), visible.count)
         visible.insert(contentsOf: moving, at: clamped)
 
-        var listState = state.listState(list)
-        let visibleSet = Set(visible)
-        var nextVisible = visible.makeIterator()
-        var updatedPinned: [String] = []
-        updatedPinned.reserveCapacity(listState.pinned.count)
-        for key in listState.pinned {
-            if visibleSet.contains(key), let replacement = nextVisible.next() {
-                updatedPinned.append(replacement)
-            } else {
-                updatedPinned.append(key)
-            }
+        guard visible != currentOrder else { return }
+        mutateVisibleListState {
+            $0.pinned = pinnedKeysReplacingVisibleOrder($0.pinned, with: visible)
+            $0.pinnedOrderLocked = true
         }
-
-        guard updatedPinned != listState.pinned else { return }
-        listState.pinned = updatedPinned
-        state.updateList(list, with: listState)
-        persistState()
-        recomputeSections(list)
     }
 
-    /// Replaces the visible list's manual pinned order with a snapshot of
-    /// its current activity order (requirements/ui/sidebar.md). Later activity leaves the order alone.
-    public func sortPinnedByLastActivity() {
-        let entries = pinnedEntries
-        mutateVisibleListState { $0.pinned = pinnedKeysByLastActivity($0.pinned, in: entries) }
+    /// Unlocks activity ordering or locks the currently displayed order (requirements/ui/sidebar.md).
+    public func togglePinnedOrderLock(for list: SidebarListKind) {
+        guard list == visibleList else { return }
+        let visible = pinnedEntries.map(\.key)
+        guard visible.count >= 2 else { return }
+        mutateVisibleListState {
+            if !$0.pinnedOrderLocked {
+                $0.pinned = pinnedKeysReplacingVisibleOrder($0.pinned, with: visible)
+            }
+            $0.pinnedOrderLocked.toggle()
+        }
     }
 
     private func mutateVisibleListState(_ mutate: (inout SidebarListState) -> Void) {

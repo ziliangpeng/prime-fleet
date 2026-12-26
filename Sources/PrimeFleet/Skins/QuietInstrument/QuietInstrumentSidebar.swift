@@ -22,7 +22,7 @@ struct QuietInstrumentSidebarView: View {
     @State private var isRetiredExpanded = false
     @State private var isArchivedExpanded = false
     /// The pinned row a drag currently hovers (the reorder target).
-    @State private var dragOverKey: String?
+    @State private var dragOverID: SidebarEntryID?
 
     /// The selected row's index for arrow-key navigation, or `-1` if none.
     private var selectedRowIndex: Int {
@@ -119,7 +119,8 @@ struct QuietInstrumentSidebarView: View {
     // MARK: - List
 
     private var listBody: some View {
-        ZStack {
+        let list = viewModel.visibleList
+        return ZStack {
             if viewModel.hasLoadedRoster && !hasVisibleRows {
                 emptyState
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -129,9 +130,9 @@ struct QuietInstrumentSidebarView: View {
                         TimelineView(.periodic(from: .now, by: 30)) { timeline in
                             VStack(alignment: .leading, spacing: 0) {
                                 if !viewModel.pinnedEntries.isEmpty {
-                                    sectionHeader("Pinned", isPinned: true)
+                                    sectionHeader("Pinned", pinnedList: list)
                                     VStack(spacing: 0) {
-                                        ForEach(viewModel.pinnedEntries, id: \.key) { entry in
+                                        ForEach(viewModel.pinnedEntries, id: \.listID) { entry in
                                             row(entry, now: timeline.date)
                                         }
                                     }
@@ -166,6 +167,7 @@ struct QuietInstrumentSidebarView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .focusable(true)
         .focused(context.sidebarFocus, equals: .sidebar)
+        .onChange(of: list) { _, _ in dragOverID = nil }
         .focusEffectDisabled()
         // Left / Right switch the visible list while the sidebar owns
         // keyboard focus (Classic's issue #26 rule); Up / Down move the
@@ -200,13 +202,15 @@ struct QuietInstrumentSidebarView: View {
     }
 
     /// A section label: 11 pt semibold ink-3.
-    private func sectionHeader(_ title: String, isPinned: Bool = false) -> some View {
+    private func sectionHeader(_ title: String, pinnedList: SidebarListKind? = nil) -> some View {
         HStack(spacing: 4) {
             Text(title)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(QuietInstrumentPalette.ink3)
-            if isPinned, viewModel.pinnedEntries.count >= 2 {
-                PinnedSortButton(ink: QuietInstrumentPalette.ink3, action: viewModel.sortPinnedByLastActivity)
+            if let pinnedList, viewModel.pinnedEntries.count >= 2 {
+                PinnedLockButton(ink: QuietInstrumentPalette.ink3, isLocked: viewModel.isPinnedOrderLocked) {
+                    viewModel.togglePinnedOrderLock(for: pinnedList)
+                }
             }
         }
         .padding(.horizontal, 8)
@@ -222,14 +226,15 @@ struct QuietInstrumentSidebarView: View {
     /// / archive action, and the Cmd+1…9 badge while Command is held.
     /// Pinned rows drag to reorder inside the Pinned wash (issue #159).
     private func row(_ entry: SidebarEntry, now: Date) -> some View {
-        QuietSidebarRow(
+        let isPinned = viewModel.isPinned(entry.key)
+        return QuietSidebarRow(
             entry: entry,
             isSelected: viewModel.selectedKey == entry.key,
             isWorking: viewModel.isWorking(entry),
             statusTint: viewModel.rowStatusTint(for: entry),
             isUnread: viewModel.isUnread(entry.key),
             hasSubagentFailure: viewModel.hasUnopenedSubagentFailure(entry.key),
-            isPinned: viewModel.isPinned(entry.key),
+            isPinned: isPinned,
             showsBotsBadge: viewModel.showsBotsBadge(entry),
             lastActivityText: entry.lastActivityAt.map { RelativeTime.format($0, relativeTo: now) },
             shortcutNumber: context.commandKeyMonitor.isCommandHeld
@@ -246,15 +251,19 @@ struct QuietInstrumentSidebarView: View {
             }
         )
         .modifier(QuietInstrumentPinnedDragModifier(
-            entryKey: entry.key,
-            isPinned: viewModel.isPinned(entry.key),
+            entryID: entry.listID,
+            isPinned: isPinned,
             viewModel: viewModel,
             onDragOver: { over in
-                dragOverKey = over ? entry.key : nil
+                if over {
+                    dragOverID = entry.listID
+                } else if dragOverID == entry.listID {
+                    dragOverID = nil
+                }
             }
         ))
         .overlay(alignment: .top) {
-            if dragOverKey == entry.key {
+            if isPinned, dragOverID == entry.listID {
                 Rectangle()
                     .fill(QuietInstrumentPalette.accent)
                     .frame(height: 2)
@@ -641,7 +650,7 @@ private struct QuietFooterHeader: View {
 /// reorder to the shared `movePinned` action. Recent rows never enter a
 /// drag session.
 private struct QuietInstrumentPinnedDragModifier: ViewModifier {
-    let entryKey: String
+    let entryID: SidebarEntryID
     let isPinned: Bool
     let viewModel: FleetViewModel
     let onDragOver: (Bool) -> Void
@@ -649,13 +658,18 @@ private struct QuietInstrumentPinnedDragModifier: ViewModifier {
     func body(content: Content) -> some View {
         if isPinned {
             content
-                .draggable(entryKey)
-                .dropDestination(for: String.self) { keys, _ in
+                .draggable("\(entryID.list.rawValue):\(entryID.key)")
+                .dropDestination(for: String.self) { payloads, _ in
                     onDragOver(false)
-                    guard let dragged = keys.first,
-                        dragged != entryKey,
-                        let from = viewModel.pinnedEntries.firstIndex(where: { $0.key == dragged }),
-                        let to = viewModel.pinnedEntries.firstIndex(where: { $0.key == entryKey })
+                    let list = viewModel.visibleList
+                    guard entryID.list == list, let payload = payloads.first else { return false }
+                    let parts = payload.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                    guard parts.count == 2, parts[0] == list.rawValue else { return false }
+                    let sourceID = SidebarEntryID(list, String(parts[1]))
+                    let pinned = viewModel.pinnedEntries
+                    guard sourceID != entryID,
+                        let from = pinned.firstIndex(where: { $0.listID == sourceID }),
+                        let to = pinned.firstIndex(where: { $0.listID == entryID })
                     else { return false }
                     let destination = from < to ? to + 1 : to
                     viewModel.movePinned(fromOffsets: IndexSet(integer: from), toOffset: destination)

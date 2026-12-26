@@ -361,75 +361,226 @@ private func makeQuickReplyViewModel(sender: QuickReplySender, dir: URL) async t
     #expect(!restart().isSidebarVisible)
 }
 
-@Test @MainActor func sortPinnedByLastActivityPersistsOnlyTheVisibleListAsManualOrder() async throws {
-    let dir = makeTempDir("pf-sort-pinned")
+@Test @MainActor func pinnedOrderLockFollowsActivityThenKeepsVisibleSlotsWithoutReselecting() async throws {
+    let dir = makeTempDir("pf-pinned-order-lock")
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let t1 = isoDate("2026-01-01T00:00:00Z")
+    let t2 = t1.addingTimeInterval(10)
+    let t3 = t2.addingTimeInterval(10)
+    let t4 = t3.addingTimeInterval(10)
+    let clock = t4.addingTimeInterval(10)
+    let alreadySeen = clock.addingTimeInterval(10)
+    let alpha = "fake-session-alpha"
+    let beta = "fake-session-beta"
+    let absent = "fake-session-absent"
+    let otherAbsent = "fake-session-other-absent"
+    let originalPins = [alpha, absent, beta, otherAbsent]
     let botPins = ["bot-alpha", "bot-beta"]
-    let originalPins = ["fake-session-alpha", "fake-session-unmatched", "fake-session-beta"]
     try store.save(AppState(
         pinned: botPins,
-        sessionsList: SidebarListState(pinned: originalPins),
+        lastSeenAt: ["bot-alpha": alreadySeen],
+        selected: "bot-alpha",
+        sessionsList: SidebarListState(pinned: originalPins, lastSeenAt: [alpha: alreadySeen], selected: alpha),
         sidebarList: .sessions
     ))
-    let t1 = isoDate("2026-01-01T00:00:00Z")
-    let t2 = isoDate("2026-01-02T00:00:00Z")
-    let t3 = isoDate("2026-01-03T00:00:00Z")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-bot-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-bot-beta", "status": "active"}
+    """#)
     func session(_ key: String, at date: Date) -> DaemonSessionInfo {
-        DaemonSessionInfo(activeSessionId: key, sessionId: key, lastActivityAt: date)
+        DaemonSessionInfo(activeSessionId: key, sessionId: key, name: key, activity: "idle",
+                          hasLiveWorker: true, lastActivityAt: date)
     }
-    let beta = session("fake-session-beta", at: t2)
-    let lister = FakeSessionLister(sessions: [session("fake-session-alpha", at: t1), beta])
-    let vm = FleetViewModel(
-        store: store,
-        rosterService: RosterService(fleetFile: writeFleetJSON(dir, botsJSON: ""), lister: lister),
-        attacher: FakeSessionAttacher()
-    )
+    let botSessions = [session("fake-bot-alpha", at: t1), session("fake-bot-beta", at: t3)]
+    let lister = FakeSessionLister(sessions: botSessions + [session(alpha, at: t1), session(beta, at: t2)])
+    let attacher = FakeSessionAttacher(snapshots: [alpha: fakeSnapshot(sessionId: alpha)])
+    let vm = FleetViewModel(store: store, rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+                            attacher: attacher, now: { clock })
     defer { vm.stop() }
     await vm.refreshNow()
-    #expect(vm.pinnedEntries.map(\.key) == ["fake-session-alpha", "fake-session-beta"])
+    try #require(await waitUntil { vm.connectionState == .attached && vm.conversation.activeSessionId == alpha })
+    let selectedID = SidebarEntryID(.sessions, alpha)
+    let draft = "An unfinished fake draft"
+    vm.setDraft(draft, for: alpha)
+    #expect(vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == [alpha, beta])
+    vm.togglePinnedOrderLock(for: .bots) // A stale header action must do nothing.
+    #expect(vm.isPinnedOrderLocked)
 
-    vm.sortPinnedByLastActivity()
-    let sorted = ["fake-session-beta", "fake-session-alpha"]
-    let persisted = sorted + ["fake-session-unmatched"]
-    #expect(vm.pinnedEntries.map(\.key) == sorted)
-    #expect(store.load().sessionsList.pinned == persisted)
-    #expect(store.load().pinned == botPins)
+    vm.togglePinnedOrderLock(for: .sessions)
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == [beta, alpha])
+    #expect(vm.entry(atSidebarIndex: 0)?.key == beta)
+    #expect(vm.shortcutNumber(for: try #require(vm.selectedEntry)) == 2)
+    #expect(vm.goToMenuTitle(position: 1) == "Go to Session 1 — \(beta)")
+    vm.select(atSidebarIndex: 1) // This position would select beta in saved manual order.
+    #expect(vm.selectedEntry?.listID == selectedID)
+    let unlockedState = store.load().sessionsList
+    #expect(unlockedState.pinned == originalPins)
+    #expect(!unlockedState.pinnedOrderLocked)
+    let oldModification = Date(timeIntervalSince1970: 60)
+    try FileManager.default.setAttributes([.modificationDate: oldModification], ofItemAtPath: store.url.path)
 
-    lister.setSessions([session("fake-session-alpha", at: t3), beta])
+    lister.setSessions(botSessions + [session(alpha, at: t3), session(beta, at: t2)])
     await vm.refreshNow()
-    #expect(vm.pinnedEntries.last?.lastActivityAt == t3)
-    #expect(vm.pinnedEntries.map(\.key) == sorted)
-    #expect(store.load().sessionsList.pinned == persisted)
+    #expect(vm.pinnedEntries.map(\.key) == [alpha, beta])
+    #expect(vm.shortcutNumber(for: try #require(vm.selectedEntry)) == 1)
 
-    vm.movePinned(fromOffsets: IndexSet(integer: 1), toOffset: 0)
-    #expect(vm.pinnedEntries.map(\.key) == sorted.reversed())
+    lister.setFailure(DaemonClient.ClientError.connectFailed("/tmp/missing.sock"))
+    lister.setSessions(botSessions + [session(alpha, at: t3), session(beta, at: t4)])
+    await vm.refreshNow()
+    #expect(vm.rosterFailure != nil)
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == [alpha, beta])
+
+    lister.setFailure(nil)
+    await vm.refreshNow()
+    #expect(vm.rosterFailure == nil)
+    #expect(vm.pinnedEntries.map(\.key) == [beta, alpha])
+    #expect(store.load().sessionsList == unlockedState)
+    let modification = try store.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    #expect(modification == oldModification)
+
+    vm.togglePinnedOrderLock(for: .sessions)
+    #expect(vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == [beta, alpha])
+    #expect(store.load().sessionsList.pinned == [beta, absent, alpha, otherAbsent])
+    #expect(store.load().sessionsList.pinnedOrderLocked)
+
+    lister.setSessions(botSessions + [session(alpha, at: t4), session(beta, at: t1), session(absent, at: t2)])
+    await vm.refreshNow()
+    #expect(vm.pinnedEntries.map(\.key) == [beta, absent, alpha])
+    #expect(vm.selectedEntry?.listID == selectedID)
+    #expect(vm.conversation.activeSessionId == alpha)
+    #expect(vm.connectionState == .attached)
+    #expect(vm.draft(for: alpha) == draft)
+    #expect(attacher.calls().map(\.activeSessionId) == [alpha])
+
+    vm.setVisibleList(.bots)
+    #expect(vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == botPins)
+    #expect(store.load().pinned == botPins)
 }
 
-@Test @MainActor func sortPinnedByLastActivityDoesNothingWithFewerThanTwoVisiblePins() async throws {
-    let dir = makeTempDir("pf-sort-pinned-no-op")
+@Test @MainActor func pinnedOrderLockDragAndPinShortcutOnlyChangeModeOnAnActualMove() async throws {
+    let dir = makeTempDir("pf-pinned-order-drag")
     defer { try? FileManager.default.removeItem(at: dir) }
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
-        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+        {"name": "bot-alpha", "sessionId": "fake-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-beta", "status": "active"},
+        {"name": "bot-gamma", "sessionId": "fake-gamma", "status": "active"}
     """#)
-    let url = dir.appendingPathComponent("state.json")
-    let store = StateStore(url: url)
-    let pins = ["bot-unmatched", "bot-alpha"]
-    try store.save(AppState(pinned: pins, selected: "bot-alpha"))
-    let vm = FleetViewModel(
-        store: store,
-        rosterService: RosterService(fleetFile: fleetFile, lister: FakeSessionLister()),
-        attacher: FakeSessionAttacher()
-    )
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let pins = ["bot-alpha", "bot-absent", "bot-beta"]
+    try store.save(AppState(pinned: pins, selected: "bot-gamma"))
+    let t1 = isoDate("2026-01-01T00:00:00Z")
+    let lister = FakeSessionLister(sessions: ["fake-alpha", "fake-beta", "fake-gamma"].enumerated().map { offset, key in
+        DaemonSessionInfo(activeSessionId: key, sessionId: key, lastActivityAt: t1.addingTimeInterval(Double(offset)))
+    })
+    let vm = FleetViewModel(store: store, rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+                            attacher: FakeSessionAttacher())
     defer { vm.stop() }
     await vm.refreshNow()
+    let gamma = SidebarEntryID(.bots, "bot-gamma")
+
+    vm.togglePinnedOrderLock(for: .bots)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    vm.movePinned(fromOffsets: IndexSet(integer: 0), toOffset: 1)
+    vm.movePinned(fromOffsets: IndexSet(integer: 3), toOffset: 0)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(!store.load().pinnedOrderLocked)
+    #expect(store.load().pinned == pins)
+
+    vm.togglePinSelected()
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-gamma", "bot-beta", "bot-alpha"])
+    #expect(vm.selectedEntry?.listID == gamma)
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(store.load().pinned == pins + ["bot-gamma"])
+    vm.togglePinSelected()
+    #expect(vm.recentEntries.first?.listID == gamma)
+    #expect(vm.selectedEntry?.listID == gamma)
+    #expect(!vm.isPinnedOrderLocked)
+
+    // The move is real relative to the activity order, even though it restores the old manual order.
+    vm.movePinned(fromOffsets: IndexSet(integer: 0), toOffset: 2)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha", "bot-beta"])
+    #expect(vm.isPinnedOrderLocked)
+    #expect(store.load().pinned == pins)
+    #expect(store.load().pinnedOrderLocked)
+    #expect(vm.selectedEntry?.listID == gamma)
+
+    vm.togglePinSelected()
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha", "bot-beta", "bot-gamma"])
+    #expect(vm.selectedEntry?.listID == gamma)
+    #expect(vm.isPinnedOrderLocked)
+
+    vm.togglePinnedOrderLock(for: .bots)
+    vm.togglePinSelected()
+    vm.select("bot-beta")
+    vm.togglePinSelected()
     #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha"])
-    let before = try Data(contentsOf: url)
+    vm.togglePinnedOrderLock(for: .bots)
+    vm.movePinned(fromOffsets: IndexSet(integer: 0), toOffset: 1)
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(!store.load().pinnedOrderLocked)
+    #expect(store.load().pinned == ["bot-alpha", "bot-absent"])
+    vm.select("bot-alpha")
+    vm.togglePinSelected()
+    #expect(vm.pinnedEntries.isEmpty)
+    vm.togglePinnedOrderLock(for: .bots)
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(!store.load().pinnedOrderLocked)
+    #expect(store.load().pinned == ["bot-absent"])
+}
 
-    vm.sortPinnedByLastActivity()
+@Test @MainActor func pinnedOrderLockRebirthReordersWhileKeepingTheRowAndReattaching() async throws {
+    let dir = makeTempDir("pf-pinned-order-rebirth")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-alpha-1", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-beta", "status": "active"}
+    """#)
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let pins = ["bot-alpha", "bot-absent", "bot-beta"]
+    try store.save(AppState(pinned: pins, selected: "bot-alpha", pinnedOrderLocked: false))
+    let old = isoDate("2026-01-01T00:00:00Z")
+    let middle = old.addingTimeInterval(10)
+    let latest = middle.addingTimeInterval(10)
+    func session(_ key: String, at date: Date) -> DaemonSessionInfo {
+        DaemonSessionInfo(activeSessionId: "live-\(key)", sessionId: key, activity: "idle",
+                          hasLiveWorker: true, lastActivityAt: date)
+    }
+    let beta = session("fake-beta", at: middle)
+    let lister = FakeSessionLister(sessions: [session("fake-alpha-1", at: old), beta])
+    let attacher = FakeSessionAttacher(snapshots: [
+        "live-fake-alpha-1": fakeSnapshot(sessionId: "live-fake-alpha-1"),
+        "live-fake-alpha-2": fakeSnapshot(sessionId: "live-fake-alpha-2")
+    ])
+    let vm = FleetViewModel(store: store, rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+                            attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached && vm.conversation.activeSessionId == "live-fake-alpha-1" })
+    let alpha = SidebarEntryID(.bots, "bot-alpha")
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(vm.selectedEntry?.listID == alpha)
 
-    #expect(vm.state.pinned == pins)
-    #expect(try Data(contentsOf: url) == before)
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-alpha-2", "status": "active", "previousSessionIds": ["fake-alpha-1"]},
+        {"name": "bot-beta", "sessionId": "fake-beta", "status": "active"}
+    """#)
+    lister.setSessions([session("fake-alpha-2", at: latest), beta])
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached && vm.conversation.activeSessionId == "live-fake-alpha-2" })
+    #expect(vm.selectedEntry?.listID == alpha)
+    #expect(vm.selectedEntry?.durableSessionId == "fake-alpha-2")
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha", "bot-beta"])
+    #expect(attacher.calls().map(\.activeSessionId) == ["live-fake-alpha-1", "live-fake-alpha-2"])
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(!store.load().pinnedOrderLocked)
+    #expect(store.load().pinned == pins)
 }
 
 @Test @MainActor func sidebarOrderMatchesStateAndPinsSurviveRestart() async throws {

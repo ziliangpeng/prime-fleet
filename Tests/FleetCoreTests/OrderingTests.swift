@@ -74,19 +74,46 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
     #expect(sections.recent.isEmpty)
 }
 
-@Test func pinnedKeysSortByActivityPreservingUnmatchedKeys() {
+@Test func unlockedPinsFollowRecentOrderWithoutChangingSavedState() {
     let timestamp = date("2026-01-02T00:00:00Z")
     let bots = [
-        bot("bot-alpha", nil),
         bot("bot-bravo", nil),
-        bot("bot-charlie", timestamp),
+        bot("bot-alpha", nil),
         bot("bot-delta", timestamp),
+        bot("bot-charlie", timestamp),
         bot("bot-echo", date("2026-01-03T00:00:00Z")),
         bot("bot-unpinned", date("2026-01-04T00:00:00Z")),
     ]
-    let keys = ["bot-bravo", "bot-unmatched-z", "bot-delta", "bot-echo", "bot-unmatched-a", "bot-alpha", "bot-charlie"]
-    #expect(pinnedKeysByLastActivity(keys, in: bots) == [
-        "bot-echo", "bot-charlie", "bot-delta", "bot-alpha", "bot-bravo", "bot-unmatched-z", "bot-unmatched-a",
+    let state = SidebarListState(
+        pinned: ["bot-bravo", "bot-absent", "bot-delta", "bot-echo", "bot-alpha", "bot-charlie"],
+        lastSentAt: ["bot-bravo": date("2026-02-01T00:00:00Z")],
+        lastSeenAt: ["bot-delta": date("2026-02-02T00:00:00Z")],
+        selected: "bot-alpha",
+        pinnedOrderLocked: false
+    )
+    let saved = state
+    let expected = ["bot-echo", "bot-charlie", "bot-delta", "bot-alpha", "bot-bravo"]
+    let sections = orderSidebar(bots, state: state)
+    #expect(names(sections.pinned) == expected)
+    #expect(names(sections.recent) == ["bot-unpinned"])
+    let allRecent = orderSidebar(bots, state: SidebarListState()).recent
+    #expect(names(sections.pinned) == names(allRecent.filter { state.pinned.contains($0.key) }))
+    #expect(names(orderSidebar(bots.reversed(), state: state).pinned) == expected)
+
+    let refreshed = bots.map { entry in
+        entry.key == "bot-alpha" ? bot(entry.key, date("2026-01-05T00:00:00Z")) : entry
+    }
+    let refreshedSections = orderSidebar(refreshed, state: state)
+    #expect(names(refreshedSections.pinned) == ["bot-alpha", "bot-echo", "bot-charlie", "bot-delta", "bot-bravo"])
+    #expect(refreshedSections.recent == sections.recent)
+    #expect(state == saved)
+}
+
+@Test func pinnedKeysReplaceOnlyVisibleSlots() {
+    let saved = ["bot-alpha", "bot-absent-z", "bot-beta", "bot-absent-a", "bot-gamma"]
+    let visible = ["bot-gamma", "bot-beta", "bot-alpha"]
+    #expect(pinnedKeysReplacingVisibleOrder(saved, with: visible) == [
+        "bot-gamma", "bot-absent-z", "bot-beta", "bot-absent-a", "bot-alpha",
     ])
 }
 

@@ -1762,8 +1762,8 @@ public enum DemoFixtures {
 
         Hello from **bot-alpha**! This fixture exercises all *Markdown* elements, `inline code`, and [example links](https://example.com).
 
-        - Pinned bots stay at the top in your order
-        - Recent bots sort by last send, then last activity
+        - Pinned bots stay in your order when locked and follow Recent when unlocked
+        - Recent bots sort by last activity
 
         1. Select a row to attach via the daemon socket
         2. Expand collapsed tool groups with one click
