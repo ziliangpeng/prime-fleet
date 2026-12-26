@@ -20,12 +20,26 @@ private func fullState() -> AppState {
     state.lastSentAt = ["bot-alpha": date("2026-02-01T00:00:00Z")]
     state.lastSeenAt = ["bot-beta": date("2026-02-02T00:00:00Z")]
     state.selected = "bot-alpha"
+    state.pinnedOrderLocked = false
     state.wakePrompt = "Wake up."
     state.sessionsList = SidebarListState(
         pinned: ["fake-session-notes"],
         lastSentAt: ["fake-session-notes": date("2026-02-03T00:00:00Z")],
         lastSeenAt: ["fake-session-notes": date("2026-02-04T00:00:00Z")],
         selected: "fake-session-notes"
+    )
+    state.longRunningList = SidebarListState(
+        pinned: ["bot-long-alpha"],
+        lastSentAt: ["bot-long-alpha": date("2026-02-05T00:00:00Z")],
+        lastSeenAt: ["bot-long-alpha": date("2026-02-06T00:00:00Z")],
+        selected: "bot-long-alpha"
+    )
+    state.cronList = SidebarListState(
+        pinned: ["bot-cron-alpha"],
+        lastSentAt: ["bot-cron-alpha": date("2026-02-07T00:00:00Z")],
+        lastSeenAt: ["bot-cron-alpha": date("2026-02-08T00:00:00Z")],
+        selected: "bot-cron-alpha",
+        pinnedOrderLocked: false
     )
     state.sidebarList = .sessions
     return state
@@ -35,8 +49,32 @@ private func fullState() -> AppState {
     let store = StateStore(url: temporaryStateURL())
     let original = fullState()
     try store.save(original)
-    let loaded = store.load()
-    #expect(loaded == original)
+    #expect(store.load() == original)
+
+    let saved = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: store.url))
+    #expect(saved["version"] == .int(2))
+    #expect(saved["pinnedOrderLocked"] == nil)
+    #expect(saved.at("bots", "pinnedOrderLocked") == .bool(false))
+    #expect(saved.at("sessions", "pinnedOrderLocked") == nil)
+    #expect(saved.at("longRunning", "pinnedOrderLocked") == nil)
+    #expect(saved.at("cron", "pinnedOrderLocked") == .bool(false))
+}
+
+@Test(arguments: [SidebarListKind.longRunning, .cron])
+func unlockedEmptyTabIsNotOmitted(kind: SidebarListKind) throws {
+    let store = StateStore(url: temporaryStateURL())
+    var state = AppState()
+    state.updateList(kind, with: SidebarListState(pinnedOrderLocked: false))
+    try store.save(state)
+
+    let saved = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: store.url))
+    #expect(saved[kind.rawValue] == .object([
+        "pinned": .array([]), "lastSentAt": .object([:]), "lastSeenAt": .object([:]),
+        "pinnedOrderLocked": .bool(false),
+    ]))
+    let other = kind == .cron ? SidebarListKind.longRunning : .cron
+    #expect(saved[other.rawValue] == nil)
+    #expect(store.load() == state)
 }
 
 @Test func missingFileLoadsAsEmptyState() {
@@ -48,7 +86,10 @@ private func fullState() -> AppState {
     let store = StateStore(url: temporaryStateURL())
     try FileManager.default.createDirectory(at: store.url.deletingLastPathComponent(),
                                             withIntermediateDirectories: true)
-    for bad in ["{ not json", "[]", "{\"version\": \"one\"}"] {
+    for bad in [
+        "{ not json", "[]", #"{"version":"one"}"#,
+        #"{"version":2,"bots":{"pinned":"bot-alpha","pinnedOrderLocked":false}}"#,
+    ] {
         try bad.data(using: .utf8)!.write(to: store.url)
         #expect(store.load() == AppState(), "expected empty state for: \(bad)")
     }
@@ -171,16 +212,25 @@ private func fullState() -> AppState {
     #expect(loaded.sessionsList.pinned == ["fake-session-notes"])
     #expect(loaded.sidebarList == .sessions)
 
-    // Saving rewrites the file in the unified form: a `bots` object, no
-    // top-level flat Bots fields, and the current state version.
+    #expect(loaded.sessionsList.lastSentAt["fake-session-notes"] == date("2026-02-03T00:00:00Z"))
+    #expect(loaded.sessionsList.selected == "fake-session-notes")
+    for kind in SidebarListKind.allCases {
+        #expect(loaded.listState(kind).pinnedOrderLocked)
+    }
+
+    // The first save rewrites flat Bots fields into the unified v2 form.
+    #expect(try Data(contentsOf: store.url) == Data(legacy.utf8))
     try store.save(loaded)
-    let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any]
-    #expect(saved?["version"] as? Int == AppState.currentVersion)
-    #expect(saved?["bots"] is [String: Any])
-    #expect(saved?["pinned"] == nil)
-    #expect(saved?["lastSentAt"] == nil)
-    let bots = saved?["bots"] as? [String: Any]
-    #expect(bots?["pinned"] as? [String] == ["bot-beta", "bot-alpha"])
+    let saved = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: store.url))
+    #expect(saved["version"] == .int(2))
+    for key in ["pinned", "lastSentAt", "lastSeenAt", "selected", "pinnedOrderLocked"] {
+        #expect(saved[key] == nil)
+    }
+    #expect(saved.at("bots", "pinned") == .array([.string("bot-beta"), .string("bot-alpha")]))
+    #expect(saved.at("bots", "pinnedOrderLocked") == nil)
+    #expect(saved.at("sessions", "pinnedOrderLocked") == nil)
+    #expect(saved["longRunning"] == nil)
+    #expect(saved["cron"] == nil)
 
     // Round trip: the migrated file loads back with the same records (the
     // version alone moves from 1 to the current one).
@@ -238,4 +288,145 @@ private func fullState() -> AppState {
     try store.save(store.load())
     let legacy = try JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any]
     #expect(legacy?["botsSessions"] == nil)
+}
+
+@Test(arguments: [nil, "null", #""false""#, "0", "true"] as [String?])
+func legacyV2DefaultsToLockedWithoutLosingListFields(lockValue: String?) throws {
+    let store = StateStore(url: temporaryStateURL())
+    try FileManager.default.createDirectory(
+        at: store.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let lockField = lockValue.map { #", "pinnedOrderLocked": "# + $0 } ?? ""
+    let fixture = Data(#"""
+        {"version": 2,
+         "bots": {"pinned": ["bot-beta", "bot-alpha"], "selected": "bot-alpha",
+                  "lastSentAt": {"bot-alpha": "2026-02-01T00:00:00Z"},
+                  "lastSeenAt": {"bot-beta": "2026-02-02T00:00:00Z"}\#(lockField)},
+         "sessions": {"pinned": ["fake-session-notes"], "selected": "fake-session-notes",
+                      "lastSentAt": {"fake-session-notes": "2026-02-03T00:00:00Z"},
+                      "lastSeenAt": {"fake-session-notes": "2026-02-04T00:00:00Z"}\#(lockField)},
+         "sidebarList": "sessions"}
+        """#.utf8)
+    try fixture.write(to: store.url)
+
+    let expected = AppState(
+        pinned: ["bot-beta", "bot-alpha"],
+        lastSentAt: ["bot-alpha": date("2026-02-01T00:00:00Z")],
+        lastSeenAt: ["bot-beta": date("2026-02-02T00:00:00Z")],
+        selected: "bot-alpha",
+        sessionsList: SidebarListState(
+            pinned: ["fake-session-notes"],
+            lastSentAt: ["fake-session-notes": date("2026-02-03T00:00:00Z")],
+            lastSeenAt: ["fake-session-notes": date("2026-02-04T00:00:00Z")],
+            selected: "fake-session-notes"
+        ),
+        sidebarList: .sessions
+    )
+    let loaded = store.load()
+    #expect(loaded == expected)
+    for kind in SidebarListKind.allCases {
+        #expect(loaded.listState(kind).pinnedOrderLocked)
+    }
+    #expect(try Data(contentsOf: store.url) == fixture)
+
+    try store.save(loaded)
+    let saved = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: store.url))
+    #expect(saved["version"] == .int(2))
+    #expect(saved["pinnedOrderLocked"] == nil)
+    #expect(saved.at("bots", "pinnedOrderLocked") == nil)
+    #expect(saved.at("sessions", "pinnedOrderLocked") == nil)
+    #expect(saved["longRunning"] == nil)
+    #expect(saved["cron"] == nil)
+    #expect(store.load() == expected)
+}
+
+// Only the sidebar portion of the immediately preceding v2 schema.
+private struct PreviousFourTabSidebar: Decodable {
+    enum Tab: String, Decodable, Sendable {
+        case bots, sessions, longRunning, cron
+    }
+
+    struct List: Codable {
+        let pinned: [String]
+        let lastSentAt: [String: Date]
+        let lastSeenAt: [String: Date]
+        let selected: String?
+
+        enum CodingKeys: String, CodingKey {
+            case pinned, lastSentAt, lastSeenAt, selected
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            pinned = try c.decodeIfPresent([String].self, forKey: .pinned) ?? []
+            lastSentAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSentAt) ?? [:]
+            lastSeenAt = try c.decodeIfPresent([String: Date].self, forKey: .lastSeenAt) ?? [:]
+            selected = try c.decodeIfPresent(String.self, forKey: .selected)
+        }
+    }
+
+    let sidebarList: Tab
+    let bots: List
+    let sessions: List
+    let longRunning: List
+    let cron: List
+}
+
+@Test(arguments: [SidebarListKind.cron, .longRunning])
+func previousFourTabV2ReaderIgnoresModeAndRewriteDropsIt(activeTab: SidebarListKind) throws {
+    let store = StateStore(url: temporaryStateURL())
+    var original = fullState()
+    original.sidebarList = activeTab
+    original.botsSessions = ["fake-session-notes"]
+    original.sidebarVisible = false
+    original.agentEffortBySession = ["fake-session-notes": .deep]
+    try store.save(original)
+    #expect(store.load() == original)
+    let bytes = try Data(contentsOf: store.url)
+
+    let oldDecoder = JSONDecoder()
+    oldDecoder.dateDecodingStrategy = .custom { decoder in
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = RosterDates.parse(raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "expected an ISO 8601 date")
+        }
+        return parsed
+    }
+    let previous = try oldDecoder.decode(PreviousFourTabSidebar.self, from: bytes)
+    #expect(previous.sidebarList.rawValue == activeTab.rawValue)
+    let lists: [(SidebarListKind, PreviousFourTabSidebar.List)] = [
+        (.bots, previous.bots), (.sessions, previous.sessions),
+        (.longRunning, previous.longRunning), (.cron, previous.cron),
+    ]
+    for (kind, list) in lists {
+        let expected = original.listState(kind)
+        #expect(list.pinned == expected.pinned)
+        #expect(list.lastSentAt == expected.lastSentAt)
+        #expect(list.lastSeenAt == expected.lastSeenAt)
+        #expect(list.selected == expected.selected)
+    }
+    #expect(try Data(contentsOf: store.url) == bytes)
+    #expect(!store.load().listState(.bots).pinnedOrderLocked)
+    #expect(!store.load().listState(.cron).pinnedOrderLocked)
+
+    // Simulate only the old writer's tab encodings; leave the other supported v2 fields in place.
+    let jsonDecoder = JSONDecoder()
+    var root = try jsonDecoder.decode([String: JSONValue].self, from: bytes)
+    let oldEncoder = JSONEncoder()
+    oldEncoder.dateEncodingStrategy = .iso8601
+    var expected = original
+    for (kind, list) in lists {
+        let oldObject = try jsonDecoder.decode(JSONValue.self, from: oldEncoder.encode(list))
+        #expect(oldObject["pinnedOrderLocked"] == nil)
+        root[kind.rawValue] = oldObject
+        var tab = expected.listState(kind)
+        tab.pinnedOrderLocked = true
+        expected.updateList(kind, with: tab)
+    }
+    try JSONEncoder().encode(root).write(to: store.url, options: .atomic)
+    let reupgraded = store.load()
+    #expect(reupgraded == expected)
+    for kind in SidebarListKind.allCases {
+        #expect(reupgraded.listState(kind).pinnedOrderLocked)
+    }
 }

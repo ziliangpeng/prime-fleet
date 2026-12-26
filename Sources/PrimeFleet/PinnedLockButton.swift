@@ -1,14 +1,22 @@
 import SwiftUI
 
-/// The one-time sort control shared by all sidebar skins.
-struct PinnedSortButton: View {
+/// The Pinned header's order control.
+struct PinnedLockButton: View {
     let ink: Color
+    let isLocked: Bool
     let action: () -> Void
     @State private var isHovered = false
 
+    private var label: String {
+        isLocked
+            ? "Pinned order locked. Unlock to sort by last activity."
+            : "Pinned order unlocked. Lock to keep the current order."
+    }
+
     var body: some View {
         Button(action: action) {
-            Image(systemName: "arrow.clockwise")
+            Image(systemName: isLocked ? "lock" : "lock.open")
+                .accessibilityHidden(true)
                 .font(.system(size: 8.5, weight: .medium))
                 .foregroundStyle(ink.opacity(isHovered ? 1 : 0.56))
                 .frame(width: 14, height: 14)
@@ -17,7 +25,7 @@ struct PinnedSortButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help("Sort pinned by last activity")
-        .accessibilityLabel("Sort pinned by last activity")
+        .help(label)
+        .accessibilityLabel(label)
     }
 }

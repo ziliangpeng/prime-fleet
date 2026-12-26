@@ -48,7 +48,7 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 | Edit query | Overlay open | Filters results live and resets highlight to index `0` |
 | `Up` / `Down` | Overlay open, no active IME composition | Moves highlighted row by `-1` / `+1`, clamped to `0 ..< count`, and scrolls it into view |
 | `Return` / Keypad Enter or click a row | Overlay open, highlighted/clicked match exists, no active IME composition | Closes overlay; atomically switches to the result's badged tab (`B`/`S`/`L`/`C`) and selects the row via the existing selection, persistence, unread-clearing, dwell-wake, and attachment path (returning to root if viewing a subagent child of the same row); restores composer focus if opened from composer, otherwise sidebar focus when visible |
-| `Return` / Keypad Enter | Overlay open, zero matches | Consumed as a no-op; overlay stays open |
+| `Return` / Keypad Enter | Overlay open, zero matches and no highlighted row | Consumed as a no-op; overlay stays open |
 | `Esc` or click outside | Overlay open (for `Esc`: no active IME composition) | Closes overlay without changing active tab or selection, and restores the snapshotted focus (including composer, OK quick reply button, an available voice clip action, or non-composer text fields); clicking non-interactive areas inside the card does not dismiss |
 | `Tab` / `Shift+Tab` | Overlay open, no active IME composition | Consumed as a no-op so focus stays inside the overlay |
 | Roster refresh while open | Overlay open | Preserves highlight on the previously highlighted entry if still in results; otherwise clamps index into bounds |
@@ -56,7 +56,7 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 ## 5. Edge cases and invariants
 
 - **Atomic cross-tab selection**: switching to a result on another tab updates both `visibleList` and that tab's selection in one step, without attaching to or clearing unread state on the target tab's previously selected row.
-- **Stale result guard**: if a highlighted row disappears between rendering and confirmation, activation is a safe no-op and prior focus is restored.
+- **Confirmation identity**: `Return` resolves the highlighted row by identity against the latest results, even if the display order changed before the overlay updated. If a highlighted or clicked row disappeared before confirmation, do not activate another row; dismiss and restore prior focus.
 - **Immediate AppKit first-responder focus**: the query input is backed by an AppKit `NSTextField` (`QuickSearchTextField`) that claims `window.makeFirstResponder(_:)` on attach and re-asserts on the next main-queue turn (while active and no modal/sheet is present), so clearing `MainWindowView.appFocus` in the same update transaction never leaves `window.firstResponder` on `NSWindow`; clicking the clear (`×`) button also re-asserts first responder on the query field.
 - **IME safety**: while the query field has active marked text, programmatic text sync does not overwrite the field and `Esc`, `Return`, `Up`, `Down`, and `Tab` pass through to the input method.
 - **Modal preemption**: presenting a modal sheet or confirmation dialog (such as New Session options, Retire, or Model Switch) dismisses an open quick-search overlay without stealing focus back to the main window.

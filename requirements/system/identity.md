@@ -32,8 +32,8 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 | State or work | Owner / identity | Lifetime |
 |---|---|---|
-| Bot pin, order, and selected row | Fleet roster name | Persist across rebirth; follow a verified rename. |
-| Plain-session pin, order, selections, Bots membership, and archive | Durable root session ID | Persist for the same session. |
+| Bot pin, saved manual order, and selected row | Fleet roster name | Persist across rebirth; follow a verified rename. |
+| Plain-session pin, saved manual order, selections, Bots membership, and archive | Durable root session ID | Persist for the same session. |
 | Main composer draft | Sidebar row | In memory only while the app runs; a row-keyed draft is not a guarantee of session-scoped delivery. |
 | Pending send and wake completion | Original session identity | Rekey only when the roster confirms the same session; never complete against a replacement. |
 | Session Agent Effort and provenance | Durable session ID (verified live alias where needed) | Automatic defaults, legacy values with unknown provenance, and pending writes stay with that session; rebirth starts with the new-bot default (Balanced). |
@@ -45,7 +45,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 | Event | Trigger | Effect |
 |---|---|---|
-| Bot rebirth | Roster keeps the same bot name with a new `sessionId` | Bot keeps its sidebar row, pin, and position; the conversation pane switches to the new session; session-scoped work (pending sends, wake completion, side thread, voice clips, session Effort) does not carry over to the replacement. |
+| Bot rebirth | Roster keeps the same bot name with a new `sessionId` | Bot keeps its sidebar row identity, pin, and saved manual slot. Its displayed position follows [Sidebar](../ui/sidebar.md). The conversation pane switches to the new session; session-scoped work (pending sends, wake completion, side thread, voice clips, session Effort) does not carry over to the replacement. |
 | Bot rename | Roster entry lists `previousNames` | Persisted records under an old name move to the new name across all bot tabs (`Bots`, `Long Running`, `Cron`). |
 | Bot tab reclassification | Roster labels change at runtime, moving an active bot across `Bots`, `Long Running`, and `Cron` | The in-memory composer draft follows the bot row; active session-scoped runtime work (in-flight sends, pending bubbles, send/wake state, active voice/side-question targets, unread state) follows only when `sessionId` matches (preserving rebirth isolation); persisted per-tab records stay independent per tab. |
 | Bot retirement | Roster marks bot retired | Persisted records of retired bots are kept (not deleted). |

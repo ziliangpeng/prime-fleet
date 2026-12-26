@@ -6,11 +6,11 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 |---|---|
 | Parent | [UI architecture](../ui.md) |
 | Subpages | [Rows](sidebar/rows.md), [New session](sidebar/new-session.md), [Lifecycle actions](sidebar/lifecycle-actions.md), [Quick search](sidebar/quick-search.md) |
-| Code | `PrimeFleet`: `QuietInstrumentSidebar`, `BuildStamp`, `PinnedSortButton`, `SidebarVisibilityButton`; `FleetCore`: `Ordering`, `SidebarList` |
+| Code | `PrimeFleet`: `QuietInstrumentSidebar`, `BuildStamp`, `PinnedLockButton`, `SidebarVisibilityButton`; `FleetCore`: `Ordering`, `SidebarList` |
 
 ## 1. Purpose and boundaries
 
-- Owns: sidebar header layout (4-tab `B/S/L/C` list switcher, per-tab yellow/green/total counts, tooltips and accessibility labels, `+` placement, sidebar toggle placement), sidebar sections, which sessions are shown in Bots, pin/unpin ordering, drag-to-reorder within Pinned, one-time Pinned sort, Recent sort order, `daemon unreachable` display, and the build footer.
+- Owns: sidebar header layout (4-tab `B/S/L/C` list switcher, per-tab yellow/green/total counts, tooltips and accessibility labels, `+` placement, sidebar toggle placement), sidebar sections, which sessions are shown in Bots, pin/unpin ordering, drag-to-reorder within Pinned, Pinned order lock toggle, Recent sort order, `daemon unreachable` display, and the build footer.
 - Does not own: individual row anatomy, tints, badges, and context menu → [Rows](sidebar/rows.md).
 - Does not own: new-session creation flow and options sheet → [New session](sidebar/new-session.md).
 - Does not own: retire, archive, Undo banner, and recovery footers → [Lifecycle actions](sidebar/lifecycle-actions.md).
@@ -25,7 +25,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 +-------------------------------------------+
 | [◧]  [ B | S | L | C ]  [+]              |  Header (each tab shows y/g/t)
 +-------------------------------------------+
-| PINNED                               [↻]  |  Pinned section (shown when non-empty)
+| PINNED                              [🔒]  |  Pinned section (shown when non-empty)
 |   row ...                                 |
 |   row ...                                 |
 +-------------------------------------------+
@@ -46,9 +46,12 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 - **Per-tab counts (`yellow / green / total`)**: every tab displays its idle-unread count (yellow/amber), working count (green), and total visible row count (all displayed sections, excluding retired/archived rows), independent of which tab is currently selected. Counts follow the row state precedence in [Rows](sidebar/rows.md): working (green) takes precedence over unread (yellow).
 - **Tooltips and accessibility**: each tab's tooltip and accessibility label expose its full name (`Bots`, `Sessions`, `Long Running`, `Cron`) and unread / running / total count breakdown.
 - **Empty tabs stay available**: all four tabs (including **L** and **C**) remain visible and selectable even when they have zero rows; an empty tab shows its empty message alongside any recovery footer ([Lifecycle actions](sidebar/lifecycle-actions.md)) and preserves sidebar keyboard focus for `Left` / `Right` stepping ([Keyboard](keyboard.md)).
-- **Pinned section** (top): rows pinned by the user, ordered manually. When at least two visible pinned rows exist, the header displays a tiny `arrow.clockwise` button next to the Pinned label.
-- **Sessions section** (Bots only, between Pinned and Recent): opted-in Sessions rows, sorted by the Recent activity and tie-break rules, regardless of their pins in Sessions. The section is shown only when it has a row.
-- **Recent section** (below): all unpinned rows native to the active list, sorted by `lastActivityAt` newest first.
+- **Pinned section** (top): shows native rows pinned by the user, in the active tab's current Pinned mode. The section is absent when empty. The header shows a small, inline, plain button next to the Pinned label if and only if the active tab has at least two visible pinned rows. The button gives hover feedback.
+  - **Locked** (`lock`): “Pinned order locked. Unlock to sort by last activity.”
+  - **Unlocked** (`lock.open`): “Pinned order unlocked. Lock to keep the current order.”
+  - Use the full state/action text for both help and the accessibility label. Expose one native button with a decorative icon. Allow native activation through macOS accessibility navigation, including VoiceOver. Focus alone does not activate the button. Do not add an app-defined Tab stop, shortcut, menu item, or focus handling; ordinary Keyboard Navigation is not guaranteed to reach it.
+- **Sessions section** (Bots only, between Pinned and Recent): opted-in Sessions rows, in [Recent sort order](#recent-sort-order) regardless of their pins in Sessions. The section is shown only when it has a row.
+- **Recent section** (below): all unpinned rows native to the active list, in [Recent sort order](#recent-sort-order).
 - **Recovery footer**: collapsed disclosure row for retired bots or archived sessions ([Lifecycle actions](sidebar/lifecycle-actions.md)).
 - **Build footer**: the final row, outside the scrolling list and below any banners and recovery
   footer. Show it whenever the sidebar is visible, on every tab (including empty tabs), before
@@ -71,35 +74,44 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 
 ## 3. States and transitions
 
+Each tab restores its own Pinned mode with its other per-tab state. [Persistence](../system/persistence.md) owns the default and serialization.
+
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
 | Bots (`B`) | Segmented control selects `B` (or list shortcut) | Shows plain active bots classified by [Roster](../system/roster.md) and the optional Sessions section; preserves Bots' own selection, bot pins, and manual pinned order | User switches to another tab |
 | Sessions (`S`) | Segmented control selects `S` (or list shortcut / new session creation) | Shows ordinary root sessions ([Roster](../system/roster.md), [Identity](../system/identity.md)); preserves Sessions' own selection, pins, manual pinned order, and send times | User switches to another tab |
 | Long Running (`L`) | Segmented control selects `L` (or list shortcut) | Shows active long-running bots classified by [Roster](../system/roster.md); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
 | Cron (`C`) | Segmented control selects `C` (or list shortcut) | Shows active cron bots classified by [Roster](../system/roster.md); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
-| Pinned sort button visible | At least 2 visible pinned rows in the active list | Shows `arrow.clockwise` next to the Pinned header label | Fewer than 2 visible pinned rows |
+| Pinned order locked | Restored with the tab's state, or user locks the order | Visible pins follow the saved manual order | User unlocks the order |
+| Pinned order unlocked | Restored with the tab's state, or user unlocks the order | Visible pins follow [Recent sort order](#recent-sort-order) | User locks the order or completes a drag that changes the visible order |
 | Daemon unreachable | Daemon error during roster refresh ([Roster](../system/roster.md)) | Keeps the last good rows and displays `daemon unreachable` | Daemon responds on a later refresh |
 
 ## 4. Interactions and contracts
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Switch tabs (`B/S/L/C`) | Segmented control click, `Cmd+E` / `Ctrl+Tab` (`B→S→L→C→B`), `Cmd+Shift+E` (`B→C→L→S→B`), `Cmd+Shift+[` (Bots), `Cmd+Shift+]` (Sessions), `Sidebar` menu items, or Left/Right stepping while sidebar focused | Switches visible tab; restores that tab's independent selection, pins, manual pinned order, and send times; persists choice in [Persistence](../system/persistence.md) |
+| Switch tabs (`B/S/L/C`) | Segmented control or existing [Keyboard](keyboard.md) bindings and `Sidebar` menu items | Switches visible tab and restores its state (§3); persists the tab choice in [Persistence](../system/persistence.md) |
 | Show a session in Bots | Ordinary root session with a confirmed durable ID | Adds it to the Sessions section of Bots without changing tabs or the Sessions list. This is a second presentation of the same session, not a bot conversion. |
 | Remove a session from Bots | It was opted in | Removes only the extra presentation. If selected in Bots, use the normal first-visible-row fallback (or no selection when empty). |
-| Pin a row | Row is in Recent (context menu or `Cmd+Shift+X`) | Moves row to the end of **Pinned** |
-| Unpin a row | Row is in Pinned (context menu or `Cmd+Shift+X`) | Moves row back to **Recent** in its activity-sorted position |
-| Drag a pinned row | Dragged within Pinned | Reorders the row manually within Pinned; dragging never pins or unpins a row |
-| Click `arrow.clockwise` in Pinned header | At least 2 visible pinned rows | Performs a one-time sort of Pinned using the same activity and tie-break rules as Recent, moving unmatched pinned keys to the end without changing their relative order; result becomes the new manual order (later activity does not reorder it, and drag-and-drop still works) |
+| Pin a row | Row is in Recent; use the context menu or the existing [Keyboard](keyboard.md#global-shortcut-registry) command | Appends the pin to the saved order. It appears at the end of **Pinned** when locked or in activity order when unlocked. Membership changes do not change the mode. |
+| Unpin a row | Row is in Pinned; use the same commands | Moves the row back to **Recent** in its activity-sorted position, without changing the mode. |
+| Unlock Pinned order | Activate the Pinned header button for the active tab while locked | Immediately shows the active tab's visible pins in [Recent sort order](#recent-sort-order); leaves the saved manual order unchanged. |
+| Lock Pinned order | Activate the Pinned header button for the active tab while unlocked | Saves the current visible order in the manual order's visible slots (§5) and locks it without changing the displayed order. |
+| Drag a pinned row | Drop on a different visible pin in the same active tab | Move within the current visible order (onto a row above to insert before it, below to insert after it). If the move changes that order, save it in the manual order's visible slots and leave the tab locked, even if the new order matches the previously saved order. Drag never pins or unpins a row. |
 
 ## 5. Edge cases and invariants
 
-- **Recent sort order**: unpinned rows sort by `lastActivityAt` descending (matching the relative time displayed on each row). Rows without activity timestamps sort last; ties sort by row key in ascending order.
-- **Non-sort keys**: neither selection nor the app's recorded send time is a sort key.
-- **List independence**: the tabs keep separate selection, pins, and manual pinned order. A projected session is not pinnable in Bots; its Sessions pin remains unchanged. Shortcuts follow the visible top-to-bottom section order.
-- **Projection membership**: only matching active Sessions rows appear in the Bots Sessions section. Membership is not removed when a session is absent, archived, or classified as a bot by the roster. A later return to the active Sessions list shows it in Bots again unless the user opted out.
+- **Activity refresh**: unlocked Pinned updates alongside Recent when updated row activity timestamps reach the sidebar, using [Roster's refresh cadence](../system/roster.md#refresh-cadence) and existing local row updates. It does not add a refresh source or respond to individual transcript or streaming updates. Activity does not change locked order or rewrite the saved manual order.
+- **Absent pins**: an absent row retains its saved pin under the existing membership rules. When locking or committing a drag reorder, write the result only into saved slots that belong to visible pins. Absent keys stay in their original slots. A returning row uses its saved slot when locked and activity order when unlocked.
+- **Drop validity**: drag start and hover do not change mode or order. At drop, resolve both row identities in the latest visible Pinned order, not at their drag-start positions. A cancelled, self, no-op, wrong-tab, or stale-row drop changes neither mode nor saved order. A drop with too few visible pins to reorder also does nothing.
+- **Tab independence**: a mode change affects only the active tab. Switching tabs, hiding/showing the sidebar, or dropping below the button's visibility threshold does not reset any mode. A restored unlocked tab applies activity order once rows are available, keeping the last good rows on roster failure just as Recent does.
+- **Selection and navigation**: a mode change, drag reorder, or activity refresh preserves the selected row by identity while it exists, even when its position changes. It does not reset the conversation, draft, child view, attachment, or dwell timer, or force a scroll to the top or a focus change. Keep the first-visible fallback only when selection becomes invalid, and keep normal reattachment when the underlying session changes (see [Identity](../system/identity.md)). Up/Down steps from the selected row's current position. Row shortcuts, badges, and `Sidebar` menu titles and targets follow the current top-to-bottom order. [Keyboard](keyboard.md#global-shortcut-registry) owns the bindings; [Quick search](sidebar/quick-search.md) keeps its own matching and highlight rules.
+- **Projection membership**: only matching active Sessions rows appear in the Bots Sessions section. A projected session is not pinnable in Bots; its Sessions pin remains unchanged. Membership is not removed when a session is absent, archived, or classified as a bot by the roster. A later return to the active Sessions list shows it in Bots again unless the user opted out.
 - **List membership**: tab classification (`B`, `S`, `L`, `C`) and subagent exclusion are owned by [Roster](../system/roster.md).
-- **Persistence**: active list choice, pins, manual pinned order, and send times persist across launches ([Persistence](../system/persistence.md)).
+
+### Recent sort order
+
+Rows sort by `lastActivityAt` descending (matching the relative time displayed on each row). Rows without an activity timestamp sort last; ties sort by row key in ascending order. Wall clock, selection, `lastSentAt`, and `lastSeenAt` are not sort inputs.
 
 ## 6. Unshipped approved targets
 
