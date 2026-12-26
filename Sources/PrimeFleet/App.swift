@@ -29,6 +29,12 @@ final class AppRuntime {
     let quickSearchFlow = QuickSearchFlow()
     let rebirthDialog = RebirthDialog()
     let stateRecoveryAlert = StateRecoveryAlert()
+    var shortcutGate: MainWindowShortcutGate {
+        MainWindowShortcutGate(
+            viewModel: viewModel, newSessionFlow: newSessionFlow,
+            rebirthDialog: rebirthDialog, stateRecoveryAlert: stateRecoveryAlert
+        )
+    }
     /// Tracks the Command modifier for the sidebar's Cmd+1…9 badges. Owned
     /// here for the whole app lifetime, so the monitor is installed once,
     /// not on every sidebar view init (#62).
@@ -87,7 +93,7 @@ final class AppRuntime {
         // which view has focus, the composer included. Both are inert while
         // quick search is open so neither changes state behind the overlay.
         self.listToggleMonitor = ListToggleKeyMonitor(
-            rebirthDialog: rebirthDialog,
+            shortcutGate: shortcutGate,
             toggle: { [weak self] in
                 guard let self, !self.quickSearchFlow.isPresented else { return }
                 vm.toggleVisibleList()
@@ -100,22 +106,19 @@ final class AppRuntime {
         // Cmd+N quick-creates and Cmd+Shift+N opens the options sheet
         // (issue #49); exact modifier matching, ahead of menu key equivalents.
         self.newSessionKeyMonitor = NewSessionKeyMonitor(
-            rebirthDialog: rebirthDialog,
+            shortcutGate: shortcutGate,
             quickCreate: { [weak self] in
                 self?.quickCreateNewSession()
             },
             presentOptions: { [weak self] in
                 self?.newSessionFlow.present()
             },
-            isOptionsSheetPresented: { [weak self] in
-                (self?.newSessionFlow.isPresented ?? false)
-                    || (self?.quickSearchFlow.isPresented ?? false)
-            }
+            isQuickSearchOpen: { [weak self] in self?.quickSearchFlow.isPresented == true }
         )
         // Cmd+K focuses the composer and opens the slash popover on an empty
         // draft (issue #94); inert while quick search is open so it cannot
         // steal focus or insert `/` behind the overlay.
-        self.composerFocusMonitor = ComposerFocusKeyMonitor(rebirthDialog: rebirthDialog) { [weak self] in
+        self.composerFocusMonitor = ComposerFocusKeyMonitor(shortcutGate: shortcutGate) { [weak self] in
             guard let self, !self.quickSearchFlow.isPresented else { return }
             vm.requestInputFocus()
             if vm.currentDraft.isEmpty {
@@ -182,7 +185,7 @@ final class AppRuntime {
     /// away in the home directory with the daemon default model; on failure
     /// the options sheet opens with the error inline (requirements/ui/sidebar/new-session.md).
     func quickCreateNewSession() {
-        guard !rebirthDialog.blocksMainWindow, let viewModel else { return }
+        guard shortcutGate.state.allowsShortcuts, let viewModel else { return }
         newSessionFlow.quickCreate(viewModel: viewModel)
     }
 }
@@ -199,6 +202,7 @@ struct PrimeFleetApp: App {
                     newSessionFlow: runtime.newSessionFlow,
                     quickSearchFlow: runtime.quickSearchFlow,
                     rebirthDialog: runtime.rebirthDialog,
+                    shortcutGate: runtime.shortcutGate,
                     commandKeyMonitor: runtime.commandKeyMonitor,
                     voiceClipPlayer: runtime.voiceClipPlayer
                 )
@@ -241,8 +245,7 @@ struct PrimeFleetApp: App {
             // Session.
             CommandGroup(replacing: .newItem) {}
             CommandGroup(replacing: .saveItem) {
-                VoiceToggleMenuItem(viewModel: runtime.viewModel, rebirthDialog: runtime.rebirthDialog)
-                    .disabled(runtime.rebirthDialog.blocksMainWindow)
+                VoiceToggleMenuItem(viewModel: runtime.viewModel, shortcutGate: runtime.shortcutGate)
             }
             CommandGroup(after: .pasteboard) {
                 QuoteSelectionMenuItem(runtime: runtime)
@@ -319,7 +322,7 @@ private struct SideQuestionMenuItem: View {
 
 private struct VoiceToggleMenuItem: View {
     let viewModel: FleetViewModel?
-    let rebirthDialog: RebirthDialog
+    let shortcutGate: MainWindowShortcutGate
 
     private var title: String {
         if case .recording? = viewModel?.voiceInputState {
@@ -333,11 +336,14 @@ private struct VoiceToggleMenuItem: View {
 
     var body: some View {
         Button(title) {
-            guard !rebirthDialog.blocksMainWindow else { return }
-            Task { await viewModel?.toggleVoiceRecording() }
+            guard shortcutGate.state.allowsShortcuts else { return }
+            Task {
+                guard shortcutGate.state.allowsShortcuts else { return }
+                await viewModel?.toggleVoiceRecording()
+            }
         }
         .keyboardShortcut("s", modifiers: .command)
-        .disabled(!(viewModel?.canToggleVoiceRecording ?? false))
+        .disabled(shortcutGate.isAppDialogBlocking || !(viewModel?.canToggleVoiceRecording ?? false))
     }
 }
 
@@ -360,7 +366,7 @@ private struct SidebarCommands: Commands {
                 viewModel: runtime.viewModel,
                 newSessionFlow: runtime.newSessionFlow,
                 quickSearchFlow: runtime.quickSearchFlow,
-                rebirthDialog: runtime.rebirthDialog
+                shortcutGate: runtime.shortcutGate
             )
             .disabled(runtime.rebirthDialog.blocksMainWindow)
         }
@@ -377,7 +383,8 @@ private struct SidebarMenuItems: View {
     let viewModel: FleetViewModel?
     let newSessionFlow: NewSessionFlow
     let quickSearchFlow: QuickSearchFlow
-    let rebirthDialog: RebirthDialog
+    let shortcutGate: MainWindowShortcutGate
+    private var rebirthDialog: RebirthDialog { shortcutGate.rebirthDialog }
 
     private var rowNoun: String {
         (viewModel?.visibleList ?? .bots).rowNoun
@@ -396,9 +403,7 @@ private struct SidebarMenuItems: View {
         }
         .disabled(
             viewModel == nil
-                || newSessionFlow.isPresented
-                || viewModel?.pendingRetireBot != nil
-                || viewModel?.pendingModelSwitch != nil
+                || shortcutGate.isAppDialogBlocking
         )
 
         Divider()
@@ -434,10 +439,11 @@ private struct SidebarMenuItems: View {
         // Find item that could claim Cmd+E, verified with an in-process
         // event probe.
         Button("Switch List") {
-            guard !rebirthDialog.blocksMainWindow else { return }
+            guard shortcutGate.state.allowsShortcuts else { return }
             viewModel?.toggleVisibleList()
         }
         .keyboardShortcut("e", modifiers: .command)
+        .disabled(shortcutGate.isAppDialogBlocking)
 
         // Issue #272: Cmd+Shift+E cycles the tabs in reverse (B → C → L → S → B).
         // The keyboard event is owned by ListToggleKeyMonitor (exact modifier

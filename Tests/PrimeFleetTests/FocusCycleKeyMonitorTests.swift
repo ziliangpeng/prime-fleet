@@ -71,7 +71,10 @@ import Testing
 
         func intercept(_ key: Int, _ flags: NSEvent.ModifierFlags = [], in mode: FocusCycleKeyMonitor.FocusMode) -> Bool {
             FocusCycleKeyMonitor.intercept(
-                in: window, keyCode: key, flags: flags, focusMode: mode,
+                in: window, keyCode: key, flags: flags,
+                windowState: .init(isMainWindowKey: true, hasAttachedSheet: false,
+                                   hasAppKitModalWindow: false, isAppDialogBlocking: false),
+                focusMode: mode,
                 setAppFocus: { focusMoves.append($0) }, focusState: focus,
                 hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false }, hasQuickReply: { false },
                 activateVoiceButton: { micActivations += 1 }, voiceInputState: { .idle },

@@ -25,7 +25,10 @@ import Testing
 
     func press(_ key: Int, _ flags: NSEvent.ModifierFlags = []) {
         let consumed = FocusCycleKeyMonitor.intercept(
-            in: window, keyCode: key, flags: flags, focusMode: .custom,
+            in: window, keyCode: key, flags: flags,
+            windowState: .init(isMainWindowKey: true, hasAttachedSheet: false,
+                               hasAppKitModalWindow: false, isAppDialogBlocking: false),
+            focusMode: .custom,
             setAppFocus: { _ in }, focusState: focus,
             hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false }, hasQuickReply: { true },
             activateVoiceButton: { micActivations += 1 }, voiceInputState: { .idle },
@@ -109,7 +112,10 @@ import Testing
 
     func press(_ key: Int, _ flags: NSEvent.ModifierFlags = []) {
         let consumed = FocusCycleKeyMonitor.intercept(
-            in: window, keyCode: key, flags: flags, focusMode: .custom,
+            in: window, keyCode: key, flags: flags,
+            windowState: .init(isMainWindowKey: true, hasAttachedSheet: false,
+                               hasAppKitModalWindow: false, isAppDialogBlocking: false),
+            focusMode: .custom,
             setAppFocus: { _ in }, focusState: focus,
             hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false }, hasQuickReply: { true },
             activateVoiceButton: { micActivations += 1 }, voiceInputState: { .idle },

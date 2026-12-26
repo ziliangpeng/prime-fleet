@@ -1,7 +1,7 @@
 import AppKit
 import FleetCore
 
-/// Intercepts the sidebar list-switching keys anywhere in the app
+/// Intercepts the sidebar list-switching keys in the main window
 /// (requirements/ui/keyboard.md, issue #24, #272): plain Control-Tab cycles
 /// the tabs forward, exact Cmd+Shift+E cycles them in reverse.
 ///
@@ -22,46 +22,59 @@ final class ListToggleKeyMonitor {
         var eventMonitor: Any?
     }
 
+    /// Returns true when AppKit must not dispatch the event again.
+    static func intercept(
+        characters: String?,
+        flags: NSEvent.ModifierFlags,
+        windowState: MainWindowShortcutState,
+        toggle: () -> Void,
+        reverseToggle: () -> Void
+    ) -> Bool {
+        guard windowState.allowsShortcuts else { return false }
+        let controlPressed = flags.contains(.control)
+        let optionPressed = flags.contains(.option)
+        let commandPressed = flags.contains(.command)
+        let shiftPressed = flags.contains(.shift)
+        if SidebarToggleKeyLogic.shouldToggle(
+            charactersIgnoringModifiers: characters,
+            controlPressed: controlPressed,
+            optionPressed: optionPressed,
+            commandPressed: commandPressed,
+            shiftPressed: shiftPressed
+        ) {
+            toggle()
+            // Avoid inserting a tab or moving keyboard focus.
+            return true
+        }
+        if SidebarToggleKeyLogic.shouldReverseCycle(
+            charactersIgnoringModifiers: characters,
+            controlPressed: controlPressed,
+            optionPressed: optionPressed,
+            commandPressed: commandPressed,
+            shiftPressed: shiftPressed
+        ) {
+            reverseToggle()
+            // Avoid AppKit's lenient match with the Cmd+E menu shortcut.
+            return true
+        }
+        return false
+    }
+
     init(
-        rebirthDialog: RebirthDialog,
+        shortcutGate: MainWindowShortcutGate,
         toggle: @escaping () -> Void,
         reverseToggle: @escaping () -> Void
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard MainActor.assumeIsolated({ !rebirthDialog.blocksMainWindow }) else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let characters = event.charactersIgnoringModifiers
-            let controlPressed = flags.contains(.control)
-            let optionPressed = flags.contains(.option)
-            let commandPressed = flags.contains(.command)
-            let shiftPressed = flags.contains(.shift)
-            let isToggle = SidebarToggleKeyLogic.shouldToggle(
-                charactersIgnoringModifiers: characters,
-                controlPressed: controlPressed,
-                optionPressed: optionPressed,
-                commandPressed: commandPressed,
-                shiftPressed: shiftPressed
-            )
-            if isToggle {
-                MainActor.assumeIsolated { toggle() }
-                // Swallow the event so AppKit never turns it into a tab or a
-                // key-view focus move.
-                return nil
+            let swallow = MainActor.assumeIsolated {
+                Self.intercept(
+                    characters: characters, flags: flags, windowState: shortcutGate.state,
+                    toggle: toggle, reverseToggle: reverseToggle
+                )
             }
-            let isReverseToggle = SidebarToggleKeyLogic.shouldReverseCycle(
-                charactersIgnoringModifiers: characters,
-                controlPressed: controlPressed,
-                optionPressed: optionPressed,
-                commandPressed: commandPressed,
-                shiftPressed: shiftPressed
-            )
-            if isReverseToggle {
-                MainActor.assumeIsolated { reverseToggle() }
-                // Swallow the event so AppKit's lenient menu matching never
-                // fires the Cmd+E "Switch List" item for it.
-                return nil
-            }
-            return event
+            return swallow ? nil : event
         }
         tokens.eventMonitor = monitor
     }

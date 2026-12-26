@@ -1,7 +1,7 @@
 import AppKit
 import FleetCore
 
-/// Intercepts the New Session shortcuts anywhere in the app (issue #49, requirements/ui/keyboard.md)
+/// Intercepts the main-window New Session shortcuts (issue #49, requirements/ui/keyboard.md)
 /// and is their single owner: every N-key event with Command held is
 /// swallowed here — Cmd+N and Cmd+Shift+N perform their action, every other
 /// combination (Cmd+Option+N, Cmd+Ctrl+N, key repeats, ...) does nothing —
@@ -17,48 +17,63 @@ final class NewSessionKeyMonitor {
         var eventMonitor: Any?
     }
 
+    static func intercept(
+        keyCode: UInt16,
+        characters: String?,
+        flags: NSEvent.ModifierFlags,
+        isRepeat: Bool,
+        windowState: MainWindowShortcutState,
+        isQuickSearchOpen: () -> Bool,
+        quickCreate: () -> Void,
+        presentOptions: () -> Void
+    ) -> Bool {
+        guard windowState.allowsShortcuts else { return false }
+        let commandPressed = flags.contains(.command)
+        // Single owner: every N+Command event in the main window is
+        // swallowed, so no menu item can fire for it.
+        guard NewSessionKeyLogic.shouldSwallow(
+            keyCode: keyCode,
+            commandPressed: commandPressed,
+            charactersIgnoringModifiers: characters
+        ) else { return false }
+        guard !isQuickSearchOpen() else { return true }
+        switch NewSessionKeyLogic.action(
+            charactersIgnoringModifiers: characters,
+            commandPressed: commandPressed,
+            shiftPressed: flags.contains(.shift),
+            optionPressed: flags.contains(.option),
+            controlPressed: flags.contains(.control),
+            isRepeat: isRepeat
+        ) {
+        case .quickCreate:
+            quickCreate()
+        case .presentOptions:
+            presentOptions()
+        case .none:
+            break
+        }
+        return true
+    }
+
     init(
-        rebirthDialog: RebirthDialog,
+        shortcutGate: MainWindowShortcutGate,
         quickCreate: @escaping () -> Void,
         presentOptions: @escaping () -> Void,
-        isOptionsSheetPresented: @escaping () -> Bool
+        isQuickSearchOpen: @escaping () -> Bool
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard MainActor.assumeIsolated({ !rebirthDialog.blocksMainWindow }) else { return event }
+            let keyCode = event.keyCode
+            let characters = event.charactersIgnoringModifiers
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let commandPressed = flags.contains(.command)
-            // Single owner of the New Session keys: every N+Command event is
-            // claimed and swallowed here, so no menu item can fire for it.
-            guard NewSessionKeyLogic.shouldSwallow(
-                keyCode: event.keyCode,
-                commandPressed: commandPressed,
-                charactersIgnoringModifiers: event.charactersIgnoringModifiers
-            ) else { return event }
-            let action = NewSessionKeyLogic.action(
-                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
-                commandPressed: commandPressed,
-                shiftPressed: flags.contains(.shift),
-                optionPressed: flags.contains(.option),
-                controlPressed: flags.contains(.control),
-                isRepeat: event.isARepeat
-            )
-            // While the options sheet is up, neither shortcut does anything
-            // (no quick create behind a modal sheet); the event is still
-            // swallowed so the lenient menu matching cannot fire either.
-            if MainActor.assumeIsolated({ isOptionsSheetPresented() }) {
-                return nil
+            let isRepeat = event.isARepeat
+            let swallow = MainActor.assumeIsolated {
+                Self.intercept(
+                    keyCode: keyCode, characters: characters, flags: flags, isRepeat: isRepeat,
+                    windowState: shortcutGate.state, isQuickSearchOpen: isQuickSearchOpen,
+                    quickCreate: quickCreate, presentOptions: presentOptions
+                )
             }
-            switch action {
-            case .quickCreate:
-                MainActor.assumeIsolated { quickCreate() }
-            case .presentOptions:
-                MainActor.assumeIsolated { presentOptions() }
-            case .none:
-                // An extra modifier or a key repeat: swallowed, nothing
-                // happens (the menu must not fire either).
-                break
-            }
-            return nil
+            return swallow ? nil : event
         }
         tokens.eventMonitor = monitor
     }
