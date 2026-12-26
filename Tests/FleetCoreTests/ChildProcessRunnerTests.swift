@@ -4,6 +4,15 @@ import Foundation
 import Testing
 @testable import FleetCore
 
+// The tests exercise a blocking caller; keep the test and caller off the
+// cooperative executor and libdispatch's worker pool so neither can starve
+// the runner's owner when the full suite is executing on a small CI runner.
+private func onTestThread(_ body: @escaping @Sendable () throws -> Void) async throws {
+    try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, any Error>) in
+        Thread.detachNewThread { done.resume(with: Result { try body() }) }
+    }
+}
+
 // Wait limits are failure watchdogs only. Tests order events with gates and
 // advance the runner's deadline and TERM grace period on a manual clock.
 private final class Observations<Value: Sendable>: @unchecked Sendable {
@@ -69,7 +78,7 @@ private func startRunner(
     _ runner: ChildProcessRunner, command: ChildProcessRunner.Command = fakeCommand
 ) -> Observations<Result<ChildProcessRunner.Output, any Error>> {
     let completion = Observations<Result<ChildProcessRunner.Output, any Error>>()
-    DispatchQueue.global().async { completion.append(Result { try runner.run(command) }) }
+    Thread.detachNewThread { completion.append(Result { try runner.run(command) }) }
     return completion
 }
 
@@ -324,277 +333,299 @@ private final class FakeStatusChild: @unchecked Sendable {
     }
 
     @Test(arguments: ExitOrder.allCases, FakeStatusChild.Pipe.allCases)
-    private func exitAndEOFOrdering(order: ExitOrder, firstPipe: FakeStatusChild.Pipe) throws {
-        let child = FakeStatusChild()
-        defer { child.cleanup() }
-        let completion = startRunner(child.runner)
-        try child.waitForWatch()
+    private func exitAndEOFOrdering(order: ExitOrder, firstPipe: FakeStatusChild.Pipe) async throws {
+        try await onTestThread {
+            let child = FakeStatusChild()
+            defer { child.cleanup() }
+            let completion = startRunner(child.runner)
+            try child.waitForWatch()
 
-        if order != .beforeEOFs {
-            child.closeWriter(firstPipe)
-            try child.waitForCloseCount(3)
-            #expect(completion.values.isEmpty)
+            if order != .beforeEOFs {
+                child.closeWriter(firstPipe)
+                try child.waitForCloseCount(3)
+                #expect(completion.values.isEmpty)
+            }
+            if order == .afterEOFs {
+                child.closeWriter(firstPipe.other)
+                try child.waitForCloseCount(4)
+                #expect(completion.values.isEmpty)
+            }
+            // At least one writer is still open in the first two cases, as if a
+            // descendant inherited it. The result must not depend on its EOF.
+            child.exit()
+            let output = try completion.result().get()
+            #expect(output.stdout == FakeStatusChild.Pipe.stdout.bytes)
+            #expect(output.stderr == FakeStatusChild.Pipe.stderr.bytes)
+            #expect(output.status == 0)
+            try child.expectClosedOnce()
+            child.expectSignals([], reaped: true)
         }
-        if order == .afterEOFs {
-            child.closeWriter(firstPipe.other)
+    }
+
+    @Test func bothEOFsCannotWinAgainstTheDeadlineWithoutExit() async throws {
+        try await onTestThread {
+            let child = FakeStatusChild()
+            defer { child.cleanup() }
+            let completion = startRunner(child.runner)
+            try child.waitForWatch()
+            FakeStatusChild.Pipe.allCases.forEach(child.closeWriter)
             try child.waitForCloseCount(4)
+            child.clock.advance(.seconds(9))
             #expect(completion.values.isEmpty)
+            #expect(child.clock.scheduled.values.first == child.clock.initial + .seconds(10))
+
+            child.clock.advance(.seconds(1))
+            try completion.expectFailure(.timedOut)
+            try child.waitForSignal(SIGTERM)
+            child.exit()
+            try child.expectClosedOnce()
+            child.expectSignals([SIGTERM], reaped: true)
         }
-        // At least one writer is still open in the first two cases, as if a
-        // descendant inherited it. The result must not depend on its EOF.
-        child.exit()
-        let output = try completion.result().get()
-        #expect(output.stdout == FakeStatusChild.Pipe.stdout.bytes)
-        #expect(output.stderr == FakeStatusChild.Pipe.stderr.bytes)
-        #expect(output.status == 0)
-        try child.expectClosedOnce()
-        child.expectSignals([], reaped: true)
     }
 
-    @Test func bothEOFsCannotWinAgainstTheDeadlineWithoutExit() throws {
-        let child = FakeStatusChild()
-        defer { child.cleanup() }
-        let completion = startRunner(child.runner)
-        try child.waitForWatch()
-        FakeStatusChild.Pipe.allCases.forEach(child.closeWriter)
-        try child.waitForCloseCount(4)
-        child.clock.advance(.seconds(9))
-        #expect(completion.values.isEmpty)
-        #expect(child.clock.scheduled.values.first == child.clock.initial + .seconds(10))
-
-        child.clock.advance(.seconds(1))
-        try completion.expectFailure(.timedOut)
-        try child.waitForSignal(SIGTERM)
-        child.exit()
-        try child.expectClosedOnce()
-        child.expectSignals([SIGTERM], reaped: true)
-    }
-
-    @Test func ownerSkipsLaunchIfDeadlinePassedBeforeItStarts() throws {
-        let child = FakeStatusChild()
-        defer { child.cleanup() }
-        var runner = child.runner
-        let clock = child.clock.clock
-        runner.clock.schedule = { due, callback in
-            clock.schedule(due, callback)
-            // Leave the deadline callback pending; only the owner can finish.
-            child.clock.advance(.seconds(10), fire: false)
+    @Test func ownerSkipsLaunchIfDeadlinePassedBeforeItStarts() async throws {
+        try await onTestThread {
+            let child = FakeStatusChild()
+            defer { child.cleanup() }
+            var runner = child.runner
+            let clock = child.clock.clock
+            runner.clock.schedule = { due, callback in
+                clock.schedule(due, callback)
+                // Leave the deadline callback pending; only the owner can finish.
+                child.clock.advance(.seconds(10), fire: false)
+            }
+            let completion = startRunner(runner)
+            try completion.expectFailure(.timedOut)
+            #expect(child.events.values.isEmpty)
         }
-        let completion = startRunner(runner)
-        try completion.expectFailure(.timedOut)
-        #expect(child.events.values.isEmpty)
     }
 
-    @Test func blockedLaunchCannotBlockDeadlineAndLateChildIsReaped() throws {
-        let release = DispatchSemaphore(value: 0)
-        let child = FakeStatusChild(spawnGate: release)
-        defer { release.signal(); child.cleanup() }
-        let completion = startRunner(child.runner)
-        try #require(child.events.waitFor { $0.contains(.spawn) })
+    @Test func blockedLaunchCannotBlockDeadlineAndLateChildIsReaped() async throws {
+        try await onTestThread {
+            let release = DispatchSemaphore(value: 0)
+            let child = FakeStatusChild(spawnGate: release)
+            defer { release.signal(); child.cleanup() }
+            let completion = startRunner(child.runner)
+            try #require(child.events.waitFor { $0.contains(.spawn) })
 
-        child.clock.advance(.seconds(10))
-        try completion.expectFailure(.timedOut)
-        #expect(child.events.values == [.spawn])
-        release.signal()
+            child.clock.advance(.seconds(10))
+            try completion.expectFailure(.timedOut)
+            #expect(child.events.values == [.spawn])
+            release.signal()
 
-        try child.waitForSignal(SIGTERM)
-        child.exit()
-        try child.expectClosedOnce()
-        child.expectSignals([SIGTERM], reaped: true)
-        try completion.expectFailure(.timedOut)
+            try child.waitForSignal(SIGTERM)
+            child.exit()
+            try child.expectClosedOnce()
+            child.expectSignals([SIGTERM], reaped: true)
+            try completion.expectFailure(.timedOut)
+        }
     }
 
     @Test(arguments: [false, true])
-    func exitAtCutoffCannotOverwriteTimeout(timerFiresFirst: Bool) throws {
-        let child = FakeStatusChild()
-        defer { child.cleanup() }
-        let completion = startRunner(child.runner)
-        try child.waitForWatch()
-        // In both orders the child becomes waitable right at the cutoff.
-        // Prevent the owner from probing until both events have been queued.
-        let gate = DispatchSemaphore(value: 0)
-        defer { gate.signal() }
-        try child.enqueue { _ = gate.wait(timeout: .now() + .seconds(5)) }
-        child.clock.advance(.seconds(10), fire: timerFiresFirst)
-        child.exit()
-        gate.signal()
-        try completion.expectFailure(.timedOut)
-        child.clock.advance(.nanoseconds(0))
-        try child.expectClosedOnce()
-        child.expectSignals([], reaped: true)
+    func exitAtCutoffCannotOverwriteTimeout(timerFiresFirst: Bool) async throws {
+        try await onTestThread {
+            let child = FakeStatusChild()
+            defer { child.cleanup() }
+            let completion = startRunner(child.runner)
+            try child.waitForWatch()
+            // In both orders the child becomes waitable right at the cutoff.
+            // Prevent the owner from probing until both events have been queued.
+            let gate = DispatchSemaphore(value: 0)
+            defer { gate.signal() }
+            try child.enqueue { _ = gate.wait(timeout: .now() + .seconds(5)) }
+            child.clock.advance(.seconds(10), fire: timerFiresFirst)
+            child.exit()
+            gate.signal()
+            try completion.expectFailure(.timedOut)
+            child.clock.advance(.nanoseconds(0))
+            try child.expectClosedOnce()
+            child.expectSignals([], reaped: true)
+        }
     }
 
-    @Test func exitJustBeforeDeadlineWinsAndDoesNotSignal() throws {
-        let child = FakeStatusChild()
-        defer { child.cleanup() }
-        let completion = startRunner(child.runner)
-        try child.waitForWatch()
-        child.clock.advance(.milliseconds(9_999))
-        child.exit()
-        #expect(try completion.result().get().status == 0)
-        child.clock.advance(.milliseconds(1))
-        try child.expectClosedOnce()
-        child.expectSignals([], reaped: true)
+    @Test func exitJustBeforeDeadlineWinsAndDoesNotSignal() async throws {
+        try await onTestThread {
+            let child = FakeStatusChild()
+            defer { child.cleanup() }
+            let completion = startRunner(child.runner)
+            try child.waitForWatch()
+            child.clock.advance(.milliseconds(9_999))
+            child.exit()
+            #expect(try completion.result().get().status == 0)
+            child.clock.advance(.milliseconds(1))
+            try child.expectClosedOnce()
+            child.expectSignals([], reaped: true)
+        }
     }
 
     @Test(arguments: [false, true])
-    func killAfterGraceOnlyIfTermDidNotEndChild(terminatesOnTerm: Bool) throws {
-        let child = FakeStatusChild()
-        defer { child.cleanup() }
-        let completion = startRunner(child.runner)
-        try child.waitForWatch()
-        child.clock.advance(.seconds(10))
-        try completion.expectFailure(.timedOut)
-        try child.waitForSignal(SIGTERM)
-        try child.waitForKillTimer()
-        child.clock.advance(.milliseconds(999))
-        try child.waitForOwner()
-        child.expectSignals([SIGTERM], reaped: false)
-
-        if terminatesOnTerm {
-            child.exit(SIGTERM)
+    func killAfterGraceOnlyIfTermDidNotEndChild(terminatesOnTerm: Bool) async throws {
+        try await onTestThread {
+            let child = FakeStatusChild()
+            defer { child.cleanup() }
+            let completion = startRunner(child.runner)
+            try child.waitForWatch()
+            child.clock.advance(.seconds(10))
+            try completion.expectFailure(.timedOut)
+            try child.waitForSignal(SIGTERM)
+            try child.waitForKillTimer()
+            child.clock.advance(.milliseconds(999))
             try child.waitForOwner()
+            child.expectSignals([SIGTERM], reaped: false)
+
+            if terminatesOnTerm {
+                child.exit(SIGTERM)
+                try child.waitForOwner()
+            }
+            child.clock.advance(.milliseconds(1))
+            if !terminatesOnTerm {
+                try child.waitForSignal(SIGKILL)
+                child.exit(SIGKILL)
+            }
+            try child.expectClosedOnce()
+            child.expectSignals(terminatesOnTerm ? [SIGTERM] : [SIGTERM, SIGKILL], reaped: true)
         }
-        child.clock.advance(.milliseconds(1))
-        if !terminatesOnTerm {
-            try child.waitForSignal(SIGKILL)
-            child.exit(SIGKILL)
-        }
-        try child.expectClosedOnce()
-        child.expectSignals(terminatesOnTerm ? [SIGTERM] : [SIGTERM, SIGKILL], reaped: true)
     }
 
-    @Test func retriesInterruptedReapButNeverSignalsAfterECHILD() throws {
-        let child = FakeStatusChild(fillsPipes: false)
-        defer { child.cleanup() }
-        let completion = startRunner(child.runner)
-        try child.waitForWatch()
-        child.nextReapErrors([EINTR, ECHILD])
-        child.exit()
-        try completion.expectFailure(.system(ECHILD))
-        child.clock.advance(.seconds(11))
-        try child.expectClosedOnce()
-        let probes: [FakeStatusChild.Probe] = child.events.values.compactMap {
-            if case let .probe(_, result) = $0 { result } else { nil }
+    @Test func retriesInterruptedReapButNeverSignalsAfterECHILD() async throws {
+        try await onTestThread {
+            let child = FakeStatusChild(fillsPipes: false)
+            defer { child.cleanup() }
+            let completion = startRunner(child.runner)
+            try child.waitForWatch()
+            child.nextReapErrors([EINTR, ECHILD])
+            child.exit()
+            try completion.expectFailure(.system(ECHILD))
+            child.clock.advance(.seconds(11))
+            try child.expectClosedOnce()
+            let probes: [FakeStatusChild.Probe] = child.events.values.compactMap {
+                if case let .probe(_, result) = $0 { result } else { nil }
+            }
+            #expect(Array(probes.suffix(2)) == [.error(EINTR), .error(ECHILD)])
+            child.expectSignals([], reaped: false)
         }
-        #expect(Array(probes.suffix(2)) == [.error(EINTR), .error(ECHILD)])
-        child.expectSignals([], reaped: false)
     }
 
     @Test(arguments: FakeStatusChild.Pipe.allCases)
-    private func combinedOutputLimitStopsAStillRunningChild(firstPipe: FakeStatusChild.Pipe) throws {
-        let child = FakeStatusChild(fillsPipes: false, flood: true)
-        defer { child.cleanup() }
-        let completion = startRunner(child.runner)
-        try child.waitForWatch()
-        try child.floodWriter(firstPipe)
-        try #require(child.events.waitFor { $0.contains(.floodDrained(firstPipe)) })
-        #expect(completion.values.isEmpty)
+    private func combinedOutputLimitStopsAStillRunningChild(firstPipe: FakeStatusChild.Pipe) async throws {
+        try await onTestThread {
+            let child = FakeStatusChild(fillsPipes: false, flood: true)
+            defer { child.cleanup() }
+            let completion = startRunner(child.runner)
+            try child.waitForWatch()
+            try child.floodWriter(firstPipe)
+            try #require(child.events.waitFor { $0.contains(.floodDrained(firstPipe)) })
+            #expect(completion.values.isEmpty)
 
-        try child.floodWriter(firstPipe.other)
-        try completion.expectFailure(.outputLimit)
-        try child.waitForSignal(SIGTERM)
-        child.exit(SIGTERM)
-        try child.expectClosedOnce()
-        child.expectSignals([SIGTERM], reaped: true)
+            try child.floodWriter(firstPipe.other)
+            try completion.expectFailure(.outputLimit)
+            try child.waitForSignal(SIGTERM)
+            child.exit(SIGTERM)
+            try child.expectClosedOnce()
+            child.expectSignals([SIGTERM], reaped: true)
+        }
     }
 
-    @Test func launchFailureClosesBothEndsOfBothPipes() throws {
-        let child = FakeStatusChild(spawnError: .system(EACCES))
-        defer { child.cleanup() }
-        let completion = startRunner(child.runner)
-        try completion.expectFailure(.system(EACCES))
-        try child.expectClosedOnce()
-        child.expectSignals([], reaped: false)
-        #expect(!child.events.values.contains(.watch))
+    @Test func launchFailureClosesBothEndsOfBothPipes() async throws {
+        try await onTestThread {
+            let child = FakeStatusChild(spawnError: .system(EACCES))
+            defer { child.cleanup() }
+            let completion = startRunner(child.runner)
+            try completion.expectFailure(.system(EACCES))
+            try child.expectClosedOnce()
+            child.expectSignals([], reaped: false)
+            #expect(!child.events.values.contains(.watch))
+        }
     }
 
     @Test(arguments: [false, true])
-    func realChildReturnsThenExitsAndIsReaped(ignoresTerm: Bool) throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("pf-child-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let fifo = directory.appendingPathComponent("hold").path
-        try #require(mkfifo(fifo, 0o600) == 0)
-        let hold = Darwin.open(fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC)
-        try #require(hold >= 0)
-        defer { _ = Darwin.close(hold) }
+    func realChildReturnsThenExitsAndIsReaped(ignoresTerm: Bool) async throws {
+        try await onTestThread {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("pf-child-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let fifo = directory.appendingPathComponent("hold").path
+            try #require(mkfifo(fifo, 0o600) == 0)
+            let hold = Darwin.open(fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+            try #require(hold >= 0)
+            defer { _ = Darwin.close(hold) }
 
-        let clock = ManualChildClock()
-        let started = Observations<Int>()
-        let signals = Observations<Int32>()
-        let children = Observations<pid_t>()
-        let exited = DispatchSemaphore(value: 0)
-        let reaps = Observations<Int32>()
-        let defaultCalls = ChildProcessRunner.Calls()
-        var runner = ChildProcessRunner()
-        runner.clock = clock.clock
-        runner.calls.spawn = { command, stdout, stderr in
-            // Exercise spawn's mask reset with an intentionally blocked TERM
-            // on this owner thread. cat does not install its own TERM handler.
-            var blocked = sigset_t()
-            var previous = sigset_t()
-            sigemptyset(&blocked)
-            sigaddset(&blocked, SIGTERM)
-            let result = pthread_sigmask(SIG_BLOCK, &blocked, &previous)
-            guard result == 0 else { return .failure(.system(result)) }
-            defer { _ = pthread_sigmask(SIG_SETMASK, &previous, nil) }
-            let spawned = defaultCalls.spawn(command, stdout, stderr)
-            if case let .success(pid) = spawned { children.append(pid) }
-            return spawned
-        }
-        runner.calls.read = { fd, buffer in
-            let result = defaultCalls.read(fd, buffer)
-            if case let .success(count) = result, count > 0 { started.append(count) }
-            return result
-        }
-        runner.calls.reap = { pid in
-            let result = defaultCalls.reap(pid)
-            if case let .success(status?) = result { reaps.append(status) }
-            return result
-        }
-        runner.calls.signal = { pid, signal in
-            signals.append(signal)
-            defaultCalls.signal(pid, signal)
-        }
-        defer { clock.advance(.seconds(11)) }
+            let clock = ManualChildClock()
+            let started = Observations<Int>()
+            let signals = Observations<Int32>()
+            let children = Observations<pid_t>()
+            let exited = DispatchSemaphore(value: 0)
+            let reaps = Observations<Int32>()
+            let defaultCalls = ChildProcessRunner.Calls()
+            var runner = ChildProcessRunner()
+            runner.clock = clock.clock
+            runner.calls.spawn = { command, stdout, stderr in
+                // Exercise spawn's mask reset with an intentionally blocked TERM
+                // on this owner thread. cat does not install its own TERM handler.
+                var blocked = sigset_t()
+                var previous = sigset_t()
+                sigemptyset(&blocked)
+                sigaddset(&blocked, SIGTERM)
+                let result = pthread_sigmask(SIG_BLOCK, &blocked, &previous)
+                guard result == 0 else { return .failure(.system(result)) }
+                defer { _ = pthread_sigmask(SIG_SETMASK, &previous, nil) }
+                let spawned = defaultCalls.spawn(command, stdout, stderr)
+                if case let .success(pid) = spawned { children.append(pid) }
+                return spawned
+            }
+            runner.calls.read = { fd, buffer in
+                let result = defaultCalls.read(fd, buffer)
+                if case let .success(count) = result, count > 0 { started.append(count) }
+                return result
+            }
+            runner.calls.reap = { pid in
+                let result = defaultCalls.reap(pid)
+                if case let .success(status?) = result { reaps.append(status) }
+                return result
+            }
+            runner.calls.signal = { pid, signal in
+                signals.append(signal)
+                defaultCalls.signal(pid, signal)
+            }
+            defer { clock.advance(.seconds(11)) }
 
-        let command = ignoresTerm
-            ? ChildProcessRunner.Command(executable: "/bin/bash", arguments: ["-c", """
-                trap '' TERM
-                exec 3<"$1"
-                printf 'ready\n'
-                IFS= read -r line <&3
-                """, "fake-agent", fifo], environment: [:])
-            : ChildProcessRunner.Command(executable: "/bin/cat", arguments: [fifo], environment: [:])
-        let completion = startRunner(runner, command: command)
-        if !ignoresTerm {
-            let ready = Data("ready\n".utf8)
-            try #require(ready.withUnsafeBytes { Darwin.write(hold, $0.baseAddress!, $0.count) } == ready.count)
-        }
-        try #require(started.waitFor { !$0.isEmpty })
-        let pid = try #require(children.values.first)
-        // Observe termination independently: the runner could reap from its
-        // pipe read event and cancel its own exit source before it fires.
-        let exit = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
-        exit.setEventHandler { exited.signal() }
-        exit.activate()
-        defer { exit.cancel() }
+            let command = ignoresTerm
+                ? ChildProcessRunner.Command(executable: "/bin/bash", arguments: ["-c", """
+                    trap '' TERM
+                    exec 3<"$1"
+                    printf 'ready\n'
+                    IFS= read -r line <&3
+                    """, "fake-agent", fifo], environment: [:])
+                : ChildProcessRunner.Command(executable: "/bin/cat", arguments: [fifo], environment: [:])
+            let completion = startRunner(runner, command: command)
+            if !ignoresTerm {
+                let ready = Data("ready\n".utf8)
+                try #require(ready.withUnsafeBytes { Darwin.write(hold, $0.baseAddress!, $0.count) } == ready.count)
+            }
+            try #require(started.waitFor { !$0.isEmpty })
+            let pid = try #require(children.values.first)
+            // Observe termination independently: the runner could reap from its
+            // pipe read event and cancel its own exit source before it fires.
+            let exit = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
+            exit.setEventHandler { exited.signal() }
+            exit.activate()
+            defer { exit.cancel() }
 
-        clock.advance(.seconds(10))
-        try completion.expectFailure(.timedOut)
-        try #require(signals.waitFor { $0.contains(SIGTERM) })
-        try #require(clock.scheduled.waitFor { $0.count == 2 })
-        if ignoresTerm {
-            #expect(exited.wait(timeout: .now()) == .timedOut)
-            #expect(reaps.values.isEmpty)
-            clock.advance(.seconds(1))
+            clock.advance(.seconds(10))
+            try completion.expectFailure(.timedOut)
+            try #require(signals.waitFor { $0.contains(SIGTERM) })
+            try #require(clock.scheduled.waitFor { $0.count == 2 })
+            if ignoresTerm {
+                #expect(exited.wait(timeout: .now()) == .timedOut)
+                #expect(reaps.values.isEmpty)
+                clock.advance(.seconds(1))
+            }
+            try #require(exited.wait(timeout: .now() + .seconds(5)) == .success)
+            try #require(reaps.waitFor { !$0.isEmpty })
+            // Darwin encodes a fatal signal in the low seven status bits.
+            #expect(reaps.values.map { $0 & 0x7f } == [ignoresTerm ? SIGKILL : SIGTERM])
+            #expect(signals.values == (ignoresTerm ? [SIGTERM, SIGKILL] : [SIGTERM]))
         }
-        try #require(exited.wait(timeout: .now() + .seconds(5)) == .success)
-        try #require(reaps.waitFor { !$0.isEmpty })
-        // Darwin encodes a fatal signal in the low seven status bits.
-        #expect(reaps.values.map { $0 & 0x7f } == [ignoresTerm ? SIGKILL : SIGTERM])
-        #expect(signals.values == (ignoresTerm ? [SIGTERM, SIGKILL] : [SIGTERM]))
     }
 }
