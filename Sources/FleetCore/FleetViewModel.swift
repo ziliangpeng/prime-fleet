@@ -2560,6 +2560,10 @@ public final class FleetViewModel {
         setVoiceClipDiscarded(clip, discarded: true)
     }
 
+    public func canRestoreDiscardedVoiceClip(_ clipID: String) -> Bool {
+        selectedVoiceClip(clipID)?.deliveryState == .discarded
+    }
+
     public func restoreDiscardedVoiceClip(_ clipID: String) {
         guard let clip = selectedVoiceClip(clipID), clip.deliveryState == .discarded else { return }
         setVoiceClipDiscarded(clip, discarded: false)

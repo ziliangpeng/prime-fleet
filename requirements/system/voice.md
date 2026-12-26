@@ -85,7 +85,7 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 
 ## 5. Edge cases and invariants
 
-- **Downgrade compatibility**: older builds without `discarded` fail to decode the entire `index.json` when that value is present. See the [deployment and rollback notes](../../README.md#deployment-and-rollback).
+- **Downgrade compatibility**: older builds without `discarded` fail to decode the entire `index.json` when that value is present. Other unknown delivery-state values also reject the index; they are not treated as a sendable state. See the [deployment and rollback notes](../../README.md#deployment-and-rollback).
 - **Session scoping and cross-session isolation**: unsent multi-clip drafts are matched strictly by durable `sessionId`. Switching rows, viewing another session, or rebirthing a bot never includes another session's unsent clips in a send and never marks another session's clips as sent.
 - **Duplicate-send guard**: concurrent or repeated explicit Send invocations for the same row or durable `sessionId` (including across Bots and Sessions views of the same session) are ignored while a batch send is in flight.
 - **BTW recording isolation**: a Side Question (BTW) recording uses temporary audio only regardless of multi-clip mode; it never creates a main voice clip, never writes to `index.json` or the clip store, and never consumes or modifies the main composer draft or unsent voice clips. Temporary BTW audio is removed after use ([Side questions](side-questions.md)). The BTW transcription task has no ordinary production cancellation caller; cancellation checkpoints do not change that flow.

@@ -50,6 +50,18 @@ final class WindowFocusState {
     /// lesson), so the monitor now reads zero captured bindings.
     var appFocus: AppFocusTarget? = nil
 
+    /// Controls exposed by the rendered voice bar and root transcript.
+    var voiceClipActions: [VoiceClipAction] = []
+
+    var focusedVoiceClipAction: VoiceClipAction? {
+        guard case let .voiceClipAction(action) = appFocus else { return nil }
+        return action
+    }
+
+    func clearVoiceClipActionFocus() {
+        if focusedVoiceClipAction != nil { appFocus = nil }
+    }
+
     /// Ordered list of visible, keyboard-focusable activity trace controls in
     /// the active transcript, kept live by `QuietInstrumentTranscriptView`
     /// (issue #242).

@@ -49,7 +49,7 @@ Compact floating overlay for searching and jumping to any active bot or root ses
 | `Up` / `Down` | Overlay open, no active IME composition | Moves highlighted row by `-1` / `+1`, clamped to `0 ..< count`, and scrolls it into view |
 | `Return` / Keypad Enter or click a row | Overlay open, highlighted/clicked match exists, no active IME composition | Closes overlay; atomically switches to the result's badged tab (`B`/`S`/`L`/`C`) and selects the row via the existing selection, persistence, unread-clearing, dwell-wake, and attachment path (returning to root if viewing a subagent child of the same row); restores composer focus if opened from composer, otherwise sidebar focus when visible |
 | `Return` / Keypad Enter | Overlay open, zero matches | Consumed as a no-op; overlay stays open |
-| `Esc` or click outside | Overlay open (for `Esc`: no active IME composition) | Closes overlay without changing active tab or selection, and restores the snapshotted focus (including composer, OK quick reply button, or non-composer text fields); clicking non-interactive areas inside the card does not dismiss |
+| `Esc` or click outside | Overlay open (for `Esc`: no active IME composition) | Closes overlay without changing active tab or selection, and restores the snapshotted focus (including composer, OK quick reply button, an available voice clip action, or non-composer text fields); clicking non-interactive areas inside the card does not dismiss |
 | `Tab` / `Shift+Tab` | Overlay open, no active IME composition | Consumed as a no-op so focus stays inside the overlay |
 | Roster refresh while open | Overlay open | Preserves highlight on the previously highlighted entry if still in results; otherwise clamps index into bounds |
 

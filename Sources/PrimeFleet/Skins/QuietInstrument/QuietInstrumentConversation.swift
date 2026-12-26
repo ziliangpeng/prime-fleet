@@ -388,6 +388,14 @@ struct QuietInstrumentTranscriptView: View {
         window.windowedItems(items)
     }
 
+    private var undoActions: [VoiceClipAction] {
+        guard onUndoDiscardVoiceClip != nil else { return [] }
+        return windowedItems.compactMap { item in
+            guard case let .voiceClip(clip) = item, clip.deliveryState == .discarded else { return nil }
+            return .undoDiscard(clip.id)
+        }
+    }
+
     private func recordTailBaseline() {
         previousTailItem = items.last
         previousItemCount = items.count
@@ -445,6 +453,7 @@ struct QuietInstrumentTranscriptView: View {
                                 voiceClipPlayer: voiceClipPlayer,
                                 onRetryVoiceClip: onRetryVoiceClip,
                                 onUndoDiscardVoiceClip: onUndoDiscardVoiceClip,
+                                focusedVoiceClipAction: focusState?.focusedVoiceClipAction,
                                 onOpenSpawnLine: onOpenSpawnLine,
                                 bubbleMaxWidth: bubbleMaxWidth,
                                 traceDisclosure: $traceDisclosure,
@@ -552,6 +561,12 @@ struct QuietInstrumentTranscriptView: View {
                 .onChange(of: traceDisclosure) { _, _ in
                     syncTraceFocusState()
                 }
+                .preference(key: VoiceClipActionFocusPreference.self, value: .init(undos: undoActions))
+                .onChange(of: focusState?.focusedVoiceClipAction) { _, action in
+                    if let action, undoActions.contains(action) {
+                        scrollToKeyboardControl(action, proxy: proxy)
+                    }
+                }
                 .onChange(of: focusState?.focusedActivityTraceControl) { _, newControl in
                     // Only write native @FocusState when actively transferring
                     // focus TO a trace control. Never write `nil` on relinquish:
@@ -562,29 +577,7 @@ struct QuietInstrumentTranscriptView: View {
                         if focusedTraceControl != newControl {
                             focusedTraceControl = newControl
                         }
-                        // Deliberate keyboard navigation to a trace control
-                        // pauses bottom-follow before scrolling so
-                        // TranscriptScrollObserver does not yank the viewport
-                        // back to the bottom (without raising hasNewMessages).
-                        let wasFollowing = follow.isFollowing
-                        follow.userScrolled(leftBottom: true)
-                        if wasFollowing {
-                            window.pin(itemCount: items.count)
-                        }
-                        proxy.scrollTo(newControl, anchor: .center)
-                        // In a short or already-at-bottom transcript, scrollTo
-                        // may not move the clip bounds (so boundsDidChange
-                        // never fires). Re-check the measured bottom distance
-                        // on the next run-loop turn so short / bottom-anchored
-                        // transcripts stay following and unpinned.
-                        DispatchQueue.main.async {
-                            if let distance = bottomScroller.currentBottomDistance {
-                                follow.observeBottomDistance(distance)
-                                if follow.isFollowing {
-                                    window.unpin()
-                                }
-                            }
-                        }
+                        scrollToKeyboardControl(newControl, proxy: proxy)
                     }
                 }
                 .onChange(of: focusedTraceControl) { oldControl, newControl in
@@ -614,6 +607,22 @@ struct QuietInstrumentTranscriptView: View {
                         scrollToBottom(proxy)
                     }
                 }
+            }
+        }
+    }
+
+    /// A deliberate keyboard focus move must not fight bottom-follow or
+    /// expand the transcript's render window.
+    private func scrollToKeyboardControl<ID: Hashable>(_ id: ID, proxy: ScrollViewProxy) {
+        let wasFollowing = follow.isFollowing
+        follow.userScrolled(leftBottom: true)
+        if wasFollowing { window.pin(itemCount: items.count) }
+        proxy.scrollTo(id, anchor: .center)
+        // At the bottom there might be no bounds-change event after scrolling.
+        DispatchQueue.main.async {
+            if let distance = bottomScroller.currentBottomDistance {
+                follow.observeBottomDistance(distance)
+                if follow.isFollowing { window.unpin() }
             }
         }
     }
@@ -755,6 +764,7 @@ private struct QuietTranscriptRow: View {
     let voiceClipPlayer: VoiceClipPlayer
     var onRetryVoiceClip: (VoiceClipItem) -> Void
     let onUndoDiscardVoiceClip: ((VoiceClipItem) -> Void)?
+    let focusedVoiceClipAction: VoiceClipAction?
     let onOpenSpawnLine: (SpawnLineItem) -> Void
     let bubbleMaxWidth: CGFloat
     @Binding var traceDisclosure: ActivityTraceDisclosureState
@@ -810,8 +820,10 @@ private struct QuietTranscriptRow: View {
                 player: voiceClipPlayer,
                 onRetryVoiceClip: onRetryVoiceClip,
                 onUndoDiscardVoiceClip: onUndoDiscardVoiceClip,
+                isUndoFocused: focusedVoiceClipAction == .undoDiscard(clip.id),
                 bubbleMaxWidth: bubbleMaxWidth
             )
+            .id(VoiceClipAction.undoDiscard(clip.id))
         }
     }
 }
@@ -1095,6 +1107,7 @@ private struct QuietVoiceClipBubble: View {
     let player: VoiceClipPlayer
     let onRetryVoiceClip: (VoiceClipItem) -> Void
     let onUndoDiscardVoiceClip: ((VoiceClipItem) -> Void)?
+    let isUndoFocused: Bool
     let bubbleMaxWidth: CGFloat
 
     private static let barWidth: CGFloat = 3
@@ -1191,6 +1204,9 @@ private struct QuietVoiceClipBubble: View {
                             Button("Undo") { onUndoDiscardVoiceClip(clip) }
                                 .buttonStyle(.borderless)
                                 .foregroundStyle(QuietInstrumentPalette.accent)
+                                .overlay {
+                                    if isUndoFocused { VoiceClipActionFocusRing() }
+                                }
                                 .accessibilityLabel("Undo voice clip discard")
                                 .help("Restore to Unsent without sending")
                         }

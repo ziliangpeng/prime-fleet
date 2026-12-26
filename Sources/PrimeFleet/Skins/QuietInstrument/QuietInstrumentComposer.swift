@@ -745,27 +745,40 @@ private struct QuietUnsentVoiceClipsBar: View {
 
     var body: some View {
         let presentation = UnsentVoiceClipsPresentation(clips: clips, isExpanded: isExpanded)
+        let discardActions = context.rebirthDialog.blocksMainWindow ? [] : presentation.visibleClips
+            .filter { viewModel.canDiscardVoiceClip($0.id) }
+            .map { VoiceClipAction.discard($0.id) }
+        let enabledDiscards = Set(discardActions)
         let viewportHeight = CGFloat(min(presentation.visibleClips.count, UnsentVoiceClipsPresentation.collapsedLimit))
             * Self.rowHeight
         VStack(alignment: .leading, spacing: 4) {
             header(presentation)
                 .fixedSize(horizontal: false, vertical: true)
-            ScrollView(.vertical) {
-                LazyVStack(spacing: 0) {
-                    ForEach(presentation.visibleClips) { clip in
-                        QuietUnsentVoiceClipRow(
-                            clip: clip,
-                            player: context.voiceClipPlayer,
-                            canPlay: { !context.rebirthDialog.blocksMainWindow },
-                            onRetry: retry,
-                            canDiscard: !context.rebirthDialog.blocksMainWindow && viewModel.canDiscardVoiceClip(clip.id),
-                            onDiscard: discard
-                        )
-                        .frame(height: Self.rowHeight)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(presentation.visibleClips) { clip in
+                            QuietUnsentVoiceClipRow(
+                                clip: clip,
+                                player: context.voiceClipPlayer,
+                                canPlay: { !context.rebirthDialog.blocksMainWindow },
+                                onRetry: retry,
+                                canDiscard: enabledDiscards.contains(.discard(clip.id)),
+                                isDiscardFocused: context.focusState.focusedVoiceClipAction == .discard(clip.id),
+                                onDiscard: discard
+                            )
+                            .frame(height: Self.rowHeight)
+                            .id(clip.id)
+                        }
+                    }
+                }
+                .frame(minHeight: Self.rowHeight, idealHeight: viewportHeight, maxHeight: viewportHeight)
+                .onChange(of: context.focusState.focusedVoiceClipAction) { _, action in
+                    if case let .discard(id)? = action, enabledDiscards.contains(.discard(id)) {
+                        proxy.scrollTo(id)
                     }
                 }
             }
-            .frame(minHeight: Self.rowHeight, idealHeight: viewportHeight, maxHeight: viewportHeight)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -778,6 +791,7 @@ private struct QuietUnsentVoiceClipsBar: View {
                 .strokeBorder(QuietInstrumentPalette.cardLine, lineWidth: 1)
         )
         .padding(.bottom, 6)
+        .preference(key: VoiceClipActionFocusPreference.self, value: .init(discards: discardActions))
         .onChange(of: clips.count) { _, total in
             if total <= UnsentVoiceClipsPresentation.collapsedLimit {
                 isExpanded = false
@@ -854,6 +868,7 @@ private struct QuietUnsentVoiceClipRow: View {
     let canPlay: () -> Bool
     let onRetry: (VoiceClipItem) -> Void
     let canDiscard: Bool
+    let isDiscardFocused: Bool
     let onDiscard: (VoiceClipItem) -> Void
 
     var body: some View {
@@ -900,12 +915,26 @@ private struct QuietUnsentVoiceClipRow: View {
                 .buttonStyle(.borderless)
                 .fixedSize()
                 .disabled(!canDiscard)
+                .overlay {
+                    if canDiscard && isDiscardFocused {
+                        VoiceClipActionFocusRing()
+                    }
+                }
                 .help("Remove from Unsent without deleting the recording")
                 .accessibilityLabel("Discard unsent voice clip")
         }
         .font(.system(size: 11.5))
         .foregroundStyle(QuietInstrumentPalette.ink2)
         .accessibilityElement(children: .contain)
+    }
+}
+
+struct VoiceClipActionFocusRing: View {
+    var body: some View {
+        RoundedRectangle(cornerRadius: 4)
+            .strokeBorder(QuietInstrumentPalette.accent, lineWidth: 2)
+            .padding(-3)
+            .allowsHitTesting(false)
     }
 }
 

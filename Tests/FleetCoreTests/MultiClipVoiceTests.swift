@@ -1257,7 +1257,8 @@ private func makeMultiClipFixture(
     #expect(f.store.clips(forKey: key, sessionId: "session-notes").map(\.deliveryState) == [.sent])
 }
 
-@Test @MainActor func discardVoiceClipPersistsAndStaysOutOfBothSendPathsUntilUndone() async throws {
+@Test(arguments: [false, true])
+@MainActor func discardVoiceClipPersistsAndStaysOutOfBothSendPathsUntilUndone(useComposer: Bool) async throws {
     let dir = makeMultiClipTempDir()
     let clock = makeTestClock()
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -1308,11 +1309,16 @@ private func makeMultiClipFixture(
     await reopened.vm.stopAndSendVoiceRecording()
     await reopened.vm.awaitPendingVoiceTranscriptions()
     let other = try #require(reopened.vm.unsentVoiceClips(for: entry.key).first)
-    reopened.vm.setDraft("Keep this draft", for: entry.key)
-    await reopened.vm.sendUnsentVoiceClips()
+    if useComposer {
+        #expect(reopened.vm.composerSubmitAction(for: entry.key) == .sendUnsentVoiceClips)
+        await reopened.vm.submitComposer()
+    } else {
+        reopened.vm.setDraft("Keep this draft", for: entry.key)
+        await reopened.vm.sendUnsentVoiceClips()
+        #expect(reopened.vm.draft(for: entry.key) == "Keep this draft")
+    }
     #expect(reopened.sender.calls.map { AgentEffortTag.strip(from: $0.message).text } == ["Second clip"])
     #expect(other.transcript == "Second clip")
-    #expect(reopened.vm.draft(for: entry.key) == "Keep this draft")
     #expect(reopened.store.clips(forKey: entry.key).map(\.deliveryState) == [.discarded, .sent])
 
     reopened.vm.restoreDiscardedVoiceClip(clip.id)
@@ -1403,4 +1409,11 @@ private func makeMultiClipFixture(
     f.vm.discardVoiceClip(clip.id)
     #expect(f.vm.voiceInputError == nil)
     #expect(f.store.clips(forKey: entry.key).first?.deliveryState == .discarded)
+
+    try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: path)
+    f.vm.restoreDiscardedVoiceClip(clip.id)
+    #expect(f.vm.voiceInputError == VoiceInputError.discardStatusNotSaved.errorDescription)
+    #expect(f.vm.unsentVoiceClips(for: entry.key).isEmpty)
+    #expect(f.store.clips(forKey: entry.key).first?.deliveryState == .discarded)
+    #expect(f.sender.calls.isEmpty)
 }

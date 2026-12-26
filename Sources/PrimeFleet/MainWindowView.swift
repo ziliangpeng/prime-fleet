@@ -2,12 +2,22 @@ import AppKit
 import FleetCore
 import SwiftUI
 
-/// The main window shell (requirements/ui.md): hosts the New Session sheet (issue #27),
-/// the window-level key monitors, and the single window root view
-/// (`QuietInstrumentRootView`, issue #241). The shell owns `AppRuntime`-level
-/// state, `VoiceClipPlayer`, `WindowFocusState`, `FocusCycleKeyMonitor`,
-/// `NewSessionSheetView`, and modal dialogs, handing the live window state
-/// down through `SkinRootContext`.
+/// Report only actions exposed by each rendered list (not all stored clips).
+struct VoiceClipActionFocusPreference: PreferenceKey {
+    struct Value: Equatable, Sendable {
+        var discards: [VoiceClipAction] = []
+        var undos: [VoiceClipAction] = []
+    }
+
+    static let defaultValue = Value()
+
+    static func reduce(value: inout Value, nextValue: () -> Value) {
+        let next = nextValue()
+        value.discards += next.discards
+        value.undos += next.undos
+    }
+}
+
 private struct QuickSearchPriorFocus {
     let appFocus: AppFocusTarget?
     let isVoiceButtonFocused: Bool
@@ -15,6 +25,12 @@ private struct QuickSearchPriorFocus {
     weak var firstResponder: NSResponder?
 }
 
+/// The main window shell (requirements/ui.md): hosts the New Session sheet (issue #27),
+/// the window-level key monitors, and the single window root view
+/// (`QuietInstrumentRootView`, issue #241). The shell owns `AppRuntime`-level
+/// state, `VoiceClipPlayer`, `WindowFocusState`, `FocusCycleKeyMonitor`,
+/// `NewSessionSheetView`, and modal dialogs, handing the live window state
+/// down through `SkinRootContext`.
 struct MainWindowView: View {
     let viewModel: FleetViewModel
     @Bindable var newSessionFlow: NewSessionFlow
@@ -65,6 +81,9 @@ struct MainWindowView: View {
 
     var body: some View {
         QuietInstrumentRootView(context: rootContext)
+            .onPreferenceChange(VoiceClipActionFocusPreference.self) { actions in
+                focusState.voiceClipActions = actions.discards + actions.undos
+            }
             .frame(minWidth: 740, minHeight: 480)
             .overlay { TranscriptQuoteOverlay(viewModel: viewModel, rebirthDialog: rebirthDialog) }
             .overlay {
@@ -116,7 +135,8 @@ struct MainWindowView: View {
                     focusState.clearActivityTraceFocus()
                 }
                 focusState.appFocus = newValue
-            } else if !focusState.isVoiceButtonFocused && focusState.focusedActivityTraceControl == nil {
+            } else if !focusState.isVoiceButtonFocused && focusState.focusedActivityTraceControl == nil
+                        && focusState.focusedVoiceClipAction == nil {
                 focusState.appFocus = nil
             }
         }
@@ -261,8 +281,22 @@ struct MainWindowView: View {
                 guard viewModel.isSideQuestionModeActive else { return false }
                 viewModel.exitSideQuestionMode()
                 return true
+            },
+            canActivateVoiceClipAction: canActivateVoiceClipAction,
+            activateVoiceClipAction: { action in
+                switch action {
+                case let .discard(id): viewModel.discardVoiceClip(id)
+                case let .undoDiscard(id): viewModel.restoreDiscardedVoiceClip(id)
+                }
             }
         )
+    }
+
+    private func canActivateVoiceClipAction(_ action: VoiceClipAction) -> Bool {
+        switch action {
+        case let .discard(id): viewModel.canDiscardVoiceClip(id)
+        case let .undoDiscard(id): viewModel.canRestoreDiscardedVoiceClip(id)
+        }
     }
 
     /// Live AppKit + SwiftUI modal guard shared by both `QuickSearchKeyMonitor`
@@ -428,7 +462,8 @@ struct MainWindowView: View {
             hasSidebar: viewModel.isSidebarVisible,
             hasSubagentTree: hasSubagentTree,
             hasQuickReply: hasQuickReply,
-            availableTraceControls: focusState.activityTraceControls
+            availableTraceControls: focusState.activityTraceControls,
+            availableVoiceClipActions: focusState.voiceClipActions.filter(canActivateVoiceClipAction)
         )
         switch resolution {
         case .activityTrace(let control):
@@ -444,7 +479,12 @@ struct MainWindowView: View {
             } else if target == .quickReplyButton || target == .sidebar || target == .subagentTree {
                 window?.makeFirstResponder(nil)
             }
-            appFocus = target
+            if case .voiceClipAction = target {
+                window?.makeFirstResponder(nil)
+                appFocus = nil
+            } else {
+                appFocus = target
+            }
             focusState.appFocus = target
             if target == .composer, case .idle = viewModel.voiceInputState {
                 viewModel.requestInputFocus()
