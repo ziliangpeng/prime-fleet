@@ -27,7 +27,8 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
 - **Window shell:** owns application keyboard routing, window focus, and the New Session sheet. It
   renders one root interface and supplies the shared view model, voice playback, and relevant focus
   bindings. The UI uses a shared palette ([ui/visual-design.md](ui/visual-design.md)). No skin
-  registry or per-skin behaviour is required.
+  registry or per-skin behaviour is required. The shell presents the
+  [state recovery alert](system/persistence.md#3-states-and-transitions).
 
 ## Component map
 

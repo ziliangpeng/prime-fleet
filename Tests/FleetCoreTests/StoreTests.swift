@@ -95,6 +95,115 @@ func unlockedEmptyTabIsNotOmitted(kind: SidebarListKind) throws {
     }
 }
 
+private final class CorruptStateReports: Sendable {
+    private let lock = NSLock()
+    nonisolated(unsafe) private var events: [StateStore.CorruptStateRecovery] = []
+
+    func record(_ event: StateStore.CorruptStateRecovery) {
+        lock.withLock { events.append(event) }
+    }
+
+    var values: [StateStore.CorruptStateRecovery] {
+        lock.withLock { events }
+    }
+}
+
+@Test(arguments: ["{ not json }", #"{"version":2,"bots":{"pinned":["bot-alpha"]"#, ""])
+func corruptStateIsBackedUpBeforeTheNextSave(contents: String) throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let original = Data(contents.utf8)
+    try original.write(to: url)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+
+    #expect(store.load() == AppState())
+    guard case .backedUp(let backup)? = reports.values.first else {
+        Issue.record("Expected a copy of the corrupt state file")
+        return
+    }
+    let neighbors = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+    #expect(Set(neighbors) == [url.lastPathComponent, backup.lastPathComponent])
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(try Data(contentsOf: url) == original)
+
+    try store.save(fullState())
+    #expect(store.load() == fullState())
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)) == Set(neighbors))
+}
+
+@Test func distinctCorruptFilesKeepTheirOwnCopiesEvenOnSaveWithoutLoad() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    let first = Data("{ first corrupt fake state".utf8)
+    let second = Data("{ second corrupt fake state".utf8)
+    try first.write(to: url)
+    _ = store.load()
+    try second.write(to: url)
+    try store.save(fullState())
+
+    let backups = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent != url.lastPathComponent }
+    #expect(backups.count == 2)
+    #expect(Set(try backups.map { try Data(contentsOf: $0) }) == [first, second])
+    #expect(store.load() == fullState())
+}
+
+@Test func blockedCorruptBackupCannotReplaceTheOriginal() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let original = Data("{ corrupt fake state".utf8)
+    try original.write(to: url)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    _ = store.load()
+    guard case .backedUp(let backup)? = reports.values.first else {
+        Issue.record("Expected a copy of the corrupt state file")
+        return
+    }
+    try FileManager.default.removeItem(at: backup)
+    try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
+
+    #expect(store.load() == AppState())
+    #expect(reports.values.last == .backupFailed(url))
+    #expect(throws: CocoaError.self) { try store.save(fullState()) }
+    #expect(try Data(contentsOf: url) == original)
+}
+
+@Test func missingValidAndFutureFilesDoNotReportCorruption() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(store.load() == AppState())
+    try store.save(fullState())
+    #expect(store.load() == fullState())
+    try store.save(fullState())
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == [url.lastPathComponent])
+
+    // This field type cannot be decoded as current AppState. The version probe
+    // must still recognize the file as future state, not as corruption.
+    let future = Data(#"{"version":99,"bots":{"pinned":"a fake future representation"}}"#.utf8)
+    try future.write(to: url)
+    #expect(store.load() == AppState())
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == [url.lastPathComponent])
+    try store.save(fullState())
+    let backup = url.appendingPathExtension("v99")
+    #expect(try Data(contentsOf: backup) == future)
+    #expect(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)) == [url.lastPathComponent, backup.lastPathComponent])
+    #expect(reports.values.isEmpty)
+}
+
 @Test func futureVersionLoadsAsEmptyStateAndIsNotOverwritten() throws {
     let store = StateStore(url: temporaryStateURL())
     try FileManager.default.createDirectory(at: store.url.deletingLastPathComponent(),
