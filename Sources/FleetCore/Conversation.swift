@@ -49,6 +49,8 @@ public enum VoiceClipDeliveryState: String, Codable, Equatable, Sendable {
     /// Multi-clip draft: transcribed and held unsent in the conversation until
     /// an explicit Send is accepted by the daemon.
     case unsent
+    /// Removed from pending by the user without sending or deleting the recording.
+    case discarded
     /// Accepted by the daemon.
     case sent
 }
@@ -70,9 +72,9 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
     /// Elapsed transcription wall time, `nil` until transcription succeeds.
     public var transcriptionDuration: TimeInterval?
     public var transcriptionError: String?
-    /// Transcribed text retained for multi-clip unsent drafts.
+    /// Transcribed text retained for multi-clip recordings.
     public var transcript: String?
-    /// Delivery state of the clip (`autoSend`, `unsent`, or `sent`).
+    /// Delivery state of the clip.
     public var deliveryState: VoiceClipDeliveryState
     /// In-memory state only; an interrupted clip can be retried after a restart.
     public var isTranscribing: Bool
@@ -89,7 +91,7 @@ public struct VoiceClipItem: Equatable, Sendable, Identifiable {
     }
 
     public var canRetryTranscription: Bool {
-        guard !isTranscribing, deliveryState != .sent else { return false }
+        guard !isTranscribing, deliveryState == .autoSend || deliveryState == .unsent else { return false }
         if transcriptionError != nil || transcriptionDuration == nil { return true }
         if deliveryState == .unsent {
             return transcript?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true

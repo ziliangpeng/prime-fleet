@@ -1256,3 +1256,151 @@ private func makeMultiClipFixture(
     #expect(sender.calls.first?.activeSessionId == "live-notes")
     #expect(f.store.clips(forKey: key, sessionId: "session-notes").map(\.deliveryState) == [.sent])
 }
+
+@Test @MainActor func discardVoiceClipPersistsAndStaysOutOfBothSendPathsUntilUndone() async throws {
+    let dir = makeMultiClipTempDir()
+    let clock = makeTestClock()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let f = await makeMultiClipFixture(dir: dir, clock: clock)
+    defer { f.vm.stop() }
+    let entry = try #require(f.vm.selectedEntry)
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: entry)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    let clip = try #require(f.vm.unsentVoiceClips(for: entry.key).first)
+    let wav = try Data(contentsOf: clip.audioURL)
+
+    f.vm.select("bot-beta")
+    #expect(!f.vm.canDiscardVoiceClip(clip.id))
+    f.vm.discardVoiceClip(clip.id)
+    f.vm.select(entry.key)
+    #expect(f.vm.canDiscardVoiceClip(clip.id))
+    f.vm.discardVoiceClip(clip.id)
+    #expect(f.vm.unsentVoiceClips(for: entry.key).isEmpty)
+    #expect(f.vm.composerSubmitAction(for: entry.key) == .none)
+    await f.vm.submitComposer()
+    await f.vm.sendUnsentVoiceClips()
+    #expect(f.sender.calls.isEmpty)
+    f.vm.stop()
+
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [.success("Second clip")]
+    let reopened = await makeMultiClipFixture(dir: dir, clock: clock, transcriber: transcriber)
+    defer { reopened.vm.stop() }
+    let discarded = try #require(reopened.vm.voiceClipsByKey[entry.key]?.first)
+    #expect(discarded.id == clip.id)
+    #expect(discarded.deliveryState == .discarded)
+    #expect(discarded.transcript == clip.transcript)
+    #expect(discarded.transcriptionDuration == clip.transcriptionDuration)
+    #expect(reopened.vm.conversationItems.contains(.voiceClip(discarded)))
+    #expect(try Data(contentsOf: discarded.audioURL) == wav)
+    #expect(reopened.vm.unsentVoiceClips(for: entry.key).isEmpty)
+    #expect(!discarded.canRetryTranscription)
+    reopened.vm.retryVoiceClip(clip.id)
+    await reopened.vm.awaitPendingVoiceTranscriptions()
+    #expect(reopened.transcriber.callCount == 0)
+
+    clock.advance(1)
+    reopened.vm.setMultiClipVoiceMode(true)
+    reopened.vm.startVoiceRecording(for: try #require(reopened.vm.selectedEntry))
+    await reopened.vm.stopAndSendVoiceRecording()
+    await reopened.vm.awaitPendingVoiceTranscriptions()
+    let other = try #require(reopened.vm.unsentVoiceClips(for: entry.key).first)
+    reopened.vm.setDraft("Keep this draft", for: entry.key)
+    await reopened.vm.sendUnsentVoiceClips()
+    #expect(reopened.sender.calls.map { AgentEffortTag.strip(from: $0.message).text } == ["Second clip"])
+    #expect(other.transcript == "Second clip")
+    #expect(reopened.vm.draft(for: entry.key) == "Keep this draft")
+    #expect(reopened.store.clips(forKey: entry.key).map(\.deliveryState) == [.discarded, .sent])
+
+    reopened.vm.restoreDiscardedVoiceClip(clip.id)
+    #expect(reopened.vm.readyUnsentVoiceClips(for: entry.key).map(\.id) == [clip.id])
+    #expect(reopened.store.clips(forKey: entry.key).map(\.deliveryState) == [.unsent, .sent])
+    #expect(reopened.sender.calls.count == 1)
+}
+
+@Test @MainActor func discardVoiceClipBlocksActiveWorkAndWorksForFailedClips() async throws {
+    enum FakeTranscriptError: Error { case failed }
+    let transcriptGate = AsyncGate()
+    let sendGate = AsyncGate()
+    let sender = GatedVoiceSender()
+    sender.beforeSend = { await sendGate.wait() }
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [.success("Ready clip"), .failure(FakeTranscriptError.failed)]
+    transcriber.onCall = { index in
+        if index == 0 { await transcriptGate.wait() }
+    }
+    let clock = makeTestClock()
+    let f = await makeMultiClipFixture(clock: clock, transcriber: transcriber, sender: sender)
+    defer {
+        transcriptGate.release()
+        sendGate.release()
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+    let entry = try #require(f.vm.selectedEntry)
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: entry)
+    await f.vm.stopAndSendVoiceRecording()
+    await transcriptGate.waitUntilEntered()
+    let readyID = try #require(f.vm.unsentVoiceClips(for: entry.key).first?.id)
+    #expect(!f.vm.canDiscardVoiceClip(readyID))
+    f.vm.discardVoiceClip(readyID)
+    #expect(f.store.clips(forKey: entry.key).first?.deliveryState == .unsent)
+    transcriptGate.release()
+    await f.vm.awaitPendingVoiceTranscriptions()
+
+    clock.advance(1)
+    f.vm.startVoiceRecording(for: entry)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    let failedClip = f.vm.unsentVoiceClips(for: entry.key).first(where: \.canRetryTranscription)
+    let failed = try #require(failedClip)
+    let sendTask = Task { await f.vm.sendUnsentVoiceClips() }
+    await sendGate.waitUntilEntered()
+    #expect(!f.vm.canDiscardVoiceClip(readyID))
+    f.vm.discardVoiceClip(readyID)
+    #expect(f.vm.canDiscardVoiceClip(failed.id))
+    f.vm.discardVoiceClip(failed.id)
+    #expect(f.vm.unsentVoiceClips(for: entry.key).map(\.id) == [readyID])
+    sendGate.release()
+    await sendTask.value
+    #expect(f.store.clips(forKey: entry.key).map(\.deliveryState) == [.sent, .discarded])
+    #expect(f.sender.calls.map { AgentEffortTag.strip(from: $0.message).text } == ["Ready clip"])
+
+    f.vm.restoreDiscardedVoiceClip(failed.id)
+    let restored = try #require(f.vm.unsentVoiceClips(for: entry.key).first)
+    #expect(restored.id == failed.id && restored.canRetryTranscription)
+    #expect(restored.transcriptionError == failed.transcriptionError)
+    #expect(f.sender.calls.count == 1)
+}
+
+@Test @MainActor func discardVoiceClipLeavesPendingStateUnchangedWhenIndexWriteFails() async throws {
+    let f = await makeMultiClipFixture()
+    let files = FileManager.default
+    let path = f.store.clipsDirectory.path
+    defer {
+        f.vm.stop()
+        try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+        try? files.removeItem(at: f.dir)
+    }
+    let entry = try #require(f.vm.selectedEntry)
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: entry)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    let clip = try #require(f.vm.unsentVoiceClips(for: entry.key).first)
+
+    try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: path)
+    f.vm.discardVoiceClip(clip.id)
+    #expect(f.vm.voiceInputError == VoiceInputError.discardStatusNotSaved.errorDescription)
+    #expect(f.vm.unsentVoiceClips(for: entry.key) == [clip])
+    #expect(f.store.clips(forKey: entry.key).first?.deliveryState == .unsent)
+
+    try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+    f.vm.discardVoiceClip(clip.id)
+    #expect(f.vm.voiceInputError == nil)
+    #expect(f.store.clips(forKey: entry.key).first?.deliveryState == .discarded)
+}

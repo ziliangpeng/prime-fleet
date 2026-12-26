@@ -2551,6 +2551,48 @@ public final class FleetViewModel {
         return inFlightVoiceBatchSends[entry.sessionId] != nil
     }
 
+    public func canDiscardVoiceClip(_ clipID: String) -> Bool {
+        discardableVoiceClip(clipID) != nil
+    }
+
+    public func discardVoiceClip(_ clipID: String) {
+        guard let clip = discardableVoiceClip(clipID) else { return }
+        setVoiceClipDiscarded(clip, discarded: true)
+    }
+
+    public func restoreDiscardedVoiceClip(_ clipID: String) {
+        guard let clip = selectedVoiceClip(clipID), clip.deliveryState == .discarded else { return }
+        setVoiceClipDiscarded(clip, discarded: false)
+    }
+
+    private func selectedVoiceClip(_ clipID: String) -> VoiceClipItem? {
+        guard !isViewingSubagentChild, !isInlineSideQuestionComposerActive, let entry = selectedEntry else {
+            return nil
+        }
+        return voiceClipsByKey[entry.key]?.first { $0.id == clipID && $0.sessionId == entry.sessionId }
+    }
+
+    private func discardableVoiceClip(_ clipID: String) -> VoiceClipItem? {
+        guard let clip = selectedVoiceClip(clipID), clip.isUnsent, !clip.isTranscribing,
+            transcribingVoiceClips[clipID] == nil, let sessionId = clip.sessionId,
+            inFlightVoiceBatchSends[sessionId]?.clipIDs.contains(clipID) != true
+        else { return nil }
+        return clip
+    }
+
+    private func setVoiceClipDiscarded(_ clip: VoiceClipItem, discarded: Bool) {
+        guard voiceClipStore.setDiscarded(discarded, clipID: clip.id) else {
+            setVoiceInputError(VoiceInputError.discardStatusNotSaved)
+            return
+        }
+        updateVoiceClip(clipID: clip.id) { $0.deliveryState = discarded ? .discarded : .unsent }
+        if voiceInputError == VoiceInputError.discardStatusNotSaved.errorDescription
+            || (discarded && voiceInputError == clip.transcriptionError)
+        {
+            clearVoiceInputError()
+        }
+    }
+
     public func canSendUnsentVoiceClips(for key: String) -> Bool {
         guard !isViewingSubagentChild,
             let entry = presentedEntry(forKey: key, in: visibleList)
@@ -3043,7 +3085,7 @@ public final class FleetViewModel {
         let clips = voiceClipsByKey[entry.key] ?? []
         if clips.contains(where: { unpersistedAcceptedVoiceClipIDs.contains($0.id) }) {
             setVoiceInputError(VoiceInputError.acceptedBatchNotSaved)
-        } else if clips.contains(where: { unsavedVoiceTranscriptIDs.contains($0.id) }) {
+        } else if clips.contains(where: { $0.isUnsent && unsavedVoiceTranscriptIDs.contains($0.id) }) {
             setVoiceInputError(VoiceInputError.transcriptNotSaved)
         }
     }

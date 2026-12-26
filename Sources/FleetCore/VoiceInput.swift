@@ -60,6 +60,8 @@ public enum VoiceInputError: LocalizedError, Equatable {
     case acceptedBatchNotSaved
     /// The recording was saved, but its transcript could not be saved.
     case transcriptNotSaved
+    /// A local-only change to a clip's pending status could not be saved.
+    case discardStatusNotSaved
     /// The endpoint errored, returned a bad status, or an unparseable body.
     case transcriptionFailed(String)
     /// The endpoint transcribed the clip to blank text.
@@ -84,6 +86,8 @@ public enum VoiceInputError: LocalizedError, Equatable {
                 + "If they appear unsent after restarting, check the conversation before sending again."
         case .transcriptNotSaved:
             return "Could not save the voice transcript. The recording was kept; use Retry to transcribe it again."
+        case .discardStatusNotSaved:
+            return "Could not save the change to the voice clip. Its status is unchanged."
         case .transcriptionFailed(let why):
             return "Transcription failed: \(why)"
         case .emptyTranscription:

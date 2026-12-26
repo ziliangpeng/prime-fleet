@@ -10,7 +10,7 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 
 ## 1. Purpose and boundaries
 
-- Owns: transcription endpoint configuration, audio capture and normalization format, WAV/`index.json` clip store (`VoiceClipDeliveryState` and stored `transcript`), clip ownership and legacy matching, background transcription, default single-clip auto-send delivery, multi-clip unsent draft accumulation and explicit single-prompt batch delivery, duplicate-send guards, BTW temporary-audio cleanup, and voice credential invariants.
+- Owns: transcription endpoint configuration, audio capture and normalization format, WAV/`index.json` clip store (`VoiceClipDeliveryState` and stored `transcript`), clip ownership and legacy matching, background transcription, default single-clip auto-send delivery, multi-clip draft accumulation, discard and restore, explicit single-prompt batch delivery, duplicate-send guards, BTW temporary-audio cleanup, and voice credential invariants.
 - Does not own: multi-clip toggle, mic/Stop composer button, recording strip, unsent-clips bar, waveform player, and clip bubble layout → [Voice UI](../ui/voice.md).
 - Does not own: `Cmd+S` / `Esc` global bindings → [Keyboard](../ui/keyboard.md).
 - Does not own: offline wake mechanics triggered on recording start → [Waking](waking.md).
@@ -35,7 +35,7 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 | `voiceInput` | `state.json` (optional) | Configured transcription endpoint and model; required for voice input |
 | `voiceClipsDirectory` | `state.json` (optional); missing or blank uses `voice-clips/` next to `state.json`; leading `~/` expands against current user's home | Directory holding WAV files and `index.json` |
 | `voiceClipsMaxCount` | `state.json` (optional); defaults to `200`, with a minimum of `1` | Global cap for ordinary clip history, applied when saving a recording |
-| `index.json` | Inside `voiceClipsDirectory` | Clip metadata: durable `sessionId`, `targetKey`, timestamps, transcription/failure details, optional `transcript` (for multi-clip drafts), and optional `deliveryState` (`autoSend`, `unsent`, `sent`; absent in older indexes decodes as `autoSend`) |
+| `index.json` | Inside `voiceClipsDirectory` | Clip metadata: durable `sessionId`, `targetKey`, timestamps, transcription/failure details, optional `transcript` (for multi-clip drafts), and optional `deliveryState` (`autoSend`, `unsent`, `discarded`, `sent`; absent in older indexes decodes as `autoSend`) |
 
 ## 3. States and transitions
 
@@ -45,9 +45,10 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 | Recording | User clicks mic, presses `Cmd+S`, or activates focused mic | Captures `16 kHz` mono `Float32` PCM; immediately wakes an offline target ([Waking](waking.md)) | User cancels with `Esc` (discards audio, → Idle); user stops recording (→ Transcribing for main, or temp-audio transcription for BTW) |
 | Transcribing (single-clip, `autoSend`) | User stops a main recording with multi-clip mode off at stop (main clip saved as WAV + `index.json` entry; composer returns to Idle immediately) | Runs background transcription against configured `voiceInput` endpoint; waits for any in-flight wake before delivery | Transcription and steer delivery succeed (→ Delivered / `sent`); empty transcription or transcription/delivery error (→ Failed with Retry) |
 | Transcribing (multi-clip, `unsent`) | User stops a main recording with multi-clip mode on at stop (main clip saved with `deliveryState = unsent`; composer returns to Idle immediately so additional clips can be recorded right away) | Runs background transcription against configured `voiceInput` endpoint without calling the daemon | Transcription and transcript save succeed (→ Unsent ready); empty transcription, transcription error, or transcript save failure (→ Failed with Retry, keeping `deliveryState = unsent`) |
-| Unsent ready (`unsent`) | Multi-clip transcript is saved | Holds clip and its `transcript` as an unsent draft scoped to its durable `sessionId` across row switches and app restarts | User triggers explicit Send and daemon accepts the joined prompt (→ Delivered / `sent`); send failure leaves clips in `unsent` |
+| Unsent ready (`unsent`) | Multi-clip transcript is saved | Holds clip and its `transcript` as an unsent draft scoped to its durable `sessionId` across row switches and app restarts | User triggers explicit Send and daemon accepts the joined prompt (→ Delivered / `sent`); send failure leaves clips in `unsent`; explicit Discard (→ Discarded) |
+| Discarded (`discarded`) | User explicitly discards a ready or failed `unsent` clip for the selected session | Retains the WAV and all transcript metadata without sending or offering Retry | User explicitly undoes Discard (→ prior `unsent` status) |
 | Delivered (`sent`) | Single-clip auto-send or multi-clip explicit Send is accepted by the daemon | Updates completion metadata (`deliveryState = sent`); see the multi-clip persistence contract below | Terminal |
-| Failed | Empty transcription, transcription error, multi-clip transcript save failure, or single-clip delivery failure | Keeps the playable clip for Retry; saves failure details when the index is writable and scopes the inline error to the owning session | User activates Retry (→ Transcribing in the clip's own delivery mode: `autoSend` or `unsent`) |
+| Failed | Empty transcription, transcription error, multi-clip transcript save failure, or single-clip delivery failure | Keeps the playable clip for Retry; saves failure details when the index is writable and scopes the inline error to the owning session | User activates Retry (→ Transcribing in the clip's own delivery mode: `autoSend` or `unsent`); explicit Discard for `unsent` clips (→ Discarded) |
 
 ## 4. Interactions and contracts
 
@@ -56,8 +57,9 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 - New main-conversation clips belong to the durable session selected when recording began — not the bot name — and record durable `sessionId` alongside `targetKey` in `index.json`.
 - Look up tagged clips by durable `sessionId` across sidebar lists.
 - **Provisional rekey**: when the roster confirms a provisional Sessions row under its durable ID ([Identity](identity.md)), rekey its clip metadata, in-flight transcriptions, and any in-flight multi-clip batch send to the confirmed durable ID without moving the WAV files.
-- Clips, unsent multi-clip transcripts, and failure details persist across app launches, subject to the history retention rule.
-- When saving a recording, the history cap prunes the oldest eligible clips across all sessions. Unsent multi-clip drafts do not count against the cap and are never pruned; the new recording and clips with active transcription or auto-send are protected during that save. A batch's accepted clips are eligible for pruning after their sent state is saved. The updated index is committed before any evicted WAV is removed, and evicted IDs are removed from cached rows.
+- Clips, multi-clip transcripts, and failure details persist across app launches, subject to the history retention rule.
+- Discard and Undo change only the stored delivery state, using an atomic index write before changing the projection. If the write fails, the prior state stays in effect and the selected session gets an inline error. Neither operation deletes audio or prunes history.
+- When saving a recording, the history cap prunes the oldest eligible clips across all sessions. Discarded clips count as ordinary history. Unsent multi-clip drafts do not count against the cap and are never pruned; the new recording and clips with active transcription or auto-send are protected during that save. A batch's accepted clips are eligible for pruning after their sent state is saved. The updated index is committed before any evicted WAV is removed, and evicted IDs are removed from cached rows.
 - Rebirth never modifies or deletes stored clips.
 
 ### Clip selection and conversation projection
@@ -70,8 +72,9 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 
 ### Transcription delivery
 
+- **Discard and Undo** are local actions scoped to the selected durable session. Discard is refused for the clip while it is transcribing or included in an in-flight batch. A discarded clip cannot be retried or delivered; Undo restores eligibility under the existing `unsent` rules but does not start transcription or a send. See [Voice UI](../ui/voice.md) for the controls.
 - **Single-clip default (`autoSend`)**: delivers the finished transcript automatically to the original session via the shared main-send path as `steer` with the session's Agent Effort prefix ([Sending](sending.md), [Agent effort](agent-effort.md)), without changing the composer draft. Waits for an in-flight wake to finish before delivering ([Waking](waking.md)) and never delivers to a reborn replacement session.
-- **Multi-clip mode (`unsent` → `sent`)**:
+- **Multi-clip batch send (`unsent` → `sent`)**:
   - Recording mode defaults to single-clip (`isMultiClipVoiceMode = false`, in-memory toggle). The mode is read when a recording stops, so toggling it during a main recording decides that clip's disposition (`unsent` vs `autoSend`) at Stop; BTW routing always takes precedence over the toggle.
   - Stopping a multi-clip recording saves and transcribes the clip into `deliveryState = unsent` with its stored `transcript`, without issuing a daemon `prompt`. Additional separate recordings can start immediately even while earlier clips are still transcribing.
   - Explicit Send collects only ready `unsent` clips whose durable `sessionId` matches the target session, in recording order (`timestamp` ascending, stable), joins their trimmed transcripts with blank lines (`\n\n`), and issues **exactly one** daemon `prompt` (`steer`, with the session's Agent Effort prefix) via the shared main-send path without modifying any typed composer draft.
@@ -82,6 +85,7 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 
 ## 5. Edge cases and invariants
 
+- **Downgrade compatibility**: older builds without `discarded` fail to decode the entire `index.json` when that value is present. See the [deployment and rollback notes](../../README.md#deployment-and-rollback).
 - **Session scoping and cross-session isolation**: unsent multi-clip drafts are matched strictly by durable `sessionId`. Switching rows, viewing another session, or rebirthing a bot never includes another session's unsent clips in a send and never marks another session's clips as sent.
 - **Duplicate-send guard**: concurrent or repeated explicit Send invocations for the same row or durable `sessionId` (including across Bots and Sessions views of the same session) are ignored while a batch send is in flight.
 - **BTW recording isolation**: a Side Question (BTW) recording uses temporary audio only regardless of multi-clip mode; it never creates a main voice clip, never writes to `index.json` or the clip store, and never consumes or modifies the main composer draft or unsent voice clips. Temporary BTW audio is removed after use ([Side questions](side-questions.md)). The BTW transcription task has no ordinary production cancellation caller; cancellation checkpoints do not change that flow.

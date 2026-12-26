@@ -47,6 +47,17 @@ are installed.
 only `swift` and `iconutil` from the Command Line Tools). The icns is committed, so a normal build
 does not need to re-render the icon.
 
+## Deployment and rollback
+
+Before deploying a build that supports Discard in the unsent voice-clips bar, back up the
+`index.json` in the [configured voice clips directory](requirements/system/voice.md#configuration-and-storage).
+If it contains a `discarded` clip, a build without Discard cannot read the entire index: all saved
+clips are hidden and saving new recordings fails. If rolling back to such a build, save a separate
+copy of the current index and restore the pre-deploy index while the app is quit. Leave the WAV
+files in place. Restoring the older index also restores its pending statuses and omits metadata
+created after the backup. Check what was already sent before sending any clips that reappear as
+unsent.
+
 ## Optional app metrics
 
 Prime Fleet does not export metrics by default. To send aggregate daemon RPC timings and sidebar

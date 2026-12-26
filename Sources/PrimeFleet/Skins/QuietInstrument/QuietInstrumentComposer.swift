@@ -757,7 +757,9 @@ private struct QuietUnsentVoiceClipsBar: View {
                             clip: clip,
                             player: context.voiceClipPlayer,
                             canPlay: { !context.rebirthDialog.blocksMainWindow },
-                            onRetry: retry
+                            onRetry: retry,
+                            canDiscard: !context.rebirthDialog.blocksMainWindow && viewModel.canDiscardVoiceClip(clip.id),
+                            onDiscard: discard
                         )
                         .frame(height: Self.rowHeight)
                     }
@@ -839,6 +841,11 @@ private struct QuietUnsentVoiceClipsBar: View {
         else { return }
         viewModel.retryVoiceClip(clip.id, for: entry.key)
     }
+
+    private func discard(_ clip: VoiceClipItem) {
+        guard !context.rebirthDialog.blocksMainWindow else { return }
+        viewModel.discardVoiceClip(clip.id)
+    }
 }
 
 private struct QuietUnsentVoiceClipRow: View {
@@ -846,6 +853,8 @@ private struct QuietUnsentVoiceClipRow: View {
     let player: VoiceClipPlayer
     let canPlay: () -> Bool
     let onRetry: (VoiceClipItem) -> Void
+    let canDiscard: Bool
+    let onDiscard: (VoiceClipItem) -> Void
 
     var body: some View {
         let isPlaying = player.playingClipID == clip.id && player.isPlaying
@@ -886,6 +895,13 @@ private struct QuietUnsentVoiceClipRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button("Discard") { onDiscard(clip) }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .disabled(!canDiscard)
+                .help("Remove from Unsent without deleting the recording")
+                .accessibilityLabel("Discard unsent voice clip")
         }
         .font(.system(size: 11.5))
         .foregroundStyle(QuietInstrumentPalette.ink2)
