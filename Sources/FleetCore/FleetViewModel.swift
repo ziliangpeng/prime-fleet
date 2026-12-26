@@ -529,6 +529,7 @@ public final class FleetViewModel {
     /// Sidebar keys whose root has a failed descendant the user has not
     /// seen yet (the red dot, issue #50).
     private var subagentFailureKeys: Set<String> = []
+    private let fixedBotNames: [String]
     private var entriesByList: [SidebarListKind: [String: SidebarEntry]] = [:]
     private var sectionsByList: [SidebarListKind: SidebarSections] = [:]
     private var selectedKeys: [SidebarListKind: String] = [:]
@@ -636,8 +637,10 @@ public final class FleetViewModel {
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         },
         turnLatencyTracer: TurnLatencyTracer? = nil,
-        rpcMetrics: DaemonRPCMetrics? = nil
+        rpcMetrics: DaemonRPCMetrics? = nil,
+        fixedBotNames: [String] = []
     ) {
+        self.fixedBotNames = fixedBotNames
         self.store = store
         self.rosterService = rosterService
         self.attacher = attacher
@@ -767,7 +770,8 @@ public final class FleetViewModel {
             sessionPath: resolveSessionPath,
             isDemoMode: isDemoMode,
             turnLatencyTracer: isDemoMode ? nil : TurnLatencyTracer(),
-            rpcMetrics: resolvedRPCMetrics
+            rpcMetrics: resolvedRPCMetrics,
+            fixedBotNames: isDemoMode ? [] : loadFixedBotNames(from: userDefaults)
         )
         if !isDemoMode, userDefaults.bool(forKey: rebirthRequestsEnabledDefaultsKey) {
             viewModel.enableRebirth()
@@ -776,6 +780,11 @@ public final class FleetViewModel {
     }
 
     // MARK: - Computed helpers
+
+    /// Fixed rows of the visible list (requirements/ui/sidebar.md).
+    public var fixedEntries: [SidebarEntry] {
+        sectionsByList[visibleList]?.fixed ?? []
+    }
 
     /// Pinned rows of the visible list in top-to-bottom order (requirements/ui/sidebar.md).
     public var pinnedEntries: [SidebarEntry] {
@@ -800,8 +809,7 @@ public final class FleetViewModel {
 
     private func presentedEntries(in list: SidebarListKind) -> [SidebarEntry] {
         let sections = sectionsByList[list] ?? .empty
-        guard list == .bots else { return sections.pinned + sections.recent }
-        return sections.pinned + projectedSessionsInBots + sections.recent
+        return sections.presentedEntries(projected: list == .bots ? projectedSessionsInBots : [])
     }
 
     private var projectedSessionsInBots: [SidebarEntry] {
@@ -823,13 +831,10 @@ public final class FleetViewModel {
         selectedKeys[list].flatMap { presentedEntry(forKey: $0, in: list) }
     }
 
-    /// All active bot rows across the bot tabs (`B`, `L`, `C`) in sidebar order
-    /// (Pinned first, then Recent per tab), independent of which list is visible —
-    /// the composer's `@` bot-mention popover offers them on every tab.
+    /// All active bot rows across the bot tabs (`B`, `L`, `C`) in sidebar order,
+    /// independent of which list is visible. Does not include projected Sessions.
     public var activeBots: [SidebarEntry] {
-        SidebarListKind.botLists.flatMap { list in
-            (sectionsByList[list]?.pinned ?? []) + (sectionsByList[list]?.recent ?? [])
-        }
+        SidebarListKind.botLists.flatMap { sectionsByList[$0]?.presentedEntries() ?? [] }
     }
 
     public var botLinkRoster: BotLinkRoster {
@@ -998,9 +1003,9 @@ public final class FleetViewModel {
         return unreadByList[entry.kind]?.contains(entry.key) == true ? .needsAttention : .idle
     }
 
-    /// Projected sessions keep their pin controls in Sessions, not Bots.
+    /// Projected sessions can be pinned only in Sessions; fixed Bots rows cannot be pinned.
     public func canPin(_ entry: SidebarEntry) -> Bool {
-        entry.kind == visibleList
+        entry.kind == visibleList && !fixedEntries.contains { $0.listID == entry.listID }
     }
 
     public var canPinSelectedEntry: Bool { selectedEntry.map(canPin) ?? false }
@@ -6648,7 +6653,11 @@ public final class FleetViewModel {
 
     private func recomputeSections(_ list: SidebarListKind) {
         let entries = Array((entriesByList[list] ?? [:]).values)
-        sectionsByList[list] = orderSidebar(entries, state: state.listState(list))
+        sectionsByList[list] = orderSidebar(
+            entries,
+            state: state.listState(list),
+            fixedBotNames: list == .bots ? fixedBotNames : []
+        )
     }
 
     private func markEntrySeen(_ id: SidebarEntryID) {

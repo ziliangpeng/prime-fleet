@@ -1,7 +1,7 @@
 # Persistence
 
 Owns the `state.json` file format, top-level keys, defaults, version 1 migration, corrupt-file
-recovery, and atomic write guarantees.
+recovery, and atomic write guarantees. Also defines the local fixed-bot preference.
 
 | | |
 |---|---|
@@ -11,8 +11,8 @@ recovery, and atomic write guarantees.
 
 ## 1. Purpose and boundaries
 
-- Owns: `state.json` schema, safe defaults for optional keys, version 1 → version 2 migration, and
-  corrupt-file recovery, and atomic file persistence.
+- Owns: `state.json` schema, safe defaults for optional keys, version 1 → version 2 migration,
+  corrupt-file recovery, atomic file persistence, and the local fixed-bot preference.
 - Does not own: `state.json` file path and `$PRIME_FLEET_STATE` override → [platform](platform.md);
   identity keys and rename migration semantics → [identity](identity.md); unread/seen semantics →
   [roster](roster.md); Effort keys' business rules → [agent-effort](agent-effort.md); voice config
@@ -75,6 +75,14 @@ Each tab object contains `pinned`, `lastSentAt`, `lastSeenAt`, optional `selecte
 | `pinnedOrderLocked` | boolean (optional, nested in the tab only) | `true` (locked) when absent, `null`, or the wrong type | Write `false` for unlocked; omit when locked. |
 
 Omit `longRunning` and `cron` when all their fields are at their defaults. An unlocked tab is nondefault and its object is written even when it has no pins, timestamps, or selection. `bots` and `sessions` are written even at defaults. The lock key does not change other tab fields' types or encoding.
+
+### Local app preferences
+
+`fixedBotNames` is an ordered array of exact, case-sensitive current roster names in the app's
+`UserDefaults` domain (see [Platform](platform.md)). Production reads it once at launch; it is not
+part of `state.json`. A missing or incorrectly typed value is empty. Empty names are ignored, and
+repeated names use their first position. The app does not write or migrate the preference, including
+after a roster rename. [Sidebar](../ui/sidebar.md) owns which rows are displayed.
 
 ## 3. States and transitions
 

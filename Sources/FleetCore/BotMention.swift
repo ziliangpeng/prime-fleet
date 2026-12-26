@@ -6,7 +6,7 @@
 /// decisions, so the behaviour is testable without a GUI.
 ///
 /// Typing `@` at the start of the composer or right after whitespace opens
-/// a list of the active bots (the sidebar's Pinned then Recent rows),
+/// a list of the active bots in sidebar order,
 /// filtered live while typing (case-insensitive substring on the bot name).
 /// Accepting a row replaces the `@<query>` token with `@<bot-name> ` (no
 /// double space when a space already follows the token). An `@` inside a

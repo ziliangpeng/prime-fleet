@@ -33,6 +33,45 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
     SidebarEntry(kind: .bots, key: key, lastActivityAt: lastActivityAt)
 }
 
+@Test func fixedBotsPartitionNativeRowsInPreferenceOrder() {
+    let entries = [
+        bot("bot-alpha", date("2026-01-02T00:00:00Z")),
+        bot("bot-beta", nil),
+        bot("bot-pinned", nil),
+        SidebarEntry(kind: .bots, key: "bot-gamma", displayName: "bot-display"),
+        SidebarEntry(kind: .sessions, key: "session-fake", displayName: "bot-missing"),
+        SidebarEntry(kind: .bots, key: ""),
+    ]
+    let state = SidebarListState(pinned: ["bot-beta", "bot-pinned"])
+    let sections = orderSidebar(entries, state: state, fixedBotNames: [
+        "", "bot-beta", "bot-alpha", "bot-beta", "bot-missing", "BOT-GAMMA", "bot-display", "session-fake",
+    ])
+    #expect(names(sections.fixed) == ["bot-beta", "bot-alpha"])
+    #expect(names(sections.pinned) == ["bot-pinned"])
+    #expect(names(sections.recent) == ["", "bot-gamma", "session-fake"])
+    #expect(Set(sections.presentedEntries().map(\.listID)).count == entries.count)
+
+    let baseline = orderSidebar(entries, state: state)
+    #expect(baseline.fixed.isEmpty)
+    #expect(names(baseline.pinned) == ["bot-beta", "bot-pinned"])
+    #expect(names(baseline.recent) == ["bot-alpha", "", "bot-gamma", "session-fake"])
+    #expect(orderSidebar(entries, state: state, fixedBotNames: ["bot-missing"]) == baseline)
+}
+
+@Test func fixedBotNamesRequireAStringArray() throws {
+    let suite = "local.prime-fleet.test.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let key = "fixedBotNames"
+    #expect(loadFixedBotNames(from: defaults).isEmpty)
+    defaults.set("bot-alpha", forKey: key)
+    #expect(loadFixedBotNames(from: defaults).isEmpty)
+    defaults.set(["bot-alpha", 42] as [Any], forKey: key)
+    #expect(loadFixedBotNames(from: defaults).isEmpty)
+    defaults.set(["bot-beta", "bot-alpha"], forKey: key)
+    #expect(loadFixedBotNames(from: defaults) == ["bot-beta", "bot-alpha"])
+}
+
 @Test func pinnedFollowUserOrderNotInputOrder() {
     let bots = [
         bot("bot-alpha", date("2026-01-01T00:02:00Z")),

@@ -1,10 +1,8 @@
 # Prime Fleet
 
 A native macOS chat app for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) sessions.
-The sidebar has two lists: **Bots** (sessions registered as FleetOS bots in `fleet.json`) and
-**Sessions** (all other root Prime Agent sessions). The right pane is the chat: the full output of
-the selected bot or session and an input box. Pinned rows stay on top in your order; the rest are
-sorted by recent use.
+The [sidebar](requirements/ui/sidebar.md) lists bots and ordinary root sessions. The right pane
+shows the selected conversation and its input box.
 
 Status: early prototype. See `requirements/` for what it does and `AGENTS.md` for how work is done.
 
@@ -102,9 +100,9 @@ a small mode tag until the daemon delivers it.
   while typing in the input bar; pressing the key for the list already shown does nothing).
 - `←` / `→` — show **Bots** / **Sessions** while the sidebar list has keyboard focus; in the input
   bar the arrows keep moving the text cursor.
-- `Cmd+Shift+X` — Pin / Unpin the selected row (also in the **Sidebar** menu).
-- `Cmd+1`…`Cmd+9` — Go to the N-th row of the visible list, Pinned first then Recent (also in the
-  **Sidebar** menu).
+- `Cmd+Shift+X` — Pin / Unpin the selected row when eligible (also in the **Sidebar** menu).
+- `Cmd+1`…`Cmd+9` — Go to the N-th row of the visible list in
+  [sidebar order](requirements/ui/sidebar.md) (also in the **Sidebar** menu).
 - `Cmd+N` — create a new session right away in your home folder with the daemon's default model
   (also the "+" button in the sidebar header while Sessions is visible, and the **Sidebar** menu).
   The shortcut is matched exactly, so it works from the Bots list too and does nothing while the

@@ -13,8 +13,8 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
 +------------------+----------------------------------+----------------------+
 | Sidebar (left)   | Main pane (right)                | Inspector (optional) |
 | - List switch    | - Conversation / child header    | - Subagents tab      |
-| - Pinned         | - Transcript / child body        | - Side questions tab |
-| - Recent         | - Status line                    |                      |
+| - Row sections   | - Transcript / child body        | - Side questions tab |
+|                  | - Status line                    |                      |
 | - Recovery footer| - Composer / read-only footer    |                      |
 +------------------+----------------------------------+----------------------+
 ```
@@ -34,7 +34,7 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
 
 | Component | Owns |
 |---|---|
-| [ui/sidebar.md](ui/sidebar.md) | Sidebar header, list switch, counts, Pinned and Recent sections, ordering |
+| [ui/sidebar.md](ui/sidebar.md) | Sidebar header, list switch, counts, row sections, ordering |
 | [ui/sidebar/rows.md](ui/sidebar/rows.md) | Row anatomy, row state table, tint precedence, badges, context menu |
 | [ui/sidebar/new-session.md](ui/sidebar/new-session.md) | `+` button, quick create, options sheet, error states |
 | [ui/sidebar/lifecycle-actions.md](ui/sidebar/lifecycle-actions.md) | Row action button, retire dialog, archive and Undo banner, recovery footers |
