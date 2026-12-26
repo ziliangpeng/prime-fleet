@@ -660,6 +660,22 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
         availableTraceControls: []
     ) == .clear)
 
+    let undoAction = VoiceClipAction.undoDiscard("fake-clip")
+    for available in [true, false] {
+        #expect(QuickSearchFocusLogic.dismissTarget(
+            priorAppFocus: .voiceClipAction(undoAction),
+            wasVoiceButtonFocused: false,
+            priorTraceControl: nil,
+            hasRestorableFirstResponder: false,
+            hasComposer: true,
+            hasSidebar: true,
+            hasSubagentTree: false,
+            hasQuickReply: true,
+            availableTraceControls: [],
+            availableVoiceClipActions: available ? [undoAction] : []
+        ) == (available ? .appFocus(.voiceClipAction(undoAction)) : .clear))
+    }
+
     // Non-composer TextField (BTW / subagent filter) restores via firstResponder fallback.
     #expect(QuickSearchFocusLogic.dismissTarget(
         priorAppFocus: nil,

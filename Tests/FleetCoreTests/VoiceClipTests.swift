@@ -228,6 +228,61 @@ private func clipItem(
     #expect(!completed.canRetryTranscription)
 }
 
+@Test func discardedClipIsKeptUntilTheNextHistoryCapPass() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(clipsDirectory: dir, maxClips: 1)
+    let wav = makeWavData(samples: [1_000])
+    let timestamp = isoDate("2026-02-01T10:00:00Z")
+    let key = "bot-alpha"
+    let discarded = try store.save(wavData: wav, targetKey: key, timestamp: timestamp, deliveryState: .unsent)
+    let pending = try store.save(
+        wavData: wav, targetKey: key, timestamp: timestamp.addingTimeInterval(1), deliveryState: .unsent
+    )
+    let history = try store.save(wavData: wav, targetKey: key, timestamp: timestamp.addingTimeInterval(2))
+
+    #expect(store.setDiscarded(true, clipID: discarded.id))
+    #expect(store.clips(forKey: key).map(\.id) == [discarded.id, pending.id, history.id])
+    #expect(try Data(contentsOf: discarded.audioURL) == wav)
+
+    let newRecording = try store.save(
+        wavData: wav, targetKey: key, timestamp: timestamp.addingTimeInterval(3), deliveryState: .unsent
+    )
+    #expect(store.clips(forKey: key).map(\.id) == [pending.id, history.id, newRecording.id])
+    #expect(!FileManager.default.fileExists(atPath: discarded.audioURL.path))
+}
+
+@Test func preDiscardDeliveryEnumCannotDecodeAnIndexContainingDiscardedClips() throws {
+    // Only model the legacy fields needed to exercise its whole-index decoder.
+    struct LegacyIndex: Decodable {
+        struct Clip: Decodable {
+            enum DeliveryState: String, Decodable { case autoSend, unsent, sent }
+            let deliveryState: DeliveryState?
+        }
+        let clips: [Clip]
+    }
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(clipsDirectory: dir)
+    let key = "bot-alpha"
+    let wav = makeWavData(samples: [1_000])
+    _ = try store.save(wavData: wav, targetKey: key, timestamp: isoDate("2026-02-01T10:00:00Z"))
+    let clip = try store.save(
+        wavData: wav, targetKey: key, timestamp: isoDate("2026-02-01T10:01:00Z"), deliveryState: .unsent
+    )
+    let indexURL = dir.appendingPathComponent("index.json")
+    let originalIndex = try Data(contentsOf: indexURL)
+    #expect(try JSONDecoder().decode(LegacyIndex.self, from: originalIndex).clips.count == 2)
+    #expect(store.setDiscarded(true, clipID: clip.id))
+
+    let updatedIndex = try Data(contentsOf: indexURL)
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(LegacyIndex.self, from: updatedIndex) }
+    #expect(store.clips(forKey: key).map(\.deliveryState) == [.autoSend, .discarded])
+    try originalIndex.write(to: indexURL, options: .atomic)
+    #expect(store.clips(forKey: key).map(\.deliveryState) == [.autoSend, .unsent])
+    #expect(try Data(contentsOf: clip.audioURL) == wav)
+}
+
 @Test func storeMatchesSessionAcrossSidebarKeysAndDoesNotMixRebornBotClips() throws {
     let dir = makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }

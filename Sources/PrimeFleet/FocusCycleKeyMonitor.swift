@@ -2,8 +2,7 @@ import AppKit
 import FleetCore
 
 /// Intercepts plain Tab / Shift+Tab for the window's focus cycle
-/// (composer → mic → OK quick reply when available → sidebar, issues #119,
-/// #268), Space / Return and idle Escape on the mic button, and Escape
+/// (requirements/ui/keyboard.md), focused control activation and Escape
 /// anywhere while recording.
 ///
 /// A local `NSEvent` monitor for `.keyDown` sees each key event before
@@ -40,31 +39,23 @@ final class FocusCycleKeyMonitor {
     /// `NSEvent` is not `Sendable`, so it cannot cross into this main-actor
     /// function.
     static func intercept(
+        in window: NSWindow,
         keyCode: Int,
         flags: NSEvent.ModifierFlags,
+        usesNativeTab: Bool,
         setAppFocus: (AppFocusTarget?) -> Void,
         focusState: WindowFocusState,
         hasComposer: () -> Bool,
         hasSidebar: () -> Bool,
-        hasSubagentTree: () -> Bool = { false },
-        hasQuickReply: () -> Bool = { false },
+        hasSubagentTree: () -> Bool,
+        hasQuickReply: () -> Bool,
         activateVoiceButton: () -> Void,
         voiceInputState: () -> VoiceInputState,
         cancelVoiceRecordingIfActive: () -> Bool,
-        exitSideQuestionIfActive: () -> Bool = { false },
-        rebirthDialog: RebirthDialog? = nil,
-        hasRebirthButton: () -> Bool = { false }
+        exitSideQuestionIfActive: () -> Bool,
+        canActivateVoiceClipAction: (VoiceClipAction) -> Bool,
+        activateVoiceClipAction: (VoiceClipAction) -> Void
     ) -> Bool {
-        // Only while the app's main window itself is key and free of any
-        // sheet or modal session (the New Session sheet, alerts, the retire
-        // dialog): a sheet or alert becomes the key window in place of the
-        // main window, so the guard below keeps their Tab behavior intact.
-        guard rebirthDialog?.blocksMainWindow != true,
-            let window = NSApp.keyWindow,
-            window === NSApp.mainWindow,
-            window.attachedSheet == nil,
-            NSApp.modalWindow == nil
-        else { return false }
         // Quick search owns Tab, Esc, Up, Down, and Return while open.
         guard !focusState.isQuickSearchOpen else { return false }
         // The effective current focus (issues #123, #131), derived from
@@ -79,7 +70,6 @@ final class FocusCycleKeyMonitor {
         let textViewResponder = window.firstResponder as? NSTextView
         let isOtherActiveTextResponder = composerTextView == nil
             && textViewResponder.map { $0.isEditable || $0.selectedRange().length > 0 } == true
-        let usesNativeTab = hasRebirthButton() && NSApp.isFullKeyboardAccessEnabled
         let current: AppFocusTarget?
         if composerTextView != nil {
             current = .composer
@@ -87,6 +77,7 @@ final class FocusCycleKeyMonitor {
             // mic-button and trace focus flags die immediately (issues #123, #242).
             focusState.clearVoiceButtonFocus()
             focusState.clearActivityTraceFocus()
+            focusState.clearVoiceClipActionFocus()
         } else if isOtherActiveTextResponder {
             // Another editable field (subagent filter, BTW draft, etc.) or an
             // active transcript text selection owns focus: clear stale
@@ -94,6 +85,7 @@ final class FocusCycleKeyMonitor {
             // behave natively and never activate mic or trace.
             focusState.clearVoiceButtonFocus()
             focusState.clearActivityTraceFocus()
+            focusState.clearVoiceClipActionFocus()
             current = focusState.appFocus
         } else if focusState.isVoiceButtonFocused {
             current = .voiceButton
@@ -141,6 +133,7 @@ final class FocusCycleKeyMonitor {
             if usesNativeTab {
                 focusState.clearVoiceButtonFocus()
                 focusState.clearActivityTraceFocus()
+                focusState.clearVoiceClipActionFocus()
                 guard composerTextView != nil else { return false }
                 if tab == .plain {
                     window.selectNextKeyView(nil)
@@ -154,6 +147,7 @@ final class FocusCycleKeyMonitor {
             let subagentTree = hasSubagentTree()
             let activityTrace = !focusState.activityTraceControls.isEmpty
             let quickReply = composer && hasQuickReply()
+            let voiceClipActions = composer ? focusState.voiceClipActions.filter(canActivateVoiceClipAction) : []
             let isForward = tab == .plain
 
             // While focus is inside the transcript's activity trace, Tab /
@@ -177,7 +171,8 @@ final class FocusCycleKeyMonitor {
                     hasSidebar: sidebar,
                     hasSubagentTree: subagentTree,
                     hasActivityTrace: activityTrace,
-                    hasQuickReply: quickReply
+                    hasQuickReply: quickReply,
+                    voiceClipActions: voiceClipActions
                 )
                 : AppFocusCycle.previous(
                     from: current,
@@ -185,7 +180,8 @@ final class FocusCycleKeyMonitor {
                     hasSidebar: sidebar,
                     hasSubagentTree: subagentTree,
                     hasActivityTrace: activityTrace,
-                    hasQuickReply: quickReply
+                    hasQuickReply: quickReply,
+                    voiceClipActions: voiceClipActions
                 )
             guard let target else { return false }
             if target == .activityTrace,
@@ -223,7 +219,7 @@ final class FocusCycleKeyMonitor {
             ) {
             case .cancelRecording:
                 return cancelVoiceRecordingIfActive()
-            case .leaveVoiceButton:
+            case .leaveVoiceButton, .leaveVoiceClipAction:
                 if exitSideQuestionIfActive() { return true }
                 moveFocus(
                     to: hasSidebar() ? .sidebar : .composer,
@@ -256,6 +252,18 @@ final class FocusCycleKeyMonitor {
             }
         }
 
+        // Own activation even if the focused row disappeared before SwiftUI
+        // reconciled its controls. Return must not fall through to Send.
+        if !usesNativeTab, let action = focusState.focusedVoiceClipAction,
+           keyCode == 49 || keyCode == 36 || keyCode == 76
+        {
+            if flags.isEmpty, !hasMarkedText,
+               focusState.voiceClipActions.contains(action), canActivateVoiceClipAction(action)
+            {
+                activateVoiceClipAction(action)
+            }
+            return true
+        }
         guard flags.isEmpty else { return false }
         // Space (49) or Return (36) on the mic button: start a recording, or
         // stop the running one, transcribe, and auto-send. Swallowed so AppKit
@@ -297,13 +305,18 @@ final class FocusCycleKeyMonitor {
             focusState.clearActivityTraceFocus()
             focusState.appFocus = target
         }
-        if target == .voiceButton || target == .quickReplyButton || target == .activityTrace {
+        switch target {
+        case .activityTrace, .voiceClipAction:
+            // The live state owns these controls; clear the prior AppKit
+            // editor so clip activation can never fall through to Send.
             window.makeFirstResponder(nil)
+            setAppFocus(nil)
+        case .voiceButton, .quickReplyButton:
+            window.makeFirstResponder(nil)
+            setAppFocus(target)
+        default:
+            setAppFocus(target)
         }
-        // Activity trace controls live inside the transcript with
-        // WindowFocusState as the single live owner; clear any other
-        // @FocusState target instead of writing an unbound .activityTrace.
-        setAppFocus(target == .activityTrace ? nil : target)
     }
 
     init(
@@ -318,7 +331,9 @@ final class FocusCycleKeyMonitor {
         rebirthDialog: RebirthDialog? = nil,
         hasRebirthButton: @escaping () -> Bool = { false },
         cancelVoiceRecordingIfActive: @escaping () -> Bool,
-        exitSideQuestionIfActive: @escaping () -> Bool = { false }
+        exitSideQuestionIfActive: @escaping () -> Bool = { false },
+        canActivateVoiceClipAction: @escaping (VoiceClipAction) -> Bool,
+        activateVoiceClipAction: @escaping (VoiceClipAction) -> Void
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             // `NSEvent` is not Sendable: pull the plain values out here and
@@ -329,9 +344,16 @@ final class FocusCycleKeyMonitor {
             let keyCode = Int(event.keyCode)
             let flags = event.modifierFlags.intersection([.shift, .control, .option, .command])
             let swallow = MainActor.assumeIsolated {
-                FocusCycleKeyMonitor.intercept(
+                // Do not intercept keys in another window, a sheet, or a modal session.
+                guard rebirthDialog?.blocksMainWindow != true,
+                      let window = NSApp.keyWindow, window === NSApp.mainWindow,
+                      window.attachedSheet == nil, NSApp.modalWindow == nil
+                else { return false }
+                return FocusCycleKeyMonitor.intercept(
+                    in: window,
                     keyCode: keyCode,
                     flags: flags,
+                    usesNativeTab: hasRebirthButton() && NSApp.isFullKeyboardAccessEnabled,
                     setAppFocus: setAppFocus,
                     focusState: focusState,
                     hasComposer: hasComposer,
@@ -342,8 +364,8 @@ final class FocusCycleKeyMonitor {
                     voiceInputState: voiceInputState,
                     cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive,
                     exitSideQuestionIfActive: exitSideQuestionIfActive,
-                    rebirthDialog: rebirthDialog,
-                    hasRebirthButton: hasRebirthButton
+                    canActivateVoiceClipAction: canActivateVoiceClipAction,
+                    activateVoiceClipAction: activateVoiceClipAction
                 )
             }
             return swallow ? nil : event
@@ -358,6 +380,7 @@ final class FocusCycleKeyMonitor {
             MainActor.assumeIsolated {
                 if rebirthDialog?.blocksMainWindow != true,
                    event.window === NSApp.mainWindow {
+                    focusState.clearVoiceClipActionFocus()
                     if focusState.activeTraceFocus != nil {
                         focusState.clearActivityTraceFocus()
                     }
@@ -380,6 +403,7 @@ final class FocusCycleKeyMonitor {
             MainActor.assumeIsolated {
                 if resignedWindow === NSApp.mainWindow || resignedWindow == nil {
                     focusState.clearActivityTraceFocus()
+                    focusState.clearVoiceClipActionFocus()
                 }
             }
         }

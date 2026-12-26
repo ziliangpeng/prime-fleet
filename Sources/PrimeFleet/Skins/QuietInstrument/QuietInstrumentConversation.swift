@@ -112,6 +112,10 @@ struct QuietInstrumentMainPaneView: View {
             isWaking: viewModel.isWaking(entry.key),
             voiceClipPlayer: context.voiceClipPlayer,
             onRetryVoiceClip: { viewModel.retryVoiceClip($0.id) },
+            onUndoDiscardVoiceClip: viewModel.isInlineSideQuestionComposerActive ? nil : { clip in
+                guard !context.rebirthDialog.blocksMainWindow else { return }
+                viewModel.restoreDiscardedVoiceClip(clip.id)
+            },
             spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
             onOpenSpawnLine: viewModel.openSpawnLine,
             focusState: context.focusState,
@@ -349,6 +353,7 @@ struct QuietInstrumentTranscriptView: View {
     let isWaking: Bool
     var voiceClipPlayer: VoiceClipPlayer
     var onRetryVoiceClip: (VoiceClipItem) -> Void = { _ in }
+    var onUndoDiscardVoiceClip: ((VoiceClipItem) -> Void)? = nil
     var spawnLineStatus: (SpawnLineItem) -> SubagentOutcome? = { _ in nil }
     var onOpenSpawnLine: (SpawnLineItem) -> Void = { _ in }
     /// The child pane's task prompt card (issue #149), rendered above the
@@ -381,6 +386,14 @@ struct QuietInstrumentTranscriptView: View {
 
     private var windowedItems: ArraySlice<ConversationItem> {
         window.windowedItems(items)
+    }
+
+    private var undoActions: [VoiceClipAction] {
+        guard onUndoDiscardVoiceClip != nil else { return [] }
+        return windowedItems.compactMap { item in
+            guard case let .voiceClip(clip) = item, clip.deliveryState == .discarded else { return nil }
+            return .undoDiscard(clip.id)
+        }
     }
 
     private func recordTailBaseline() {
@@ -439,6 +452,8 @@ struct QuietInstrumentTranscriptView: View {
                                 spawnLineOutcome: spawnLineOutcome,
                                 voiceClipPlayer: voiceClipPlayer,
                                 onRetryVoiceClip: onRetryVoiceClip,
+                                onUndoDiscardVoiceClip: onUndoDiscardVoiceClip,
+                                focusedVoiceClipAction: focusState?.focusedVoiceClipAction,
                                 onOpenSpawnLine: onOpenSpawnLine,
                                 bubbleMaxWidth: bubbleMaxWidth,
                                 traceDisclosure: $traceDisclosure,
@@ -546,6 +561,12 @@ struct QuietInstrumentTranscriptView: View {
                 .onChange(of: traceDisclosure) { _, _ in
                     syncTraceFocusState()
                 }
+                .preference(key: VoiceClipActionFocusPreference.self, value: .init(undos: undoActions))
+                .onChange(of: focusState?.focusedVoiceClipAction) { _, action in
+                    if let action, undoActions.contains(action) {
+                        scrollToKeyboardControl(action, proxy: proxy)
+                    }
+                }
                 .onChange(of: focusState?.focusedActivityTraceControl) { _, newControl in
                     // Only write native @FocusState when actively transferring
                     // focus TO a trace control. Never write `nil` on relinquish:
@@ -556,29 +577,7 @@ struct QuietInstrumentTranscriptView: View {
                         if focusedTraceControl != newControl {
                             focusedTraceControl = newControl
                         }
-                        // Deliberate keyboard navigation to a trace control
-                        // pauses bottom-follow before scrolling so
-                        // TranscriptScrollObserver does not yank the viewport
-                        // back to the bottom (without raising hasNewMessages).
-                        let wasFollowing = follow.isFollowing
-                        follow.userScrolled(leftBottom: true)
-                        if wasFollowing {
-                            window.pin(itemCount: items.count)
-                        }
-                        proxy.scrollTo(newControl, anchor: .center)
-                        // In a short or already-at-bottom transcript, scrollTo
-                        // may not move the clip bounds (so boundsDidChange
-                        // never fires). Re-check the measured bottom distance
-                        // on the next run-loop turn so short / bottom-anchored
-                        // transcripts stay following and unpinned.
-                        DispatchQueue.main.async {
-                            if let distance = bottomScroller.currentBottomDistance {
-                                follow.observeBottomDistance(distance)
-                                if follow.isFollowing {
-                                    window.unpin()
-                                }
-                            }
-                        }
+                        scrollToKeyboardControl(newControl, proxy: proxy)
                     }
                 }
                 .onChange(of: focusedTraceControl) { oldControl, newControl in
@@ -608,6 +607,22 @@ struct QuietInstrumentTranscriptView: View {
                         scrollToBottom(proxy)
                     }
                 }
+            }
+        }
+    }
+
+    /// A deliberate keyboard focus move must not fight bottom-follow or
+    /// expand the transcript's render window.
+    private func scrollToKeyboardControl<ID: Hashable>(_ id: ID, proxy: ScrollViewProxy) {
+        let wasFollowing = follow.isFollowing
+        follow.userScrolled(leftBottom: true)
+        if wasFollowing { window.pin(itemCount: items.count) }
+        proxy.scrollTo(id, anchor: .center)
+        // At the bottom there might be no bounds-change event after scrolling.
+        DispatchQueue.main.async {
+            if let distance = bottomScroller.currentBottomDistance {
+                follow.observeBottomDistance(distance)
+                if follow.isFollowing { window.unpin() }
             }
         }
     }
@@ -748,6 +763,8 @@ private struct QuietTranscriptRow: View {
     let spawnLineOutcome: SubagentOutcome?
     let voiceClipPlayer: VoiceClipPlayer
     var onRetryVoiceClip: (VoiceClipItem) -> Void
+    let onUndoDiscardVoiceClip: ((VoiceClipItem) -> Void)?
+    let focusedVoiceClipAction: VoiceClipAction?
     let onOpenSpawnLine: (SpawnLineItem) -> Void
     let bubbleMaxWidth: CGFloat
     @Binding var traceDisclosure: ActivityTraceDisclosureState
@@ -802,8 +819,11 @@ private struct QuietTranscriptRow: View {
                 clip: clip,
                 player: voiceClipPlayer,
                 onRetryVoiceClip: onRetryVoiceClip,
+                onUndoDiscardVoiceClip: onUndoDiscardVoiceClip,
+                isUndoFocused: focusedVoiceClipAction == .undoDiscard(clip.id),
                 bubbleMaxWidth: bubbleMaxWidth
             )
+            .id(VoiceClipAction.undoDiscard(clip.id))
         }
     }
 }
@@ -1086,12 +1106,16 @@ private struct QuietVoiceClipBubble: View {
     let clip: VoiceClipItem
     let player: VoiceClipPlayer
     let onRetryVoiceClip: (VoiceClipItem) -> Void
+    let onUndoDiscardVoiceClip: ((VoiceClipItem) -> Void)?
+    let isUndoFocused: Bool
     let bubbleMaxWidth: CGFloat
 
     private static let barWidth: CGFloat = 3
     private static let barSpacing: CGFloat = 2
     private static let barAreaHeight: CGFloat = 26
 
+    private var isDiscarded: Bool { clip.deliveryState == .discarded }
+    private var hasUnsentAppearance: Bool { clip.isUnsent || isDiscarded }
     private var isClipLoaded: Bool { player.playingClipID == clip.id }
     private var isThisClipPlaying: Bool { isClipLoaded && player.isPlaying }
 
@@ -1119,11 +1143,11 @@ private struct QuietVoiceClipBubble: View {
                     } label: {
                         Image(systemName: isThisClipPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(clip.isUnsent ? Color.white : QuietInstrumentPalette.accent)
+                            .foregroundStyle(hasUnsentAppearance ? Color.white : QuietInstrumentPalette.accent)
                             .frame(width: 30, height: 30)
                             .background(
                                 Circle().fill(
-                                    clip.isUnsent
+                                    hasUnsentAppearance
                                         ? QuietInstrumentPalette.accent
                                         : Color.white.opacity(0.95)
                                 )
@@ -1140,7 +1164,7 @@ private struct QuietVoiceClipBubble: View {
                             Text(durationLabel)
                                 .font(.system(size: 11))
                                 .monospacedDigit()
-                                .foregroundStyle(clip.isUnsent ? QuietInstrumentPalette.ink : .white)
+                                .foregroundStyle(hasUnsentAppearance ? QuietInstrumentPalette.ink : .white)
                                 .lineLimit(1)
                             if clip.isUnsent {
                                 Text("Unsent")
@@ -1155,25 +1179,43 @@ private struct QuietVoiceClipBubble: View {
                         if clip.isTranscribing || clip.canRetryTranscription {
                             VoiceClipTranscriptionStatus(
                                 clip: clip,
-                                retryColor: clip.isUnsent ? QuietInstrumentPalette.accent : Color.white,
+                                retryColor: hasUnsentAppearance ? QuietInstrumentPalette.accent : Color.white,
                                 onRetry: onRetryVoiceClip
                             )
                             .font(.system(size: 10))
                             .foregroundStyle(
-                                clip.isUnsent ? QuietInstrumentPalette.ink2 : Color.white.opacity(0.7)
+                                hasUnsentAppearance ? QuietInstrumentPalette.ink2 : Color.white.opacity(0.7)
                             )
                         } else if let transcription = clip.transcriptionDuration {
                             Text("transcribed \(VoiceClipDurationFormat.format(transcription))")
                                 .font(.system(size: 10))
                                 .foregroundStyle(
-                                    clip.isUnsent ? QuietInstrumentPalette.ink2 : Color.white.opacity(0.7)
+                                    hasUnsentAppearance ? QuietInstrumentPalette.ink2 : Color.white.opacity(0.7)
                                 )
                                 .lineLimit(1)
                         }
                     }
                 }
 
-                if clip.isUnsent,
+                if isDiscarded {
+                    HStack(spacing: 6) {
+                        QuietPill(text: "Not sent")
+                        if let onUndoDiscardVoiceClip {
+                            Button("Undo") { onUndoDiscardVoiceClip(clip) }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(QuietInstrumentPalette.accent)
+                                .overlay {
+                                    if isUndoFocused { VoiceClipActionFocusRing() }
+                                }
+                                .accessibilityLabel("Undo voice clip discard")
+                                .help("Restore to Unsent without sending")
+                        }
+                    }
+                    .font(.system(size: 11))
+                    .padding(.leading, 4)
+                }
+
+                if hasUnsentAppearance,
                     let transcript = clip.transcript?.trimmingCharacters(in: .whitespacesAndNewlines),
                     !transcript.isEmpty
                 {
@@ -1190,12 +1232,12 @@ private struct QuietVoiceClipBubble: View {
             .padding(.vertical, 8)
             .background(
                 bubbleShape.fill(
-                    clip.isUnsent ? QuietInstrumentPalette.accentSoft : QuietInstrumentPalette.accent
+                    hasUnsentAppearance ? QuietInstrumentPalette.accentSoft : QuietInstrumentPalette.accent
                 )
             )
             .overlay(
                 bubbleShape.strokeBorder(
-                    clip.isUnsent ? QuietInstrumentPalette.accentLine : Color.clear,
+                    hasUnsentAppearance ? QuietInstrumentPalette.accentLine : Color.clear,
                     lineWidth: 1
                 )
             )
@@ -1228,8 +1270,8 @@ private struct QuietVoiceClipBubble: View {
     }
 
     private func barColor(at index: Int) -> Color {
-        let played = clip.isUnsent ? QuietInstrumentPalette.accent : Color.white
-        let unplayed = clip.isUnsent ? QuietInstrumentPalette.accent.opacity(0.35) : Color.white.opacity(0.4)
+        let played = hasUnsentAppearance ? QuietInstrumentPalette.accent : Color.white
+        let unplayed = hasUnsentAppearance ? QuietInstrumentPalette.accent.opacity(0.35) : Color.white.opacity(0.4)
         guard !clip.waveform.isEmpty else { return unplayed }
         let progress = playbackFraction * Double(clip.waveform.count)
         return Double(index) < progress ? played : unplayed

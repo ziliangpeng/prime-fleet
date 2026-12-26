@@ -244,7 +244,8 @@ public enum QuickSearchFocusLogic {
         hasSidebar: Bool,
         hasSubagentTree: Bool,
         hasQuickReply: Bool,
-        availableTraceControls: [ActivityTraceControlID]
+        availableTraceControls: [ActivityTraceControlID],
+        availableVoiceClipActions: [VoiceClipAction] = []
     ) -> QuickSearchDismissFocus {
         if let control = priorTraceControl, availableTraceControls.contains(control) {
             return .activityTrace(control)
@@ -260,6 +261,7 @@ public enum QuickSearchFocusLogic {
             case .subagentTree: available = hasSubagentTree
             case .voiceButton: available = hasComposer
             case .quickReplyButton: available = hasQuickReply
+            case let .voiceClipAction(action): available = availableVoiceClipActions.contains(action)
             case .activityTrace: available = false
             }
             if available {

@@ -1,13 +1,14 @@
-/// The window's keyboard-focus targets for the Tab cycle (issue #119): the
-/// composer, the voice mic/stop button, the OK quick-reply button (when
-/// shown and enabled, issue #268), the subagent tree (when visible with
-/// subagents), and the sidebar list. Lives in `FleetCore` so both the app
-/// layer (`@FocusState`) and pure logic share one definition; `nil` means
-/// "no target currently focused".
+public enum VoiceClipAction: Hashable, Sendable {
+    case discard(String)
+    case undoDiscard(String)
+}
+
+/// Window-level keyboard-focus stops shared by SwiftUI and the focus cycle.
 public enum AppFocusTarget: Hashable, Sendable {
     case composer
     case voiceButton
     case quickReplyButton
+    case voiceClipAction(VoiceClipAction)
     case activityTrace
     case subagentTree
     case sidebar
@@ -21,7 +22,8 @@ public enum AppFocusCycle {
         hasSidebar: Bool,
         hasSubagentTree: Bool,
         hasActivityTrace: Bool,
-        hasQuickReply: Bool
+        hasQuickReply: Bool,
+        voiceClipActions: [VoiceClipAction]
     ) -> [AppFocusTarget] {
         var result: [AppFocusTarget] = []
         if hasComposer {
@@ -31,6 +33,7 @@ public enum AppFocusCycle {
                 result.append(.quickReplyButton)
             }
         }
+        result += voiceClipActions.map(AppFocusTarget.voiceClipAction)
         if hasActivityTrace {
             result.append(.activityTrace)
         }
@@ -49,14 +52,16 @@ public enum AppFocusCycle {
         hasSidebar: Bool = true,
         hasSubagentTree: Bool = false,
         hasActivityTrace: Bool = false,
-        hasQuickReply: Bool = false
+        hasQuickReply: Bool = false,
+        voiceClipActions: [VoiceClipAction] = []
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
             hasSidebar: hasSidebar,
             hasSubagentTree: hasSubagentTree,
             hasActivityTrace: hasActivityTrace,
-            hasQuickReply: hasQuickReply
+            hasQuickReply: hasQuickReply,
+            voiceClipActions: voiceClipActions
         )
         guard !stops.isEmpty else { return nil }
         guard let current, let index = stops.firstIndex(of: current) else {
@@ -71,14 +76,16 @@ public enum AppFocusCycle {
         hasSidebar: Bool = true,
         hasSubagentTree: Bool = false,
         hasActivityTrace: Bool = false,
-        hasQuickReply: Bool = false
+        hasQuickReply: Bool = false,
+        voiceClipActions: [VoiceClipAction] = []
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
             hasSidebar: hasSidebar,
             hasSubagentTree: hasSubagentTree,
             hasActivityTrace: hasActivityTrace,
-            hasQuickReply: hasQuickReply
+            hasQuickReply: hasQuickReply,
+            voiceClipActions: voiceClipActions
         )
         guard !stops.isEmpty else { return nil }
         guard let current, let index = stops.firstIndex(of: current) else {
@@ -114,6 +121,7 @@ public enum FocusCycleTab: Equatable, Sendable {
 public enum FocusCycleEscape: Equatable, Sendable {
     case cancelRecording
     case leaveVoiceButton
+    case leaveVoiceClipAction
     case leaveActivityTrace
     case leaveSubagentTree
 
@@ -136,6 +144,7 @@ public enum FocusCycleEscape: Equatable, Sendable {
         if case .recording = voiceInputState { return .cancelRecording }
         switch current {
         case .voiceButton: return .leaveVoiceButton
+        case .voiceClipAction: return .leaveVoiceClipAction
         case .activityTrace: return .leaveActivityTrace
         case .subagentTree: return .leaveSubagentTree
         default: return nil

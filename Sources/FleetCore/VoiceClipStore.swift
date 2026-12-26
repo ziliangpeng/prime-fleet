@@ -411,6 +411,22 @@ public struct VoiceClipStore: Sendable {
         }
     }
 
+    /// Changes pending membership without touching the recording or pruning history.
+    func setDiscarded(_ discarded: Bool, clipID: String) -> Bool {
+        let from: VoiceClipDeliveryState = discarded ? .unsent : .discarded
+        let to: VoiceClipDeliveryState = discarded ? .discarded : .unsent
+        guard var index = try? loadIndex(), let position = index.clips.firstIndex(where: { $0.id == clipID }),
+            index.clips[position].deliveryState == from
+        else { return false }
+        index.clips[position].deliveryState = to
+        do {
+            try saveIndex(index)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Marks the given clips as accepted by the daemon in one atomic index write.
     @discardableResult
     public func markClipsSent(clipIDs: Set<String>) -> Bool {
