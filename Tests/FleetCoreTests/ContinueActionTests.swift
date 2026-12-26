@@ -373,18 +373,10 @@ import Testing
         let rig = try ContinueRig(tab: .bots, sender: daemon.sender, rebirthEnabled: true)
         defer { rig.close() }
         await rig.refreshAndAttach()
-        await waitForChange { rig.vm.connectionState != .attaching }
+        try await waitForChange { rig.vm.connectionState != .attaching }
         try #require(rig.vm.connectionState == .attached)
 
-        func settleFailedRun(userEcho: String? = nil) async {
-            rig.emitFailedRun(userContent: userEcho.map(JSONValue.string))
-            let barrier = rig.makeFrame("fixture_event_barrier")
-            rig.attach.emit(barrier)
-            await waitForChange { rig.vm.conversation.lastEventSequence == barrier.eventSequence }
-            await rig.vm.refreshNow()
-        }
-
-        await settleFailedRun()
+        try await settleFailure(in: rig)
         try #require(rig.vm.selectedRebirthItem == .available(name: wireBotName))
         let rebirth = try #require(rig.vm.stageRebirth())
         let action = try rig.availableAction()
@@ -404,19 +396,91 @@ import Testing
         #expect(rig.vm.stageRebirth() == nil)
         #expect(daemon.commandTypes == ["list", "prompt"])
 
-        await settleFailedRun(userEcho: wireText)
+        try await settleFailure(in: rig, userEcho: wireText)
         #expect(rig.vm.selectedRebirthItem == .available(name: wireBotName))
         #expect(rig.vm.stageRebirth() != nil)
         #expect(daemon.commandTypes == ["list", "prompt"])
     }
 
-    private func waitForChange(until predicate: @MainActor () -> Bool) async {
+    enum ContinueRebirthRecovery: CaseIterable, Sendable { case replacement, detachedHistory }
+
+    @Test(arguments: ContinueRebirthRecovery.allCases)
+    func verifiedEvidenceReleasesTheContinueRebirthVeto(_ recovery: ContinueRebirthRecovery) async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [ContinueRig.root])
+        defer { daemon.stop() }
+        let rig = try ContinueRig(tab: .bots, sender: daemon.sender, rebirthEnabled: true)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await waitForChange { rig.vm.connectionState != .attaching }
+        try #require(rig.vm.connectionState == .attached)
+        try await settleFailure(in: rig)
+        try #require(rig.vm.selectedRebirthItem == .available(name: wireBotName))
+        let continuation = try #require(rig.vm.activateContinue(try rig.availableAction()))
+        await continuation.value
+        try #require(daemon.commandTypes == ["list", "prompt"])
+        let wireText = try #require(daemon.commands.last?["message"]?.stringValue)
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedRebirthItem == nil) // Same-worker idle does not settle it.
+
+        switch recovery {
+        case .replacement:
+            let successorID = "fake-instance-successor"
+            let successor = continueRoot(["workerInstanceId": .string(successorID)])
+            await rig.lister.setRows([ContinueRig.root, successor, ContinueRig.beta])
+            let ambiguous = await rig.vm.refreshNow()
+            #expect(ambiguous.rebirthEvidence?.provesWorkerStopped(durableID: wireDurableID,
+                liveID: wireLiveID, instanceID: "fake-instance-1") == false)
+            #expect(rig.vm.selectedRebirthItem == nil)
+            #expect(rig.attach.rootAttachmentCount == 1)
+            rig.attach.configureRootSnapshot(instanceID: successorID)
+            await rig.lister.setRows([successor, ContinueRig.beta])
+            let confirmed = await rig.vm.refreshNow()
+            #expect(confirmed.rebirthEvidence?.provesWorkerStopped(durableID: wireDurableID,
+                liveID: wireLiveID, instanceID: "fake-instance-1") == true)
+            try await waitForChange { rig.vm.connectionState != .attaching }
+            #expect(rig.attach.rootAttachmentCount == 2)
+        case .detachedHistory:
+            let mismatched = continueHistoryMessage(wireText + " fixture mismatch", at: ContinueRig.now.addingTimeInterval(1))
+            let stale = continueHistoryMessage(wireText, at: ContinueRig.now.addingTimeInterval(-1))
+            rig.attach.configureRootSnapshot(messages: [mismatched, stale])
+            rig.vm.retryAttach()
+            try await waitForChange { rig.vm.connectionState != .attaching }
+            try #require(rig.vm.connectionState == .attached)
+            #expect(rig.vm.selectedRebirthItem == nil)
+
+            let match = continueHistoryMessage(wireText, at: ContinueRig.now.addingTimeInterval(1))
+            rig.attach.configureRootSnapshot(messages: [mismatched, stale, match])
+            rig.vm.retryAttach()
+            try await waitForChange { rig.vm.connectionState != .attaching }
+            #expect(rig.attach.rootAttachmentCount == 3)
+        }
+        try #require(rig.vm.connectionState == .attached)
+        #expect(rig.vm.selectedRebirthItem == .available(name: wireBotName))
+        #expect(rig.vm.stageRebirth() != nil)
+        #expect(daemon.commandTypes == ["list", "prompt"])
+    }
+
+    private func continueHistoryMessage(_ text: String, at date: Date) -> JSONValue {
+        .object(["role": .string("user"), "content": .string(text),
+                 "timestamp": .double(date.timeIntervalSince1970 * 1_000)])
+    }
+
+    private func settleFailure(in rig: ContinueRig, userEcho: String? = nil) async throws {
+        rig.emitFailedRun(userContent: userEcho.map(JSONValue.string))
+        let barrier = rig.makeFrame("fixture_event_barrier")
+        rig.attach.emit(barrier)
+        try await waitForChange { rig.vm.conversation.lastEventSequence == barrier.eventSequence }
+        await rig.vm.refreshNow()
+    }
+
+    private func waitForChange(until predicate: @MainActor () -> Bool) async throws {
         while true {
+            try Task.checkCancellation()
             let changes = AsyncStream<Void>.makeStream()
             defer { changes.continuation.finish() }
             if withObservationTracking(predicate, onChange: { changes.continuation.yield(()) }) { return }
             var events = changes.stream.makeAsyncIterator()
-            _ = await events.next()
+            guard await events.next() != nil else { throw CancellationError() }
         }
     }
 
@@ -868,6 +932,15 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
     private var root: Callbacks?
     private var rootAttaches = 0
     private var nextHeldRoot: HeldRootAttachment?
+    private var rootInstanceID = "fake-instance-1"
+    private var rootMessages: [JSONValue] = []
+
+    func configureRootSnapshot(instanceID: String = "fake-instance-1", messages: [JSONValue] = []) {
+        lock.withLock {
+            rootInstanceID = instanceID
+            rootMessages = messages
+        }
+    }
 
     var rootAttachmentCount: Int { lock.withLock { rootAttaches } }
 
@@ -897,6 +970,7 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
             return held
         }
         let isBeta = activeSessionId == ContinueRig.betaLiveID
+        let fixture = lock.withLock { (rootInstanceID, rootMessages) }
         let durableID = isBeta ? ContinueRig.betaID : wireDurableID
         let sessionFile = isBeta ? "/tmp/fake-beta.jsonl" : wireRootFile
         let name = isBeta ? "fixture-beta" : wireBotName
@@ -908,11 +982,13 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
         header["summary"] = continueRoot([
             "activeSessionId": .string(activeSessionId), "sessionId": .string(durableID),
             "sessionName": .string(name), "sessionFile": .string(sessionFile),
+            "workerInstanceId": .string(isBeta ? "fake-instance-1" : fixture.0),
         ])
         header["lastEventCursor"] = .object(["generation": .string(ContinueRig.generation), "sequence": .int(1)])
         header["lastEventSequence"] = .int(1)
         var snapshot = DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: sessionFile,
-            snapshot: .object(header), messages: [], lastEventSequence: 1, lastEventGeneration: ContinueRig.generation, chunkCount: 0)
+            snapshot: .object(header), messages: isBeta ? [] : fixture.1,
+            lastEventSequence: 1, lastEventGeneration: ContinueRig.generation, chunkCount: 0)
         snapshot.hasVerifiedAttachIdentity = true
         if let held {
             held.entered.signal()

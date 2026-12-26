@@ -115,7 +115,8 @@ identity plus its own single-request guard (see Interactions).
   evidence when the user clears or aborts a side question. Overlapping Retire or Archive claims
   veto admission for the matching identity even after a row changes; see [session lifecycle](session-lifecycle.md)
   for their lifetime. Unresolved delivery of a handed-off [Continue](sending/continue.md) prompt
-  is also a same-root veto for both presentation and final admission.
+  is also a same-root veto for both presentation and final admission. With Rebirth enabled, that
+  prompt follows the pending-delivery settlement rules below.
 - **Atomic claim.** On explicit confirmation, a single-use request token (bot name, durable ID,
   live ID) is consumed and the in-memory request guard for the durable ID is claimed in one
   main-actor transaction before the dialog dismisses or any task launches. A second activation or

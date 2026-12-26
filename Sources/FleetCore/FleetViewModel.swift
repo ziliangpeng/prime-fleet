@@ -581,7 +581,6 @@ public final class FleetViewModel {
     private var continuePendingPrompts: [UUID: ContinuePendingPrompt] = [:]
 
     private struct ContinuePendingPrompt {
-        let isContinue: Bool
         let identity: LocalWorkIdentity
         let workerID: String?
         let wireText: String
@@ -1417,9 +1416,6 @@ public final class FleetViewModel {
               !standaloneWakeTargets.values.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !inFlightSends.contains(where: { $0.key != token && $0.value.identity.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !pendingSendEvidence.contains(where: { $0.identity.matches(durableID: entry.sessionId, liveID: activeID) }),
-              !continuePendingPrompts.values.contains(where: {
-                  $0.isContinue && $0.identity.matches(durableID: entry.sessionId, liveID: activeID)
-              }),
               pendingModelSwitch == nil, !switchingModels.contains(activeID),
               modelSwitchEvidence[activeID]?.awaitingRosterConfirmation == nil,
               (duringOwnPreflight || automaticThinkingWrites[activeID] == nil), explicitSettingsWrites[activeID] == nil,
@@ -1551,7 +1547,14 @@ public final class FleetViewModel {
                     continueOperation?.phase = .handedOff
                     inFlightSends[operation.token] = InFlightSend(row: rowID, sessionId: current.sessionId,
                         identity: LocalWorkIdentity(current), isRebirth: false)
-                    trackContinueDelivery(operation.token, liveID: root.liveID, wireText: wireMessage, isContinue: true)
+                    if rebirthEnabled {
+                        pendingSendEvidence.append(PendingSendEvidence(
+                            token: operation.token, identity: LocalWorkIdentity(current), workerInstanceID: root.workerID,
+                            wireText: wireMessage, dispatchedAt: now(), dispatchedUptime: .now, isContinue: true
+                        ))
+                    } else {
+                        trackContinueDelivery(operation.token, liveID: root.liveID, wireText: wireMessage)
+                    }
                     pendingMessagesByEntry[rowID, default: []].append(PendingMessage(id: operation.token,
                         text: Self.continuePrompt, mode: .followUp, sentAt: now(),
                         baselineMatchingCount: baseline, agentEffort: effort))
@@ -1567,6 +1570,10 @@ public final class FleetViewModel {
     private func finishContinue(_ operation: ContinueOperation, outcome: RebirthDeliveryOutcome, effort: AgentEffort) {
         if outcome == .preHandshake || outcome == .preAdmission || outcome == .daemonRefusal {
             continuePendingPrompts.removeValue(forKey: operation.token)
+            pendingSendEvidence.removeAll { $0.token == operation.token }
+            pruneConsumedPendingEchoes()
+        } else if let index = pendingSendEvidence.firstIndex(where: { $0.token == operation.token }) {
+            if outcome == .accepted { pendingSendEvidence[index].acknowledgedAt = .now }
         }
         if let current = finishSend(operation.token, didWake: false) {
             switch outcome {
@@ -1601,6 +1608,7 @@ public final class FleetViewModel {
               !wakeCoordinator.isWaking(entry.listID), !standaloneWakeTargets.values.contains(where: matches),
               !inFlightSends.values.contains(where: { matches($0.identity) }),
               !continuePendingPrompts.values.contains(where: { matches($0.identity) }),
+              !pendingSendEvidence.contains(where: { $0.isContinue && matches($0.identity) }),
               pendingModelSwitch == nil, !switchingModels.contains(live),
               modelSwitchEvidence[live]?.awaitingRosterConfirmation == nil,
               duringOwnPreflight || automaticThinkingWrites[live] == nil,
@@ -1672,11 +1680,10 @@ public final class FleetViewModel {
         noteContinueWork(LocalWorkIdentity(durableID: durableID, liveID: liveID))
     }
 
-    private func trackContinueDelivery(_ token: UUID, liveID: String, wireText: String, isContinue: Bool = false) {
+    private func trackContinueDelivery(_ token: UUID, liveID: String, wireText: String) {
         guard sender is any ContinueSessionSender, let send = inFlightSends[token] else { return }
         let root = continueEpisode?.root
         continuePendingPrompts[token] = ContinuePendingPrompt(
-            isContinue: isContinue,
             identity: LocalWorkIdentity(durableID: send.identity.durableID, liveID: liveID),
             workerID: root?.liveID == liveID && root?.durableID == send.identity.durableID
                 ? root?.workerID : nil,
@@ -1995,6 +2002,7 @@ public final class FleetViewModel {
         let wireText: String
         let dispatchedAt: Date
         let dispatchedUptime: ContinuousClock.Instant
+        var isContinue = false
         var acknowledgedAt: ContinuousClock.Instant?
         var queueRemovalObservedAt: ContinuousClock.Instant?
         var ambiguousEchoObservedAt: ContinuousClock.Instant?
@@ -5781,7 +5789,7 @@ public final class FleetViewModel {
                 let cursor = frame.eventSequence.flatMap { sequence in
                     frame.eventGeneration.map { EchoCursor(generation: $0, sequence: sequence) }
                 }
-                _ = consumePendingEcho(message, target: target, liveCursor: cursor)
+                _ = consumePendingEcho(message, target: target, liveCursor: cursor, liveReceivedAt: frame.receivedAt)
             }
         }
         if rebirthEnabled, accepted, let type = frame.sessionEventType {
@@ -5970,7 +5978,7 @@ public final class FleetViewModel {
 
     private func consumePendingEcho(
         _ message: JSONValue, target: AttachTarget, liveCursor: EchoCursor? = nil,
-        historyCursor: EchoCursor? = nil, fromHistory: Bool = false, repeatedInSnapshot: Bool = false
+        liveReceivedAt: ContinuousClock.Instant? = nil, historyCursor: EchoCursor? = nil, fromHistory: Bool = false, repeatedInSnapshot: Bool = false
     ) -> PendingEchoWitness? {
         guard rebirthHasMatchingAttach, !pendingSendEvidence.isEmpty,
               let durableID = rebirthVerifiedAttachedDurableID,
@@ -5978,14 +5986,17 @@ public final class FleetViewModel {
         let slash = Self.slashCommandEcho(message)
         guard let text = ConversationModel.userEchoText(message) ?? slash else { return nil }
         let witness = PendingEchoWitness(timestamp: timestamp, text: text, isSlash: slash != nil)
-        guard let index = pendingSendEvidence.firstIndex(where: {
-            $0.identity.liveID == target.activeSessionId
-                && ($0.identity.durableID == nil || $0.identity.durableID == durableID)
-                && Self.wireMilliseconds(timestamp) >= Self.wireMilliseconds($0.dispatchedAt)
-                && ($0.workerInstanceID == nil || $0.workerInstanceID == rebirthAttachedInstanceID
-                    || inFlightSends[$0.token] != nil)
-                && (slash == nil || $0.isSlashPrompt)
-                && $0.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == text
+        let plainEcho = Self.continuePromptEchoText(message)
+        guard let index = pendingSendEvidence.firstIndex(where: { work in
+            work.identity.liveID == target.activeSessionId
+                && (work.identity.durableID == nil || work.identity.durableID == durableID)
+                && Self.wireMilliseconds(timestamp) >= Self.wireMilliseconds(work.dispatchedAt)
+                && (work.workerInstanceID == nil || work.workerInstanceID == rebirthAttachedInstanceID
+                    || inFlightSends[work.token] != nil)
+                && (slash == nil || work.isSlashPrompt)
+                && (!work.isContinue || (plainEcho == work.wireText
+                    && (liveReceivedAt.map { $0 >= work.dispatchedUptime } ?? true)))
+                && work.wireText.trimmingCharacters(in: .whitespacesAndNewlines) == text
         }) else { return witness }
         var used = consumedPendingEchoes[durableID]?[witness] ?? EchoUse()
         if fromHistory {
