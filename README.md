@@ -27,10 +27,9 @@ and demos; it never contains real session data. Run the app against an in-proces
 swift run PrimeFleet --fixtures     # or PRIME_FLEET_DEMO=1
 ```
 
-Demo mode also serves a fixture-only Rebirth request flow on `bot-delta` (hard-disabled in
-production; see `requirements/ui/status-line.md`). The demo workspace reuses the `fleet.json`
-roster already present in its root and never resets it implicitly, so a fresh `bot-delta` demo
-needs an explicitly isolated, fresh fixtures root:
+Demo mode also serves a Rebirth request fixture on `bot-delta`, independent of the opt-in below.
+The demo workspace reuses the `fleet.json` roster already present in its root and never resets it
+implicitly, so a fresh `bot-delta` demo needs an explicitly isolated, fresh fixtures root:
 
 ```
 fixture_root=$(mktemp -d) && PRIME_FLEET_ROOT="$fixture_root" \
@@ -71,6 +70,19 @@ To turn export off, quit the app, run `defaults delete local.prime-fleet otlpMet
 and relaunch. The receiver must accept OTLP/HTTP protobuf. Demo mode never exports.
 A loopback collector is not a privacy boundary: it can store or forward the aggregate metrics.
 See [OTLP app metrics](requirements/system/diagnostics/otlp-metrics.md) for the endpoint restrictions and exported fields.
+
+## Optional Rebirth requests
+
+Rebirth requests are off by default outside demo mode. Enable them only after the bot-side
+procedure has passed an isolated handoff verification. Quit the app, run this command, and relaunch:
+
+```sh
+defaults write local.prime-fleet rebirthRequestsEnabled -bool true
+```
+
+To turn requests off, quit the app, run `defaults delete local.prime-fleet rebirthRequestsEnabled`,
+and relaunch. Neither change needs a rebuild. Demo mode ignores this setting. See
+[Rebirth opt-in](requirements/ui/status-line.md#5-edge-cases-and-invariants).
 
 ## Shortcuts
 

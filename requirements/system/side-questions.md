@@ -78,7 +78,8 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   by a matching close or a qualifying fresh list that proves a stop or a different-live successor.
   Same-live idle or relaunch is not that proof. Replay does not restore missed BTW events;
   the daemon does not advertise an external run already active before attach.
-  The guards share run observation and settlement; list-based work retirement is Rebirth-only.
+  The guards share run observation and settlement. The Rebirth opt-in enables list-based retirement
+  of these shared work markers.
   Work tracking never changes the ordinary Stop/Clear route or the dedicated stream's answer,
   status or history. The route keeps the original live ID until Clear or a local terminal
   outcome for the visible run. An already

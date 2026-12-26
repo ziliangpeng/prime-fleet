@@ -1,6 +1,6 @@
 # Continue sending
 
-Guards the manual Continue command after a settled provider failure. Independent of the fixture Rebirth gate.
+Guards the manual Continue command after a settled provider failure. Continue is available without opting in to Rebirth.
 
 | | |
 |---|---|
@@ -50,12 +50,20 @@ Use the standard non-slash [Agent Effort](../agent-effort.md) prefix and preflig
 - Gate both surfaces on same-root local recording, transcription, settings, lifecycle and main
   send work, and observed [side-question work](../side-questions.md#separate-daemon-attachment).
   A running side question invalidates existing Continue evidence for that root; settlement alone
-  cannot replace it. Track ordinary main sends through preflight, RPC and unresolved delivery
+  cannot replace it. With the [Rebirth opt-in](../../ui/status-line.md#5-edge-cases-and-invariants),
+  list-based retirement of shared side-question evidence also affects Continue. The accepted
+  replaced-worker ACK limitation in the opt-in requirements applies to that shared marker.
+  The opt-in can also reattach on a verified worker replacement, discarding the prior attachment's
+  Continue episode. Track ordinary main sends through preflight, RPC and unresolved delivery
   across visual bubble, detach, and alias changes. Track a handed-off Continue through unresolved
   delivery the same way. A unique causally matched echo of the plain text wire input (not flattened
   display text from input with attachments), conclusive settlement, or proven non-admission may
   retire delivery evidence. An ACK, idle list, vanished bubble or generic error alone cannot. A
-  matching echo in the send's own run does not cancel that run.
+  matching echo in the send's own run does not cancel that run. These rules do not
+  depend on the Rebirth opt-in. Rebirth keeps its own
+  [pending-delivery evidence](../sending.md#4-interactions-and-contracts) for the same prompts;
+  settling one record never settles the other. Identical unresolved prompts are ambiguous here: an
+  echo that matches more than one retires none, so Continue can stay hidden after Rebirth recovers.
 - Any newer conflicting work or known root Stop invalidates the old claim. Recheck token, attachment, settings and work in the same main-actor turn as the one handoff, only with the attachment buffer drained and no known disconnect. Socket writes stay off the main actor. A stale closure or completion cannot activate or restore a different offer.
 
 ## 5. Edge cases and invariants
