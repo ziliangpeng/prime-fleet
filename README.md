@@ -47,6 +47,16 @@ are installed.
 only `swift` and `iconutil` from the Command Line Tools). The icns is committed, so a normal build
 does not need to re-render the icon.
 
+## Voice recordings
+
+The microphone permission text matches the retention rules in
+[Voice](requirements/system/voice.md): main-conversation voice clips and their transcripts are
+kept locally in the [configured voice clips
+directory](requirements/system/voice.md#configuration-and-storage) as clip history — sending or
+discarding a clip never deletes its audio, and the oldest clips are pruned only by the
+`voiceClipsMaxCount` cap when a new recording is saved. Unsent multi-clip drafts stay until they
+are sent or discarded. Only side-question (BTW) audio is temporary and is removed after use.
+
 ## Deployment and rollback
 
 Before deploying a build that supports Discard in the unsent voice-clips bar, back up the
