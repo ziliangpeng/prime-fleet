@@ -402,6 +402,40 @@ import Testing
         #expect(daemon.commandTypes == ["list", "prompt"])
     }
 
+    @Test func oneEchoCannotSettleIdenticalContinueAndOrdinaryPrompts() async throws {
+        let continueDaemon = try RebirthWireFixture(daemonRows: [ContinueRig.root])
+        defer { continueDaemon.stop() }
+        let ordinaryDaemon = try RebirthWireFixture()
+        defer { ordinaryDaemon.stop() }
+        // The socket fixture accepts one connection, so each RPC gets its own socket.
+        let sender = TwoPromptWireSender(ordinary: ordinaryDaemon.sender, followUp: continueDaemon.sender)
+        let rig = try ContinueRig(tab: .bots, sender: sender, rebirthEnabled: true)
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await waitForChange { rig.vm.connectionState != .attaching }
+        try #require(rig.vm.connectionState == .attached)
+        try await settleFailure(in: rig)
+
+        let followUp = try #require(rig.vm.activateContinue(try rig.availableAction()))
+        await followUp.value
+        try #require(continueDaemon.commandTypes == ["list", "prompt"])
+        let wireText = try #require(continueDaemon.commands.last?["message"]?.stringValue)
+        await rig.vm.sendQuickReply(AgentEffortTag.strip(from: wireText).text)
+        try #require(ordinaryDaemon.commandTypes == ["prompt"])
+        try #require(ordinaryDaemon.commands.last?["message"] == .string(wireText))
+        #expect(rig.vm.sendingEntries.isEmpty)
+
+        // Each simulated turn supplies a paired start/end for one user message.
+        try await settleFailure(in: rig, userEcho: wireText)
+        #expect(rig.vm.selectedContinueAction == nil)
+        #expect(rig.vm.selectedRebirthItem == nil)
+        try await settleFailure(in: rig, userEcho: wireText)
+        _ = try rig.availableAction()
+        #expect(rig.vm.selectedRebirthItem == .available(name: wireBotName))
+        #expect(continueDaemon.commandTypes == ["list", "prompt"])
+        #expect(ordinaryDaemon.commandTypes == ["prompt"])
+    }
+
     enum ContinueRebirthRecovery: CaseIterable, Sendable { case replacement, detachedHistory }
 
     @Test(arguments: ContinueRebirthRecovery.allCases)
@@ -840,6 +874,28 @@ actor ContinueTestSender: ContinueSessionSender {
             continueWrites.append(.init(liveID: activeSessionId, message: message, mode: .followUp))
         }
         return writes == 0 ? .preAdmission : .accepted
+    }
+}
+
+private struct TwoPromptWireSender: ContinueSessionSender, RebirthSessionSender {
+    let ordinary: DaemonSessionSender
+    let followUp: DaemonSessionSender
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        try await ordinary.send(activeSessionId: activeSessionId, message: message, mode: mode)
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        try await ordinary.openSavedSession(sessionPath: sessionPath)
+    }
+
+    func sendContinue(activeSessionId: String, message: String, admit: ContinueAdmission) async -> RebirthDeliveryOutcome {
+        await followUp.sendContinue(activeSessionId: activeSessionId, message: message, admit: admit)
+    }
+
+    func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,
+                     admit: RebirthAdmission) async -> RebirthDeliveryOutcome {
+        await followUp.sendRebirth(activeSessionId: activeSessionId, message: message, fleetFile: fleetFile, admit: admit)
     }
 }
 
