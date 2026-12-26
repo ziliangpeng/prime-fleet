@@ -81,6 +81,41 @@ import Testing
         #expect(slot(source).mentions.map(\.name) == expected, "\(source)")
     }
 
+    @Test(arguments: [
+        ("    - @bot-alpha", []),
+        ("    1. @bot-alpha", []),
+        ("- ```text\n  @bot-alpha\n  ```", []),
+        ("1. ~~~text\n   @bot-alpha\n   ~~~", []),
+        ("100. ~~~text\n     @bot-alpha\n     ~~~", []),
+        ("-     @bot-alpha\n      @bot-beta", []),
+        ("- Ask @bot-beta\n  ~~~text\n  @bot-alpha\n  ~~~\n- Next @a", ["bot-beta", "a"]),
+        ("- Ask @bot-beta\n\n      - @bot-alpha", ["bot-beta"]),
+        ("- Ask @bot-beta\n  - ```text\n    @bot-alpha\n    ```\n  - Then ask @bot-beta", ["bot-beta", "bot-beta"]),
+        ("- Ask @bot-alpha\n  - Then ask @bot-beta", ["bot-alpha", "bot-beta"]),
+        ("1. Ask @bot-alpha\n2. Then ask @bot-beta", ["bot-alpha", "bot-beta"]),
+    ] as [(String, [String])]) func listCodeNeverLinksButOrdinaryListItemsDo(_ markdown: String, _ expected: [String]) {
+        let index = MarkdownMentionIndex.build(blocks: MarkdownParser.parse(markdown), roster: roster, linkable: true)
+        #expect(index.mentions.map(\.name) == expected)
+    }
+
+    @Test func listFenceRemainsCodeInsideItsItem() throws {
+        let blocks = MarkdownParser.parse("- Ask @bot-beta\n  ~~~text\n  @bot-alpha\n  ~~~\n- Ask @a")
+        guard case let .bulletList(items) = blocks.first else {
+            Issue.record("Expected a bullet list")
+            return
+        }
+        try #require(items.count == 2)
+        #expect(items[0].text == "Ask @bot-beta")
+        #expect(items[0].codeBlock?.language == "text")
+        #expect(items[0].codeBlock?.code == "@bot-alpha")
+        #expect(items[1] == MarkdownBulletItem(text: "Ask @a"))
+    }
+
+    @Test(arguments: ["@a-\u{0301}", "@a_\u{0301}", "@a\u{0301}", "@a\u{20DD}"])
+    func decoratedTokensDoNotLinkAnUndecoratedPrefix(_ mention: String) {
+        #expect(slot(mention).mentions.isEmpty)
+    }
+
     @Test func styledMentionGetsOneDescriptorAndKeepsItsFormatting() {
         let result = slot("🙂 @**bot-alpha** and @bot-beta")
         #expect(result.mentions.map(\.name) == ["bot-alpha", "bot-beta"])

@@ -156,8 +156,18 @@ private enum BotMentionScanner {
         }
     }
 
-    private static func asciiAlphanumeric(_ char: Character) -> Bool {
-        char.isASCII && (char.isLetter || char.isNumber)
+    private static func asciiAlphanumeric(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A: return true
+        default: return false
+        }
+    }
+
+    private static func isMark(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: return true
+        default: return false
+        }
     }
 
     private static func allowsMention(after previous: Character?, precededBy earlier: Character?) -> Bool {
@@ -174,10 +184,13 @@ private enum BotMentionScanner {
     private static func allowsSuffix(in chars: AttributedString.CharacterView, at end: AttributedString.Index) -> Bool {
         guard end != chars.endIndex else { return true }
         let next = chars[end]
-        if next == "@" || (!isCJKLetter(next) && (next.isLetter || next.isNumber)) { return false }
+        if next == "@" || next.unicodeScalars.first.map(isMark) == true
+            || (!isCJKLetter(next) && (next.isLetter || next.isNumber)) { return false }
         if next == "." {
             let afterDot = chars.index(after: end)
-            if afterDot != chars.endIndex && asciiAlphanumeric(chars[afterDot]) { return false }
+            if afterDot != chars.endIndex, let first = chars[afterDot].unicodeScalars.first, asciiAlphanumeric(first) {
+                return false
+            }
         }
         return true
     }
@@ -204,16 +217,24 @@ private enum BotMentionScanner {
             guard candidate else { continue }
 
             let tokenStart = index
+            var decorated = false
             while index != chars.endIndex {
                 let next = chars[index]
-                guard asciiAlphanumeric(next) || next == "_" || next == "-" else { break }
+                let scalars = next.unicodeScalars
+                // Inspect the leading scalar so a mark joined to "-" or "_"
+                // cannot end the token early and expose a roster-name prefix.
+                guard let first = scalars.first,
+                      asciiAlphanumeric(first) || first == "_" || first == "-" else { break }
+                let count = scalars.count
+                decorated = decorated || count > 1
                 earlier = previous
                 previous = next
-                scalarOffset += 1
+                scalarOffset += count
                 chars.formIndex(after: &index)
             }
+            guard !decorated, allowsSuffix(in: chars, at: index) else { continue }
             let name = String(chars[tokenStart..<index])
-            guard roster.lookup.contains(name), allowsSuffix(in: chars, at: index) else { continue }
+            guard roster.lookup.contains(name) else { continue }
             while excludedIndex < base.excluded.count, base.excluded[excludedIndex].upperBound < lo {
                 excludedIndex += 1
             }
