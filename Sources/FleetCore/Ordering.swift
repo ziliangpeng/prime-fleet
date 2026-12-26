@@ -4,17 +4,27 @@
 /// share these rules (issue #24).
 import Foundation
 
-/// The two sidebar sections, in display order.
+/// The native sidebar sections, in display order.
 public struct SidebarSections: Equatable, Sendable {
+    public let fixed: [SidebarEntry]
     public let pinned: [SidebarEntry]
     public let recent: [SidebarEntry]
 
-    public init(pinned: [SidebarEntry], recent: [SidebarEntry]) {
+    public init(fixed: [SidebarEntry] = [], pinned: [SidebarEntry], recent: [SidebarEntry]) {
+        self.fixed = fixed
         self.pinned = pinned
         self.recent = recent
     }
 
+    func presentedEntries(projected: [SidebarEntry] = []) -> [SidebarEntry] {
+        fixed + pinned + projected + recent
+    }
+
     public static let empty = SidebarSections(pinned: [], recent: [])
+}
+
+func loadFixedBotNames(from defaults: UserDefaults) -> [String] {
+    defaults.object(forKey: "fixedBotNames") as? [String] ?? []
 }
 
 /// A rename taken from a roster entry's `previousNames` (requirements/system/identity.md).
@@ -535,15 +545,26 @@ func pinnedKeysReplacingVisibleOrder(_ keys: [String], with visible: [String]) -
     }
 }
 
-/// Pure ordering shared by all tabs: Pinned in manual or activity order, then Recent by activity.
-public func orderSidebar(_ entries: [SidebarEntry], state: SidebarListState) -> SidebarSections {
+/// Pure ordering shared by all tabs. Only native Bots rows can have fixed placement.
+public func orderSidebar(
+    _ entries: [SidebarEntry],
+    state: SidebarListState,
+    fixedBotNames: [String] = []
+) -> SidebarSections {
     let byKey = sidebarEntriesByKey(entries)
-    let pinned = state.pinned.compactMap { byKey[$0] }
+    var fixedKeys: Set<String> = []
+    let fixed = fixedBotNames.compactMap { name -> SidebarEntry? in
+        guard !name.isEmpty, let entry = byKey[name], entry.kind == .bots,
+              fixedKeys.insert(name).inserted else { return nil }
+        return entry
+    }
+    let pinned = state.pinned.filter { !fixedKeys.contains($0) }.compactMap { byKey[$0] }
     let pinnedKeys = Set(state.pinned)
     let recent = entries
-        .filter { !pinnedKeys.contains($0.key) }
+        .filter { !pinnedKeys.contains($0.key) && !fixedKeys.contains($0.key) }
         .sorted(by: hasNewerActivity)
     return SidebarSections(
+        fixed: fixed,
         pinned: state.pinnedOrderLocked ? pinned : pinned.sorted(by: hasNewerActivity),
         recent: recent
     )

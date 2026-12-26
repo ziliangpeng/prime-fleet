@@ -55,7 +55,7 @@ when behaviour, architecture, protocol, or persistence changes.
 
 | Page | Owns |
 |---|---|
-| [ui/sidebar.md](ui/sidebar.md) | Sidebar header, list switch, Pinned and Recent sections, ordering |
+| [ui/sidebar.md](ui/sidebar.md) | Sidebar header, list switch, row sections, ordering |
 | [ui/sidebar/rows.md](ui/sidebar/rows.md) | Row anatomy, row state table, tint precedence, badges, context menu |
 | [ui/sidebar/new-session.md](ui/sidebar/new-session.md) | `+` button, quick create, options sheet, error states |
 | [ui/sidebar/lifecycle-actions.md](ui/sidebar/lifecycle-actions.md) | Row action button, retire dialog, archive and Undo banner, recovery footers |

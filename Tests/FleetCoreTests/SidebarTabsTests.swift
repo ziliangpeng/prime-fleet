@@ -68,6 +68,278 @@ private struct NoopAttacher: SessionAttacher {
     }
 }
 
+// MARK: - Fixed Bots rows
+
+@Test @MainActor func fixedBotsLeadSidebarNavigationAndBotConsumers() async throws {
+    let dir = makeTempDir("pf-fixed-sidebar")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "s-beta", "status": "active"},
+        {"name": "bot-pinned", "sessionId": "s-pinned", "status": "active"},
+        {"name": "bot-alias-current", "sessionId": "s-current", "status": "active", "previousNames": ["bot-alias-old"]},
+        {"name": "bot-long", "sessionId": "s-long", "status": "active", "labels": ["long-running"]},
+        {"name": "bot-cron", "sessionId": "s-cron", "status": "active", "labels": ["cron"]},
+        {"name": "bot-retired", "sessionId": "s-retired", "status": "retired"}
+    """#)
+    let time = isoDate("2026-01-01T00:00:00Z")
+    let lister = StaticSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "w-alpha", sessionId: "s-alpha", hasLiveWorker: true, lastActivityAt: time),
+        DaemonSessionInfo(activeSessionId: "w-later", sessionId: "s-ordinary", name: "bot-retired", hasLiveWorker: true),
+    ])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    var state = AppState(pinned: ["bot-pinned"])
+    state.sessionsList.pinned = ["s-ordinary"]
+    try store.save(state)
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: NoopAttacher(),
+        sender: NoopSender(),
+        now: { time },
+        sleep: { _ in throw CancellationError() },
+        fixedBotNames: ["bot-beta", "bot-alpha", "bot-missing", "bot-retired", "bot-alias-old", "BOT-ALIAS-CURRENT", "bot-long", "bot-cron"]
+    )
+    defer { vm.stop() }
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.fixedEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(vm.fixedEntries.map(\.isOnline) == [false, true])
+    let offlineID = SidebarEntryID(.bots, "bot-beta")
+    let onlineID = SidebarEntryID(.bots, "bot-alpha")
+    #expect(vm.selectedEntry?.listID == offlineID)
+    #expect(!vm.isDwellingWake("bot-beta"))
+
+    vm.setVisibleList(.sessions)
+    let session = try #require(vm.pinnedEntries.first)
+    #expect(session.listID == SidebarEntryID(.sessions, "s-ordinary"))
+    vm.setShownInBots(true, for: session)
+    #expect(vm.showsBotsBadge(session))
+    vm.setVisibleList(.bots)
+    let rowKeys = ["bot-beta", "bot-alpha", "bot-pinned", "s-ordinary", "bot-alias-current"]
+    #expect(vm.visibleEntries.map(\.key) == rowKeys)
+    #expect(vm.visibleEntries.map { vm.shortcutNumber(for: $0) } == [1, 2, 3, 4, 5])
+    #expect(vm.goToMenuTitle(position: 1) == "Go to Bot 1 — bot-beta")
+    #expect(vm.goToMenuTitle(position: 4) == "Go to Session 4 — bot-retired")
+    #expect(SidebarListKind.allCases.map { vm.tabCounts(for: $0).total } == [5, 1, 1, 1])
+    #expect(vm.activeBots.map(\.key) == ["bot-beta", "bot-alpha", "bot-pinned", "bot-alias-current", "bot-long", "bot-cron"])
+    #expect(Set(vm.botLinkRoster.names) == Set(["bot-beta", "bot-alpha", "bot-pinned", "bot-alias-current", "bot-long", "bot-cron"]))
+    #expect(!vm.showsBotsBadge(session))
+    #expect(!vm.canPin(session))
+
+    let search = QuickSearchMatcher.results(for: "", in: vm.allSearchableEntries)
+    #expect(search.map(\.key) == rowKeys + ["bot-long", "bot-cron"])
+    #expect(vm.quickSearchTab(for: session) == .bots)
+    let hit = try #require(search.first { $0.listID == onlineID })
+    #expect(vm.quickSearchTab(for: hit) == .bots)
+    vm.select(atSidebarIndex: 3)
+    #expect(vm.selectedEntry?.listID == session.listID)
+    vm.setShownInBots(false, for: session)
+    #expect(vm.selectedEntry?.listID == offlineID)
+    #expect(!vm.isDwellingWake("bot-beta"))
+    #expect(vm.quickSearchTab(for: session) == .sessions)
+
+    vm.select(atSidebarIndex: 1)
+    #expect(vm.selectedEntry?.listID == onlineID)
+    for (kind, expectedKey) in [(SidebarListKind.sessions, "s-ordinary"), (.longRunning, "bot-long"), (.cron, "bot-cron")] {
+        vm.toggleVisibleList()
+        #expect(vm.visibleList == kind)
+        #expect(vm.visibleEntries.map(\.key) == [expectedKey])
+        #expect(vm.fixedEntries.isEmpty)
+        if kind == .sessions {
+            #expect(vm.pinnedEntries.map(\.key) == [expectedKey])
+            #expect(!vm.showsBotsBadge(session))
+        } else {
+            vm.pin(expectedKey)
+            #expect(vm.pinnedEntries.map(\.key) == [expectedKey])
+        }
+    }
+    vm.toggleVisibleList()
+    #expect(vm.selectedEntry?.listID == onlineID)
+    for kind in [SidebarListKind.cron, .longRunning, .sessions] {
+        vm.toggleVisibleListBackward()
+        #expect(vm.visibleList == kind)
+        #expect(vm.selectSearchResult(hit, in: vm.quickSearchTab(for: hit)))
+        #expect(vm.visibleList == .bots)
+        #expect(vm.selectedEntry?.listID == onlineID)
+        // Resume the reverse walk from the tab where search started.
+        vm.setVisibleList(kind)
+    }
+    vm.toggleVisibleListBackward()
+    #expect(vm.visibleList == .bots)
+    #expect(vm.selectedEntry?.listID == onlineID)
+}
+
+@Test @MainActor func fixedBotsKeepSavedPinSlotsWithoutJoiningPinControls() async throws {
+    let dir = makeTempDir("pf-fixed-pins")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "s-beta", "status": "active"},
+        {"name": "bot-older", "sessionId": "s-older", "status": "active"},
+        {"name": "bot-newer", "sessionId": "s-newer", "status": "active"}
+    """#)
+    let now = isoDate("2026-01-01T00:02:00Z")
+    let lister = StaticSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "w-older", sessionId: "s-older", hasLiveWorker: true, lastActivityAt: now.addingTimeInterval(-60)),
+        DaemonSessionInfo(activeSessionId: "w-newer", sessionId: "s-newer", hasLiveWorker: true, lastActivityAt: now),
+    ])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let initialPins = ["bot-older", "bot-alpha"]
+    try store.save(AppState(pinned: initialPins, selected: "bot-alpha"))
+    let rosterService = RosterService(fleetFile: fleetFile, lister: lister)
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: rosterService,
+        attacher: NoopAttacher(),
+        sender: NoopSender(),
+        now: { now },
+        fixedBotNames: ["bot-beta", "bot-alpha"]
+    )
+    defer { vm.stop() }
+    #expect(await vm.refreshNow().failure == nil)
+    let fixedID = SidebarEntryID(.bots, "bot-alpha")
+    #expect(vm.selectedEntry?.listID == fixedID)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-older"])
+    #expect(!vm.canPinSelectedEntry)
+    #expect(!vm.isSelectedEntryPinned)
+    vm.unpin("bot-alpha")
+    vm.pin("bot-beta")
+    vm.togglePinSelected()
+    vm.togglePinnedOrderLock(for: .bots)
+    #expect(vm.isPinnedOrderLocked)
+    #expect(store.load().pinned == initialPins)
+
+    vm.pin("bot-newer")
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-older", "bot-newer"])
+    vm.togglePinnedOrderLock(for: .bots)
+    #expect(!vm.isPinnedOrderLocked)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-newer", "bot-older"])
+    #expect(store.load().pinned == ["bot-older", "bot-alpha", "bot-newer"])
+    vm.togglePinnedOrderLock(for: .bots)
+    #expect(vm.isPinnedOrderLocked)
+    #expect(store.load().pinned == ["bot-newer", "bot-alpha", "bot-older"])
+    vm.movePinned(fromOffsets: IndexSet(integer: 1), toOffset: 0)
+    #expect(vm.pinnedEntries.map(\.key) == ["bot-older", "bot-newer"])
+    #expect(vm.fixedEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(vm.selectedEntry?.listID == fixedID)
+    let savedPins = ["bot-older", "bot-alpha", "bot-newer"]
+    #expect(store.load().pinned == savedPins)
+
+    let reloaded = FleetViewModel(store: store, rosterService: rosterService, attacher: NoopAttacher(), sender: NoopSender())
+    defer { reloaded.stop() }
+    #expect(await reloaded.refreshNow().failure == nil)
+    #expect(reloaded.fixedEntries.isEmpty)
+    #expect(reloaded.pinnedEntries.map(\.key) == savedPins)
+    #expect(reloaded.canPinSelectedEntry)
+    #expect(reloaded.isSelectedEntryPinned)
+    #expect(store.load().pinned == savedPins)
+}
+
+@Test @MainActor func fixedBotsFollowRebirthRetireReinstateAndRuntimeClassification() async throws {
+    let dir = makeTempDir("pf-fixed-lifecycle")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    func writeRoster(session: String, labels: String = "[]") -> FleetFile {
+        writeFleetJSON(dir, botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "\#(session)", "status": "active", "labels": \#(labels)},
+            {"name": "bot-beta", "sessionId": "s-beta", "status": "active"}
+        """#)
+    }
+    let fleetFile = writeRoster(session: "s-alpha-old")
+    let time = isoDate("2026-01-01T00:00:00Z")
+    let oldWorker = DaemonSessionInfo(activeSessionId: "w-alpha-old", sessionId: "s-alpha-old", hasLiveWorker: true)
+    let newWorker = DaemonSessionInfo(activeSessionId: "w-alpha-new", sessionId: "s-alpha-new", hasLiveWorker: true)
+    let lister = StaticSessionLister(sessions: [oldWorker])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(selected: "bot-alpha"))
+    let attacher = StreamingAttacher()
+    let vm = FleetViewModel(
+        store: store,
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: NoopSender(),
+        fleetStore: FleetStore(url: fleetFile.url),
+        killer: nil,
+        now: { time },
+        sleep: { _ in throw CancellationError() },
+        fixedBotNames: ["bot-alpha", "bot-beta"]
+    )
+    defer { vm.stop() }
+    #expect(await vm.refreshNow().failure == nil)
+    let id = SidebarEntryID(.bots, "bot-alpha")
+    #expect(vm.selectedEntry?.listID == id)
+    #expect(vm.selectedEntry?.durableSessionId == "s-alpha-old")
+    await attacher.waitForStart(activeSessionId: "w-alpha-old")
+
+    _ = writeRoster(session: "s-alpha-new")
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.selectedEntry?.listID == id)
+    #expect(vm.fixedEntries.map(\.key) == ["bot-alpha", "bot-beta"])
+    #expect(vm.selectedEntry?.durableSessionId == "s-alpha-new")
+    #expect(vm.selectedEntry?.activeSessionId == nil)
+    #expect(attacher.attachedIDs == ["w-alpha-old"])
+    lister.setSessions([oldWorker, newWorker])
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.selectedEntry?.activeSessionId == "w-alpha-new")
+    await attacher.waitForStart(activeSessionId: "w-alpha-new")
+    #expect(attacher.attachedIDs == ["w-alpha-old", "w-alpha-new"])
+
+    // Retire the now-offline bot through the real confirmation path; no worker kill is needed.
+    lister.setSessions([oldWorker])
+    vm.requestRetireBot("bot-alpha")
+    #expect(vm.pendingRetireBot?.listID == id)
+    await vm.confirmRetireBot(vm.pendingRetireBot)
+    #expect(vm.retiredBots.map(\.name) == ["bot-alpha"])
+    #expect(vm.fixedEntries.map(\.key) == ["bot-beta"])
+    #expect(vm.selectedKey == "bot-beta")
+    #expect(!vm.isDwellingWake("bot-beta"))
+    await vm.reinstateBot("bot-alpha")
+    #expect(vm.fixedEntries.map(\.key) == ["bot-alpha", "bot-beta"])
+    #expect(vm.selectedKey == "bot-beta")
+
+    _ = writeRoster(session: "s-alpha-new", labels: #"["long-running"]"#)
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.fixedEntries.map(\.key) == ["bot-beta"])
+    #expect(vm.allSearchableEntries.filter { $0.key == "bot-alpha" }.map(\.kind) == [.longRunning])
+    vm.setVisibleList(.longRunning)
+    #expect(vm.fixedEntries.isEmpty)
+    #expect(vm.canPinSelectedEntry)
+}
+
+@Test @MainActor func fixedBotsProductionWiringReadsPreferenceOnceWithoutWritingIt() async throws {
+    let suite = "local.prime-fleet.test.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let key = "fixedBotNames"
+    let initial = ["bot-beta", "bot-missing", "bot-beta", "bot-alpha"]
+    defaults.set(initial, forKey: key)
+    let dir = makeTempDir("pf-fixed-production")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "s-beta", "status": "active"}
+    """#)
+    let server = try DemoDaemonServer(sessions: [], enablePeriodicDemoEvents: false)
+    defer { server.stop() }
+    let vm = FleetViewModel.makeProduction(
+        agentDirectory: dir,
+        stateStore: StateStore(url: dir.appendingPathComponent("state.json")),
+        socketPath: server.socketPath,
+        userDefaults: defaults
+    )
+    defer { vm.stop() }
+    #expect(vm.rpcMetrics == nil)
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.visibleEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(vm.fixedEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(defaults.persistentDomain(forName: suite)?[key] as? [String] == initial)
+
+    let edited = ["bot-alpha"]
+    defaults.set(edited, forKey: key)
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.fixedEntries.map(\.key) == ["bot-beta", "bot-alpha"])
+    #expect(defaults.persistentDomain(forName: suite)?[key] as? [String] == edited)
+}
+
 // MARK: - Classification & precedence
 
 @Test func explicitLabelsClassifyBotsIntoBSLCWithCronPrecedence() throws {

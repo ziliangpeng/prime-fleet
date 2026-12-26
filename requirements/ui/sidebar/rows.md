@@ -11,7 +11,7 @@ Visual anatomy, status indicators, background tints, shortcut badges, and contex
 ## 1. Purpose and boundaries
 
 - Owns: row layout (status dot, display name, label pills, Bots presentation badge, trailing activity indicator, shortcut badge), row state table, tint precedence, and row context menu items.
-- Does not own: Pinned/Recent sectioning and sort order → [Sidebar](../sidebar.md).
+- Does not own: Sidebar sectioning and sort order → [Sidebar](../sidebar.md).
 - Does not own: row lifecycle action button (`archivebox`), dialogs, Undo banner, and recovery footers → [Lifecycle actions](lifecycle-actions.md).
 - Does not own: color values, tint crossfade timing, and selection outline styling → [Visual design](../visual-design.md).
 - Does not own: `Cmd+1`…`Cmd+9` and `Cmd+Shift+X` key bindings → [Keyboard](../keyboard.md).
@@ -49,7 +49,8 @@ Precedence: selection takes precedence over hover styling; working (green tint) 
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Right-click row (context menu) | FleetOS bot row in `B`, `L`, or `C` | Shows `Pin` / `Unpin` and `Retire Bot…` |
+| Right-click row (context menu) | FleetOS bot row in `B`, `L`, or `C` that is not a [fixed row](../sidebar.md#2-model) | Shows `Pin` / `Unpin` and `Retire Bot…` |
+| Right-click row (context menu) | Fixed bot row in `B` | Shows `Retire Bot…` |
 | Right-click row (context menu) | Row in `S` | Shows `Pin` / `Unpin` and `Archive Session`. For an eligible session, also shows `Show in Bots` or `Remove from Bots` (see [Sidebar](../sidebar.md)). |
 | Right-click row (context menu) | Session row shown in `B` | Shows `Remove from Bots` and `Archive Session`. |
 | Hover or select row | Idle row with relative time | Hides the idle relative time and reveals the `archivebox` action button; spinner stays visible if working |

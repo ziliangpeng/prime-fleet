@@ -15,7 +15,7 @@ public enum QuickSearchMatcher {
 
     /// Returns active rows matching `query` by case-insensitive display name.
     /// An empty or whitespace-only query returns all `entries` in their
-    /// existing sidebar order (`B -> S -> L -> C`, Pinned then Recent per tab).
+    /// existing sidebar order (`B -> S -> L -> C`).
     /// Non-empty queries rank exact matches before prefix matches before
     /// substring matches while preserving sidebar order within each tier.
     public static func results(for query: String, in entries: [SidebarEntry]) -> [SidebarEntry] {

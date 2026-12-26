@@ -129,6 +129,10 @@ struct QuietInstrumentSidebarView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         TimelineView(.periodic(from: .now, by: 30)) { timeline in
                             VStack(alignment: .leading, spacing: 0) {
+                                ForEach(viewModel.fixedEntries, id: \.listID) { entry in
+                                    row(entry, now: timeline.date)
+                                }
+
                                 if !viewModel.pinnedEntries.isEmpty {
                                     sectionHeader("Pinned", pinnedList: list)
                                     VStack(spacing: 0) {
