@@ -321,14 +321,22 @@ private struct SideQuestionTurns: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     if !turn.answer.isEmpty {
-                        MarkdownBlocksView(blocks: turn.blocks, baseDirectory: workingDirectory)
-                            .tint(SideQuestionPalette.ink)
-                            .padding(.leading, 8)
-                            .overlay(alignment: .leading) {
-                                RoundedRectangle(cornerRadius: 1)
-                                    .fill(SideQuestionPalette.accent)
-                                    .frame(width: 2)
-                            }
+                        let linkable = [.complete, .cancelled, .error].contains(turn.status)
+                        let parsed: (blocks: [MarkdownBlock], botLinkGuards: MarkdownLinkGuards?) = linkable
+                            ? MarkdownParser.parseForBotLinks(turn.answer) : (turn.blocks, nil)
+                        AssistantMarkdownView(
+                            blocks: parsed.blocks,
+                            linkable: linkable,
+                            sourceGuards: parsed.botLinkGuards,
+                            baseDirectory: workingDirectory
+                        )
+                        .tint(SideQuestionPalette.ink)
+                        .padding(.leading, 8)
+                        .overlay(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(SideQuestionPalette.accent)
+                                .frame(width: 2)
+                        }
                     }
                     if turn.status == .running && turn.answer.isEmpty {
                         Text("Thinking…")

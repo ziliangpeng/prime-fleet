@@ -112,12 +112,92 @@ private actor SideQuestionTestSender: SessionSender {
         throw DaemonClient.ClientError.unexpectedResponse("unexpected wake")
     }
 
-    func emit(runId: String, answer: String, status: SideQuestionStatus, errorMessage: String? = nil) {
+    func emit(runId: String, answer: String, status: SideQuestionStatus, errorMessage: String? = nil,
+              keepStreamOpen: Bool = false) {
         guard let start = starts.first(where: { $0.runId == runId }) else { return }
         streams[runId]?.yield(.init(id: runId, question: start.question, answer: answer,
                                     status: status, errorMessage: errorMessage))
-        if status != .running { streams.removeValue(forKey: runId)?.finish() }
+        if status != .running, !keepStreamOpen { closeStream(runId: runId) }
     }
+
+    func closeStream(runId: String) {
+        streams.removeValue(forKey: runId)?.finish()
+    }
+}
+
+@Test(arguments: [SideQuestionStatus.complete, .cancelled, .error]) @MainActor
+func sideQuestionBotLinksAppearOnlyForTerminalAnswers(status: SideQuestionStatus) async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(),
+                                      sender: sender, withVoiceInput: false, attacher: EmptyTranscriptAttacher())
+    defer { vm.stop() }
+    try #require(await waitForSideQuestion { vm.connectionState == .attached })
+    await vm.submitSideQuestion("A fake side question")
+    let runId = try #require(vm.sideQuestions.activeRunId)
+    let answer = "Ask @bot-alpha."
+    await sender.emit(runId: runId, answer: answer, status: .running)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.answer == answer })
+    let running = try #require(vm.sideQuestions.turns.last)
+    #expect(running.status == .running)
+    #expect(sideQuestionBotMentions(running, using: vm.botLinkRoster).isEmpty)
+
+    let error = status == .error ? "Fake daemon error" : nil
+    await sender.emit(runId: runId, answer: answer, status: status, errorMessage: error)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.status == status })
+    let terminal = try #require(vm.sideQuestions.turns.last)
+    #expect(terminal.errorMessage == error)
+    #expect(sideQuestionBotMentions(terminal, using: vm.botLinkRoster) == ["bot-alpha"])
+}
+
+@Test @MainActor func sideQuestionBotLinksSurviveLocalStreamLossAndIgnoreAnOlderTerminalEvent() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(),
+                                      sender: sender, withVoiceInput: false, attacher: EmptyTranscriptAttacher())
+    defer { vm.stop() }
+    try #require(await waitForSideQuestion { vm.connectionState == .attached })
+    await vm.submitSideQuestion("A fake side question")
+    let lostId = try #require(vm.sideQuestions.activeRunId)
+    let answer = "Ask @bot-alpha."
+    await sender.emit(runId: lostId, answer: answer, status: .running)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.answer == answer })
+    let running = try #require(vm.sideQuestions.turns.last)
+    #expect(sideQuestionBotMentions(running, using: vm.botLinkRoster).isEmpty)
+    await sender.closeStream(runId: lostId)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.status == .error })
+    let lost = try #require(vm.sideQuestions.turns.last)
+    #expect(lost.answer == answer)
+    #expect(lost.errorMessage?.contains("finished in this view") == true)
+    #expect(sideQuestionBotMentions(lost, using: vm.botLinkRoster) == ["bot-alpha"])
+
+    // Leave an older stream alive even after its first terminal event, like
+    // a sender delivering a delayed terminal frame after a follow-up starts.
+    await vm.submitSideQuestion("Another fake side question")
+    let oldId = try #require(vm.sideQuestions.activeRunId)
+    await sender.emit(runId: oldId, answer: answer, status: .cancelled, keepStreamOpen: true)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.status == .cancelled })
+    let old = try #require(vm.sideQuestions.turns.last)
+    await vm.submitSideQuestion("A fake follow-up")
+    let currentId = try #require(vm.sideQuestions.activeRunId)
+    #expect(currentId != oldId)
+    await sender.emit(runId: oldId, answer: "Late @bot-alpha.", status: .complete)
+    await sender.emit(runId: currentId, answer: answer, status: .running)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.answer == answer })
+    #expect(vm.sideQuestions.turns.dropLast().last == old)
+    #expect(vm.sideQuestions.activeRunId == currentId)
+    let current = try #require(vm.sideQuestions.turns.last)
+    #expect(sideQuestionBotMentions(current, using: vm.botLinkRoster).isEmpty)
+    await sender.closeStream(runId: currentId)
+}
+
+private func sideQuestionBotMentions(_ turn: SideQuestionTurn, using roster: BotLinkRoster) -> [String] {
+    let parsed = MarkdownParser.parseForBotLinks(turn.answer)
+    return MarkdownMentionIndex.build(blocks: parsed.blocks, roster: roster,
+                                      linkable: [.complete, .cancelled, .error].contains(turn.status),
+                                      sourceGuards: parsed.botLinkGuards).mentions.map(\.name)
 }
 
 @Test func sideQuestionCommandExtraction() {

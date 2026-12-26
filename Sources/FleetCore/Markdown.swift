@@ -63,46 +63,37 @@ public enum MarkdownBlock: Equatable, Sendable {
     case thematicBreak
 }
 
-/// Boxed memoized inline render (issue #71): `AttributedString` is not a
-/// class, so `NSCache` stores it boxed.
-private final class InlineRenderBox: @unchecked Sendable {
-    let value: AttributedString
-    init(value: AttributedString) {
-        self.value = value
-    }
-}
-
-/// Thread-safe holder of the memoized inline renders (issue #71): `NSCache`
-/// is documented thread-safe but not `Sendable`, so the holder vouches for it.
-private final class InlineRenderCache: @unchecked Sendable {
-    private let cache = NSCache<NSString, InlineRenderBox>()
-
-    func value(for text: String) -> AttributedString? {
-        cache.object(forKey: text as NSString)?.value
-    }
-
-    func store(_ value: AttributedString, for text: String) {
-        cache.setObject(InlineRenderBox(value: value), forKey: text as NSString)
-    }
-}
-
 /// Lightweight block-level Markdown parser with Foundation inline rendering.
 public enum MarkdownParser {
-    /// Memoized inline renders (issue #71), shared process-wide.
-    private static let inlineRenderCache = InlineRenderCache()
     /// Parse Markdown text into ordered blocks: headings, paragraphs, bullet
     /// and numbered lists (with nesting, issue #11), fenced and indented code
     /// blocks, pipe tables, blockquotes, standalone images, and setext headings.
     public static func parse(_ markdown: String) -> [MarkdownBlock] {
+        parseBlocks(markdown, captureLinkSource: false).blocks
+    }
+
+    public static func parseForBotLinks(_ markdown: String) -> (blocks: [MarkdownBlock], botLinkGuards: MarkdownLinkGuards) {
+        parseBlocks(markdown, captureLinkSource: true)
+    }
+
+    private static func parseBlocks(_ markdown: String, captureLinkSource: Bool)
+        -> (blocks: [MarkdownBlock], botLinkGuards: MarkdownLinkGuards)
+    {
         let normalized = markdown
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
         var blocks: [MarkdownBlock] = []
+        var sourceRanges: [Range<Int>] = []
         var i = 0
 
         while i < lines.count {
+            let start = i
+            let blockCount = blocks.count
+            defer {
+                if captureLinkSource, blocks.count != blockCount { sourceRanges.append(start..<i) }
+            }
             let line = lines[i]
             if line.trimmingCharacters(in: .whitespaces).isEmpty {
                 i += 1
@@ -295,28 +286,13 @@ public enum MarkdownParser {
             blocks.append(.paragraph(text))
         }
 
-        return blocks
+        let guards = captureLinkSource ? MarkdownLinkGuards(blocks: blocks, lines: lines, ranges: sourceRanges) : .init()
+        return (blocks, guards)
     }
 
-    /// Render inline Markdown (bold, italic, inline code, links) via Foundation's
-    /// `AttributedString`, falling back to plain text on malformed input.
-    ///
-    /// Issue #71: memoized per source text. Streaming re-renders re-created
-    /// the `AttributedString` of every unchanged block per frame (and
-    /// re-typeset it); a cached render hands back the same value, so SwiftUI
-    /// sees equal `Text` content and skips unchanged blocks entirely. The
-    /// cache is an `NSCache`: it evicts under memory pressure on its own, so
-    /// hours of streaming do not grow it unboundedly.
+    /// Render inline Markdown without app-generated bot links.
     public static func inlineAttributedString(_ text: String) -> AttributedString {
-        if let cached = inlineRenderCache.value(for: text) {
-            return cached
-        }
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        let value = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-        inlineRenderCache.store(value, for: text)
-        return value
+        InlineMarkdownCache.shared.base(for: text).value
     }
 
     // MARK: - Line classifiers
@@ -348,13 +324,13 @@ public enum MarkdownParser {
         return .image(alt: String(text[alt]), source: String(text[source]))
     }
 
-    private struct FenceOpen {
+    struct FenceOpen {
         let char: Character
         let length: Int
         let language: String?
     }
 
-    private static func parseFenceOpen(_ line: String) -> FenceOpen? {
+    static func parseFenceOpen(_ line: String) -> FenceOpen? {
         let (indent, rest) = stripLeadingSpaces(line, maxCount: 3)
         guard indent <= 3, let first = rest.first, first == "`" || first == "~" else {
             return nil
@@ -375,7 +351,7 @@ public enum MarkdownParser {
         return FenceOpen(char: first, length: count, language: language)
     }
 
-    private static func isFenceClose(_ line: String, char: Character, minLength: Int) -> Bool {
+    static func isFenceClose(_ line: String, char: Character, minLength: Int) -> Bool {
         let (indent, rest) = stripLeadingSpaces(line, maxCount: 3)
         guard indent <= 3 else { return false }
         var count = 0

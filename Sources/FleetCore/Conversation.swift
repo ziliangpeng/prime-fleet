@@ -129,7 +129,10 @@ public struct AssistantMessageItem: Equatable, Sendable, Identifiable {
     public let id: String
     public let text: String
     public let blocks: [MarkdownBlock]
+    public let botLinkGuards: MarkdownLinkGuards?
     public let isStreaming: Bool
+    public let isFinal: Bool
+    public let isElided: Bool
     public let timestamp: Date?
 
     public init(
@@ -137,12 +140,26 @@ public struct AssistantMessageItem: Equatable, Sendable, Identifiable {
         text: String,
         blocks: [MarkdownBlock]? = nil,
         isStreaming: Bool = false,
+        isFinal: Bool = false,
+        isElided: Bool = false,
         timestamp: Date? = nil
     ) {
         self.id = id
         self.text = text
-        self.blocks = blocks ?? MarkdownParser.parse(text)
+        if let blocks {
+            self.blocks = blocks
+            self.botLinkGuards = nil
+        } else if isFinal && !isElided {
+            let parsed = MarkdownParser.parseForBotLinks(text)
+            self.blocks = parsed.blocks
+            self.botLinkGuards = parsed.botLinkGuards
+        } else {
+            self.blocks = MarkdownParser.parse(text)
+            self.botLinkGuards = nil
+        }
         self.isStreaming = isStreaming
+        self.isFinal = isFinal
+        self.isElided = isElided
         self.timestamp = timestamp
     }
 }
@@ -924,6 +941,7 @@ public struct ConversationModel: Equatable, Sendable {
                     message,
                     baseId: baseId,
                     isStreaming: false,
+                    isFinal: true,
                     endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp)
                 )
                 committedRecords.append(contentsOf: records)
@@ -1054,6 +1072,7 @@ public struct ConversationModel: Equatable, Sendable {
             streaming.message,
             baseId: streaming.baseId,
             isStreaming: false,
+            isFinal: false,
             endedAt: endedAt
         )
         committedRecords.append(contentsOf: records)
@@ -1104,7 +1123,7 @@ public struct ConversationModel: Equatable, Sendable {
             case "assistant":
                 let baseId = nextId("assistant")
                 committedRecords.append(
-                    contentsOf: expandAssistantMessage(message, baseId: baseId, isStreaming: false)
+                    contentsOf: expandAssistantMessage(message, baseId: baseId, isStreaming: false, isFinal: true)
                 )
                 return true
             case "toolResult":
@@ -1350,6 +1369,7 @@ public struct ConversationModel: Equatable, Sendable {
         _ message: JSONValue,
         baseId: String,
         isStreaming: Bool,
+        isFinal: Bool,
         endedAt: Date? = nil
     ) -> [Record] {
         var result: [Record] = []
@@ -1379,7 +1399,8 @@ public struct ConversationModel: Equatable, Sendable {
             // its tail (`ConversationLimits.maxStreamingTextLength`); the
             // elided head returns when the message ends.
             let renderedText: String
-            if isStreaming, joined.count > ConversationLimits.maxStreamingTextLength {
+            let isElided = isStreaming && joined.count > ConversationLimits.maxStreamingTextLength
+            if isElided {
                 let kept = String(joined.suffix(ConversationLimits.maxStreamingTextLength))
                 renderedText = "… earlier streaming output elided\n\n" + kept
             } else {
@@ -1393,6 +1414,8 @@ public struct ConversationModel: Equatable, Sendable {
                         id: id,
                         text: renderedText,
                         isStreaming: isStreaming,
+                        isFinal: isFinal,
+                        isElided: isElided,
                         timestamp: timestamp
                     )
                 )
@@ -1696,7 +1719,8 @@ public struct ConversationModel: Equatable, Sendable {
                 contentsOf: expandAssistantMessage(
                     streaming.message,
                     baseId: streaming.baseId,
-                    isStreaming: true
+                    isStreaming: true,
+                    isFinal: false
                 )
             )
         }

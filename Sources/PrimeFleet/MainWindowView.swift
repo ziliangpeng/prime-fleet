@@ -81,6 +81,12 @@ struct MainWindowView: View {
                 viewModel.windowSize = $0
             }
         .environment(\.transcriptWorkingDirectory, viewModel.transcriptWorkingDirectory)
+        .environment(\.botLinkRoster, viewModel.botLinkRoster)
+        .environment(\.openURL, OpenURLAction { url in
+            botLinkOpenURLResult(BotLinkRoute.route(url)) { name in
+                _ = viewModel.openBotLink(named: name)
+            }
+        })
         .sheet(isPresented: $newSessionFlow.isPresented) {
             NewSessionSheetView(viewModel: viewModel, flow: newSessionFlow)
         }

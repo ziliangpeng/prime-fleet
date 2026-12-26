@@ -19,6 +19,10 @@ struct QuietInstrumentChildPaneView: View {
     var body: some View {
         if let node {
             VStack(spacing: 0) {
+                if let notice = viewModel.botLinkNotice {
+                    ChildFallbackNoticeView(notice: notice, onDismiss: viewModel.clearBotLinkNotice)
+                    QuietHairline()
+                }
                 QuietChildHeaderStrip(context: context, node: node, path: path)
                 body(node: node)
                 QuietChildFooterBar(context: context, node: node)

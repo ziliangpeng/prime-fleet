@@ -30,6 +30,8 @@ Inputs:
 Outputs:
 - Ordered transcript items for the viewed conversation, with stripped clean text and retained Agent
   Effort tier metadata.
+- Assistant text segments set `isFinal` only on the assistant’s own `message_end` or a history
+  load, independently of `isStreaming`. `isElided` marks segments shortened for streaming display.
 - At most one latest settled failure eligible for [Continue](sending/continue.md).
 - At most one spawn line item per child (`rlmChildId`) in a parent conversation.
 
