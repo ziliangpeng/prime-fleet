@@ -109,6 +109,31 @@ extension TranscriptWindow {
         )
     }
 
+    /// One decision for a transcript replacement (issue #331): the new
+    /// pinned start from the replacement plan, and whether the tail the user
+    /// last saw changed — both computed from the SAME pre-replacement old
+    /// items and tail baseline, so a replacement that appends rows keeps the
+    /// pin and still reports the tail change that offers "New messages".
+    public struct TranscriptReplacementOutcome: Equatable, Sendable {
+        public let pinnedStartIndex: Int?
+        public let tailChanged: Bool
+    }
+
+    public static func replacementOutcome(
+        oldItems: [ConversationItem],
+        newItems: [ConversationItem],
+        previousTailItem: ConversationItem?,
+        previousItemCount: Int,
+        pinnedStartIndex: Int?
+    ) -> TranscriptReplacementOutcome {
+        TranscriptReplacementOutcome(
+            pinnedStartIndex: replacementPlan(
+                oldItems: oldItems, newItems: newItems, pinnedStartIndex: pinnedStartIndex
+            ).pinnedStartIndex,
+            tailChanged: newItems.count != previousItemCount || newItems.last != previousTailItem
+        )
+    }
+
     /// Decision 10's row check: every item id present in both lists must
     /// name provably the same row, or the rows cannot keep their identity.
     private static func sharedRowsAreProvable(oldItems: [ConversationItem], newItems: [ConversationItem]) -> Bool {

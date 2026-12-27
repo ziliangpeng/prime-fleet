@@ -448,9 +448,6 @@ struct QuietInstrumentTranscriptView: View {
     @State private var previousTailItem: ConversationItem?
     @State private var previousItemCount = 0
     @State private var previousItems: [ConversationItem] = []
-    /// The replacement revision the tail baseline was recorded at (issue
-    /// #331): a change means a replacement, not live output.
-    @State private var previousReplacementRevision: UInt64 = 0
     private let bottomID = "quiet-instrument-bottom-anchor"
 
     private var windowedItems: ArraySlice<ConversationItem> {
@@ -479,21 +476,6 @@ struct QuietInstrumentTranscriptView: View {
         previousTailItem = items.last
         previousItemCount = items.count
         previousItems = items
-        previousReplacementRevision = replacementRevision
-    }
-
-    /// Decision 11: while the user reads history, a transcript replacement
-    /// keeps the reading position — the provably-same start row keeps its
-    /// new index, an unprovable start keeps its distance from the end, and a
-    /// start that fell off the new list unpins to the latest messages. The
-    /// pure logic lives in `TranscriptWindow.replacementPlan` (issue #331).
-    private func reanchorPinnedWindowAfterReplacement() {
-        let plan = TranscriptWindow.replacementPlan(
-            oldItems: previousItems,
-            newItems: items,
-            pinnedStartIndex: window.pinnedStartIndex
-        )
-        window.reanchorPinnedStart(plan.pinnedStartIndex)
     }
 
     var body: some View {
@@ -653,15 +635,27 @@ struct QuietInstrumentTranscriptView: View {
                     syncTraceFocusState()
                 }
                 .onChange(of: replacementRevision) { _, _ in
-                    // A transcript replacement re-anchors the pinned window
-                    // exactly once — `replacementRevision` rises on `replace`
-                    // alone, so ordinary live output never moves the pin
-                    // (issue #331). This handler runs before the items
-                    // revision handler below records the new tail baseline.
-                    if window.pinnedStartIndex != nil {
-                        reanchorPinnedWindowAfterReplacement()
+                    // A transcript replacement is decided in one step
+                    // (issue #331): the plan's new pin and whether the tail
+                    // changed, both from the pre-replacement old pair — a
+                    // replacement that appends rows keeps the pin and still
+                    // offers "New messages". No baseline recording here: the
+                    // items revision handler below computes its tail
+                    // comparison against the same old baseline first; an
+                    // identical replacement leaves the baseline equal to the
+                    // items.
+                    let outcome = TranscriptWindow.replacementOutcome(
+                        oldItems: previousItems,
+                        newItems: items,
+                        previousTailItem: previousTailItem,
+                        previousItemCount: previousItemCount,
+                        pinnedStartIndex: window.pinnedStartIndex)
+                    window.reanchorPinnedStart(outcome.pinnedStartIndex)
+                    if outcome.tailChanged || follow.isFollowing {
+                        if follow.contentArrived() {
+                            scrollToBottom(proxy)
+                        }
                     }
-                    recordTailBaseline()
                 }
                 .onChange(of: itemsRevision) { _, _ in
                     let tailChanged = items.count != previousItemCount || items.last != previousTailItem

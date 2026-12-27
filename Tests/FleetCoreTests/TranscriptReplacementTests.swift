@@ -135,6 +135,49 @@ private func spawnItem(id: String, childId: String) -> ConversationItem {
 
 // MARK: - Pinned start table
 
+@Test func replacementOutcomeKeepsThePinAndReportsTheTailChangeOnAppend() {
+    // #331 review: a replacement that appends rows while the user reads
+    // history keeps the pinned start AND reports the tail change — both from
+    // the same pre-replacement old/baseline pair — so the view offers
+    // "New messages" instead of silently comparing the new items with
+    // themselves.
+    let old = (0..<5).map { userItem(id: "u\($0)", text: "m\($0)", timestamp: ts1 + TimeInterval($0)) }
+    let appended = old + [assistantItem(id: "a1", text: "done")]
+    let outcome = TranscriptWindow.replacementOutcome(
+        oldItems: old,
+        newItems: appended,
+        previousTailItem: old.last,
+        previousItemCount: old.count,
+        pinnedStartIndex: 1
+    )
+    #expect(outcome.pinnedStartIndex == 1)
+    #expect(outcome.tailChanged)
+
+    // An identical replacement changes nothing: the pin passes through and
+    // the tail comparison is false.
+    let identical = TranscriptWindow.replacementOutcome(
+        oldItems: old,
+        newItems: old,
+        previousTailItem: old.last,
+        previousItemCount: old.count,
+        pinnedStartIndex: 1
+    )
+    #expect(identical.pinnedStartIndex == 1)
+    #expect(!identical.tailChanged)
+
+    // An empty replacement clears the transcript and unpins (the tail
+    // changed with it).
+    let emptied = TranscriptWindow.replacementOutcome(
+        oldItems: old,
+        newItems: [],
+        previousTailItem: old.last,
+        previousItemCount: old.count,
+        pinnedStartIndex: 1
+    )
+    #expect(emptied.pinnedStartIndex == nil)
+    #expect(emptied.tailChanged)
+}
+
 @Test func plannerKeepsPinnedStartOnAppend() {
     let old = (0..<5).map { userItem(id: "u\($0)", text: "m\($0)", timestamp: ts1 + TimeInterval($0)) }
     let plan = TranscriptWindow.replacementPlan(

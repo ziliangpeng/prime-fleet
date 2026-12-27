@@ -6045,9 +6045,10 @@ public final class FleetViewModel {
     /// Install one accepted attach result in a single main-actor turn
     /// (#331): a stale result (superseded attach, changed target or durable
     /// id, cancellation) detaches once and installs nothing; otherwise the
-    /// model installs (a reconnect through the replacement planner, a first
-    /// attach through `load`), the shared post-attach work runs, and event
-    /// delivery starts. Work that can await runs after the turn.
+    /// model installs through the replacement planner (which degenerates to
+    /// a first install over a fresh model), the shared post-attach work
+    /// runs, and event delivery starts. Work that can await runs after the
+    /// turn.
     private func commitAttach(
         request: AttachRequest,
         result: AttachResult,
@@ -6080,8 +6081,8 @@ public final class FleetViewModel {
         // snapshot clears the view. Reconnect retries, re-selection in the
         // error state and wake can all install over an already-loaded
         // transcript, and over a fresh model the planner degenerates to a
-        // first install. The new snapshot's header decides the working
-        // state (#331).
+        // first install. The child path keeps `load`. The new snapshot's
+        // header decides the working state (#331).
         conversation.replace(snapshot: result.snapshot)
         Self.commitGenerationRing(&rootGenerationRing, owner: &rootGenerationRingLiveID,
                                   liveID: target.activeSessionId, snapshot: result.snapshot)

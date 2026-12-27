@@ -552,12 +552,11 @@ public struct ConversationModel: Equatable, Sendable {
         load(snapshot: snapshot)
     }
 
-    /// Install a replacement snapshot over an already-loaded transcript
-    /// (issue #331): a reconnect's fresh full snapshot replaces the projected
-    /// content while keeping the published revision when the rows did not
-    /// move, and raising the row epoch when a shared row cannot be proven
-    /// the same. The first install of a session still goes through `load`,
-    /// which resets everything.
+    /// Install a replacement snapshot (issue #331): a fresh full snapshot
+    /// replaces the projected content while keeping the published revision
+    /// when the rows did not move, and raising the row epoch when a shared
+    /// row cannot be proven the same. Over a fresh model it degenerates to a
+    /// first install; `load` remains the direct install for other callers.
     public mutating func replace(snapshot: DaemonSnapshot) {
         let oldRevision = itemsRevision
         let oldEpoch = transcriptEpoch
