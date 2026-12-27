@@ -66,7 +66,7 @@ public struct StateStore: Sendable {
                     throw error
                 }
             } else {
-                preserveFutureVersionFile(version)
+                try preserveFutureVersionFile(version)
             }
         case .needsBackup(let data, let security):
             try backUpForRecovery(data, security: security)
@@ -314,12 +314,17 @@ public struct StateStore: Sendable {
     /// app (or the user) still has it. A stale backup of the same version is
     /// replaced first, so a future version that runs again (version ping-pong
     /// between two installs) never leaves its newest data stuck in state.json
-    /// where the next save would overwrite it. A failed move never blocks the
-    /// save.
-    private func preserveFutureVersionFile(_ version: Int) {
+    /// where the next save would overwrite it. A failed move blocks the save
+    /// and is reported, like a failed recovery backup.
+    private func preserveFutureVersionFile(_ version: Int) throws {
         let backup = url.appendingPathExtension("v\(version)")
         try? FileManager.default.removeItem(at: backup)
-        try? FileManager.default.moveItem(at: url, to: backup)
+        do {
+            try FileManager.default.moveItem(at: url, to: backup)
+        } catch {
+            onCorruptState(.backupFailed(url))
+            throw error
+        }
     }
 
     private static var encoder: JSONEncoder {
