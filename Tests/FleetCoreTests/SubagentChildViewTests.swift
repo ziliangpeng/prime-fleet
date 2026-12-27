@@ -198,6 +198,8 @@ private func rootRow(id: String = "root-1") -> DaemonSessionInfo {
 
 private func childRow(
     id: String,
+    sessionId: String? = nil,
+    sessionFile: String? = nil,
     parentFile: String,
     depth: Int,
     online: Bool,
@@ -208,14 +210,14 @@ private func childRow(
 ) -> DaemonSessionInfo {
     DaemonSessionInfo(
         activeSessionId: id,
-        sessionId: id,
+        sessionId: sessionId ?? id,
         name: "\(id)-worker",
         activity: "idle",
         hasLiveWorker: online,
         lastActivityAt: date(50),
         rlmDepth: depth,
         firstMessage: firstMessage,
-        sessionFile: "/tmp/pf-child/\(id).jsonl",
+        sessionFile: sessionFile ?? "/tmp/pf-child/\(id).jsonl",
         parentSessionPath: parentFile,
         rlmChildId: rlmChildId ?? id,
         createdAt: date(10),
@@ -922,6 +924,169 @@ private func makeViewModel(
     vm.selectSubagentNode("dup-beta")
     let betaDup = try #require(vm.viewedSubagentChild)
     #expect(vm.subagentAnswerPreview(for: betaDup) == nil)
+    vm.stop()
+}
+
+/// Rows for the parent-unload preview tests (issue #323): a live parent and
+/// grandchild whose row keys are live ids, plus unloaded variants keyed by
+/// the durable id — all linked through stable session file paths.
+private func liveParentRow() -> DaemonSessionInfo {
+    childRow(
+        id: "sub-1-live",
+        sessionId: "sub-1-durable",
+        sessionFile: "/tmp/pf-child/sub-1.jsonl",
+        parentFile: "/tmp/pf-child/root-1.jsonl",
+        depth: 1,
+        online: true,
+        firstMessage: "Fake task for sub-1."
+    )
+}
+
+/// The live grandchild under the live parent; same `rlmChildId` as the
+/// root's finished child, so only the parent key tells them apart.
+private func liveGrandchildRow() -> DaemonSessionInfo {
+    childRow(
+        id: "g-live",
+        sessionId: "g-durable",
+        sessionFile: "/tmp/pf-child/g.jsonl",
+        parentFile: "/tmp/pf-child/sub-1.jsonl",
+        depth: 2,
+        online: true,
+        firstMessage: "Fake task for the grandchild.",
+        rlmChildId: "dup"
+    )
+}
+
+/// The root's own finished child with the same child id as the grandchild.
+private func rootDupRow() -> DaemonSessionInfo {
+    childRow(
+        id: "dup-at-root",
+        parentFile: "/tmp/pf-child/root-1.jsonl",
+        depth: 1,
+        online: false,
+        taskState: "completed",
+        rlmChildId: "dup"
+    )
+}
+
+/// The grandchild after its worker unloaded: the row key is now the durable
+/// id, and the session file stays the same so the tree links stay intact.
+private func offlineGrandchildRow() -> DaemonSessionInfo {
+    childRow(
+        id: "g-durable",
+        sessionId: "g-durable",
+        sessionFile: "/tmp/pf-child/g.jsonl",
+        parentFile: "/tmp/pf-child/sub-1.jsonl",
+        depth: 2,
+        online: false,
+        taskState: "completed",
+        rlmChildId: "dup"
+    )
+}
+
+/// The parent after its worker unloaded: its row key flips from the live id
+/// to the durable id too.
+private func offlineParentRow() -> DaemonSessionInfo {
+    childRow(
+        id: "sub-1-durable",
+        sessionId: "sub-1-durable",
+        sessionFile: "/tmp/pf-child/sub-1.jsonl",
+        parentFile: "/tmp/pf-child/root-1.jsonl",
+        depth: 1,
+        online: false,
+        taskState: "completed"
+    )
+}
+
+// MARK: - Parent unload keeps the preview (issue #323)
+
+@Test @MainActor func grandchildPreviewSurvivesItsParentUnloading() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: [
+        rootRow(), liveParentRow(), liveGrandchildRow(), rootDupRow(),
+    ])
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(
+            sessionId: "root-1",
+            messages: [terminalNoticeMessage(childId: "dup", preview: "Root's dup finished with fake data.")]
+        ),
+        "g-live": fakeSnapshot(
+            sessionId: "g-live",
+            messages: [assistantMessage("Grandchild's own fake answer.")]
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("g-live")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+
+    // The grandchild unloads first (its row key becomes its durable id)
+    // while the parent stays live: the capture is keyed by the parent's
+    // durable id, so the summary page still finds it.
+    lister.setSessions([rootRow(), liveParentRow(), offlineGrandchildRow(), rootDupRow()])
+    await vm.refreshNow()
+    vm.selectSubagentNode("g-durable")
+    let grandchild = try #require(vm.viewedSubagentChild)
+    #expect(grandchild.id == "g-durable")
+    #expect(grandchild.workerLoaded == false)
+    #expect(vm.subagentAnswerPreview(for: grandchild) == "Grandchild's own fake answer.")
+
+    // The parent unloads next (its row key flips from live to durable as
+    // well): the lookup still resolves the same durable parent id.
+    lister.setSessions([rootRow(), offlineParentRow(), offlineGrandchildRow(), rootDupRow()])
+    await vm.refreshNow()
+    vm.selectSubagentNode("g-durable")
+    let reloadedGrandchild = try #require(vm.viewedSubagentChild)
+    #expect(reloadedGrandchild.id == "g-durable")
+    #expect(vm.subagentAnswerPreview(for: reloadedGrandchild) == "Grandchild's own fake answer.")
+
+    // The root's own "dup" keeps its root-keyed notice: the grandchild's
+    // capture did not leak onto it, and the root's did not overwrite the
+    // grandchild's.
+    vm.selectSubagentNode("dup-at-root")
+    let rootDup = try #require(vm.viewedSubagentChild)
+    #expect(vm.subagentAnswerPreview(for: rootDup) == "Root's dup finished with fake data.")
+    vm.stop()
+}
+
+@Test @MainActor func grandchildAndParentUnloadingInOneRefreshKeepsPreview() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: [
+        rootRow(), liveParentRow(), liveGrandchildRow(), rootDupRow(),
+    ])
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(
+            sessionId: "root-1",
+            messages: [terminalNoticeMessage(childId: "dup", preview: "Root's dup finished with fake data.")]
+        ),
+        "g-live": fakeSnapshot(
+            sessionId: "g-live",
+            messages: [assistantMessage("Grandchild's own fake answer.")]
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("g-live")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+
+    // Both the grandchild and its parent unload in one refresh: the capture
+    // was keyed by the parent's durable id at attach time, so it survives
+    // both row keys flipping at once.
+    lister.setSessions([rootRow(), offlineParentRow(), offlineGrandchildRow(), rootDupRow()])
+    await vm.refreshNow()
+    vm.selectSubagentNode("g-durable")
+    let grandchild = try #require(vm.viewedSubagentChild)
+    #expect(grandchild.workerLoaded == false)
+    #expect(vm.subagentAnswerPreview(for: grandchild) == "Grandchild's own fake answer.")
+
+    // The root's own child keeps its root-keyed notice.
+    vm.selectSubagentNode("dup-at-root")
+    let rootDup = try #require(vm.viewedSubagentChild)
+    #expect(vm.subagentAnswerPreview(for: rootDup) == "Root's dup finished with fake data.")
     vm.stop()
 }
 
