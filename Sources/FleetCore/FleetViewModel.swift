@@ -3164,7 +3164,16 @@ public final class FleetViewModel {
                     $0.transcriptionError = nil
                     $0.deliveryState = .sent
                 }
-                voiceClipStore.updateTranscriptionDuration(clipID: clip.id, duration: duration)
+                if !voiceClipStore.updateTranscriptionDuration(clipID: clip.id, duration: duration) {
+                    unpersistedAcceptedVoiceClipIDs.insert(clip.id)
+                }
+                persistAcceptedVoiceClips()
+                if unpersistedAcceptedVoiceClipIDs.contains(clip.id),
+                    let target = transcribingVoiceClips[clip.id]?.target,
+                    selectedEntry?.sessionId == target.sessionId
+                {
+                    setVoiceInputError(VoiceInputError.acceptedBatchNotSaved)
+                }
             case .busy:
                 throw VoiceInputError.sendBusy
             case .targetMissing:

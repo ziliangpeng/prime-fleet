@@ -411,10 +411,9 @@ public struct VoiceClipStore: Sendable {
         if changed { try saveIndex(index) }
     }
 
-    /// Records a clip's elapsed transcription time (issue #127) in the
-    /// index, so the caption survives restarts. Returns false when the clip
-    /// is no longer indexed (evicted in the meantime).
-    @discardableResult
+    /// Marks a delivered clip as sent and saves its elapsed transcription time
+    /// so the caption survives restarts. Returns false if the clip is missing
+    /// from the index or the index could not be loaded or saved.
     public func updateTranscriptionDuration(clipID: String, duration: TimeInterval) -> Bool {
         updateClip(clipID: clipID) {
             $0.transcriptionDuration = duration

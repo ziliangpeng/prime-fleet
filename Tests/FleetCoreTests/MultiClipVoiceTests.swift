@@ -280,6 +280,158 @@ private func makeMultiClipFixture(
     }
 }
 
+@Test(arguments: [false, true])
+@MainActor func acceptedSingleVoiceClipWithFailedIndexWriteCannotRetryUntilPersisted(selectOtherSession: Bool) async throws {
+    let gate = AsyncGate()
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.onCall = { call in
+        if call == 0 { await gate.wait() }
+    }
+    let f = await makeMultiClipFixture(transcriber: transcriber)
+    let files = FileManager.default
+    let path = f.store.clipsDirectory.path
+    defer {
+        gate.release()
+        f.vm.stop()
+        try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+        try? files.removeItem(at: f.dir)
+    }
+    let key = "bot-alpha"
+    let alpha = try #require(f.vm.selectedEntry)
+    let warning = VoiceInputError.acceptedBatchNotSaved.errorDescription
+    #expect(!f.vm.isMultiClipVoiceMode)
+    f.vm.startVoiceRecording(for: alpha)
+    await f.vm.stopAndSendVoiceRecording()
+    await gate.waitUntilEntered()
+    let clip = try #require(f.store.clips(forKey: key, sessionId: alpha.sessionId).first)
+
+    // Deny index writes once the recording exists, but let delivery succeed.
+    try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: path)
+    if selectOtherSession { f.vm.select("bot-beta") }
+    gate.release()
+    await f.vm.awaitPendingVoiceTranscriptions()
+
+    #expect(f.sender.calls.count == 1)
+    #expect(f.sender.calls.first?.activeSessionId == "live-alpha")
+    try #require(f.store.clips(forKey: key, sessionId: alpha.sessionId).map(\.deliveryState) == [.autoSend])
+    #expect(f.vm.voiceClipsByKey[key]?.first?.deliveryState == .sent)
+    #expect(f.vm.voiceClipsByKey[key]?.first?.canRetryTranscription == false)
+    #expect(f.vm.voiceInputError == (selectOtherSession ? nil : warning))
+
+    f.vm.select("bot-beta")
+    #expect(f.vm.voiceInputError == nil)
+    f.vm.select(key)
+    let reselected = try #require(f.vm.voiceClipsByKey[key]?.first)
+    #expect(reselected.id == clip.id)
+    #expect(reselected.deliveryState == .sent)
+    #expect(!reselected.canRetryTranscription)
+    #expect(f.vm.voiceInputError == warning)
+    f.vm.retryVoiceClip(clip.id)
+    await f.vm.awaitPendingVoiceTranscriptions()
+    #expect(f.sender.calls.count == 1)
+    #expect(transcriber.callCount == 1)
+
+    try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+    f.vm.select("bot-beta")
+    f.vm.select(key)
+    #expect(f.store.clips(forKey: key, sessionId: alpha.sessionId).map(\.deliveryState) == [.sent])
+    #expect(f.vm.voiceInputError == nil)
+    #expect(f.sender.calls.count == 1)
+    #expect(transcriber.callCount == 1)
+
+    // The next app launch is safe once the accepted status is on disk.
+    f.vm.stop()
+    let restarted = await makeMultiClipFixture(dir: f.dir)
+    defer { restarted.vm.stop() }
+    let restored = try #require(restarted.vm.voiceClipsByKey[key]?.first)
+    #expect(restored.id == clip.id)
+    #expect(restored.deliveryState == .sent)
+    #expect(!restored.canRetryTranscription)
+    #expect(restarted.vm.voiceInputError == nil)
+    restarted.vm.retryVoiceClip(clip.id)
+    await restarted.vm.awaitPendingVoiceTranscriptions()
+    #expect(restarted.sender.calls.isEmpty)
+    #expect(restarted.transcriber.callCount == 0)
+}
+
+@Test @MainActor func laterSingleVoiceClipAcceptancePersistsEarlierClipWithoutReselection() async throws {
+    let gate = AsyncGate()
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.onCall = { call in
+        if call == 0 { await gate.wait() }
+    }
+    let clock = makeTestClock()
+    let f = await makeMultiClipFixture(clock: clock, transcriber: transcriber)
+    let files = FileManager.default
+    let path = f.store.clipsDirectory.path
+    defer {
+        gate.release()
+        f.vm.stop()
+        try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+        try? files.removeItem(at: f.dir)
+    }
+    let alpha = try #require(f.vm.selectedEntry)
+    f.vm.startVoiceRecording(for: alpha)
+    await f.vm.stopAndSendVoiceRecording()
+    await gate.waitUntilEntered()
+    try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: path)
+    gate.release()
+    await f.vm.awaitPendingVoiceTranscriptions()
+
+    let first = try #require(f.store.clips(forKey: alpha.key, sessionId: alpha.sessionId).first)
+    try #require(first.deliveryState == .autoSend)
+    #expect(f.vm.voiceInputError == VoiceInputError.acceptedBatchNotSaved.errorDescription)
+    #expect(f.sender.calls.count == 1)
+
+    try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
+    clock.advance(1)
+    f.vm.startVoiceRecording(for: alpha)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+
+    let persisted = f.store.clips(forKey: alpha.key, sessionId: alpha.sessionId)
+    #expect(persisted.first?.id == first.id)
+    #expect(persisted.map(\.deliveryState) == [.sent, .sent])
+    #expect(f.vm.voiceInputError == nil)
+    #expect(f.sender.calls.map(\.message) == ["Clip 1", "Clip 2"])
+    #expect(transcriber.callCount == 2)
+}
+
+@Test @MainActor func acceptedSingleVoiceClipWithEvictedEntryDoesNotWarnOrRecreateIt() async throws {
+    let clock = makeTestClock()
+    let f = await makeMultiClipFixture(clock: clock, maxClips: 1)
+    defer {
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+    let alpha = try #require(f.vm.selectedEntry)
+    let clipsDirectory = f.store.clipsDirectory
+    let wavData = f.recorder.wavData
+    f.sender.beforeSend = {
+        // A separate store writer prunes the original clip before acceptance.
+        let store = VoiceClipStore(clipsDirectory: clipsDirectory, maxClips: 1)
+        do {
+            try store.save(wavData: wavData, targetKey: "bot-beta", sessionId: "session-beta",
+                timestamp: clock.now().addingTimeInterval(1))
+        } catch {
+            Issue.record("Could not evict the test clip: \(error)")
+        }
+    }
+    f.vm.startVoiceRecording(for: alpha)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+
+    #expect(f.sender.calls.count == 1)
+    #expect(f.transcriber.callCount == 1)
+    #expect(f.vm.voiceInputError == nil)
+    #expect(f.store.clips(forKey: alpha.key, sessionId: alpha.sessionId).isEmpty)
+    #expect(f.store.clips(forKey: "bot-beta", sessionId: "session-beta").count == 1)
+    f.vm.select("bot-beta")
+    f.vm.select(alpha.key)
+    #expect(f.vm.voiceClipsByKey[alpha.key]?.isEmpty == true)
+    #expect(f.vm.voiceInputError == nil)
+}
+
 @Test @MainActor func multiClipModeRecordsSeparatelyShowsUnsentAndSendsOneJoinedPrompt() async {
     let clock = makeTestClock()
     let transcriber = QueuedVoiceTranscriber()
