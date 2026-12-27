@@ -149,9 +149,14 @@ current viewed attach target and cleared on its teardown or change.
 - The same rule covers the viewed child's attachment: roster-tick retries of a failed child attach
   wait on the same backoff with the child's own counter; the child view's **Retry**, selecting
   another node, or a new live ID attaches at once.
+- A live drop counts once per attachment, however many signals report it (`daemon_closing`, socket
+  close). The first reconnect waits the base delay; each consecutive failed reconnect doubles it up
+  to the cap, and a successful attach resets it. The root and the viewed child count separately.
 
 ## 5. Edge cases and invariants
 
+- `session_closed` ends a root or viewed-child attachment only when its live ID is the attached one;
+  a close with another or no live ID is ignored.
 - Never replay a command as part of socket recovery.
 - On app quit, wait synchronously for a bounded, best-effort polite `detach` flush for the root and
   any viewed child before process exit.
