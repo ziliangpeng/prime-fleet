@@ -6,9 +6,9 @@ import Foundation
 public enum FleetStoreError: Error, CustomStringConvertible, Equatable, Sendable {
     /// The file exists but is not the expected JSON shape, or cannot be read.
     case unreadable(String)
-    /// No `bots` entry with that name.
+    /// No roster entry was found in the required scope.
     case botNotFound(String)
-    /// The active roster no longer identifies the bot from the confirmation.
+    /// The roster no longer identifies the original target of the action.
     case botChanged(String)
     /// The write failed (permissions, disk full).
     case writeFailed(String)
@@ -81,16 +81,16 @@ public struct FleetStore: Sendable {
     /// Retire the original active bot, checking the same file snapshot that
     /// will be edited. Bot files and transcripts are never touched.
     public func retireBot(named name: String, sessionId: String, at date: Date = Date()) throws {
-        try mutate(named: name, expectedDurableID: sessionId) { fields in
+        try mutate(named: name, sessionId: sessionId) { fields in
             fields["status"] = .string("retired")
             fields["retired"] = .string(Self.timestamp(date))
         }
     }
 
-    /// Reinstate `name`: `status = "active"` and the `retired` timestamp
-    /// removed (issue #99).
-    public func reinstateBot(named name: String) throws {
-        try mutate(named: name) { fields in
+    /// Reinstate the original retired bot: set `status = "active"` and remove
+    /// its `retired` timestamp (issues #99, #480).
+    public func reinstateBot(named name: String, sessionId: String) throws {
+        try mutate(named: name, sessionId: sessionId, expectedStatus: .retired) { fields in
             fields["status"] = .string("active")
             fields.removeValue(forKey: "retired")
         }
@@ -151,10 +151,31 @@ public struct FleetStore: Sendable {
         return index
     }
 
+    private func retiredBotIndex(in bots: [JSONValue], named name: String, sessionId: String) throws -> Int {
+        let retired = bots.indices.filter { bots[$0]["status"]?.stringValue == "retired" }
+        guard !retired.isEmpty else { throw FleetStoreError.botNotFound(name) }
+        let matches = retired.filter { bots[$0]["sessionId"]?.stringValue == sessionId }
+        guard !sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              matches.count == 1, let index = matches.first,
+              bots[index]["name"]?.stringValue == name,
+              // Reinstating must not mint a second active row with the same
+              // durable ID (issue #480): an active row already carrying it is
+              // a conflicting identity, mirroring the retire-side check.
+              !bots.indices.contains(where: {
+                  $0 != index && bots[$0]["status"]?.stringValue == "active"
+                      && bots[$0]["sessionId"]?.stringValue == sessionId
+              })
+        else { throw FleetStoreError.botChanged(name) }
+        return index
+    }
+
+    private enum BotStatus { case active, retired }
+
     /// Load the file, replace the matching bot entry, write back atomically.
     private func mutate(
         named name: String,
-        expectedDurableID: String? = nil,
+        sessionId: String,
+        expectedStatus: BotStatus = .active,
         _ change: (inout [String: JSONValue]) -> Void
     ) throws {
         let security: FileSecurity
@@ -166,12 +187,11 @@ public struct FleetStore: Sendable {
         let (root, originalBots, originalData) = try loadRoster(security: security)
         var bots = originalBots
         let index: Int
-        if let sessionId = expectedDurableID {
+        switch expectedStatus {
+        case .active:
             index = try activeBotIndex(in: bots, named: name, sessionId: sessionId)
-        } else if let named = bots.firstIndex(where: { $0["name"]?.stringValue == name }) {
-            index = named
-        } else {
-            throw FleetStoreError.botNotFound(name)
+        case .retired:
+            index = try retiredBotIndex(in: bots, named: name, sessionId: sessionId)
         }
         guard var fields = bots[index].objectValue else {
             throw FleetStoreError.unreadable("bot \(name) is not a JSON object")

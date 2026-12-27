@@ -43,7 +43,7 @@ The main content pane displaying the selected root session's header, transcript 
 - **History expander**: **Show earlier messages** expands the rendered history window, including history before context compactions.
 - **Body**: shows the session's transcript ([Transcript](conversation/transcript.md)) and any applicable wake notice, or a standalone wake state when applicable and there is no transcript content.
 - **Continue**: a native button at the main root transcript tail, after the latest failed output and above the composer. It is not a per-error or composer control. See [failure evidence](../system/conversation-model.md#continue-failure-evidence) and [sending](../system/sending/continue.md).
-- **Follow control**: **New messages** appears when the user has scrolled up and new output arrives, returning to the bottom without forcing the user away from what they are reading.
+- **Follow control**: **New messages** appears while the user is scrolled up only when the transcript tail changes, such as when a row is appended or the last row is updated. A replacement that only adds rows at the head (such as history expansion) leaves the pill alone. An activity group inserted above an unchanged tail row does not raise the pill; the pill follows the tail row itself. Clicking the pill returns to the bottom.
 
 ## 3. States and transitions
 
@@ -51,7 +51,7 @@ The main content pane displaying the selected root session's header, transcript 
 |---|---|---|---|
 | Empty selection | No sidebar row selected | Blank conversation body; header still shows `sidebar.left` if sidebar is hidden | User selects a row |
 | Following bottom | Session opens (opens at latest messages) or user scrolls to bottom / clicks **New messages** | Auto-scrolls to follow new streamed output | User scrolls up to read history |
-| Reading history | User scrolls up away from bottom | Viewport stays anchored where the user is reading; shows **New messages** when new output arrives; **Show earlier messages** expands older history | User scrolls to bottom or clicks **New messages** |
+| Reading history | User scrolls up away from bottom | Viewport stays anchored where the user is reading; shows **New messages** when the transcript tail changes; **Show earlier messages** expands older history | User scrolls to bottom or clicks **New messages** |
 | Dwell countdown | Offline row selected and dwelling ([Waking](../system/waking.md)) | Shows live countdown note (`Waking in 1 s…`, the dwell's remaining seconds); replaces the transcript while offline with no loaded history | Dwell completes, is cancelled, or row comes online |
 | Waking | Wake in progress ([Waking](../system/waking.md)) | Shows `Waking…` | Wake succeeds and attaches, or wake fails |
 | Wake failed | Wake returns an error | Shows the reason and a **Retry** button above the transcript, leaving history and pending messages visible. With neither history nor pending messages, shows the same reason and action in the empty state. | User clicks **Retry** (wakes immediately) or selects another row |

@@ -3588,15 +3588,18 @@ public final class FleetViewModel {
         await beginRetireBot(bot)?.value
     }
 
-    /// Reinstate a retired bot from the Retired footer: `status: "active"`,
-    /// `retired` removed (issue #99).
-    public func reinstateBot(_ name: String) async {
+    /// Reinstate the original bot selected in the Retired footer by durable
+    /// session ID (issues #99, #480).
+    public func reinstateBot(_ bot: FleetEntry) async {
         guard let fleetStore else {
             lifecycleNotice = .error("Reinstate is unavailable (no fleet.json writer)")
             return
         }
         do {
-            try fleetStore.reinstateBot(named: name)
+            try fleetStore.reinstateBot(named: bot.name, sessionId: bot.sessionId)
+        } catch FleetStoreError.botNotFound(_), FleetStoreError.botChanged(_) {
+            lifecycleNotice = .error("The retired roster identity for \(bot.name) changed; reinstatement cancelled")
+            return
         } catch {
             lifecycleNotice = .error(String(describing: error))
             return

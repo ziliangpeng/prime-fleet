@@ -292,7 +292,8 @@ private struct NoopAttacher: SessionAttacher {
     #expect(vm.fixedEntries.map(\.key) == ["bot-beta"])
     #expect(vm.selectedKey == "bot-beta")
     #expect(!vm.isDwellingWake("bot-beta"))
-    await vm.reinstateBot("bot-alpha")
+    let retired = try #require(vm.retiredBots.first { $0.name == "bot-alpha" })
+    await vm.reinstateBot(retired)
     #expect(vm.fixedEntries.map(\.key) == ["bot-alpha", "bot-beta"])
     #expect(vm.selectedKey == "bot-beta")
 
@@ -1457,8 +1458,10 @@ private struct FakeSendError: Error, CustomStringConvertible {
     #expect(vm.tabCounts(for: .bots).total == 1)
 
     // Reinstate both: each returns to its labeled tab (L / C, not B) with its pin intact.
-    await vm.reinstateBot("lr-a")
-    await vm.reinstateBot("cron-only")
+    let retiredLongRunning = try #require(vm.retiredBots.first { $0.name == "lr-a" })
+    let retiredCron = try #require(vm.retiredBots.first { $0.name == "cron-only" })
+    await vm.reinstateBot(retiredLongRunning)
+    await vm.reinstateBot(retiredCron)
     #expect(vm.tabCounts(for: .bots).total == 1)
     #expect(vm.tabCounts(for: .longRunning).total == 2)
     #expect(vm.tabCounts(for: .cron).total == 1)
