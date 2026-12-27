@@ -75,8 +75,12 @@ import Testing
         ("@bot-alpha１", []), ("'@bot-alpha'", ["bot-alpha"]), ("say ‘@bot-alpha’", ["bot-alpha"]),
         ("say （’@bot-alpha’）", ["bot-alpha"]), ("看’@bot-alpha’", ["bot-alpha"]),
         ("foo'@bot-alpha", []), ("it’s’@bot-alpha", []), ("[x](https://example.com)@bot-alpha", []),
-        ("[!](https://example.com) @bot-alpha", ["bot-alpha"]), ("@bot-alpha`。`", []), ("`@bot-alpha`", []),
-        ("[@bot-alpha](https://example.com)", []), ("[x ](primefleet-bot:a)@bot-alpha", []),
+        ("[!](https://example.com) @bot-alpha", ["bot-alpha"]),
+        // Adjacent-but-not-overlapping code spans and links keep the mention
+        // (issue #451: only an overlap suppresses); the last two rows flip
+        // from the old touch-suppression.
+        ("@bot-alpha`。`", ["bot-alpha"]), ("`@bot-alpha`", []),
+        ("[@bot-alpha](https://example.com)", []), ("[x ](primefleet-bot:a)@bot-alpha", ["bot-alpha"]),
     ] as [(String, [String])]) func mentionBoundaries(_ source: String, _ expected: [String]) {
         #expect(slot(source).mentions.map(\.name) == expected, "\(source)")
     }
@@ -203,6 +207,30 @@ import Testing
     @Test(arguments: ["@a-\u{0301}", "@a_\u{0301}", "@a\u{0301}", "@a\u{20DD}", "@a@\u{0301}", "@\u{0301}@a"])
     func decoratedTokensDoNotLinkAnUndecoratedPrefix(_ mention: String) {
         #expect(slot(mention).mentions.isEmpty)
+    }
+
+    // MARK: - Adjacent exclusion ranges (issue #451)
+
+    // A code span or authored link that merely touches the mention token —
+    // ending exactly at its start, or starting exactly at its end — never
+    // suppresses it; only a range overlapping the token does.
+    @Test(arguments: [
+        ("`(`@bot-alpha", ["bot-alpha"]),
+        ("@bot-alpha`(`", ["bot-alpha"]),
+        ("[(](https://example.com)@bot-alpha", ["bot-alpha"]),
+        ("@bot-alpha[(](https://example.com)", ["bot-alpha"]),
+    ] as [(String, [String])]) func mentionAdjacentToCodeOrLinkIsDetected(_ source: String, _ expected: [String]) {
+        #expect(slot(source).mentions.map(\.name) == expected, "\(source)")
+    }
+
+    @Test func mentionOverlappingCodeOrLinkStaysSuppressed() {
+        // Fully inside a code span, and overlapping its start or end from
+        // either side: still suppressed in every direction.
+        #expect(slot("`@bot-alpha`").mentions.isEmpty)
+        #expect(slot("x`@a-b`").mentions.isEmpty)
+        #expect(slot("@a`-b`").mentions.isEmpty)
+        #expect(slot("[@bot-alpha](https://example.com)").mentions.isEmpty)
+        #expect(slot("[x@bot-alpha!](https://example.com)").mentions.isEmpty)
     }
 
     @Test func styledMentionGetsOneDescriptorAndKeepsItsFormatting() {

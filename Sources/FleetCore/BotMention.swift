@@ -164,9 +164,14 @@ public struct BotMentionSession: Equatable, Sendable {
     /// plus the caret position right after the space. When a space already
     /// follows the token, none is inserted (no double space) but the caret
     /// still lands past that space. Returns `nil` when there is nothing to
-    /// accept — the caller still consumes the key.
-    public mutating func accept(in text: String) -> BotMentionReplacement? {
-        guard isOpen, items.indices.contains(selectedIndex), let token = activeToken else {
+    /// accept — the caller still consumes the key — or when the caret is not
+    /// in or at the end of the token (issue #449): acceptance follows the
+    /// live caret, so a stale caret elsewhere in the draft never rewrites
+    /// the token.
+    public mutating func accept(in text: String, cursorUTF16: Int) -> BotMentionReplacement? {
+        guard isOpen, items.indices.contains(selectedIndex), let token = activeToken,
+            token.range.contains(cursorUTF16) || cursorUTF16 == token.range.upperBound
+        else {
             return nil
         }
         let bot = items[selectedIndex]

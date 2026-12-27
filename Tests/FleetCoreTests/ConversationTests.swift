@@ -1472,3 +1472,112 @@ func historyDoesNotInferThinkingTimeFromFollowingMessages(_ later: String) throw
     #expect(ActivityGroup(id: "g6", entries: [think("t1", 0.4)]).summaryWithDurations == "thinking <1s")
     #expect(ActivityGroup(id: "g7", entries: [think("t1", 65.0)]).summaryWithDurations == "thinking 1m 5s")
 }
+
+// MARK: - Mid-stream attach (issue #462 probe)
+
+/// The interleave of issue #462, in the shape the daemon actually produces
+/// (verified against the live wire): an attach lands while an assistant
+/// message is streaming, and the snapshot carries only complete messages —
+/// the in-flight partial is never in the snapshot; it is replayed as live
+/// events after it. Neither install path may duplicate the streaming row.
+private func makeMidStreamModel() throws -> ConversationModel {
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+    _ = model.apply(sessionEventFrame(
+        sequence: 1,
+        event: try json(#"{"type":"message_end","message":{"role":"user","content":"Hello from a fake bot."}}"#)
+    ))
+    // A first, completed assistant segment.
+    _ = model.apply(sessionEventFrame(
+        sequence: 2,
+        event: assistantMessageEndEvent(
+            message: try json(
+                #"{"role":"assistant","content":[{"type":"text","text":"Part one."}],"stopReason":"stop"}"#
+            ),
+            eventTimestamp: nil
+        )
+    ))
+    // A second segment starts streaming and one delta has applied.
+    _ = model.apply(sessionEventFrame(
+        sequence: 3,
+        event: try json(#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#)
+    ))
+    _ = model.apply(sessionEventFrame(
+        sequence: 4,
+        event: try json(
+            #"{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"Second par"}]}}"#
+        )
+    ))
+    _ = model.flushPendingStreamingUpdate()
+    return model
+}
+
+/// What the daemon sends for a mid-stream attach: the complete messages
+/// only, a streaming header, and the in-flight segment replayed as events
+/// after the snapshot cursor.
+private func makeMidStreamSnapshot(sequence: UInt64) throws -> DaemonSnapshot {
+    makeSnapshot(
+        header: try json(#"{"state":{"isStreaming":true},"summary":{"activity":"working"}}"#),
+        messages: [
+            try json(#"{"role":"user","content":"Hello from a fake bot."}"#),
+            try json(
+                #"{"role":"assistant","content":[{"type":"text","text":"Part one."}],"stopReason":"stop"}"#
+            ),
+        ],
+        lastEventSequence: sequence
+    )
+}
+
+private func replayInFlightSegmentAndFinalize(_ model: inout ConversationModel) throws {
+    _ = model.apply(sessionEventFrame(
+        sequence: 6,
+        event: try json(#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#)
+    ))
+    _ = model.apply(sessionEventFrame(
+        sequence: 7,
+        event: try json(
+            #"{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"Second part"}]}}"#
+        )
+    ))
+    _ = model.flushPendingStreamingUpdate()
+    _ = model.apply(sessionEventFrame(
+        sequence: 8,
+        event: assistantMessageEndEvent(
+            message: try json(
+                #"{"role":"assistant","content":[{"type":"text","text":"Second part done."}],"stopReason":"stop"}"#
+            ),
+            eventTimestamp: nil
+        )
+    ))
+}
+
+private func assertAssistantTexts(_ model: ConversationModel, _ expected: [String]) {
+    let texts = model.items.compactMap { item -> String? in
+        guard case let .assistant(message) = item else { return nil }
+        return message.text
+    }
+    #expect(texts == expected, "assistant rows \(texts) != \(expected); items: \(model.items)")
+}
+
+@Test func midStreamAttachViaReplaceDoesNotDuplicateTheStreamingRow() throws {
+    var model = try makeMidStreamModel()
+    assertAssistantTexts(model, ["Part one.", "Second par"])
+
+    model.replace(snapshot: try makeMidStreamSnapshot(sequence: 5))
+    // The snapshot carries only complete messages, so the install shows the
+    // settled history; the in-flight row returns with the replayed events.
+    assertAssistantTexts(model, ["Part one."])
+
+    try replayInFlightSegmentAndFinalize(&model)
+    assertAssistantTexts(model, ["Part one.", "Second part done."])
+}
+
+@Test func midStreamAttachViaLoadDoesNotDuplicateTheStreamingRow() throws {
+    var model = try makeMidStreamModel()
+    assertAssistantTexts(model, ["Part one.", "Second par"])
+
+    model.load(snapshot: try makeMidStreamSnapshot(sequence: 5))
+    assertAssistantTexts(model, ["Part one."])
+
+    try replayInFlightSegmentAndFinalize(&model)
+    assertAssistantTexts(model, ["Part one.", "Second part done."])
+}
