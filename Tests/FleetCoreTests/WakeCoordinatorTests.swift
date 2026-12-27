@@ -249,6 +249,63 @@ private func waitBriefly(
     ])
 }
 
+// MARK: - Wake failure and roster observations
+
+@Test @MainActor func sameSessionOfflineRefreshKeepsTheWakeFailureUntilOnline() {
+    let coordinator = WakeCoordinator(openSavedSession: { _ in "live-gamma" }, sessionPath: { _ in "/tmp/fake.jsonl" })
+    let entry = offlineEntry()
+    let rows = [entry.key: entry]
+    coordinator.recordFailure(entry.listID, message: "refused")
+
+    _ = coordinator.applyingOverlay(list: .bots, previous: rows, next: rows)
+    #expect(coordinator.wakeError(for: entry.listID) == "refused")
+
+    let online = entry.withLiveState(
+        activeSessionId: "live-gamma", isOnline: true, isWorking: false, lastActivityAt: nil
+    )
+    _ = coordinator.applyingOverlay(list: .bots, previous: rows, next: [entry.key: online])
+    #expect(coordinator.wakeError(for: entry.listID) == nil)
+}
+
+@Test @MainActor func wakeFailureExpiresOnVerifiedSameKeyReplacementOnly() {
+    let coordinator = WakeCoordinator(openSavedSession: { _ in "live-gamma" }, sessionPath: { _ in "/tmp/fake.jsonl" })
+    let entry = offlineEntry()
+    let other = offlineEntry(key: "bot-delta", sessionId: "fake-session-delta")
+    let sameKeyOtherList = SidebarEntryID(.longRunning, entry.key)
+    coordinator.recordFailure(entry.listID, message: "old session refusal")
+    coordinator.recordFailure(other.listID, message: "other row refusal")
+    coordinator.recordFailure(sameKeyOtherList, message: "other list refusal")
+
+    // An absent row does not establish whether it has been replaced.
+    _ = coordinator.applyingOverlay(list: .bots, previous: [entry.key: entry], next: [:])
+    _ = coordinator.applyingOverlay(list: .bots, previous: [:], next: [entry.key: entry])
+    #expect(coordinator.wakeError(for: entry.listID) == "old session refusal")
+
+    let replacement = offlineEntry(sessionId: "fake-session-gamma-2")
+    _ = coordinator.applyingOverlay(
+        list: .bots, previous: [entry.key: entry, other.key: other], next: [entry.key: replacement, other.key: other]
+    )
+    #expect(coordinator.wakeError(for: entry.listID) == nil)
+    #expect(coordinator.wakeError(for: other.listID) == "other row refusal")
+    #expect(coordinator.wakeError(for: sameKeyOtherList) == "other list refusal")
+}
+
+@Test @MainActor func lateWakeFailureExpiresWhenLastRosterRowWasOnline() {
+    let coordinator = WakeCoordinator(openSavedSession: { _ in "live-gamma" }, sessionPath: { _ in "/tmp/fake.jsonl" })
+    let entry = offlineEntry()
+    let online = entry.withLiveState(
+        activeSessionId: "live-gamma", isOnline: true, isWorking: false, lastActivityAt: nil
+    )
+    #expect(coordinator.beginWake(entry.listID))
+    let observedOnline = coordinator.applyingOverlay(
+        list: .bots, previous: [entry.key: entry], next: [entry.key: online]
+    )
+    coordinator.recordFailure(entry.listID, message: "late refusal")
+    coordinator.endWake(entry.listID)
+    _ = coordinator.applyingOverlay(list: .bots, previous: observedOnline, next: [entry.key: entry])
+    #expect(coordinator.wakeError(for: entry.listID) == nil)
+}
+
 // MARK: - Post-wake overlay
 
 @Test @MainActor func overlayBridgesRosterLagAndExpiresAfterTheGracePeriod() async throws {

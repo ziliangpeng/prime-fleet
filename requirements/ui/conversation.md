@@ -28,7 +28,7 @@ The main content pane displaying the selected root session's header, transcript 
 +----------------------------------------------------------+
 |                 [ Show earlier messages ]                |  History expander (when truncated)
 |                                                          |
-|  Transcript items  OR  Wake countdown / Waking… / Error  |  Body
+|  Transcript and status notices, or empty state          |  Body
 |                                                          |
 |  [ Continue ] (when available)                          |  Transcript tail
 |                      [ New messages ]                    |  Jump-to-bottom pill (when scrolled up)
@@ -41,7 +41,7 @@ The main content pane displaying the selected root session's header, transcript 
 
 - **Header**: monochrome header with understated metadata ([Visual design](visual-design.md)). When the sidebar is hidden, the `sidebar.left` toggle button appears at the leading edge of the header, including when nothing is selected ([UI architecture](../ui.md)). The pin button is shown only when the selected row can be pinned in its current tab ([Sidebar](sidebar.md)).
 - **History expander**: **Show earlier messages** expands the rendered history window, including history before context compactions.
-- **Body**: renders either the session's transcript ([Transcript](conversation/transcript.md)) or a wake note when offline with no loaded history.
+- **Body**: shows the session's transcript ([Transcript](conversation/transcript.md)) and any applicable wake notice, or a standalone wake state when applicable and there is no transcript content.
 - **Continue**: a native button at the main root transcript tail, after the latest failed output and above the composer. It is not a per-error or composer control. See [failure evidence](../system/conversation-model.md#continue-failure-evidence) and [sending](../system/sending/continue.md).
 - **Follow control**: **New messages** appears when the user has scrolled up and new output arrives, returning to the bottom without forcing the user away from what they are reading.
 
@@ -54,7 +54,7 @@ The main content pane displaying the selected root session's header, transcript 
 | Reading history | User scrolls up away from bottom | Viewport stays anchored where the user is reading; shows **New messages** when new output arrives; **Show earlier messages** expands older history | User scrolls to bottom or clicks **New messages** |
 | Dwell countdown | Offline row selected and dwelling ([Waking](../system/waking.md)) | Shows live countdown note (`Waking in 1 s…`, the dwell's remaining seconds); replaces the transcript while offline with no loaded history | Dwell completes, is cancelled, or row comes online |
 | Waking | Wake in progress ([Waking](../system/waking.md)) | Shows `Waking…` | Wake succeeds and attaches, or wake fails |
-| Wake failed | Wake returns an error | Shows error note in the conversation area with a **Retry** button | User clicks **Retry** (wakes immediately) or selects another row |
+| Wake failed | Wake returns an error | Shows the reason and a **Retry** button above the transcript, leaving history and pending messages visible. With neither history nor pending messages, shows the same reason and action in the empty state. | User clicks **Retry** (wakes immediately) or selects another row |
 | Continue available | Sending presents an eligible action | Shows **Continue** without replacing the selectable error | Explicit activation or eligibility loss |
 | Continue pending | Activation was claimed | Shows a disabled **Continue** | Delivery outcome or identity change |
 | Continue result | Known non-delivery or uncertain delivery | Shows **Not sent** or **Delivery could not be confirmed** at the tail; the latter has no retry action | New episode or identity change |
