@@ -89,7 +89,8 @@ after a roster rename. [Sidebar](../ui/sidebar.md) owns which rows are displayed
 | File state on load | Behaviour |
 |---|---|
 | Missing `state.json` | Load empty default state without making a backup or showing an error. |
-| `state.json` is readable but cannot be decoded as app state (and is not recognized as a newer schema) | Copy the original bytes to a sibling backup and load empty default state. Show a dismissible error once per app run. The error identifies the backup, or says the original is still in place if the backup failed. |
+| `state.json` is readable but corrupt: it has a version below 1, or cannot be decoded as app state and is not recognized as a newer schema | Back up the original bytes in a sibling file and load empty default state. Show a dismissible error once per app run. The error identifies the backup, or says the original is still in place if the backup failed. |
+| Opening or reading `state.json` fails for a reason other than absence, or its final path component is a symbolic link or another non-regular file | Load empty default state and use the same backup-failure alert. Do not treat these cases as a missing file. |
 | Version 1 (flat top-level `pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Read into the `bots` list without losing data and use the [tab default](#tab-object) for its lock mode; the usual first save rewrites in the unified version 2 object form. |
 | Version 2 with missing optional fields | Apply safe defaults. Older version 2 files, including files without `longRunning` or `cron`, keep their existing state and use the [tab default](#tab-object) wherever the lock key is absent. No migration write is needed just to add the lock mode. |
 
@@ -112,9 +113,18 @@ Earlier schemas are not covered even if they also use version 2. A Bots/Sessions
 
 - All writes to `state.json` are atomic.
 - Activity-only changes to the displayed order add no state-file writes; existing writes for other state are unchanged.
-- A save may replace corrupt state only after its original bytes are safely backed up. If the
-  backup fails, the save fails without changing the original. Later saves neither remove recovery
-  copies nor replace an earlier copy with different corrupt bytes.
+- A save may replace corrupt state only after making a recovery backup or verifying an existing
+  copy. A read or backup failure blocks the save without changing the original. After a failed
+  read, the store requires a backup before saving over that path even if the file becomes readable
+  and valid, because the app may have loaded defaults. A successful read alone does not clear
+  this requirement; verified absence or successful recovery does. If recovery reveals a newer
+  version, move it to its versioned backup without replacing an existing path. A failed move
+  blocks the save; ordinary newer-version saves retain their best-effort move.
+- A recovery copy keeps the source file's mode, owner, group, and extended ACL. During backup,
+  staged bytes are not accessible to other users. The backup is published without overwriting
+  an existing path. A same-digest copy is reused only if it is a regular file with the same
+  bytes and access settings. If a conflicting path occupies that name (for example, an older
+  backup with broader access), it is left untouched; move it to a safe location before retrying.
 - Optional fields always have safe defaults.
 
 ## 6. Unshipped approved targets

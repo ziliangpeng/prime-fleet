@@ -1,8 +1,10 @@
 /// state.json persistence (requirements/system/persistence.md).
 import CryptoKit
+import Darwin
 import Foundation
+import os
 
-/// Reads and writes the app state file. Missing or corrupt file → empty state, never a crash.
+/// Reads and writes the app state file. Missing, corrupt or unreadable state loads as empty.
 /// Writes are atomic: the file is written to a temporary file next to the target, then renamed.
 public struct StateStore: Sendable {
     public enum CorruptStateRecovery: Equatable, Sendable {
@@ -12,6 +14,8 @@ public struct StateStore: Sendable {
 
     public let url: URL
     private let onCorruptState: @Sendable (CorruptStateRecovery) -> Void
+    // Copies of this store share the pending recovery, just as they share the recovery callback.
+    private let pendingUnreadableOriginal = OSAllocatedUnfairLock(initialState: false)
 
     /// Reports the outcome of attempting a backup. The caller owns presentation and deduplication.
     public init(url: URL, onCorruptState: @escaping @Sendable (CorruptStateRecovery) -> Void = { _ in }) {
@@ -35,60 +39,264 @@ public struct StateStore: Sendable {
     }
 
     public func load() -> AppState {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch {
-            return AppState()
+        switch try? inspect() {
+        case .supported(let state):
+            return state
+        case .needsBackup(let data, let security):
+            try? backUpForRecovery(data, security: security)
+        default:
+            break
         }
-        do {
-            let state = try StateStore.decoder.decode(AppState.self, from: data)
-            // A file from a future version is not something we can interpret
-            // safely; older versions (the legacy flat Bots fields of version 1)
-            // are migrated on load and saved back in the current form (issue #11).
-            return (1...AppState.currentVersion).contains(state.version) ? state : AppState()
-        } catch {
-            if Self.futureVersion(in: data) == nil {
-                try? backUpCorruptFile(data)
-            }
-            return AppState()
-        }
+        return AppState()
     }
 
     public func save(_ state: AppState) throws {
-        if let existing = try? Data(contentsOf: url) {
-            if let version = Self.futureVersion(in: existing) {
+        let recoveryPending = pendingUnreadableOriginal.withLock { $0 }
+        switch try inspect(recoverReadableState: recoveryPending) {
+        case .future(let version):
+            if recoveryPending {
+                do {
+                    let backup = url.appendingPathExtension("v\(version)")
+                    guard renamex_np(url.path, backup.path, UInt32(RENAME_EXCL)) == 0 else {
+                        throw Self.posixError()
+                    }
+                    didBackUp(backup)
+                } catch {
+                    onCorruptState(.backupFailed(url))
+                    throw error
+                }
+            } else {
                 preserveFutureVersionFile(version)
-            } else if (try? Self.decoder.decode(AppState.self, from: existing)) == nil {
-                // Also protect a corrupt file if save is called without a prior load,
-                // or if the file has changed since that load.
-                try backUpCorruptFile(existing)
             }
+        case .needsBackup(let data, let security):
+            try backUpForRecovery(data, security: security)
+        case .missing, .supported:
+            break
         }
-        let data = try StateStore.encoder.encode(state)
+        let data = try Self.encoder.encode(state)
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try data.write(to: url, options: .atomic)
     }
 
-    private func backUpCorruptFile(_ data: Data) throws {
-        // Repeated loads and saves of the same bytes reuse the backup. A later,
-        // different corrupt file must not replace the earlier recovery copy.
+    private enum ExistingState {
+        case missing
+        case supported(AppState)
+        case future(Int)
+        case needsBackup(Data, FileSecurity)
+    }
+
+    private func inspect(recoverReadableState: Bool = false) throws -> ExistingState {
+        do {
+            guard let file = try Self.openRegularFile(at: url) else {
+                pendingUnreadableOriginal.withLock { $0 = false }
+                return .missing
+            }
+            defer { try? file.close() }
+            let data = try file.readToEnd() ?? Data()
+            if !recoverReadableState, let state = try? Self.decoder.decode(AppState.self, from: data),
+               (1...AppState.currentVersion).contains(state.version) {
+                return .supported(state)
+            }
+            if let version = Self.futureVersion(in: data) { return .future(version) }
+            // Permission may have been restored after the app loaded defaults. Even valid bytes need a copy then.
+            return .needsBackup(data, try FileSecurity(reading: file.fileDescriptor))
+        } catch {
+            pendingUnreadableOriginal.withLock { $0 = true }
+            onCorruptState(.backupFailed(url))
+            throw error
+        }
+    }
+
+    private static func openRegularFile(at url: URL) throws -> FileHandle? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            // Unlike Foundation's read errors, this does not report a dangling final symlink as missing.
+            if errno == ENOENT { return nil }
+            throw posixError()
+        }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw posixError() }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return file
+    }
+
+    private func backUpForRecovery(_ data: Data, security: FileSecurity) throws {
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let backup = url.appendingPathExtension("corrupt-\(digest)")
         do {
-            if FileManager.default.fileExists(atPath: backup.path) {
-                guard try Data(contentsOf: backup) == data else {
-                    throw CocoaError(.fileWriteFileExists)
-                }
-            } else {
-                try data.write(to: backup, options: .atomic)
+            if try !Self.matchingBackup(at: backup, data: data, security: security) {
+                try Self.publishBackup(at: backup, data: data, security: security)
             }
         } catch {
             onCorruptState(.backupFailed(url))
             throw error
         }
+        didBackUp(backup)
+    }
+
+    private func didBackUp(_ backup: URL) {
+        pendingUnreadableOriginal.withLock { $0 = false }
         onCorruptState(.backedUp(backup))
+    }
+
+    // A same-digest path is not enough: an old or externally made copy may have looser access.
+    private static func matchingBackup(at url: URL, data: Data, security: FileSecurity) throws -> Bool {
+        guard let file = try openRegularFile(at: url) else { return false }
+        defer { try? file.close() }
+        guard try (file.readToEnd() ?? Data()) == data,
+              try security.matches(file.fileDescriptor) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        return true
+    }
+
+    private static func publishBackup(at backup: URL, data: Data, security: FileSecurity) throws {
+        let staging = backup.deletingLastPathComponent()
+            .appendingPathComponent(".state-backup-\(UUID().uuidString)", isDirectory: true)
+        let creation = try FileSecurity.privateDirectory()
+        guard mkdirx_np(staging.path, creation.descriptor) == 0 else { throw posixError() }
+        defer { _ = Darwin.rmdir(staging.path) }
+        let directory = Darwin.open(staging.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw posixError() }
+        defer { _ = Darwin.close(directory) }
+        try FileSecurity(reading: directory).requirePrivateDirectory()
+
+        // The verified directory stays private even after the file gets its final policy.
+        let entry = "backup"
+        let fd = Darwin.openat(directory, entry, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixError() }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var published = false
+        defer {
+            if !published, Darwin.unlinkat(directory, entry, 0) != 0 {
+                // The copied ACL can deny deletion. Only relax it on our still-private, unpublished inode.
+                try? FileSecurity.removeACL(from: fd)
+                _ = Darwin.unlinkat(directory, entry, 0)
+            }
+            try? file.close()
+        }
+        try file.write(contentsOf: data)
+        try security.apply(to: fd)
+        try file.synchronize()
+        // Moving this inode preserves the policy checked above; never replace a conflicting name.
+        guard renameatx_np(directory, entry, AT_FDCWD, backup.path, UInt32(RENAME_EXCL)) == 0 else {
+            let error = posixError()
+            // If another recovery published this digest first, only reuse an exact match.
+            if error.code == Int(EEXIST), try matchingBackup(at: backup, data: data, security: security) {
+                return
+            }
+            throw error
+        }
+        published = true
+    }
+
+    private static func posixError() -> NSError {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+
+    /// The bytes, mode, ownership and extended ACL all come from the same open inode.
+    private final class FileSecurity {
+        // Darwin's _FILESEC_REMOVE_ACL sentinel is not imported by Swift.
+        private static let removeACLSentinel: UInt = 1
+
+        let descriptor: filesec_t
+        private var info = stat()
+        private var acl: Data?
+
+        private init() throws {
+            guard let value = filesec_init() else { throw StateStore.posixError() }
+            descriptor = value
+        }
+
+        deinit { filesec_free(descriptor) }
+
+        convenience init(reading fd: Int32) throws {
+            try self.init()
+            guard fstatx_np(fd, &info, descriptor) == 0 else { throw StateStore.posixError() }
+            acl = try readACL()
+            if acl == nil {
+                // An unset ACL property leaves the destination ACL alone.
+                try setACLRemoval()
+            }
+            try setMode(info.st_mode & 0o7777)
+        }
+
+        static func privateDirectory() throws -> FileSecurity {
+            let security = try FileSecurity()
+            try security.setMode(0o700)
+            guard var acl = acl_init(0) else { throw StateStore.posixError() }
+            let raw = UnsafeMutableRawPointer(acl)
+            defer { acl_free(raw) }
+            var flags: acl_flagset_t?
+            guard acl_get_flagset_np(raw, &flags) == 0,
+                  acl_add_flag_np(flags, ACL_FLAG_NO_INHERIT) == 0,
+                  acl_set_flagset_np(raw, flags) == 0,
+                  filesec_set_property(security.descriptor, FILESEC_ACL, &acl) == 0 else {
+                throw StateStore.posixError()
+            }
+            return security
+        }
+
+        func requirePrivateDirectory() throws {
+            guard info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700, acl == nil else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        }
+
+        func apply(to fd: Int32) throws {
+            guard fchmodx_np(fd, descriptor) == 0 else { throw StateStore.posixError() }
+            guard try matches(fd) else { throw CocoaError(.fileWriteNoPermission) }
+        }
+
+        func matches(_ fd: Int32) throws -> Bool {
+            let other = try FileSecurity(reading: fd)
+            return info.st_mode == other.info.st_mode && info.st_uid == other.info.st_uid &&
+                info.st_gid == other.info.st_gid && acl == other.acl
+        }
+
+        private func readACL() throws -> Data? {
+            var hasACL: Int32 = 0
+            guard filesec_query_property(descriptor, FILESEC_ACL, &hasACL) == 0 else {
+                throw StateStore.posixError()
+            }
+            guard hasACL != 0 else { return nil }
+            var value: acl_t?
+            guard filesec_get_property(descriptor, FILESEC_ACL, &value) == 0 else {
+                throw StateStore.posixError()
+            }
+            guard let value, UInt(bitPattern: value) != Self.removeACLSentinel else { return nil }
+            defer { acl_free(UnsafeMutableRawPointer(value)) }
+            let size = acl_size(value)
+            guard size > 0 else { throw StateStore.posixError() }
+            var bytes = Data(count: size)
+            let copied = bytes.withUnsafeMutableBytes { acl_copy_ext($0.baseAddress, value, size) }
+            guard copied == size else { throw StateStore.posixError() }
+            return bytes
+        }
+
+        static func removeACL(from fd: Int32) throws {
+            let security = try FileSecurity()
+            try security.setACLRemoval()
+            guard fchmodx_np(fd, security.descriptor) == 0 else { throw StateStore.posixError() }
+        }
+
+        private func setACLRemoval() throws {
+            var removeACL = UnsafeMutableRawPointer(bitPattern: Self.removeACLSentinel)
+            guard filesec_set_property(descriptor, FILESEC_ACL, &removeACL) == 0 else {
+                throw StateStore.posixError()
+            }
+        }
+
+        private func setMode(_ mode: mode_t) throws {
+            var mode = mode
+            guard filesec_set_property(descriptor, FILESEC_MODE, &mode) == 0 else {
+                throw StateStore.posixError()
+            }
+        }
     }
 
     private static func futureVersion(in data: Data) -> Int? {
