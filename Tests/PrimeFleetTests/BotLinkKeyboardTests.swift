@@ -230,6 +230,58 @@ private func linkID(_ name: String, messageID: String = "fake-message") -> BotLi
         #expect(movesWithoutComposer == [.sidebar])
     }
 
+    @Test func escapeExitsSideQuestionBeforeLeavingAFocusedLink() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 200, height: 100),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        defer { window.orderOut(nil) }
+        let focus = WindowFocusState()
+        let owner = UUID()
+        let alpha = linkID("bot-alpha")
+        focus.registerBotLinks(ownerID: owner, sessionID: "fake-session", links: [alpha])
+        focus.focusBotLink(alpha)
+        var focusMoves: [AppFocusTarget?] = []
+        var btwExits = 0
+
+        func press(_ key: Int) -> Bool {
+            FocusCycleKeyMonitor.intercept(
+                in: window, keyCode: key, flags: [],
+                windowState: .init(isMainWindowKey: true, hasAttachedSheet: false,
+                                   hasAppKitModalWindow: false, isAppDialogBlocking: false),
+                focusMode: .custom,
+                setAppFocus: { focusMoves.append($0) }, focusState: focus,
+                hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false },
+                hasQuickReply: { false },
+                activateVoiceButton: {}, voiceInputState: { .idle },
+                cancelVoiceRecordingIfActive: { false },
+                exitSideQuestionIfActive: {
+                    btwExits += 1
+                    // Inline Side Question mode is active only for the first Esc.
+                    return btwExits == 1
+                },
+                canActivateVoiceClipAction: { _ in false },
+                activateVoiceClipAction: { _ in },
+                activateBotLink: { _ in }
+            )
+        }
+
+        // The first Esc exits inline Side Question (BTW) mode and keeps the
+        // link focused: BTW exit (row 5) precedes leaving a focused link
+        // (row 8) in the key monitor's order (issue #402).
+        #expect(press(53))
+        #expect(btwExits == 1)
+        #expect(focus.focusedBotLink == alpha)
+        #expect(focusMoves.isEmpty)
+
+        // The second Esc probes Side Question mode again (now inactive),
+        // then leaves the link for the composer.
+        #expect(press(53))
+        #expect(btwExits == 2)
+        #expect(focus.focusedBotLink == nil)
+        #expect(focusMoves == [.composer])
+        #expect(focus.appFocus == .composer)
+    }
+
     @Test func recordingEscapeStillCancelsBeforeLeavingALink() throws {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 200, height: 100),

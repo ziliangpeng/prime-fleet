@@ -72,3 +72,32 @@ public enum BotLinkFocusTargets {
         return targets
     }
 }
+
+/// The scroll target a keyboard-focused bot link reveals (issue #402). The
+/// link's own inline run — the zero-size scroll anchor its slot renders at
+/// the mention — when the link still renders, so a reply taller than the
+/// viewport brings the link itself into view instead of centering the whole
+/// message row. A link that went stale (roster or transcript change) keeps
+/// the pre-#402 behavior and reveals its message row, the coarser anchor
+/// that exists while the message renders. The reveal never expands the
+/// transcript's render window in either case.
+public enum BotLinkReveal {
+    public enum Target: Hashable {
+        /// The focused link's own scroll anchor: centers the link's inline
+        /// slot within the message.
+        case link(BotLinkFocusID)
+        /// The link's message row (the pre-#402 reveal, kept for stale
+        /// links whose own anchor no longer renders).
+        case message(String)
+    }
+
+    /// Picks the reveal target for a focused link from the live link list
+    /// the active transcript registered (the same list the Tab cycle steps
+    /// through): a live link reveals itself, a stale one its message.
+    public static func target(for link: BotLinkFocusID, liveLinks: [BotLinkFocusID]) -> Target {
+        if liveLinks.contains(link) {
+            return .link(link)
+        }
+        return .message(link.messageID)
+    }
+}

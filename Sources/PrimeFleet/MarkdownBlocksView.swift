@@ -17,6 +17,7 @@ extension EnvironmentValues {
 /// underline, and the slot is exposed to assistive technology as that link
 /// while it owns focus. Unfocused slots render exactly as before.
 private struct InlineSlotText: View {
+    let messageID: String
     let index: MarkdownMentionIndex
     let location: InlineLocation
     var focusedBotLink: BotLinkFocusID? = nil
@@ -45,9 +46,47 @@ private struct InlineSlotText: View {
             text
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Bot link @\(link.name)")
+                .background(botLinkScrollAnchors)
         } else {
             text
+                .background(botLinkScrollAnchors)
         }
+    }
+
+    /// Zero-size scroll anchors for this slot's linkable mentions (issue
+    /// #402): one per link, carrying the exact identity the Tab cycle
+    /// focuses, so the keyboard reveal can scroll to the link's own inline
+    /// run instead of centering the whole message row. Always rendered —
+    /// the reveal scroll runs synchronously on focus change, like the
+    /// activity-trace and clip-action stops — and invisible to layout and
+    /// accessibility.
+    private var botLinkScrollAnchors: some View {
+        ForEach(botLinkIDs, id: \.self) { id in
+            Color.clear
+                .frame(width: 0, height: 0)
+                .id(id)
+        }
+    }
+
+    /// The linkable mentions in this slot as focus-cycle link IDs, with the
+    /// same per-slot, per-name occurrence counting `BotLinkFocusTargets`
+    /// uses, so each anchor's identity matches its Tab-cycle stop exactly.
+    private var botLinkIDs: [BotLinkFocusID] {
+        var counters: [String: Int] = [:]
+        var ids: [BotLinkFocusID] = []
+        for mention in index.mentions where mention.location == location {
+            let occurrence = counters[mention.name, default: 0]
+            counters[mention.name] = occurrence + 1
+            ids.append(
+                BotLinkFocusID(
+                    messageID: messageID,
+                    location: location,
+                    name: mention.name,
+                    occurrence: occurrence
+                )
+            )
+        }
+        return ids
     }
 
     /// Converts a unicode-scalar offset range into the attributed string's
@@ -78,6 +117,9 @@ private struct InlineSlotText: View {
 
 struct AssistantMarkdownView: View {
     let blocks: [MarkdownBlock]
+    /// The rendering message's ID: scopes the per-link scroll anchors the
+    /// keyboard reveal targets (issue #402).
+    let messageID: String
     let linkable: Bool
     let sourceGuards: MarkdownLinkGuards?
     /// The bot link that owns the Tab cycle's focus in this message, if any
@@ -91,6 +133,7 @@ struct AssistantMarkdownView: View {
     var body: some View {
         MarkdownBlocksView(
             blocks: blocks,
+            messageID: messageID,
             index: MarkdownMentionIndex.build(blocks: blocks, roster: roster, linkable: linkable, sourceGuards: sourceGuards),
             focusedBotLink: focusedBotLink,
             proseMaxWidth: proseMaxWidth,
@@ -102,6 +145,7 @@ struct AssistantMarkdownView: View {
 /// Renders block-level Markdown with selectable inline formatting.
 private struct MarkdownBlocksView: View {
     let blocks: [MarkdownBlock]
+    let messageID: String
     let index: MarkdownMentionIndex
     var focusedBotLink: BotLinkFocusID? = nil
     var prefix: [Int] = []
@@ -123,12 +167,12 @@ private struct MarkdownBlocksView: View {
     private func blockView(_ block: MarkdownBlock, path: [Int]) -> some View {
         switch block {
         case .paragraph:
-            InlineSlotText(index: index, location: InlineLocation(path, .text), focusedBotLink: focusedBotLink)
+            InlineSlotText(messageID: messageID, index: index, location: InlineLocation(path, .text), focusedBotLink: focusedBotLink)
                 .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
 
         case let .heading(level, _):
-            InlineSlotText(index: index, location: InlineLocation(path, .heading), focusedBotLink: focusedBotLink)
+            InlineSlotText(messageID: messageID, index: index, location: InlineLocation(path, .heading), focusedBotLink: focusedBotLink)
                 .font(headingFont(for: level))
                 .fontWeight(.semibold)
                 .padding(.top, level <= 2 ? 4 : 2)
@@ -140,7 +184,7 @@ private struct MarkdownBlocksView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("•")
                             .foregroundStyle(.secondary)
-                        InlineSlotText(index: index, location: InlineLocation(path, .item(itemIndex)), focusedBotLink: focusedBotLink)
+                        InlineSlotText(messageID: messageID, index: index, location: InlineLocation(path, .item(itemIndex)), focusedBotLink: focusedBotLink)
                             .font(.body)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -156,7 +200,7 @@ private struct MarkdownBlocksView: View {
                         Text("\(item.number).")
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
-                        InlineSlotText(index: index, location: InlineLocation(path, .item(itemIndex)), focusedBotLink: focusedBotLink)
+                        InlineSlotText(messageID: messageID, index: index, location: InlineLocation(path, .item(itemIndex)), focusedBotLink: focusedBotLink)
                             .font(.body)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -178,7 +222,7 @@ private struct MarkdownBlocksView: View {
             InlineImageView(alt: alt, source: source, baseDirectory: baseDirectory, style: .standard)
 
         case let .table(table):
-            MarkdownTableView(table: table, index: index, path: path, focusedBotLink: focusedBotLink)
+            MarkdownTableView(table: table, messageID: messageID, index: index, path: path, focusedBotLink: focusedBotLink)
 
         case let .blockquote(blocks):
             HStack(alignment: .top, spacing: 8) {
@@ -187,6 +231,7 @@ private struct MarkdownBlocksView: View {
                     .frame(width: 3)
                 MarkdownBlocksView(
                     blocks: blocks,
+                    messageID: messageID,
                     index: index,
                     focusedBotLink: focusedBotLink,
                     prefix: path,
@@ -245,6 +290,7 @@ private struct MarkdownBlocksView: View {
 
 private struct MarkdownTableView: View {
     let table: MarkdownTable
+    let messageID: String
     let index: MarkdownMentionIndex
     let path: [Int]
     var focusedBotLink: BotLinkFocusID? = nil
@@ -253,7 +299,7 @@ private struct MarkdownTableView: View {
         ResponsiveMarkdownTable(columnCount: table.headers.count, horizontalPadding: 8, verticalSpacing: 6) {
             GridRow(alignment: .top) {
                 ForEach(Array(table.headers.enumerated()), id: \.offset) { col, _ in
-                    InlineSlotText(index: index, location: InlineLocation(path, .header(col)), focusedBotLink: focusedBotLink)
+                    InlineSlotText(messageID: messageID, index: index, location: InlineLocation(path, .header(col)), focusedBotLink: focusedBotLink)
                         .fontWeight(.semibold)
                         .markdownTableCell(in: table, column: col)
                 }
@@ -263,7 +309,7 @@ private struct MarkdownTableView: View {
             ForEach(Array(table.rows.enumerated()), id: \.offset) { rowIndex, row in
                 GridRow(alignment: .top) {
                     ForEach(Array(row.enumerated()), id: \.offset) { col, _ in
-                        InlineSlotText(index: index, location: InlineLocation(path, .cell(rowIndex, col)), focusedBotLink: focusedBotLink)
+                        InlineSlotText(messageID: messageID, index: index, location: InlineLocation(path, .cell(rowIndex, col)), focusedBotLink: focusedBotLink)
                             .markdownTableCell(in: table, column: col)
                     }
                 }

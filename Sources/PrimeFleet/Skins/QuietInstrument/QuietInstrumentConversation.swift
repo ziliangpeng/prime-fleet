@@ -682,14 +682,21 @@ struct QuietInstrumentTranscriptView: View {
                 }
                 .onChange(of: focusState?.focusedBotLink) { _, link in
                     // A deliberate keyboard focus move reveals the link's
-                    // message without fighting bottom-follow or expanding
-                    // the transcript's render window (issue #302).
-                    if let link {
+                    // own inline run — the per-link scroll anchor its slot
+                    // renders — so a reply taller than the viewport brings
+                    // the link itself into view; a stale link falls back to
+                    // its message row. Never fights bottom-follow or expands
+                    // the transcript's render window (issues #302, #402).
+                    guard let link, let focusState else { return }
+                    switch BotLinkReveal.target(for: link, liveLinks: focusState.botLinks) {
+                    case let .link(link):
+                        scrollToKeyboardControl(link, proxy: proxy)
+                    case let .message(messageID):
                         // The scroll target is the row's epoch-qualified id
                         // (issue #331), built by the same function as the
                         // row identity itself (issue #401).
                         scrollToKeyboardControl(
-                            TranscriptRow.rowID(epoch: transcriptEpoch, itemID: link.messageID),
+                            TranscriptRow.rowID(epoch: transcriptEpoch, itemID: messageID),
                             proxy: proxy
                         )
                     }
@@ -954,6 +961,7 @@ private struct QuietTranscriptRow: View {
         case let .assistant(message):
             AssistantMarkdownView(
                 blocks: message.blocks,
+                messageID: message.id,
                 linkable: message.isFinal && !message.isElided,
                 sourceGuards: message.botLinkGuards,
                 focusedBotLink: focusedBotLink.flatMap { $0.messageID == message.id ? $0 : nil },
