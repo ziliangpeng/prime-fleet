@@ -227,6 +227,10 @@ public struct FleetStore: Sendable {
                     try file.close()
 
                     try backupSecurity.apply(to: backupFile)
+                    // The backup is fsynced before its rename too (issue
+                    // #458): a power loss must not lose the pre-edit
+                    // snapshot the rename is about to expose.
+                    try writeSteps.sync(backupFile.fileDescriptor)
                     try backupFile.close()
                     try Self.rename(stagedBackup, to: backupURL)
                 }
