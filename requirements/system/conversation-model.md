@@ -12,8 +12,9 @@ Agent Effort prefix, reconciles pending bubbles, and anchors subagent spawn line
 ## 1. Purpose and boundaries
 
 - Owns: snapshot and live-event projection into transcript items, leading Agent Effort line
-  stripping and metadata retention, pending-bubble reconciliation, and subagent spawn line data
-  sources, plus live terminal episode evidence for Continue.
+  stripping and metadata retention, pending-bubble reconciliation, subagent spawn line data
+  sources, transcript replacement classes and row identity across a replacement, plus live
+  terminal episode evidence for Continue.
 - Does not own: daemon attach/reconnect lifecycle → [daemon-client](daemon-client.md); prompt wire
   dispatch and send-ID tracking → [sending](sending.md); Agent Effort prefix generation →
   [agent-effort](agent-effort.md); transcript bubble and spawn line rendering →
@@ -96,6 +97,25 @@ Outputs:
 - Use ordered root events from the verified live [attachment](identity.md#continue-attachment-identity), not attach snapshots, history, replay, or the rendered error rows. The terminal assistant messages must have `stopReason: error` and a single unambiguous numeric HTTP `429` or `502` in `provider_stream_failure` diagnostic `details.status`. Do not infer status from other diagnostics, error text, RPC errors, or `message_end`. Normal error projection stays unchanged.
 - Discard the episode on a known root Stop, abort, retry cancellation, newer independent main work, compaction, or inconsistent boundaries. Retry success, a missing or ambiguous terminal retry end, or a final attempt that does not qualify cannot reuse an earlier failure. BTW events are not main run evidence.
 - Follow strict live cursor order, independently of display projection. Old duplicate frames do not re-arm a failure. Conflicting or invalid proof fails closed. Sequence gaps alone are not evidence of loss: either the daemon or the app may coalesce message deltas without dropping run, retry or Stop boundaries.
+
+### Transcript replacement
+
+A replacement snapshot installed over an already-loaded transcript is classified against the
+current projected items:
+
+| Class | Meaning | Install |
+|---|---|---|
+| Identical | Item arrays are equal | New model state (cursor, working flag, records); the published items revision stays |
+| Append | Old items are an exact prefix of the new ones | New model state; revision +1 |
+| Diverged | Anything else | New model state; revision +1, then the provable-row check |
+
+- Provable-row check: an item id shared by both lists provably names the same row only when kind and
+  evidence match — the tool call ids of an activity group, the child id of a spawn line, or the
+  timestamp and text of a message — and that evidence occurs exactly once in both lists.
+- A diverged replacement with any unprovable shared id raises the transcript epoch; row identity
+  combines epoch and item id, so views rebuild rows instead of moving expanded state to another row.
+- A replacement over a never-published transcript always raises the revision, even for an empty
+  result; epoch and revision never affect model equality.
 
 ### Subagent spawn line sources
 

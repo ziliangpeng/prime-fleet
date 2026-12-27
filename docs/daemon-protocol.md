@@ -193,8 +193,13 @@ After the snapshot, every session activity arrives as:
   `{"type": "heartbeats_changed"}` (no `activeSessionId`) when a session's
   cron jobs change; a client showing a heartbeats list refetches it then.
 - `meta.sequence` is the reconnect cursor: re-attach with
-  `resumeCursor: {generation, sequence}` to get only the events after it
-  (plus `replay` info in the response).
+  `resumeCursor: {generation, sequence}` to resume from it (plus `replay`
+  info in the response). A cursor does not promise that only later events
+  arrive — the daemon can redeliver or coalesce frames, so a client admits
+  frames by cursor instead of trusting the cursor to filter. A client can
+  also attach without a cursor to request a fresh full snapshot; Prime
+  Fleet's root reconnect does exactly that, while its viewed child sends
+  its last cursor.
 - A session the daemon stops sends `session_closed` with a `reason`.
 - `daemon_closing` announces the supervisor going down (e.g. for an update):
   keep the UI mounted and reconnect.

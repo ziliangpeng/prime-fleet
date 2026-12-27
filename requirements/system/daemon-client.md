@@ -12,7 +12,9 @@ and polite detach.
 ## 1. Purpose and boundaries
 
 - Owns: daemon socket discovery and process-wide caching, connection recovery, session attachment
-  lifecycle, polite detach on quit or attach failure, and protocol baseline guarantees.
+  lifecycle, root reconnect and root event admission, the captured durable ID and single attach
+  commit step, full-snapshot proof recording, attach retry backoff, polite detach on quit or attach
+  failure, and protocol baseline guarantees.
 - Does not own: `prime-agent` CLI path resolution → [platform](platform.md); prompt dispatch and
   send identity rules → [sending](sending.md); snapshot and event projection →
   [conversation-model](conversation-model.md); subagent child attach timing →
@@ -32,7 +34,7 @@ and polite detach.
 | Detached | No session selected or selected row is offline | No active session stream | Online row selected |
 | Attaching | Online row selected | Connects to daemon socket and requests attach snapshot | Snapshot received, or attach fails |
 | Attached | Attach snapshot received | Renders snapshot, applies live events (including streaming assistant deltas), tracks last event cursor | Row deselected, app quits, or stream disconnects |
-| Reconnecting | Live stream drops while row remains selected | Reconnects using the last event cursor | Stream restored or row deselected |
+| Reconnecting | Live stream drops while row remains selected, or a root frame arrives with an unknown cursor generation | Root: requests a fresh full snapshot with no resume cursor, keeping the loaded transcript visible until it arrives (an empty full snapshot clears the view; an unknown generation is a worker replacement, not a connectivity failure); a viewed child reconnects using its last event cursor | Stream restored or row deselected |
 | Detaching | Row deselected, attach fails after connecting, or app quits | Sends bounded best-effort polite `detach` before closing socket | Detach completes or bound expires |
 
 ## 4. Interactions and contracts
@@ -73,6 +75,56 @@ and polite detach.
 - Genuine user message format (`role: user`) is owned by [sending](sending.md); event projection
   by [conversation-model](conversation-model.md) and
   [ui/conversation/transcript.md](../ui/conversation/transcript.md).
+
+### Root attach and reconnect
+
+- The root never sends a resume cursor: every root attach (selection, retry, reconnect, wake)
+  requests a fresh full snapshot. A viewed child keeps sending its last event cursor
+  ([subagents](subagents.md)).
+- Every root attach captures the row's durable session ID before the request, and the durable ID is
+  never taken from the response.
+- One shared commit step installs every accepted attach result in a single main-actor turn
+  (model, cursor, connection state, retry counters, event delivery start). A stale result —
+  superseded attach, changed target or durable ID, or cancellation — detaches once and is dropped;
+  wake reuses an attach that already runs or finished for the returned live ID.
+- On reconnect the loaded transcript stays visible until the fresh snapshot arrives, and the new
+  snapshot's header decides the working state.
+
+### Root event admission
+
+One check runs before every other use of a `session_event` frame for the attached root session:
+
+| Frame | Admission |
+|---|---|
+| Other or missing live ID | Ignore |
+| Snapshot generation, sequence above the watermark | Use once |
+| Sequence at or below the watermark | Ignore |
+| Generation of an earlier attachment of this live ID (last 4 kept, reset on each committed attach) | Ignore outright (no watermark move, no side effects) |
+| Unknown generation | Do not use; start one immediate fresh full attach through the reconnect path |
+
+- An unknown cursor generation means the worker was replaced: it is treated like a drop, not a
+  failure — the current handle detaches once, the transcript stays visible, and one immediate
+  fresh full attach starts with its reconnect counters reset. A fresh attach that succeeds supplies
+  the new snapshot generation and later frames are admitted normally; one that fails enters the
+  normal error/backoff path, so there is no retry storm.
+- Management frames (`session_closed`, `daemon_closing`, `heartbeats_changed`,
+  `side_question_event`, `session_binding`, `session_replaced`/`resynced`/`attached`/`detached`)
+  keep their own rules, and a sequence gap is normal.
+- A snapshot or frame with no generation displays as today; nothing is called proven.
+
+### Full-snapshot proof
+
+- The snapshot assembler records whether an attach snapshot is provably a complete full snapshot of
+  the attached root session, decided only from raw wire facts — the request, the attach response,
+  and the accepted stream frames up to the end frame — never from assembled display fields.
+- A missing or unprovable field only means not proven; display and behaviour never change, and
+  nothing visible depends on the proof yet.
+
+### Attach retries after failure
+
+- After a failed first attach, automatic retries (roster ticks) wait for the existing reconnect
+  backoff, tracked by their own consecutive-failure counter; any attach success resets it.
+- A manual **Retry**, selecting another row, or a new live ID retries at once.
 
 ## 5. Edge cases and invariants
 
