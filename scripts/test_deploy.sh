@@ -212,6 +212,7 @@ D_STATE=""
 D_TMP="$SANDBOX/tmp"
 D_OPEN="$SANDBOX/fake-open"
 D_QUIT="$SANDBOX/fake-quit"
+D_PATH_PREPEND=""
 OUT=""
 RC=0
 run_deploy() { # args...
@@ -226,6 +227,7 @@ run_deploy() { # args...
         PRIMEFLEET_DEPLOY_OPEN="$D_OPEN" \
         PRIMEFLEET_DEPLOY_QUIT="$D_QUIT" \
         TMPDIR="$D_TMP" \
+        PATH="${D_PATH_PREPEND:+$D_PATH_PREPEND:}$PATH" \
         bash "$DEPLOY" "$@" < /dev/null 2>&1)"
     RC=$?
     set -e
@@ -732,6 +734,174 @@ assert_eq "unreadable state dir: swap happened" "$C" \
 assert_contains "unreadable state dir: relaunched" "$(open_log)" \
     "$D_DEST/PrimeFleet.app"
 kill_installed
+
+# 8e: state.json carries a NON-STRING voiceClipsDirectory (the number 5).
+# The app treats a wrongly-typed value as nil and uses the default directory;
+# the deploy lookup must do the same: the deploy proceeds and the default
+# voice-clips/index.json next to the state file is backed up.
+D_DEST="$SANDBOX/g8e/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A"
+D_APP="$SANDBOX/g8e/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g8e/state/state.json"
+mkdir -p "$SANDBOX/g8e/state/voice-clips"
+printf '{"voiceClipsDirectory": 5}' > "$D_STATE"
+printf '{"clips": []}' > "$SANDBOX/g8e/state/voice-clips/index.json"
+D_TMP="$SANDBOX/g8e/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+run_deploy --yes
+assert_eq "non-string clip dir: deploy proceeds" 0 "$RC"
+assert_contains "non-string clip dir: default index backed up" "$OUT" \
+    "Backed up clip index: $SANDBOX/g8e/state/voice-clips/index.json"
+assert_exists "non-string clip dir: default index backup file" \
+    "$SANDBOX/g8e/state/voice-clips/index.json.deploy-backup"
+assert_eq "non-string clip dir: new stamp installed" "$C" \
+    "$(installed_commit "$D_DEST/PrimeFleet.app")"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8f: the clip-index lookup itself fails (python3 resolves to a failing stub
+# through a PATH prepend): a warning, never an abort; the deploy continues
+# with the default voice-clips directory next to the state file and still
+# backs up its index (the configured directory in this state is a decoy that
+# must be ignored by the fallback).
+mkdir -p "$SANDBOX/nopython"
+printf '#!/bin/bash\necho "python3 stub: failing on purpose" >&2\nexit 1\n' \
+    > "$SANDBOX/nopython/python3"
+chmod +x "$SANDBOX/nopython/python3"
+D_DEST="$SANDBOX/g8f/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A"
+D_APP="$SANDBOX/g8f/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g8f/state/state.json"
+mkdir -p "$SANDBOX/g8f/state/voice-clips"
+printf '{"voiceClipsDirectory": "%s"}' "$SANDBOX/g8f/clips" > "$D_STATE"
+printf '{"clips": []}' > "$SANDBOX/g8f/state/voice-clips/index.json"
+D_TMP="$SANDBOX/g8f/tmp"
+D_PATH_PREPEND="$SANDBOX/nopython"
+run_deploy --yes
+D_PATH_PREPEND=""
+assert_eq "failed clip lookup: deploy continues" 0 "$RC"
+assert_contains "failed clip lookup: warns" "$OUT" "could not resolve the clip index path"
+assert_contains "failed clip lookup: default index backed up" "$OUT" \
+    "Backed up clip index: $SANDBOX/g8f/state/voice-clips/index.json"
+assert_exists "failed clip lookup: default index backup file" \
+    "$SANDBOX/g8f/state/voice-clips/index.json.deploy-backup"
+kill_installed
+
+# 8g: the install directory is read-only, so the move-aside in swap_bundles
+# fails AFTER the polite quit (review case b): exit 1, the old bundle still
+# in place, and the abort trap restarts it.
+D_DEST="$SANDBOX/g8g/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A"
+D_APP="$SANDBOX/g8g/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g8g/state/state.json"
+D_TMP="$SANDBOX/g8g/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+chmod 555 "$D_DEST"
+run_deploy --yes
+chmod 755 "$D_DEST"
+assert_eq "read-only dest: deploy fails" 1 "$RC"
+assert_eq "read-only dest: old bundle still in place" "$A" \
+    "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_missing "read-only dest: no backup made" "$D_DEST/PrimeFleet.app.bak"
+assert_contains "read-only dest: trap says restarted" "$OUT" \
+    "Restarted the app from the installed bundle: $D_DEST/PrimeFleet.app"
+sleep 0.5
+proc_at "read-only dest: old app running again" \
+    "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8h: the same read-only install directory against --rollback: the move to
+# the staging name fails after the quit (review case c); exit 1, the current
+# bundle and the backup both stay in place, and the abort trap restarts the
+# current bundle. The trap's restore-from-staging branch needs the staged
+# move to succeed and both later moves to fail — same directory, same
+# permissions, so no hermetic setup reaches it; this case covers the staging
+# flow's abort recovery instead.
+D_DEST="$SANDBOX/g8h/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$C"
+make_fake_app "$D_DEST/PrimeFleet.app.bak" "$A"
+D_APP="$SANDBOX/g8h/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g8h/state/state.json"
+D_TMP="$SANDBOX/g8h/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+chmod 555 "$D_DEST"
+run_deploy --rollback --yes
+chmod 755 "$D_DEST"
+assert_eq "rollback read-only dest: fails" 1 "$RC"
+assert_eq "rollback read-only dest: current bundle stays" "$C" \
+    "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_eq "rollback read-only dest: backup stays" "$A" \
+    "$(installed_commit "$D_DEST/PrimeFleet.app.bak")"
+assert_missing "rollback read-only dest: no staging left" "$D_DEST/PrimeFleet.app.rollback-staging"
+assert_contains "rollback read-only dest: trap says restarted" "$OUT" \
+    "Restarted the app from the installed bundle: $D_DEST/PrimeFleet.app"
+sleep 0.5
+proc_at "rollback read-only dest: current app running again" \
+    "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8i: the backup bundle is immutable (uchg), so --rollback moves the current
+# bundle to staging but cannot restore the backup: the staged bundle returns
+# to the install path and the abort trap restarts it.
+D_DEST="$SANDBOX/g8i/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$C"
+make_fake_app "$D_DEST/PrimeFleet.app.bak" "$A"
+chflags uchg "$D_DEST/PrimeFleet.app.bak"
+D_APP="$SANDBOX/g8i/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g8i/state/state.json"
+D_TMP="$SANDBOX/g8i/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+run_deploy --rollback --yes
+chflags nouchg "$D_DEST/PrimeFleet.app.bak" 2>/dev/null || true
+assert_eq "immutable backup: rollback fails" 1 "$RC"
+assert_contains "immutable backup: says could not restore" "$OUT" \
+    "could not restore the backup bundle"
+assert_eq "immutable backup: staged bundle returned" "$C" \
+    "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_eq "immutable backup: backup untouched" "$A" \
+    "$(installed_commit "$D_DEST/PrimeFleet.app.bak")"
+assert_missing "immutable backup: staging cleaned up" "$D_DEST/PrimeFleet.app.rollback-staging"
+assert_contains "immutable backup: trap says restarted" "$OUT" \
+    "Restarted the app from the installed bundle: $D_DEST/PrimeFleet.app"
+sleep 0.5
+proc_at "immutable backup: current app running again" \
+    "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8j: no installed bundle and an immutable backup: --rollback cannot move the
+# backup into place and nothing is staged, so the abort trap attempts the
+# restore from the backup itself, fails, and reports it — the original error
+# and the nonzero exit stay untouched.
+D_DEST="$SANDBOX/g8j/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app.bak" "$A"
+chflags uchg "$D_DEST/PrimeFleet.app.bak"
+D_APP="$SANDBOX/g8j/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g8j/state/state.json"
+D_TMP="$SANDBOX/g8j/tmp"
+run_deploy --rollback --yes
+chflags nouchg "$D_DEST/PrimeFleet.app.bak" 2>/dev/null || true
+assert_eq "no install, immutable backup: fails" 1 "$RC"
+assert_contains "no install, immutable backup: trap restore warning" "$OUT" \
+    "Warning: could not restore the bundle to $D_DEST/PrimeFleet.app; it is still at $D_DEST/PrimeFleet.app.bak"
+assert_missing "no install, immutable backup: nothing installed" "$D_DEST/PrimeFleet.app"
+assert_exists "no install, immutable backup: backup still there" "$D_DEST/PrimeFleet.app.bak"
 
 # --- summary ---------------------------------------------------------------------
 

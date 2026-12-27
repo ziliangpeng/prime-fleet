@@ -15,9 +15,12 @@
 # an identity change aborts with the machine unchanged and the app still
 # running. Typed composer drafts are memory-only and lost on every swap; deploy
 # says so and requires --yes or an interactive y/N first. Data backups never
-# abort the deploy: a failed copy is a warning. A failed swap or a failed
-# relaunch moves the previous bundle back and restarts it when the app was
-# running before the quit (a stopped app is worse than an old app).
+# abort the deploy: a failed copy or a failed clip-index lookup is a warning.
+# Once the polite quit succeeds, an exit trap guards the rest of the run: any
+# failure — a failed swap or relaunch, or an rm/mv that set -e turns into an
+# abort — restores the previous bundle when the install path is empty and
+# restarts the app when it was running before the quit (a stopped app is worse
+# than an old app), without masking the original error.
 #
 # Backups (each deploy replaces the previous deploy's backups):
 #   ~/Applications/PrimeFleet.app            -> ~/Applications/PrimeFleet.app.bak
@@ -56,6 +59,10 @@ APP_WAS_RUNNING=0
 
 INSTALLED="$DEST/PrimeFleet.app"
 BAK="$DEST/PrimeFleet.app.bak"
+STAGING="$DEST/PrimeFleet.app.rollback-staging"
+# 1 while do_rollback moves bundles through $STAGING, so the abort trap below
+# restores from the live staging dir, never from one a crashed older run left.
+ROLLBACK_STAGING_LIVE=0
 EXE="$INSTALLED/Contents/MacOS/PrimeFleet"
 QUIT_TIMEOUT=30
 LAUNCH_TIMEOUT=20
@@ -136,15 +143,25 @@ is_adhoc_dr() {
 
 # Resolve the voice-clip index.json the way the app does: the configured
 # voiceClipsDirectory from state.json (~ expanded), or voice-clips/ next to it.
+# A missing, wrongly-typed (non-string), or unreadable value counts as unset —
+# the app treats a wrongly-typed value as nil and uses the default directory —
+# and a non-object state.json is unset too. Only a lookup error outside these
+# cases (e.g. python3 itself failing) can fail; the caller turns that into a
+# warning with a default-directory fallback, never an abort.
 clip_index_path() {
     python3 - "$STATE" <<'PY'
 import json, os, sys
 state_path = sys.argv[1]
 try:
     with open(state_path, encoding="utf-8") as f:
-        configured = (json.load(f).get("voiceClipsDirectory") or "").strip()
+        loaded = json.load(f)
 except (OSError, ValueError):
-    configured = ""
+    loaded = None
+configured = ""
+if isinstance(loaded, dict):
+    value = loaded.get("voiceClipsDirectory")
+    if isinstance(value, str):
+        configured = value.strip()
 if not configured:
     base = os.path.join(os.path.dirname(os.path.abspath(state_path)), "voice-clips")
 elif configured.startswith("~"):
@@ -275,7 +292,10 @@ backup_data_files() {
         echo "Note: no state file at $STATE; skipped the state backup."
     fi
     local index
-    index="$(clip_index_path)"
+    if ! index="$(clip_index_path)" || [[ -z "$index" ]]; then
+        echo "Warning: could not resolve the clip index path from $STATE; continuing with the default voice-clips directory next to the state file." >&2
+        index="$(dirname "$STATE")/voice-clips/index.json"
+    fi
     if [[ -f "$index" ]]; then
         if cp -p "$index" "$index.deploy-backup"; then
             echo "Backed up clip index: $index.deploy-backup"
@@ -298,33 +318,68 @@ verify_installed_bundle() {
     return 0
 }
 
-# A stopped app is worse than an old app: after a post-quit failure, once the
-# machine is restored as far as possible, restart the installed bundle when
-# the app was running before the quit. A failed restart is reported but never
-# masks the original failure.
-relaunch_after_abort() {
-    if [[ "$APP_WAS_RUNNING" != 1 ]]; then
-        return 0
+# A stopped app is worse than an old app. Once the polite quit succeeds the
+# machine is mid-change for the rest of the run, so ONE exit trap — armed
+# right after the quit (deploy and rollback flows), cleared on the success
+# path — recovers every nonzero exit, including the rm/mv failures that set -e
+# would otherwise turn into aborts with the app left stopped. It restores the
+# previous bundle when the install path is empty (from the rollback staging
+# dir while that flow is live, else from $BAK), restarts the app when it was
+# running before the quit and no process is at the executable path now,
+# reports what it did, and never masks the original error or the exit code.
+# The automatic rollback after a failed launch restores and relaunches by
+# itself; the trap composes with it (no double restore: the install path is
+# nonempty by then; no double relaunch: a process is already at the path) and
+# may retry a relaunch that path already failed — intentional, for a stopped
+# app is worse than an old app.
+abort_trap() {
+    local status=$? source
+    (( status != 0 )) || exit 0
+    trap - EXIT
+    if [[ ! -e "$INSTALLED" ]]; then
+        source=""
+        if [[ "$ROLLBACK_STAGING_LIVE" == 1 && -e "$STAGING" ]]; then
+            source="$STAGING"
+        elif [[ -e "$BAK" ]]; then
+            source="$BAK"
+        fi
+        if [[ -n "$source" ]]; then
+            if mv "$source" "$INSTALLED" 2>/dev/null; then
+                echo "Abort recovery: restored the bundle from $source to $INSTALLED." >&2
+            else
+                echo "Warning: could not restore the bundle to $INSTALLED; it is still at $source." >&2
+            fi
+        else
+            echo "Warning: $INSTALLED is missing and there is no bundle to restore it from." >&2
+        fi
     fi
-    if "$OPEN_CMD" "$INSTALLED" >/dev/null 2>&1; then
-        echo "Restarted the app from the installed bundle: $INSTALLED" >&2
-    else
-        echo "Warning: could not restart the app from $INSTALLED; start it manually." >&2
+    if [[ "$APP_WAS_RUNNING" == 1 && -z "$(app_pids "$EXE")" ]]; then
+        if "$OPEN_CMD" "$INSTALLED" >/dev/null 2>&1; then
+            echo "Restarted the app from the installed bundle: $INSTALLED" >&2
+        else
+            echo "Warning: could not restart the app from $INSTALLED; start it manually." >&2
+        fi
     fi
+    exit "$status"
+}
+arm_abort_trap() {
+    trap abort_trap EXIT
+}
+disarm_abort_trap() {
+    trap - EXIT
 }
 
+# The abort trap (armed after the polite quit) restarts the app once this
+# restore finishes; the messages compose into one recovery story.
 swap_move_back() {
     echo "Deploy failed: $1; restoring the previous bundle." >&2
     rm -rf "$INSTALLED"
     if [[ -e "$BAK" ]]; then
         if mv "$BAK" "$INSTALLED"; then
-            relaunch_after_abort
             die "previous bundle restored at $INSTALLED"
         fi
-        relaunch_after_abort
         die "could not move the previous bundle back; it is still at $BAK, and the failed copy was removed from $INSTALLED"
     fi
-    relaunch_after_abort
     die "no previous bundle to restore; the failed copy was removed from $INSTALLED"
 }
 
@@ -404,11 +459,13 @@ do_deploy() {
     compare_designated_requirements
     confirm_draft_loss
     polite_quit
+    arm_abort_trap
     backup_data_files
     swap_bundles
     if ! relaunch_and_verify "$STAMP_COMMIT"; then
         auto_rollback_after_failed_launch
     fi
+    disarm_abort_trap
     echo "Deployed and running: $INSTALLED (commit $STAMP_COMMIT)"
 }
 
@@ -468,24 +525,25 @@ do_rollback() {
     check_recording
     confirm_draft_loss
     polite_quit
+    arm_abort_trap
+    ROLLBACK_STAGING_LIVE=1
 
-    local staging="$DEST/PrimeFleet.app.rollback-staging"
-    rm -rf "$staging"
+    rm -rf "$STAGING"
     if [[ -e "$INSTALLED" ]]; then
-        mv "$INSTALLED" "$staging"
+        mv "$INSTALLED" "$STAGING"
     fi
     if ! mv "$BAK" "$INSTALLED"; then
-        if [[ -e "$staging" ]]; then
-            mv "$staging" "$INSTALLED"
+        if [[ -e "$STAGING" ]]; then
+            mv "$STAGING" "$INSTALLED"
         fi
-        relaunch_after_abort
-        die "could not restore the backup bundle; the current bundle was left in place"
+        die "could not restore the backup bundle from $BAK; the install was left as it was"
     fi
-    rm -rf "$staging"
+    rm -rf "$STAGING"
     echo "Restored the previous bundle: $INSTALLED"
     if ! relaunch_and_verify "$bak_commit"; then
         die "the restored bundle did not relaunch or verify; start PrimeFleet manually"
     fi
+    disarm_abort_trap
     echo "The state and clip-index backups ($STATE.deploy-backup, index.json.deploy-backup) were"
     echo "intentionally left in place: restoring them would lose newer state and recordings."
     echo "Rolled back: $INSTALLED (commit ${bak_commit:-unstamped})"

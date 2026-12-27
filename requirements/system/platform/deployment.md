@@ -55,14 +55,21 @@ Unknown or combined mode arguments exit with usage and code 2.
 | Clip `index.json` | `index.json.deploy-backup` | Copied before the swap; the live file stays in place; each deploy replaces the previous backup |
 
 The clip directory is resolved the way the app resolves it: `voiceClipsDirectory` from `state.json`
-(leading `~` expanded), else `voice-clips/` next to `state.json`.
+(leading `~` expanded), else `voice-clips/` next to `state.json`. A missing, wrongly-typed
+(non-string), or unreadable `voiceClipsDirectory` counts as unset — the same nil handling as the
+app — and so does a non-object `state.json`; a clip-index lookup that still fails is a warning and
+the deploy continues with the default directory.
 
 ## 3. States and transitions
 
 Deploy runs these phases in order; every abort before the polite quit leaves the machine unchanged
-and the app running. A failure after the quit (a failed swap, a failed post-copy verification, or a
-failed relaunch) restores the previous bundle and restarts it when the app was running before the
-quit:
+and the app running. An exit trap armed right after the polite quit and cleared on the success path
+covers every later failure — a failed swap, post-copy verification, or relaunch, a failed
+data-backup lookup, or any intermediate move or removal that fails: the previous bundle is restored
+when the install path is empty (from the rollback staging directory while the rollback flow is
+live, else from `PrimeFleet.app.bak`), and the app is restarted when it was running before the quit
+and no process is at the executable path. The recovery reports what it did, keeps the original
+error visible, and preserves the nonzero exit code:
 
 | Phase | Aborts when |
 |---|---|
@@ -72,7 +79,7 @@ quit:
 | Designated-requirement comparison | The signing identity changed (see below for the both-ad-hoc exception); the comparison only reads the two bundles |
 | Confirmation | No `--yes` and no interactive terminal, or the user declines |
 | Polite quit | The app does not exit within 30 s (the app is left running) |
-| Data backups | Never aborts: a missing state file or clip index is skipped with a note, a failed copy is a warning and the deploy continues |
+| Data backups | Never aborts: a missing state file or clip index is skipped with a note, a failed copy or clip-index lookup is a warning and the deploy continues |
 | Swap | The copy fails or the copied bundle fails verification → the previous bundle is moved back, the app is restarted when it was running, and the deploy exits nonzero |
 | Relaunch and verify | The app is not running or the installed stamp differs → automatic rollback: the previous bundle returns and is relaunched |
 
