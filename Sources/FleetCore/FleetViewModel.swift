@@ -683,6 +683,8 @@ public final class FleetViewModel {
     private var continueOperation: ContinueOperation?
     private var continueListSample: ContinueListSample?
     private var continuePendingPrompts: [UUID: ContinuePendingPrompt] = [:]
+    @ObservationIgnored private var consumedContinueEchoes: [String: Set<PendingEchoWitness>] = [:]
+    @ObservationIgnored private var continueUnknownIdleCheckpoint: (failureID: UUID, receivedAt: ContinuousClock.Instant)?
 
     private struct ContinuePendingPrompt {
         let identity: LocalWorkIdentity
@@ -690,6 +692,7 @@ public final class FleetViewModel {
         let wireText: String
         let dispatchedAt: Date
         let dispatchUptime: ContinuousClock.Instant
+        var deliveryUnknownAt: ContinuousClock.Instant? = nil
     }
     private var isStarted: Bool = false
 
@@ -1704,6 +1707,7 @@ public final class FleetViewModel {
     private func finishContinue(_ operation: ContinueOperation, outcome: RebirthDeliveryOutcome) {
         if outcome == .preHandshake || outcome == .preAdmission || outcome == .daemonRefusal {
             continuePendingPrompts.removeValue(forKey: operation.token)
+            pruneConsumedContinueEchoes()
             pendingSendEvidence.removeAll { $0.token == operation.token }
             pruneConsumedPendingEchoes()
         } else if let index = pendingSendEvidence.firstIndex(where: { $0.token == operation.token }) {
@@ -1719,6 +1723,9 @@ public final class FleetViewModel {
             case .preHandshake, .preAdmission, .daemonRefusal, .postDispatchUnknown:
                 removePendingMessage(id: operation.token, for: current.listID)
             }
+        }
+        if outcome == .postDispatchUnknown, continuePendingPrompts[operation.token] != nil {
+            continuePendingPrompts[operation.token]?.deliveryUnknownAt = .now
         }
         guard continueOperation?.token == operation.token, continueFailure?.id == operation.failureID else { return }
         switch outcome {
@@ -1773,6 +1780,7 @@ public final class FleetViewModel {
 
     private func noteContinueConflict() {
         continueConflictAt = .now
+        continueUnknownIdleCheckpoint = nil
         continueOfferID = UUID()
         if let operation = continueOperation, operation.phase == .notSent {
             continueOperation = ContinueOperation(failureID: operation.failureID, phase: .notSent)
@@ -1783,6 +1791,7 @@ public final class FleetViewModel {
         continueEpisode = nil
         continueAttachedAt = nil
         continueConflictAt = nil
+        continueUnknownIdleCheckpoint = nil
         continueFailure = nil
         continueOperation = nil
     }
@@ -1800,6 +1809,7 @@ public final class FleetViewModel {
 
     private func invalidateContinueEpisode() {
         continueEpisode?.invalidate()
+        continueUnknownIdleCheckpoint = nil
         if continueFailure != nil { continueFailure = nil }
         if continueOperation != nil { continueOperation = nil }
     }
@@ -1825,24 +1835,72 @@ public final class FleetViewModel {
             dispatchedAt: now(), dispatchUptime: .now)
     }
 
+    private func reconcileContinuePendingPrompts(from snapshot: DaemonSnapshot, root: ContinueRoot) {
+        var candidates = continuePendingPrompts.filter { token, pending in
+            guard inFlightSends[token] == nil else { return false }
+            if let durableID = pending.identity.durableID { return durableID == root.durableID }
+            return pending.identity.liveID == root.liveID
+        }.sorted { lhs, rhs in
+            if lhs.value.dispatchUptime != rhs.value.dispatchUptime {
+                return lhs.value.dispatchUptime < rhs.value.dispatchUptime
+            }
+            return lhs.key.uuidString < rhs.key.uuidString
+        }
+        guard !candidates.isEmpty else { return }
+        let texts = Set(candidates.map { $0.value.wireText })
+        var witnesses: Set<PendingEchoWitness> = []
+        for message in snapshot.messages {
+            guard let text = Self.continuePromptEchoText(message),
+                  let witness = Self.pendingEchoWitness(message, plainWireText: text),
+                  !witness.text.isEmpty, texts.contains(witness.text),
+                  !witness.isSlash || witness.text.hasPrefix("/") else { continue }
+            witnesses.insert(witness)
+        }
+        // Older history gets first choice of the oldest causally matching send.
+        for witness in witnesses.sorted(by: { $0.milliseconds < $1.milliseconds }) {
+            guard let index = candidates.firstIndex(where: { _, pending in
+                pending.wireText == witness.text
+                    && witness.milliseconds >= Self.wireMilliseconds(pending.dispatchedAt)
+            }) else { continue }
+            if retireContinuePendingPrompt(candidates[index].key, witness: witness, durableID: root.durableID) {
+                candidates.remove(at: index)
+                if candidates.isEmpty { break }
+            }
+        }
+    }
+
+    private func retireContinuePendingPrompt(_ token: UUID, witness: PendingEchoWitness, durableID: String) -> Bool {
+        guard continuePendingPrompts[token] != nil,
+              consumedContinueEchoes[durableID, default: []].insert(witness).inserted else { return false }
+        continuePendingPrompts.removeValue(forKey: token)
+        pruneConsumedContinueEchoes()
+        return true
+    }
+
+    private func pruneConsumedContinueEchoes() {
+        // A live-only pending prompt may later acquire a durable store.
+        guard !continuePendingPrompts.values.contains(where: { $0.identity.durableID == nil }) else { return }
+        let pendingStores = Set(continuePendingPrompts.values.compactMap { $0.identity.durableID })
+        consumedContinueEchoes = consumedContinueEchoes.filter { pendingStores.contains($0.key) }
+    }
+
     private func observeContinue(_ frame: DaemonEventFrame) {
         guard let root = continueEpisode?.root else { return }
         var matchedEcho = false
         if continueEpisode?.acceptsLiveFrame(frame) == true, frame.sessionEventType == "message_end",
            let message = frame.value["event"]?["message"],
-           let timestamp = ConversationModel.messageTimestamp(message["timestamp"]),
-           let text = Self.continuePromptEchoText(message) {
+           let text = Self.continuePromptEchoText(message),
+           let witness = Self.pendingEchoWitness(message, plainWireText: text), !witness.text.isEmpty {
             let matches = continuePendingPrompts.filter { _, pending in
                 pending.identity.liveID == root.liveID
                     && (pending.identity.durableID == nil || pending.identity.durableID == root.durableID)
                     && (pending.workerID == nil || pending.workerID == root.workerID)
                     && frame.receivedAt >= pending.dispatchUptime
-                    && Self.wireMilliseconds(timestamp) >= Self.wireMilliseconds(pending.dispatchedAt)
+                    && witness.milliseconds >= Self.wireMilliseconds(pending.dispatchedAt)
                     && pending.wireText == text
             }
             if matches.count == 1, let token = matches.first?.key {
-                continuePendingPrompts.removeValue(forKey: token)
-                matchedEcho = true
+                matchedEcho = retireContinuePendingPrompt(token, witness: witness, durableID: root.durableID)
             }
         }
         // Paused root tracking in a read-only child; echo bookkeeping above
@@ -2374,6 +2432,7 @@ public final class FleetViewModel {
         } catch {
             if error is MainPromptNotStarted {
                 continuePendingPrompts.removeValue(forKey: pending.id)
+                pruneConsumedContinueEchoes()
                 pendingSendEvidence.removeAll { $0.token == pending.id }
                 pruneConsumedPendingEchoes()
             } else if let index = pendingSendEvidence.firstIndex(where: { $0.token == pending.id }),
@@ -5131,6 +5190,33 @@ public final class FleetViewModel {
         }
     }
 
+    private func reconcileUnknownContinueDelivery(_ sample: ContinueListSample) {
+        guard let root = continueEpisode?.root, let failure = continueFailure,
+              continueTarget(root) != nil, continueSampleIsFresh(sample, for: failure),
+              root.idleRow(in: sample.rows, scope: .roster) != nil else {
+            continueUnknownIdleCheckpoint = nil
+            return
+        }
+        let eligible = continuePendingPrompts.filter { token, pending in
+            guard let unknownAt = pending.deliveryUnknownAt, inFlightSends[token] == nil else { return false }
+            return pending.identity.durableID == root.durableID && pending.identity.liveID == root.liveID
+                && pending.dispatchUptime < unknownAt && unknownAt < failure.settledAt
+        }
+        guard !eligible.isEmpty else {
+            continueUnknownIdleCheckpoint = nil
+            return
+        }
+        guard let first = continueUnknownIdleCheckpoint, first.failureID == failure.id else {
+            continueUnknownIdleCheckpoint = (failure.id, .now)
+            return
+        }
+        // Overlapping reads cannot establish two successive observations of idle.
+        guard sample.startedAt > first.receivedAt else { return }
+        for token in eligible.keys { continuePendingPrompts.removeValue(forKey: token) }
+        continueUnknownIdleCheckpoint = nil
+        pruneConsumedContinueEchoes()
+    }
+
     func applyRosterSnapshot(_ snapshot: RosterSnapshot) {
         hasLoadedRoster = true
         let firstReceipt = snapshot.requestOrder.map(receiveContinueRoster(order:)) ?? false
@@ -5140,6 +5226,12 @@ public final class FleetViewModel {
                 appliedRosterOrder = order
                 rosterFailure = snapshot.failure
                 staffFailure = snapshot.staffFailure
+                if firstReceipt, snapshot.failure == nil, snapshot.rowOrder == order,
+                   let sample = snapshot.continueSample {
+                    reconcileUnknownContinueDelivery(sample)
+                } else {
+                    continueUnknownIdleCheckpoint = nil
+                }
             }
             // Failures can deliver an unseen successful row set. Apply it once,
             // independently of which request last updated the error indicator.
@@ -6024,6 +6116,9 @@ public final class FleetViewModel {
         // (issue #38); absent in older snapshots.
         reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
         bindContinueAttachment(result.snapshot, target: target, durableID: request.durableSessionId)
+        if let root = continueEpisode?.root {
+            reconcileContinuePendingPrompts(from: result.snapshot, root: root)
+        }
         captureRebirthAttachHint(from: result.snapshot)
         reconcilePendingSendEvidence(from: result.snapshot, target: target)
         connectionState = .attached
@@ -6142,6 +6237,7 @@ public final class FleetViewModel {
                             inFlightSends[token] != nil || pending.identity.liveID != root.liveID
                                 || pending.workerID != root.workerID
                         }
+                        pruneConsumedContinueEchoes()
                     }
                     pendingSendEvidence.removeAll {
                         $0.identity.liveID == target.activeSessionId && inFlightSends[$0.token] == nil
@@ -6502,12 +6598,12 @@ public final class FleetViewModel {
         pruneConsumedPendingEchoes()
     }
 
-    private static func pendingEchoWitness(_ message: JSONValue) -> PendingEchoWitness? {
-        guard let timestamp = ConversationModel.messageTimestamp(message["timestamp"]),
-              let text = ConversationModel.userEchoText(message) ?? slashCommandEcho(message) else { return nil }
-        return PendingEchoWitness(milliseconds: wireMilliseconds(timestamp),
-                                  text: text,
-                                  isSlash: slashCommandEcho(message) != nil)
+    private static func pendingEchoWitness(_ message: JSONValue, plainWireText: String? = nil) -> PendingEchoWitness? {
+        guard let timestamp = ConversationModel.messageTimestamp(message["timestamp"]) else { return nil }
+        let slash = slashCommandEcho(message)
+        guard let text = plainWireText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? ConversationModel.userEchoText(message) ?? slash else { return nil }
+        return PendingEchoWitness(milliseconds: wireMilliseconds(timestamp), text: text, isSlash: slash != nil)
     }
 
     private func pruneConsumedPendingEchoes() {

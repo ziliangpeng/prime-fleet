@@ -54,16 +54,27 @@ Send a daemon `prompt` with the exact prompt text above, `streamingBehavior: fol
   list-based retirement of shared side-question evidence also affects Continue. The accepted
   replaced-worker ACK limitation in the opt-in requirements applies to that shared marker.
   The opt-in can also reattach on a verified worker replacement, discarding the prior attachment's
-  Continue episode. Track ordinary main sends through preflight, RPC and unresolved delivery
-  across visual bubble, detach, and alias changes. Track a handed-off Continue through unresolved
-  delivery the same way. A unique causally matched echo of the plain text wire input (not flattened
-  display text from input with attachments), conclusive settlement, or proven non-admission may
-  retire delivery evidence. An ACK, idle list, vanished bubble or generic error alone cannot. A
-  matching echo in the send's own run does not cancel that run. These rules do not
-  depend on the Rebirth opt-in. Rebirth keeps its own
+  Continue episode. Track ordinary main sends through preflight, RPC and unresolved delivery across
+  visual bubble, detach, and alias changes. Track a handed-off Continue through unresolved delivery
+  the same way. A causally matched echo of the plain text wire input (not flattened display text
+  from input with attachments), conclusive settlement, or proven non-admission may retire delivery
+  evidence. An ACK, idle list, vanished bubble or generic error alone cannot. A verified live echo
+  must match exactly one pending prompt and does not cancel its own run. On root attachment,
+  verified snapshot history for the same durable session (or the same live route for a send without
+  a known durable ID) may retire delivery evidence after its send RPC has settled. A snapshot
+  witness must be no older than dispatch at daemon millisecond precision. Each distinct witness can
+  retire only one record, not one per matching prompt; a row and a live echo with the same text,
+  kind, and millisecond are one witness within the same store while matching delivery evidence
+  remains unresolved. A Continue handoff with an unknown outcome consumes the original episode; it
+  is not a refusal or permission to resend. Without a matching echo, only its outstanding-delivery
+  veto may also retire after a new eligible live failure observed after that outcome, followed by
+  two distinct successful raw roster reads proving the currently verified ready root idle on the
+  same durable and live route, with complete empty action lanes. The second read must start after
+  receipt of the first; attach changes, invalidation, or conflicting work break the proof. This
+  fallback does not apply to acknowledged Continue or ordinary sends. These rules do not depend on
+  the Rebirth opt-in. Rebirth keeps its own
   [pending-delivery evidence](../sending.md#4-interactions-and-contracts) for the same prompts;
-  settling one record never settles the other. Identical unresolved prompts are ambiguous here: an
-  echo that matches more than one retires none, so Continue can stay hidden after Rebirth recovers.
+  settling one record never settles the other.
 - Any newer conflicting work or known root Stop invalidates the old claim. Recheck token, attachment, settings and work in the same main-actor turn as the one handoff, only with the attachment buffer drained and no known disconnect. Socket writes stay off the main actor. A stale closure or completion cannot activate or restore a different offer.
 
 ## 5. Edge cases and invariants
