@@ -437,6 +437,42 @@ public enum ConversationItem: Equatable, Sendable, Identifiable {
         case let .voiceClip(item): return item.id
         }
     }
+
+    /// The item's content for tail comparison, with position-derived row ids stripped (issue #481):
+    /// `load` renumbers message, activity-entry, and group ids by position, so a head-growing
+    /// replacement shifts ids without changing the tail's content. Stable identity fields (a
+    /// spawn line's rlmChildId, an entry's toolCallId) stay.
+    var tailContent: ConversationItem {
+        switch self {
+        case let .startPrompt(item):
+            return .startPrompt(UserMessageItem(id: "", text: item.text, timestamp: item.timestamp))
+        case let .user(item):
+            return .user(UserMessageItem(id: "", text: item.text, timestamp: item.timestamp))
+        case let .assistant(item):
+            return .assistant(AssistantMessageItem(
+                id: "", text: item.text, blocks: item.blocks, isStreaming: item.isStreaming,
+                isFinal: item.isFinal, isElided: item.isElided, timestamp: item.timestamp
+            ))
+        case let .activityGroup(item):
+            return .activityGroup(ActivityGroup(id: "", entries: item.entries.map {
+                ActivityEntry(
+                    id: "", toolCallId: $0.toolCallId, kind: $0.kind, title: $0.title, detail: $0.detail,
+                    isTruncated: $0.isTruncated, isError: $0.isError, isRunning: $0.isRunning,
+                    timestamp: $0.timestamp, duration: $0.duration
+                )
+            }))
+        case let .compaction(item):
+            return .compaction(CompactionItem(
+                id: "", tokensBefore: item.tokensBefore, summary: item.summary, timestamp: item.timestamp
+            ))
+        case let .error(item):
+            return .error(ErrorItem(id: "", message: item.message, isAborted: item.isAborted, timestamp: item.timestamp))
+        case let .spawnLine(item):
+            return .spawnLine(SpawnLineItem(id: "", rlmChildId: item.rlmChildId, name: item.name, timestamp: item.timestamp))
+        case .voiceClip:
+            return self
+        }
+    }
 }
 
 /// Stateful conversation projection fed by a `DaemonSnapshot` and subsequent live

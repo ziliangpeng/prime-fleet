@@ -265,13 +265,21 @@ public struct ConversationFollowState: Equatable, Sendable {
         consecutiveReAnchors = 0
     }
 
-    /// Whether a transcript change touched the tail — a new item was
-    /// appended, or the last item changed (streamed output, a finished
-    /// activity group) — as opposed to an edit somewhere in history (#62).
-    /// Only a tail change counts as new content for the "New messages"
-    /// button; a mid-history edit leaves the reading position and the button
-    /// alone.
+    /// Only a new or updated tail row counts as new content for the
+    /// "New messages" button. A mid-history edit (#62) or a replacement that
+    /// only adds rows at the head (#481) leaves the button alone.
     public static func tailContentChanged<Item: Equatable>(old: [Item], new: [Item]) -> Bool {
-        new.count > old.count || new.last != old.last
+        tailContentChanged(previousTail: old.last, new: new)
+    }
+
+    /// Compare the new tail with a saved tail without keeping the old rows.
+    public static func tailContentChanged<Item: Equatable>(previousTail: Item?, new: [Item]) -> Bool {
+        new.last != previousTail
+    }
+
+    /// Compare the new tail with a saved tail without keeping the old rows,
+    /// stripping position-derived ids from both tails (issue #481).
+    public static func tailContentChanged(previousTail: ConversationItem?, new: [ConversationItem]) -> Bool {
+        new.last?.tailContent != previousTail?.tailContent
     }
 }

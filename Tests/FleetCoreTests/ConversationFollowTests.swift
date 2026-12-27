@@ -313,8 +313,28 @@ import Testing
     #expect(!ConversationFollowState.tailContentChanged(old: a, new: ["ONE", "two", "three"]))
     // Shrinking while keeping the tail (rare): not new content either.
     #expect(!ConversationFollowState.tailContentChanged(old: a, new: ["two", "three"]))
+    // A head-growing replacement keeps the same tail (#481).
+    #expect(!ConversationFollowState.tailContentChanged(old: a, new: ["zero"] + a))
     // Empty to empty: no.
     #expect(!ConversationFollowState.tailContentChanged(old: [String](), new: [String]()))
+}
+
+@Test func tailContentChangeDetectionFromSavedTail() {
+    #expect(ConversationFollowState.tailContentChanged(previousTail: nil, new: ["one"]))
+    #expect(!ConversationFollowState.tailContentChanged(previousTail: "two", new: ["one", "two"]))
+    #expect(!ConversationFollowState.tailContentChanged(previousTail: nil, new: [String]()))
+}
+
+@Test func assistantTailContentChangeDetectionIgnoresRowID() {
+    let timestamp = Date(timeIntervalSinceReferenceDate: 1_000)
+    func assistant(id: String, text: String) -> ConversationItem {
+        .assistant(AssistantMessageItem(id: id, text: text, isFinal: true, timestamp: timestamp))
+    }
+    let old = assistant(id: "assistant-2-text-0", text: "Fake answer")
+    let moved = assistant(id: "assistant-3-text-0", text: "Fake answer")
+    let updated = assistant(id: "assistant-3-text-0", text: "Updated fake answer")
+    #expect(!ConversationFollowState.tailContentChanged(previousTail: old, new: [moved]))
+    #expect(ConversationFollowState.tailContentChanged(previousTail: old, new: [updated]))
 }
 
 // Issue #90: re-anchoring after layout drift. A programmatic

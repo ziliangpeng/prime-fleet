@@ -72,7 +72,7 @@ import Testing
             #expect(retired["labels"] == original["labels"])
             #expect(retired["bots"]?.arrayValue?.map { $0["labels"] } == originalLabels)
 
-            try store.reinstateBot(named: "bot-alpha")
+            try store.reinstateBot(named: "bot-alpha", sessionId: "fake-alpha")
             #expect(try read() == original)
         }
     }

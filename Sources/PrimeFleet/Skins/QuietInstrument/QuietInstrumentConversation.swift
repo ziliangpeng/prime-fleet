@@ -446,7 +446,6 @@ struct QuietInstrumentTranscriptView: View {
     /// Tail snapshot of the previously observed revision (issue #71), plus
     /// the full previous items for the replacement planner (issue #331).
     @State private var previousTailItem: ConversationItem?
-    @State private var previousItemCount = 0
     @State private var previousItems: [ConversationItem] = []
     private let bottomID = "quiet-instrument-bottom-anchor"
 
@@ -474,7 +473,6 @@ struct QuietInstrumentTranscriptView: View {
 
     private func recordTailBaseline() {
         previousTailItem = items.last
-        previousItemCount = items.count
         previousItems = items
     }
 
@@ -642,20 +640,14 @@ struct QuietInstrumentTranscriptView: View {
                     syncTraceFocusState()
                 }
                 .onChange(of: replacementRevision) { _, _ in
-                    // A transcript replacement is decided in one step
-                    // (issue #331): the plan's new pin and whether the tail
-                    // changed, both from the pre-replacement old pair — a
-                    // replacement that appends rows keeps the pin and still
-                    // offers "New messages". No baseline recording here: the
-                    // items revision handler below computes its tail
-                    // comparison against the same old baseline first; an
-                    // identical replacement leaves the baseline equal to the
-                    // items.
+                    // Decide the new pin and tail change from the same
+                    // pre-replacement baseline (#331). Do not record the
+                    // baseline until the items revision handler has compared
+                    // its tail against it; identical replacements need no update.
                     let outcome = TranscriptWindow.replacementOutcome(
                         oldItems: previousItems,
                         newItems: items,
                         previousTailItem: previousTailItem,
-                        previousItemCount: previousItemCount,
                         pinnedStartIndex: window.pinnedStartIndex)
                     window.reanchorPinnedStart(outcome.pinnedStartIndex)
                     if outcome.tailChanged || follow.isFollowing {
@@ -665,7 +657,8 @@ struct QuietInstrumentTranscriptView: View {
                     }
                 }
                 .onChange(of: itemsRevision) { _, _ in
-                    let tailChanged = items.count != previousItemCount || items.last != previousTailItem
+                    // Growing the head alone must not show "New messages" (#481).
+                    let tailChanged = ConversationFollowState.tailContentChanged(previousTail: previousTailItem, new: items)
                     recordTailBaseline()
                     syncTraceFocusState()
                     if tailChanged || follow.isFollowing {

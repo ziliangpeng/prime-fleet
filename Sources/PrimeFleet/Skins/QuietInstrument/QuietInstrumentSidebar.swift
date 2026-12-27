@@ -443,10 +443,12 @@ struct QuietInstrumentSidebarView: View {
 
     private func recoveryRows(entries: [FleetEntry], archived: [SidebarEntry]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(entries, id: \.name) { bot in
+            // Two retired rows may share a name; the durable session ID is
+            // the row's identity (issue #480).
+            ForEach(entries, id: \.sessionId) { bot in
                 footerRow(
                     name: bot.name,
-                    action: { Task { await viewModel.reinstateBot(bot.name) } },
+                    action: { Task { await viewModel.reinstateBot(bot) } },
                     actionTitle: "Reinstate"
                 )
             }

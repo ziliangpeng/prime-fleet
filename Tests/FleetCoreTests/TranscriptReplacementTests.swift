@@ -147,7 +147,6 @@ private func spawnItem(id: String, childId: String) -> ConversationItem {
         oldItems: old,
         newItems: appended,
         previousTailItem: old.last,
-        previousItemCount: old.count,
         pinnedStartIndex: 1
     )
     #expect(outcome.pinnedStartIndex == 1)
@@ -159,7 +158,6 @@ private func spawnItem(id: String, childId: String) -> ConversationItem {
         oldItems: old,
         newItems: old,
         previousTailItem: old.last,
-        previousItemCount: old.count,
         pinnedStartIndex: 1
     )
     #expect(identical.pinnedStartIndex == 1)
@@ -171,11 +169,21 @@ private func spawnItem(id: String, childId: String) -> ConversationItem {
         oldItems: old,
         newItems: [],
         previousTailItem: old.last,
-        previousItemCount: old.count,
         pinnedStartIndex: 1
     )
     #expect(emptied.pinnedStartIndex == nil)
     #expect(emptied.tailChanged)
+}
+
+@Test func headGrowingReplacementDoesNotReportTailChange() {
+    let old = (0..<5).map { userItem(id: "u\($0)", text: "m\($0)", timestamp: ts1 + TimeInterval($0)) }
+    let outcome = TranscriptWindow.replacementOutcome(
+        oldItems: old,
+        newItems: [userItem(id: "u-head", text: "earlier", timestamp: ts1 - 1)] + old,
+        previousTailItem: old.last,
+        pinnedStartIndex: 1
+    )
+    #expect(!outcome.tailChanged)
 }
 
 @Test func plannerKeepsPinnedStartOnAppend() {
@@ -292,6 +300,33 @@ private func replaceSnapshot(
     #expect(model.itemsRevision == loadedRevision)
     #expect(model.transcriptEpoch == 0)
     #expect(model.items.count == 2)
+}
+
+@Test func replaceReportsTailAppendButNotHeadGrowthWithRenumberedRows() {
+    let messages = [
+        userMessage("Fake question", timestamp: "2026-01-01T00:00:01Z"),
+        assistantMessage("Fake answer", timestamp: "2026-01-01T00:00:02Z"),
+    ]
+    var model = ConversationModel()
+    model.load(snapshot: replaceSnapshot(messages: messages))
+    let old = model.items
+
+    let earlier = userMessage("Earlier fake question", timestamp: "2026-01-01T00:00:00Z")
+    let headGrown = [earlier] + messages
+    model.replace(snapshot: replaceSnapshot(messages: headGrown))
+    let new = model.items
+    #expect(new.last?.id != old.last?.id)
+    let headOutcome = TranscriptWindow.replacementOutcome(
+        oldItems: old, newItems: new, previousTailItem: old.last, pinnedStartIndex: nil
+    )
+    #expect(!headOutcome.tailChanged)
+
+    let appended = assistantMessage("Another fake answer", timestamp: "2026-01-01T00:00:03Z")
+    model.replace(snapshot: replaceSnapshot(messages: headGrown + [appended]))
+    let appendOutcome = TranscriptWindow.replacementOutcome(
+        oldItems: new, newItems: model.items, previousTailItem: new.last, pinnedStartIndex: nil
+    )
+    #expect(appendOutcome.tailChanged)
 }
 
 @Test func replaceInstallsNewModelStateOnIdenticalItems() {

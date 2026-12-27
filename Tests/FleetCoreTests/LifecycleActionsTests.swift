@@ -585,7 +585,7 @@ private struct NoopSessionAttacher: SessionAttacher {
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
         let store = FleetStore(url: fleetFile.url)
 
-        try store.reinstateBot(named: "bot-old")
+        try store.reinstateBot(named: "bot-old", sessionId: "fake-session-old")
 
         let entries = try fleetFile.load()
         let old = entries.first { $0.name == "bot-old" }
@@ -593,6 +593,61 @@ private struct NoopSessionAttacher: SessionAttacher {
         #expect(old?.retiredAt == nil)
         let root = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: fleetFile.url))
         #expect(root["bots"]?[2]?["retired"] == nil)
+    }
+
+    @Test func reinstateBotResolvesTheRetiredRowAmongSameNameRows() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fleetFile = writeFleetJSON(dir, payload: #"""
+        {"bots":[
+          {"name":"bot-alpha","sessionId":"fake-session-active","status":"active","extra":"keep me"},
+          {"name":"bot-alpha","sessionId":"fake-session-retired","status":"retired","retired":"2026-01-01T00:00:00Z"}
+        ]}
+        """#)
+        let store = FleetStore(url: fleetFile.url)
+        let original = try Data(contentsOf: fleetFile.url)
+
+        #expect(throws: FleetStoreError.botChanged("bot-alpha")) {
+            try store.reinstateBot(named: "bot-alpha", sessionId: "fake-session-active")
+        }
+        #expect(try Data(contentsOf: fleetFile.url) == original)
+
+        try store.reinstateBot(named: "bot-alpha", sessionId: "fake-session-retired")
+
+        let entries = try fleetFile.load()
+        let reinstated = try #require(entries.first { $0.sessionId == "fake-session-retired" })
+        #expect(reinstated.isActive)
+        #expect(reinstated.retiredAt == nil)
+
+        let before = try JSONDecoder().decode(JSONValue.self, from: original)
+        let after = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: fleetFile.url))
+        #expect(after["bots"]?[1]?["retired"] == nil)
+        let activeBefore = try #require(before["bots"]?[0])
+        let activeAfter = try #require(after["bots"]?[0])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        #expect(try encoder.encode(activeAfter) == encoder.encode(activeBefore))
+    }
+
+    @Test func reinstateBotRejectsAnActiveRowSharingTheRetiredDurableID() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fleetFile = writeFleetJSON(dir, payload: #"""
+        {"bots":[
+          {"name":"bot-alpha","sessionId":"shared-session","status":"active"},
+          {"name":"bot-beta","sessionId":"shared-session","status":"retired","retired":"2026-01-01T00:00:00Z"}
+        ]}
+        """#)
+        let store = FleetStore(url: fleetFile.url)
+        let original = try Data(contentsOf: fleetFile.url)
+
+        // An active row already carrying the retired row's durable ID is a
+        // conflicting identity: reinstatement would mint a duplicate active
+        // ID, so it is refused with the roster untouched (issue #480).
+        #expect(throws: FleetStoreError.botChanged("bot-beta")) {
+            try store.reinstateBot(named: "bot-beta", sessionId: "shared-session")
+        }
+        #expect(try Data(contentsOf: fleetFile.url) == original)
     }
 
     @Test func errorsOnMissingBotAndMissingFile() throws {
@@ -606,7 +661,7 @@ private struct NoopSessionAttacher: SessionAttacher {
 
         let empty = FleetStore(url: dir.appendingPathComponent("fleet/none.json"))
         #expect(throws: FleetStoreError.self) {
-            try empty.reinstateBot(named: "bot-alpha")
+            try empty.reinstateBot(named: "bot-alpha", sessionId: "fake-session-alpha")
         }
     }
 
@@ -891,7 +946,8 @@ private struct NoopSessionAttacher: SessionAttacher {
         #expect(vm.lifecycleError == warning)
 
         // A verified retry of the same bot may clear its own warning.
-        await vm.reinstateBot("bot-alpha")
+        let retired = try #require(vm.retiredBots.first { $0.name == "bot-alpha" })
+        await vm.reinstateBot(retired)
         killer.setFailure(nil)
         vm.requestRetireBot("bot-alpha")
         await vm.confirmRetireBot(vm.pendingRetireBot)
@@ -914,13 +970,36 @@ private struct NoopSessionAttacher: SessionAttacher {
         await vm.confirmRetireBot(vm.pendingRetireBot)
         #expect(!vm.visibleEntries.contains { $0.key == "bot-alpha" })
 
-        await vm.reinstateBot("bot-alpha")
+        let retired = try #require(vm.retiredBots.first { $0.name == "bot-alpha" })
+        await vm.reinstateBot(retired)
 
         #expect(vm.visibleEntries.contains { $0.key == "bot-alpha" })
         #expect(vm.retiredBots.map(\.name) == ["bot-old"])
         let alpha = try fleetFile.load().first { $0.name == "bot-alpha" }
         #expect(alpha?.status == "active")
         #expect(alpha?.retiredAt == nil)
+    }
+
+    @Test func reinstatingAStaleRetiredEntryLeavesTheRosterUntouched() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
+        let vm = makeViewModel(
+            fleetFile: fleetFile, lister: LifecycleSessionLister(sessions: onlineSessions()),
+            killer: FakeSessionKiller(), stateURL: dir.appendingPathComponent("state.json")
+        )
+        defer { vm.stop() }
+        await vm.refreshNow()
+        let staleEntry = try #require(vm.retiredBots.first { $0.name == "bot-old" })
+
+        _ = writeFleetJSON(dir, payload: demoFleetJSON.replacingOccurrences(
+            of: staleEntry.sessionId, with: "fake-session-replacement"
+        ))
+        let changedRoster = try Data(contentsOf: fleetFile.url)
+        await vm.reinstateBot(staleEntry)
+
+        #expect(try Data(contentsOf: fleetFile.url) == changedRoster)
+        #expect(vm.lifecycleError?.contains("reinstatement cancelled") == true)
     }
 
     @Test func confirmingWithNilAfterDismissalRetiresNothing() async throws {

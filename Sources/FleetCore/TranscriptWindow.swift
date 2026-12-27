@@ -110,10 +110,9 @@ extension TranscriptWindow {
     }
 
     /// One decision for a transcript replacement (issue #331): the new
-    /// pinned start from the replacement plan, and whether the tail the user
-    /// last saw changed — both computed from the SAME pre-replacement old
-    /// items and tail baseline, so a replacement that appends rows keeps the
-    /// pin and still reports the tail change that offers "New messages".
+    /// pinned start and whether the tail changed, both computed from the
+    /// pre-replacement baseline. An append keeps the pin and reports a new
+    /// tail; adding rows only at the head does not change the tail (#481).
     public struct TranscriptReplacementOutcome: Equatable, Sendable {
         public let pinnedStartIndex: Int?
         public let tailChanged: Bool
@@ -123,14 +122,13 @@ extension TranscriptWindow {
         oldItems: [ConversationItem],
         newItems: [ConversationItem],
         previousTailItem: ConversationItem?,
-        previousItemCount: Int,
         pinnedStartIndex: Int?
     ) -> TranscriptReplacementOutcome {
         TranscriptReplacementOutcome(
             pinnedStartIndex: replacementPlan(
                 oldItems: oldItems, newItems: newItems, pinnedStartIndex: pinnedStartIndex
             ).pinnedStartIndex,
-            tailChanged: newItems.count != previousItemCount || newItems.last != previousTailItem
+            tailChanged: ConversationFollowState.tailContentChanged(previousTail: previousTailItem, new: newItems)
         )
     }
 

@@ -67,7 +67,8 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
   the daemon.
 - The app never writes session files; all session changes go through the daemon ([Invariants](../invariants.md)). The one roster write is Retire / Reinstate: an atomic `fleet.json` edit that preserves unknown keys and touches only `status` and `retired` of the named bot:
   - Retire sets `status = "retired"` and `retired` to an ISO 8601 timestamp.
-  - Reinstate sets `status = "active"` and removes `retired`.
+  - Reinstate sets `status = "active"` and removes `retired`. It resolves the target row by
+    durable session ID among retired rows; a removed, ambiguous, or replaced entry is left untouched.
 - The writer stages the roster and its separate `fleet.json.prev` backup in the same directory as
   the live roster. At creation, both stages have at most owner read/write mode bits (`0600`) and
   do not inherit an access control list (ACL). The writer reads the live roster's bytes and access
