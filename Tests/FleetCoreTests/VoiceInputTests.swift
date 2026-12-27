@@ -538,15 +538,24 @@ private func tokenHelperConfig(_ command: String) -> VoiceInputConfig {
     }
     let caller = Caller()
     let resolve = Task { try await caller.resolve(tokenHelperConfig(script)) }
+    // The probe yields its thread between hops and stops at a wall-clock
+    // bound: a zero-yield spin between two jobs can monopolize the small
+    // cooperative pools of hosted runners and livelock the whole parallel
+    // suite (observed as a full CI hang). Sleeping between hops keeps the
+    // measurement meaningful (~100 samples over the helper's sleep) while
+    // leaving the pool free.
     let probe = Task { () -> TimeInterval in
         var worst: TimeInterval = 0
-        while !Task.isCancelled {
+        let stopAt = Date().addingTimeInterval(30)
+        while !Task.isCancelled, Date() < stopAt {
             let start = Date()
             await caller.noop()
             worst = max(worst, Date().timeIntervalSince(start))
+            try? await Task.sleep(for: .milliseconds(10))
         }
         return worst
     }
+    defer { probe.cancel() }
     let token = try await resolve.value
     probe.cancel()
     let worstHop = await probe.value
