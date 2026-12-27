@@ -91,16 +91,26 @@ private func waitUntilDelivered(
     #expect(coalescer.framesDelivered == total)
 }
 
-@Test @MainActor func guardedHandoffRequiresEveryBufferedFrameToBeApplied() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor
+func guardedHandoffRequiresEveryBufferedFrameToBeApplied() async throws {
     let recorder = FrameRecorder()
+    let applied = AsyncStream<Void>.makeStream()
+    defer { applied.continuation.finish() }
     let coalescer = DaemonFrameCoalescer { frame in
-        recorder.append([frame.value["n"]?.intValue.map(Int.init) ?? -1])
+        let id = frame.value["n"]?.intValue.map(Int.init) ?? -1
+        recorder.append([id])
+        if id == 2 { applied.continuation.yield(()) }
     }
     coalescer.flushBudget = 0 // One frame per round, without sleeping.
     coalescer.enqueue(numberedFrame(1))
     coalescer.enqueue(numberedFrame(2))
     #expect(!coalescer.handoffIfDrained { true })
-    try await waitForAttachmentFixture { recorder.delivered.count == 2 }
+
+    // The test and delivery share the main actor: resuming means the second
+    // frame was applied and its synchronous flush has returned.
+    var completions = applied.stream.makeAsyncIterator()
+    try #require(await completions.next() != nil)
+    #expect(recorder.delivered == [1, 2])
     #expect(coalescer.flushRounds == 2)
     #expect(coalescer.handoffIfDrained { true })
 }
