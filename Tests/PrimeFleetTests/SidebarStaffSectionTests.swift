@@ -1,0 +1,259 @@
+import AppKit
+import FleetCore
+import SwiftUI
+import Testing
+@testable import PrimeFleet
+
+// The Staff section heading above the fixed-bot rows (issue #362, requirements/ui/sidebar.md §2).
+
+private func makeTempDir(_ prefix: String) -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
+    let url = dir.appendingPathComponent("fleet/fleet.json")
+    try! FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    let payload = "{\"version\": 1, \"bots\": [\(botsJSON)]}"
+    try! Data(payload.utf8).write(to: url)
+    return FleetFile(url: url)
+}
+
+private func isoDate(_ raw: String) -> Date {
+    ISO8601DateFormatter().date(from: raw)!
+}
+
+private final class StaticSessionLister: SessionLister, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [DaemonSessionInfo]
+
+    init(sessions: [DaemonSessionInfo]) {
+        self.sessions = sessions
+    }
+
+    func listSessions() async throws -> [DaemonSessionInfo] {
+        lock.withLock { sessions }
+    }
+}
+
+private struct NoopSender: SessionSender {
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {}
+    func openSavedSession(sessionPath: String) async throws -> String { "" }
+}
+
+private struct NoopAttachedHandle: AttachedSessionHandle {
+    func startDeliveringEvents() {}
+    func detach() async {}
+}
+
+private struct NoopAttacher: SessionAttacher {
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        AttachResult(
+            snapshot: DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: nil, snapshot: .object([:]), messages: [], lastEventSequence: 0, lastEventGeneration: "g0", chunkCount: 0),
+            handle: NoopAttachedHandle()
+        )
+    }
+}
+
+@Suite @MainActor struct SidebarStaffSectionTests {
+    /// One static text found in the rendered accessibility tree, with its frame.
+    private struct RenderedText {
+        let value: String
+        let frame: CGRect
+    }
+
+    @Test func staffHeaderLabelsFixedRowsAbovePinnedSessionsAndRecent() async throws {
+        let vm = try await makeViewModel(fixedBotNames: ["bot-beta", "bot-alpha"])
+        defer { vm.stop() }
+        let texts = try renderedStaticTexts(of: vm)
+
+        let staff = try uniqueText("Staff", in: texts)
+        let pinned = try uniqueText("Pinned", in: texts)
+        let sessions = try uniqueText("Sessions", in: texts)
+        let recent = try uniqueText("Recent", in: texts)
+
+        // Screen coordinates grow upward: the Staff header sits above the
+        // fixed rows, which sit above Pinned, Sessions, and Recent.
+        #expect(staff.frame.minY > pinned.frame.maxY)
+        #expect(pinned.frame.minY > sessions.frame.maxY)
+        #expect(sessions.frame.minY > recent.frame.maxY)
+
+        // The fixed rows keep the preference's order between Staff and Pinned.
+        let beta = try uniqueText("bot-beta", in: texts)
+        let alpha = try uniqueText("bot-alpha", in: texts)
+        #expect(staff.frame.minY > beta.frame.maxY)
+        #expect(beta.frame.minY > alpha.frame.maxY)
+        #expect(alpha.frame.minY > pinned.frame.maxY)
+    }
+
+    @Test func staffHeaderIsExactlyOnePassiveLabel() async throws {
+        let vm = try await makeViewModel(fixedBotNames: ["bot-beta"])
+        defer { vm.stop() }
+        let (texts, buttons) = try renderedTextsAndButtons(of: vm)
+
+        // Exactly one static text, spelled exactly "Staff" (the header helper's
+        // plain title, same style as Sessions / Recent).
+        #expect(texts.filter { $0.value == "Staff" }.count == 1)
+        // Passive header: no button carries the Staff label or value.
+        let buttonTexts = buttons.flatMap { [$0.label, $0.value] }
+        #expect(!buttonTexts.contains("Staff"))
+    }
+
+    @Test func staffHeaderStaysAbsentWithoutFixedRowsWhileOtherSectionsRender() async throws {
+        let vm = try await makeViewModel(fixedBotNames: [])
+        defer { vm.stop() }
+        let texts = try renderedStaticTexts(of: vm)
+
+        #expect(!texts.contains { $0.value == "Staff" })
+        _ = try uniqueText("Pinned", in: texts)
+        _ = try uniqueText("Sessions", in: texts)
+        _ = try uniqueText("Recent", in: texts)
+        _ = try uniqueText("bot-pinned", in: texts)
+        _ = try uniqueText("plain session", in: texts)
+    }
+
+    // MARK: - Fixtures
+
+    /// A Bots-tab view model with two fixed bots, one pinned bot, one session
+    /// opted into Bots, and one ordinary session row.
+    private func makeViewModel(fixedBotNames: [String]) async throws -> FleetViewModel {
+        let dir = makeTempDir("pf-staff-section")
+        let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
+            {"name": "bot-beta", "sessionId": "s-beta", "status": "active"},
+            {"name": "bot-pinned", "sessionId": "s-pinned", "status": "active"}
+        """#)
+        let time = isoDate("2026-01-01T00:00:00Z")
+        let lister = StaticSessionLister(sessions: [
+            DaemonSessionInfo(activeSessionId: "w-alpha", sessionId: "s-alpha", hasLiveWorker: true, lastActivityAt: time),
+            DaemonSessionInfo(activeSessionId: "w-plain", sessionId: "s-plain", name: "plain session", hasLiveWorker: true),
+        ])
+        let store = StateStore(url: dir.appendingPathComponent("state.json"))
+        var state = AppState(pinned: ["bot-pinned"])
+        state.botsSessions = ["s-plain"]
+        try store.save(state)
+        let vm = FleetViewModel(
+            store: store,
+            rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+            attacher: NoopAttacher(),
+            sender: NoopSender(),
+            now: { time },
+            sleep: { _ in throw CancellationError() },
+            fixedBotNames: fixedBotNames
+        )
+        #expect(await vm.refreshNow().failure == nil)
+        #expect(vm.fixedEntries.count == fixedBotNames.count)
+        return vm
+    }
+
+    /// The sidebar rendered through a window focus host, so the view gets a
+    /// real `FocusState` binding like `MainWindowView` provides.
+    private struct SidebarFocusHost: View {
+        let makeContext: (FocusState<AppFocusTarget?>.Binding) -> SkinRootContext
+        @FocusState private var appFocus: AppFocusTarget?
+
+        var body: some View {
+            QuietInstrumentSidebarView(context: makeContext($appFocus))
+                .frame(width: 240, height: 640)
+        }
+    }
+
+    private func renderSidebar(_ viewModel: FleetViewModel) throws -> NSHostingView<SidebarFocusHost> {
+        let commandKeyMonitor = CommandKeyMonitor()
+        let newSessionFlow = NewSessionFlow()
+        let rebirthDialog = RebirthDialog()
+        let focusState = WindowFocusState()
+        let voiceClipPlayer = VoiceClipPlayer()
+        let host = NSHostingView(rootView: SidebarFocusHost { binding in
+            SkinRootContext(
+                viewModel: viewModel,
+                newSessionFlow: newSessionFlow,
+                rebirthDialog: rebirthDialog,
+                showRebirthConfirmation: {},
+                commandKeyMonitor: commandKeyMonitor,
+                voiceClipPlayer: voiceClipPlayer,
+                focusState: focusState,
+                appFocus: binding
+            )
+        })
+        let window = NSWindow(
+            contentRect: CGRect(origin: .zero, size: CGSize(width: 240, height: 640)),
+            styleMask: [.titled], backing: .buffered, defer: true
+        )
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        commandKeyMonitor.stop()
+        return host
+    }
+
+    private func renderedStaticTexts(of viewModel: FleetViewModel) throws -> [RenderedText] {
+        try renderedTextsAndButtons(of: viewModel).texts
+    }
+
+    /// Collects the accessibility tree once: every static text with its frame,
+    /// and every button's label / value (for passivity checks).
+    private func renderedTextsAndButtons(of viewModel: FleetViewModel) throws
+        -> (texts: [RenderedText], buttons: [(label: String?, value: String?)]) {
+        let app = NSApplication.shared
+        // Enable the accessibility tree for this test process without VoiceOver
+        // or a visible window (same trick as SidebarAccessibilityTests).
+        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let priorEnhancedUI = app.accessibilityAttributeValue(enhancedUI) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhancedUI)
+        defer { app.accessibilitySetValue(priorEnhancedUI, forAttribute: enhancedUI) }
+
+        let host = try renderSidebar(viewModel)
+        var texts: [RenderedText] = []
+        var buttons: [(label: String?, value: String?)] = []
+        for node in accessibilityNodes(in: host) {
+            let role = accessibilityObject(node, "accessibilityRole") as? String
+            let label = accessibilityObject(node, "accessibilityLabel") as? String
+            let value = accessibilityObject(node, "accessibilityValue") as? String
+            if role == NSAccessibility.Role.staticText.rawValue, let value {
+                texts.append(RenderedText(value: value, frame: accessibilityFrame(node)))
+            } else if role == NSAccessibility.Role.button.rawValue {
+                buttons.append((label, value))
+            }
+        }
+        return (texts, buttons)
+    }
+
+    private func uniqueText(_ value: String, in texts: [RenderedText]) throws -> RenderedText {
+        try #require(texts.filter { $0.value == value }.count == 1)
+        return try #require(texts.first { $0.value == value })
+    }
+
+    // SwiftUI's accessibility nodes respond to these selectors without
+    // conforming to NSAccessibilityProtocol (SidebarAccessibilityTests).
+    private func accessibilityNodes(in node: NSObject) -> [NSObject] {
+        let children = accessibilityObject(node, "accessibilityChildren") as? [NSObject] ?? []
+        return [node] + children.flatMap { accessibilityNodes(in: $0) }
+    }
+
+    private func accessibilityObject(_ node: NSObject, _ name: String) -> AnyObject? {
+        let selector = NSSelectorFromString(name)
+        guard node.responds(to: selector) else { return nil }
+        return node.perform(selector)?.takeUnretainedValue()
+    }
+
+    /// The node's frame in screen coordinates (non-flipped: y grows upward).
+    /// Struct-returning selectors cannot go through `perform`, so call the
+    /// resolved IMP directly (same bit-cast approach as `accessibilityBool`
+    /// in SidebarAccessibilityTests).
+    private func accessibilityFrame(_ node: NSObject) -> CGRect {
+        let selector = NSSelectorFromString("accessibilityFrame")
+        guard node.responds(to: selector) else { return .zero }
+        typealias Method = @convention(c) (AnyObject, Selector) -> CGRect
+        return unsafeBitCast(node.method(for: selector), to: Method.self)(node, selector)
+    }
+}

@@ -129,6 +129,9 @@ struct QuietInstrumentSidebarView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         TimelineView(.periodic(from: .now, by: 30)) { timeline in
                             VStack(alignment: .leading, spacing: 0) {
+                                if !viewModel.fixedEntries.isEmpty {
+                                    sectionHeader("Staff")
+                                }
                                 ForEach(viewModel.fixedEntries, id: \.listID) { entry in
                                     row(entry, now: timeline.date)
                                 }

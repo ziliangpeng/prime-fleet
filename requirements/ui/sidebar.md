@@ -25,7 +25,8 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 +-------------------------------------------+
 | [◧]  [ B | S | L | C ]  [+]              |  Header (each tab shows y/g/t)
 +-------------------------------------------+
-|   row ...                                 |  Fixed bots (Bots only, no heading)
+| STAFF                                     |  Staff section (Bots only, shown when non-empty)
+|   row ...                                 |  Fixed bots (local fixed-bot preference)
 +-------------------------------------------+
 | PINNED                              [🔒]  |  Pinned section (shown when non-empty)
 |   row ...                                 |
@@ -48,7 +49,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 - **Per-tab counts (`yellow / green / total`)**: every tab displays its idle-unread count (yellow/amber), working count (green), and total visible row count (all displayed sections, excluding retired/archived rows), independent of which tab is currently selected. Counts follow the row state precedence in [Rows](sidebar/rows.md): working (green) takes precedence over unread (yellow).
 - **Tooltips and accessibility**: each tab's tooltip and accessibility label expose its full name (`Bots`, `Sessions`, `Long Running`, `Cron`) and unread / running / total count breakdown.
 - **Empty tabs stay available**: all four tabs (including **L** and **C**) remain visible and selectable even when they have zero rows; an empty tab shows its empty message alongside any recovery footer ([Lifecycle actions](sidebar/lifecycle-actions.md)) and preserves sidebar keyboard focus for `Left` / `Right` stepping ([Keyboard](keyboard.md)).
-- **Fixed bots** (Bots only): active native Bots rows matching the [local fixed-bot preference](../system/persistence.md#local-app-preferences), in its order, above the regular sections. Use ordinary rows without a section heading, Pinned wash, or extra focus stop. A matching offline bot is a normal row. Missing matches leave no space; omit the block when it has no rows.
+- **Fixed bots** (Bots only): active native Bots rows matching the [local fixed-bot preference](../system/persistence.md#local-app-preferences), in its order, above the regular sections, under a passive `Staff` section heading in the same style as the Sessions / Recent headers (no button). The heading and the block appear only in the Bots tab and only when the block has at least one row; missing matches leave no space. The rows stay ordinary rows without Pinned wash or an extra focus stop, and are never pinnable. A matching offline bot is a normal row.
 - **Pinned section**: shows native rows pinned by the user, in the active tab's current Pinned mode. The section is absent when empty. The header shows a small, inline, plain button next to the Pinned label if and only if the active tab has at least two visible pinned rows. The button gives hover feedback.
   - **Locked** (`lock`): “Pinned order locked. Unlock to sort by last activity.”
   - **Unlocked** (`lock.open`): “Pinned order unlocked. Lock to keep the current order.”
