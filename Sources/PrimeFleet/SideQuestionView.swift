@@ -132,9 +132,9 @@ struct SideQuestionInlineCard: View {
                 .padding(8)
                 Divider()
                 ViewThatFits(in: .vertical) {
-                    SideQuestionTurns(turns: thread.turns)
+                    SideQuestionTurns(turns: thread.turns, stopError: thread.stopRequestError)
                     ScrollView {
-                        SideQuestionTurns(turns: thread.turns)
+                        SideQuestionTurns(turns: thread.turns, stopError: thread.stopRequestError)
                     }
                     .defaultScrollAnchor(.bottom)
                 }
@@ -240,7 +240,7 @@ private struct SideQuestionPanel: View {
                 .padding(.bottom, 6)
             Divider()
             ScrollView {
-                SideQuestionTurns(turns: viewModel.sideQuestions.turns)
+                SideQuestionTurns(turns: viewModel.sideQuestions.turns, stopError: viewModel.sideQuestions.stopRequestError)
             }
             .defaultScrollAnchor(.bottom)
             .frame(maxHeight: .infinity)
@@ -305,6 +305,7 @@ private struct SideQuestionActions: View {
 
 private struct SideQuestionTurns: View {
     let turns: [SideQuestionTurn]
+    let stopError: String?
     @Environment(\.transcriptWorkingDirectory) private var workingDirectory
 
     var body: some View {
@@ -352,6 +353,11 @@ private struct SideQuestionTurns: View {
                             .foregroundStyle(.red)
                     }
                 }
+            }
+            if turns.last?.status == .running, let stopError {
+                Text("Stop failed: \(stopError). The side question is still running.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

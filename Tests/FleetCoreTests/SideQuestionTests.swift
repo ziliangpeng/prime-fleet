@@ -9,19 +9,30 @@ private func makeSideQuestionTestDirectory() throws -> URL {
 }
 
 @MainActor
-private func waitForSideQuestion(_ predicate: () -> Bool) async -> Bool {
+private func waitForSideQuestion(_ predicate: @MainActor () async -> Bool) async -> Bool {
     let clock = ContinuousClock()
     let deadline = clock.now + .seconds(2)
-    while !predicate(), clock.now < deadline {
+    while !(await predicate()), clock.now < deadline {
         try? await Task.sleep(for: .milliseconds(5))
     }
-    return predicate()
+    return await predicate()
 }
 
 private final class SideQuestionSocket: FakeSocketDaemon, @unchecked Sendable {
     private var requested: (sessionId: String, runId: String, question: String)?
+    private let deferStartAndRefuseFirstAbort: Bool
+    private var refusedAbort = false
+    private let lock = NSLock()
+    private var receivedStart = false
+    let startReplyRelease = DispatchSemaphore(value: 0)
+    let laterAnswerRelease = DispatchSemaphore(value: 0)
 
-    init() throws { try super.init(pathPrefix: "pf-btw") }
+    var hasReceivedStart: Bool { lock.withLock { receivedStart } }
+
+    init(deferStartAndRefuseFirstAbort: Bool = false) throws {
+        self.deferStartAndRefuseFirstAbort = deferStartAndRefuseFirstAbort
+        try super.init(pathPrefix: "pf-btw")
+    }
 
     override func helloLine() -> String {
         #"{"type":"daemon_hello","protocol":{"name":"prime-agent.daemon","version":9},"serverCapabilities":["chunked_snapshot","side_question_transcript"]}"# + "\n"
@@ -49,12 +60,24 @@ private final class SideQuestionSocket: FakeSocketDaemon, @unchecked Sendable {
             event(sessionId: "live-beta", runId: runId, answer: "Wrong session", status: "complete")
             event(sessionId: sessionId, runId: "different-run", answer: "Wrong run", status: "complete")
             event(sessionId: sessionId, runId: runId, answer: "Fake partial answer", status: "running")
+            if deferStartAndRefuseFirstAbort {
+                lock.withLock { receivedStart = true }
+                guard startReplyRelease.wait(timeout: .now() + 10) == .success else { return }
+            }
             reply()
         case "abort_side_question":
             guard let requested,
                   requested.sessionId == command["activeSessionId"]?.stringValue,
                   requested.runId == command["sideQuestionId"]?.stringValue,
                   requested.question == "Fake question" else { return reply(success: false) }
+            if deferStartAndRefuseFirstAbort, !refusedAbort {
+                refusedAbort = true
+                reply(success: false)
+                if laterAnswerRelease.wait(timeout: .now() + 10) == .success {
+                    event(sessionId: requested.sessionId, runId: requested.runId, answer: "Fake later answer", status: "running")
+                }
+                return
+            }
             event(sessionId: requested.sessionId, runId: requested.runId, answer: "Fake partial answer", status: "cancelled")
             reply()
         default:
@@ -78,6 +101,45 @@ private final class SideQuestionSocket: FakeSocketDaemon, @unchecked Sendable {
     #expect(try await stream.next() == nil)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor
+func deferredSideQuestionAbortFailurePreservesTheDaemonStreamAndAllowsRetry() async throws {
+    let server = try SideQuestionSocket(deferStartAndRefuseFirstAbort: true)
+    defer {
+        server.startReplyRelease.signal()
+        server.laterAnswerRelease.signal()
+        server.stop()
+    }
+    // Generous timeouts: hosted CI runners can stretch the gated handoff far
+    // beyond local times, and the daemon drops the reply when its gate expires.
+    let sender = DaemonSessionSender(socketPath: server.socketPath, handshakeTimeout: 2, requestTimeout: 10)
+    let start = Task {
+        try await sender.startSideQuestion(activeSessionId: "live-alpha", sideQuestionId: "fake-run",
+                                           question: "Fake question", previousTurns: [])
+    }
+    defer { start.cancel() }
+    try #require(await waitForSideQuestion { server.hasReceivedStart })
+
+    // The daemon cannot acknowledge Start until this pre-ACK stop returns.
+    try await sender.abortSideQuestion(activeSessionId: "live-alpha", sideQuestionId: "fake-run")
+    server.startReplyRelease.signal()
+    let events = try await start.value
+    var stream = events.makeAsyncIterator()
+    #expect(try await stream.next()?.answer == "Fake partial answer")
+    let notice = try #require(try await stream.next())
+    #expect(notice.id == "fake-run")
+    #expect(notice.status == .running)
+    #expect(notice.answer.isEmpty)
+    #expect(notice.errorMessage != nil)
+
+    server.laterAnswerRelease.signal()
+    let later = try #require(try await stream.next())
+    #expect(later.status == .running)
+    #expect(later.answer == "Fake later answer")
+    try await sender.abortSideQuestion(activeSessionId: "live-alpha", sideQuestionId: "fake-run")
+    #expect(try await stream.next()?.status == .cancelled)
+    #expect(try await stream.next() == nil)
+}
+
 private actor SideQuestionTestSender: SessionSender {
     struct Start: Sendable {
         let sessionId: String
@@ -89,7 +151,17 @@ private actor SideQuestionTestSender: SessionSender {
     private(set) var starts: [Start] = []
     private(set) var aborts: [String] = []
     private(set) var mainMessages: [String] = []
+    private var abortError: Error?
+    private var nextAbortGate: AsyncStream<Void>?
     private var streams: [String: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation] = [:]
+
+    func setAbortError(_ error: Error?) {
+        abortError = error
+    }
+
+    func holdNextAbort(until gate: AsyncStream<Void>) {
+        nextAbortGate = gate
+    }
 
     func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
                            previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
@@ -101,6 +173,11 @@ private actor SideQuestionTestSender: SessionSender {
 
     func abortSideQuestion(activeSessionId: String, sideQuestionId: String) async throws {
         aborts.append(sideQuestionId)
+        if let gate = nextAbortGate {
+            nextAbortGate = nil
+            for await _ in gate {}
+        }
+        if let abortError { throw abortError }
         emit(runId: sideQuestionId, answer: "", status: .cancelled)
     }
 
@@ -580,4 +657,189 @@ private struct ProvisionalSideQuestionCreator: SessionCreator {
     }
     #expect(await sender.aborts == [secondId])
     #expect(vm.sideQuestions.turns.last?.status == .cancelled)
+}
+
+private struct FakeStopFailure: Error {}
+
+@Test @MainActor func sideQuestionFailedStopKeepsTheRunLiveAndShowsLaterOutput() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(),
+                                      sender: sender, withVoiceInput: false, attacher: EmptyTranscriptAttacher())
+    defer { vm.stop() }
+    try #require(await waitForSideQuestion { vm.connectionState == .attached })
+    await vm.submitSideQuestion("A fake side question")
+    let runId = try #require(vm.sideQuestions.activeRunId)
+    await sender.emit(runId: runId, answer: "Fake partial answer", status: .running)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.answer == "Fake partial answer" })
+
+    // The stop request fails; the run must stay live and show the failure.
+    await sender.setAbortError(FakeStopFailure())
+    await vm.abortSideQuestion()
+    #expect(await sender.aborts == [runId])
+    #expect(vm.sideQuestions.turns.last?.status == .running)
+    #expect(vm.sideQuestions.isRunning)
+    #expect(vm.sideQuestions.stopRequestError != nil)
+
+    // Later output from the still-running question still applies.
+    await sender.emit(runId: runId, answer: "Fake later answer", status: .running)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.answer == "Fake later answer" })
+    #expect(vm.sideQuestions.turns.last?.status == .running)
+
+    // A terminal event settles the turn and clears the stop-request error.
+    await sender.emit(runId: runId, answer: "Fake final answer", status: .complete)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.status == .complete })
+    #expect(vm.sideQuestions.turns.last?.answer == "Fake final answer")
+    #expect(vm.sideQuestions.stopRequestError == nil)
+}
+
+@Test @MainActor func sideQuestionFailedStopCanBeRetried() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(),
+                                      sender: sender, withVoiceInput: false, attacher: EmptyTranscriptAttacher())
+    defer { vm.stop() }
+    try #require(await waitForSideQuestion { vm.connectionState == .attached })
+    await vm.submitSideQuestion("A fake side question")
+    let runId = try #require(vm.sideQuestions.activeRunId)
+    await sender.emit(runId: runId, answer: "Fake partial answer", status: .running)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.answer == "Fake partial answer" })
+
+    await sender.setAbortError(FakeStopFailure())
+    await vm.abortSideQuestion()
+    #expect(await sender.aborts == [runId])
+    #expect(vm.sideQuestions.isRunning)
+
+    // A later stop attempt succeeds and cancels the run.
+    await sender.setAbortError(nil)
+    await vm.abortSideQuestion()
+    #expect(await sender.aborts == [runId, runId])
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.status == .cancelled })
+    #expect(!vm.sideQuestions.isRunning)
+    #expect(vm.sideQuestions.stopRequestError == nil)
+}
+
+@Test @MainActor func lateSideQuestionStopFailureDoesNotAffectTheNewRunAfterClear() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(),
+                                      sender: sender, withVoiceInput: false, attacher: EmptyTranscriptAttacher())
+    defer { vm.stop() }
+    try #require(await waitForSideQuestion { vm.connectionState == .attached })
+    await vm.submitSideQuestion("Fake question A")
+    let first = try #require(vm.sideQuestions.activeRunId)
+    await sender.emit(runId: first, answer: "Fake partial answer", status: .running)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.answer == "Fake partial answer" })
+
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    await sender.holdNextAbort(until: gate.stream)
+    let stop = Task { await vm.abortSideQuestion() }
+    try #require(await waitForSideQuestion { await sender.aborts == [first] })
+
+    // Refuse Clear's best-effort abort too, leaving A's stream open.
+    await sender.setAbortError(FakeStopFailure())
+    await vm.clearSideQuestions()
+    await vm.submitSideQuestion("Fake question B")
+    let second = try #require(vm.sideQuestions.activeRunId)
+    #expect(first != second)
+    gate.continuation.finish()
+    await stop.value
+    #expect(vm.sideQuestions.turns == [.init(id: second, question: "Fake question B", status: .running)])
+    #expect(vm.sideQuestions.stopRequestError == nil)
+
+    // A's later stream failure is also stale; it cannot clear B's own notice.
+    await vm.abortSideQuestion()
+    let secondError = try #require(vm.sideQuestions.stopRequestError)
+    await sender.closeStream(runId: first)
+    #expect(!(await waitForSideQuestion { vm.sideQuestions.stopRequestError != secondError }))
+    #expect(vm.sideQuestions.activeRunId == second)
+    #expect(vm.sideQuestions.turns.last?.status == .running)
+    await sender.emit(runId: second, answer: "Fake final answer", status: .complete)
+}
+
+@Test @MainActor func pendingSideQuestionStopFailureFollowsTheRunAcrossProvisionalRekey() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let liveID = "fake-provisional-live"
+    let durableID = "fake-confirmed-session"
+    let lister = FakeVoiceLister()
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(
+        dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(), sender: sender,
+        withVoiceInput: false, attacher: EmptyTranscriptAttacher(), lister: lister,
+        creator: ProvisionalSideQuestionCreator(liveID: liveID)
+    )
+    defer { vm.stop() }
+    try #require(await vm.createSession(cwd: dir.path, modelSpec: nil))
+    #expect(vm.selectedEntry?.sessionId == liveID)
+    await vm.submitSideQuestion("A fake side question")
+    let runId = try #require(vm.sideQuestions.activeRunId)
+
+    let gate = AsyncStream<Void>.makeStream()
+    defer { gate.continuation.finish() }
+    await sender.holdNextAbort(until: gate.stream)
+    let stop = Task { await vm.abortSideQuestion() }
+    try #require(await waitForSideQuestion { await sender.aborts == [runId] })
+
+    lister.setSessions([DaemonSessionInfo(activeSessionId: liveID, sessionId: durableID, hasLiveWorker: true)])
+    await vm.refreshNow()
+    #expect(vm.selectedKey == durableID)
+    #expect(vm.sideQuestions.activeRunId == runId)
+    await sender.setAbortError(FakeStopFailure())
+    gate.continuation.finish()
+    await stop.value
+    #expect(vm.sideQuestions.activeRunId == runId)
+    #expect(vm.sideQuestions.turns.last?.status == .running)
+    #expect(vm.sideQuestions.stopRequestError != nil)
+    await sender.emit(runId: runId, answer: "Fake final answer", status: .complete)
+}
+
+@Test @MainActor func deferredSideQuestionStopNoticePreservesTheAnswerUntilSettlement() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(),
+                                      sender: sender, withVoiceInput: false, attacher: EmptyTranscriptAttacher())
+    defer { vm.stop() }
+    try #require(await waitForSideQuestion { vm.connectionState == .attached })
+    await vm.submitSideQuestion("A fake side question")
+    let runId = try #require(vm.sideQuestions.activeRunId)
+    let answer = "Fake partial answer"
+    await sender.emit(runId: runId, answer: answer, status: .running)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.answer == answer })
+    let running = try #require(vm.sideQuestions.turns.last)
+    #expect(running.status == .running)
+
+    let notice = "Fake stop failure"
+    await sender.emit(runId: runId, answer: "", status: .running, errorMessage: notice)
+    try #require(await waitForSideQuestion { vm.sideQuestions.stopRequestError == notice })
+    #expect(vm.sideQuestions.turns.last == running)
+    #expect(vm.sideQuestions.activeRunId == runId)
+    await sender.emit(runId: runId, answer: "Fake final answer", status: .complete)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.status == .complete })
+    #expect(vm.sideQuestions.stopRequestError == nil)
+}
+
+@Test @MainActor func sideQuestionSuccessfulStopCancelsCleanly() async throws {
+    let dir = try makeSideQuestionTestDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let sender = SideQuestionTestSender()
+    let vm = await makeVoiceViewModel(dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(),
+                                      sender: sender, withVoiceInput: false, attacher: EmptyTranscriptAttacher())
+    defer { vm.stop() }
+    try #require(await waitForSideQuestion { vm.connectionState == .attached })
+    await vm.submitSideQuestion("A fake side question")
+    let runId = try #require(vm.sideQuestions.activeRunId)
+    await sender.emit(runId: runId, answer: "Fake partial answer", status: .running)
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.answer == "Fake partial answer" })
+
+    await vm.abortSideQuestion()
+    #expect(await sender.aborts == [runId])
+    try #require(await waitForSideQuestion { vm.sideQuestions.turns.last?.status == .cancelled })
+    #expect(!vm.sideQuestions.isRunning)
+    #expect(vm.sideQuestions.stopRequestError == nil)
 }
