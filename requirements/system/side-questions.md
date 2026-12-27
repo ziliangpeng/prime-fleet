@@ -57,13 +57,14 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   the app independently records a `running` broadcast as side-question work on the attached
   session, scoped to live ID, run and durable store when known. A matching `running` broadcast
   can add a veto while the foreground attachment generation is still current, even if that route
-  can no longer settle work. Main-stream side-question frames must include string `question` and
-  `answer` fields, which the daemon sends. A matching terminal from either stream settles both
-  forms of evidence, but main-stream settlement requires a valid route. Broadcasts carry no
-  worker instance, even for a local run's main-stream echo. That echo can retain a veto through
-  a same-live-ID relaunch even when an instance-stamped local ACK marker can be retired. An
-  inferred local instance is used only
-  for list-based stop proof, not to split settlement of one run. This evidence is
+  can no longer settle work. Without a valid route it only records work not already observed on
+  a compatible route; it cannot take ownership or end another listener's coverage. Main-stream
+  side-question frames must include string `question` and `answer` fields, which the daemon
+  sends. A matching terminal from either stream settles both forms of evidence, but main-stream
+  settlement requires a valid route. Broadcasts carry no worker instance, even for a local run's
+  main-stream echo. That echo can retain a veto through a same-live-ID relaunch even when an
+  instance-stamped local ACK marker can be retired. An inferred local instance is used only for
+  list-based stop proof, not to split settlement of one run. This evidence is
   independent of the dedicated side stream, the local thread, and thread visibility, and never
   projects another client's thread into the side panel, transcript, or main working status.
 - Run evidence outlives local failures. Clearing thread history, an abort error, or a dropped or
@@ -98,7 +99,7 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   accepts only `complete`, `cancelled`, or `error` for the same live ID and a nonempty recorded
   run ID. Durable IDs from the frame, listener, and recorded run must not conflict. It settles only
   the captured local run or attached evidence still owned by that subscription: a newer
-  subscription's observation of the same run takes precedence even when it learns a previously
+  subscription with a valid route takes ownership of the same run even when it learns a previously
   unknown durable ID. The listener does not discover runs, project conversation or side-thread
   content, or authorize a send. A terminal may remove a veto; normal send guards still apply.
   A route invalidated before navigation is not retained. On socket loss, the app processes frames

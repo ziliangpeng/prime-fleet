@@ -2706,22 +2706,27 @@ public final class FleetViewModel {
 
     private func observeAttachedSideQuestion(_ frame: DaemonEventFrame, generation: UInt64) {
         guard tracksSideQuestionWork, let event = frame.sideQuestionTurn, !event.id.isEmpty else { return }
+        let settlementRoute = rootAttachment?.generation == generation ? rootAttachment?.sideQuestionRoute : nil
         if event.status == .running {
-            guard let route = rootSideQuestionObservationRoute,
+            guard let route = settlementRoute ?? rootSideQuestionObservationRoute,
                   let evidence = Self.sideQuestionEvidence(frame, route: route) else { return }
-            observeRunningSideQuestion(event.id, identity: evidence, generation: generation)
+            observeRunningSideQuestion(event.id, identity: evidence, generation: generation,
+                                       transfersOwnership: settlementRoute != nil)
         } else {
-            guard let attachment = rootAttachment, attachment.generation == generation,
-                  let route = attachment.sideQuestionRoute,
-                  let evidence = Self.sideQuestionEvidence(frame, route: route) else { return }
+            guard let settlementRoute,
+                  let evidence = Self.sideQuestionEvidence(frame, route: settlementRoute) else { return }
             settleSideQuestionWork(runID: event.id, identity: evidence)
         }
     }
 
-    private func observeRunningSideQuestion(_ runID: String, identity: LocalWorkIdentity, generation: UInt64) {
+    private func observeRunningSideQuestion(
+        _ runID: String, identity: LocalWorkIdentity, generation: UInt64, transfersOwnership: Bool
+    ) {
         let compatible = attachedSideQuestionRuns.keys.filter {
             $0.runID == runID && Self.sameSideQuestionRoute($0.identity, identity)
         }
+        // A socket that cannot settle a run must not take it away from one that can.
+        guard transfersOwnership || compatible.isEmpty else { return }
         let stores = Set(compatible.compactMap(\.identity.durableID))
         // Preserve a known store on an unidentified echo, but do not join
         // observations from two conflicting known stores via an unknown ID.
@@ -2736,7 +2741,7 @@ public final class FleetViewModel {
         attachedSideQuestionRuns[key] = AttachedSideQuestionObservation(
             worker: ObservedWorker(route, instanceID: nil), generation: generation
         )
-        pruneRetainedSideQuestionAttachments()
+        if transfersOwnership { pruneRetainedSideQuestionAttachments() }
     }
 
     private static func sideQuestionEvidence(_ frame: DaemonEventFrame, route: LocalWorkIdentity) -> LocalWorkIdentity? {

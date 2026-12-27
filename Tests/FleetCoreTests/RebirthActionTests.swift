@@ -1202,6 +1202,49 @@ import Testing
         #expect(old.detachCount == 1 && newer.detachCount == 1 && revisit.detachCount == 1)
     }
 
+    @Test func observationOnlyRunningDoesNotPruneValidRetainedListener() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let retained = try #require(await rig.attacher.handles.last)
+        let retainedFrames = try #require(rig.vm.rootFrameCoalescer)
+        let runID = "fake-run-with-retained-listener"
+        let running = sideQuestionFrame("running", runID: runID, liveID: "live-alpha")
+        let terminal = sideQuestionFrame("complete", runID: runID, liveID: "live-alpha")
+        try await deliverBTW([running], to: retained.event, through: retainedFrames)
+        #expect(rig.vm.stageRebirth() == nil)
+
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.conversation.activeSessionId == "live-beta" && rig.vm.connectionState == .attached }
+        #expect(retained.detachCount == 0)
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.conversation.activeSessionId == "live-alpha" && rig.vm.connectionState == .attached }
+        let newer = try #require(await rig.attacher.handles.last)
+        let newerFrames = try #require(rig.vm.rootFrameCoalescer)
+        try #require(retained !== newer)
+        // Invalidate only the foreground socket. The retained socket has not
+        // seen a topology event, so it remains eligible to settle the run.
+        try await deliverBTW([
+            .init(type: "session_binding", value: .object([
+                "previousActiveSessionId": .string("live-alpha"), "activeSessionId": .string("live-new"),
+            ])),
+            running,
+            terminal,
+        ], to: newer.event, through: newerFrames)
+
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.conversation.activeSessionId == "live-beta" && newer.detachCount == 1 }
+        #expect(retained.detachCount == 0)
+        try await deliverBTW([terminal], to: retained.event, through: retainedFrames)
+        try await waitForAttachmentFixture { retained.detachCount == 1 }
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        #expect(retained.detachCount == 1 && newer.detachCount == 1)
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func runningBehindUnknownWorkerGenerationVetoesAfterEmptyReattach() async throws {
         let rig = try RebirthRig()
