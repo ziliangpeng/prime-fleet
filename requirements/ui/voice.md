@@ -53,7 +53,7 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
   - **Play/Pause** button.
   - **Clickable 24-bar waveform** supporting seek and play.
   - **Compact time readout**: `8.4s` or `1m 12s` at rest; `3.0s / 8.4s` while playing.
-  - **Transcription status / caption**: `Transcribing…` while transcribing (and delivering in single-clip mode), `transcribed 1.4s` after completion, or a `Retry` action when the clip fails and is retryable ([Voice system](../system/voice.md)).
+  - **Transcription status / caption**: `Transcribing…` while transcribing (and delivering in single-clip mode), `transcribed 1.4s` when the elapsed time is available, or a `Retry` action when the clip fails and is retryable ([Voice system](../system/voice.md)).
   - **Multi-clip draft styling**: soft accent fill with hairline accent border and selectable inline transcript text beneath the waveform row. Pending clips have an `Unsent` badge; discarded clips have a `Not sent` badge with `Undo` beside it in the main conversation (not in inline BTW mode). Daemon acceptance switches sent clips to the standard sent appearance.
 
 ## 3. States and transitions
@@ -67,7 +67,7 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
 | Clip transcribing | Main recording stopped | Separate right-aligned playable clip bubble shows `Transcribing…` (and `Unsent` badge in multi-clip mode); composer immediately back to idle Mic; unsent-clips Send stays disabled while any unsent clip is transcribing | Transcription (and single-clip delivery) succeeds or fails |
 | Clip unsent (ready) | Multi-clip transcript is saved ([Voice system](../system/voice.md)) | Playable clip bubble shows `Unsent` badge, `transcribed …` caption, and selectable inline transcript; unsent-clips bar enables explicit Send | User triggers explicit Send and daemon accepts (→ Clip delivered) |
 | Clip discarded | Discard from the clip's unsent row | No longer appears in the unsent-clips bar. The playable bubble stays in the transcript and shows `Not sent` instead of `Unsent` | User activates the bubble's `Undo` (→ prior unsent presentation) |
-| Clip delivered | Single-clip auto-send or multi-clip explicit Send accepted by daemon | Each playable clip bubble shows standard sent styling with `transcribed …` caption (no `Unsent` badge) | — |
+| Clip delivered | Single-clip auto-send or multi-clip explicit Send accepted by daemon | Each playable clip bubble shows standard sent styling with no `Unsent` badge and the transcription caption when available | — |
 | Clip failed / empty | Clip cannot finish transcription, local transcript save, or single-clip delivery | Playable clip bubble shows `Retry` without requiring a new recording. On a transcript save failure, the inline composer error says the recording was kept and directs the user to Retry ([Voice system](../system/voice.md)). | User clicks `Retry` |
 
 ## 4. Interactions and contracts
@@ -95,7 +95,7 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
 - **Each clip stays separate in the transcript**: multi-clip mode never collapses or merges separate clip bubbles into one audio item; each retained recording keeps its own playable bubble after sending or discarding.
 - **Toggling `Multi` off does not strand or auto-send unsent clips**: existing unsent clips remain visible and sendable via the unsent-clips bar or the [composer's submit action](composer.md#4-interactions-and-contracts) until explicitly sent or discarded.
 - **Destination decided at Stop**: toggling `Cmd+B` or `Multi` before or during recording never interrupts capture; the destination active at Stop determines whether a main clip bubble is shown or the transcript routes to BTW, and the `Multi` state at Stop decides unsent draft vs auto-send for a main clip.
-- **Sent status not saved**: if the selected session has clips the daemon accepted but the local index could not mark as sent, show an inline composer warning. The warning tells the user to check the conversation before sending again if those clips reappear as unsent after restart ([Voice system](../system/voice.md#4-interactions-and-contracts)).
+- **Sent status not saved**: if the selected session has clips the daemon accepted but the local index could not mark as sent, show an inline composer warning. The warning tells the user to check the conversation before sending again if those clips appear unsent or offer `Retry` after restarting ([Voice system](../system/voice.md#accepted-clip-persistence)).
 - **Clip not saved**: when a recording cannot be saved into the clip store, no clip bubble appears. The inline composer error says the clip could not be saved, why, and where the recording was kept ([Voice system](../system/voice.md#4-interactions-and-contracts)).
 - **Gating, isolation, and error scoping**: history-load clip gating, BTW temporary-audio/draft isolation, duplicate-send guards, and row/session-scoped inline error eligibility are owned by [Voice system](../system/voice.md).
 

@@ -57,7 +57,7 @@ public enum VoiceInputError: LocalizedError, Equatable {
     case targetMissing
     /// The row was mid-send or mid-wake when the transcript was ready.
     case sendBusy
-    /// The daemon accepted the batch, but the local index update failed.
+    /// The daemon accepted the clip or batch, but the local index update failed.
     case acceptedBatchNotSaved
     /// The recording could not be saved into the clip store; `keptAt` is
     /// where the WAV was kept so it is never silently lost (issue #340).
@@ -87,7 +87,7 @@ public enum VoiceInputError: LocalizedError, Equatable {
             return "The row was busy sending or waking — the transcript was not delivered."
         case .acceptedBatchNotSaved:
             return "Voice clips were sent, but their sent status could not be saved. "
-                + "If they appear unsent after restarting, check the conversation before sending again."
+                + "If they appear unsent or offer Retry after restarting, check the conversation before sending again."
         case .clipNotSaved(let reason, let keptAt):
             return "Could not save the voice clip: \(reason.trimmingCharacters(in: CharacterSet(charactersIn: "."))). "
                 + "The recording was kept at \(keptAt.path)."
