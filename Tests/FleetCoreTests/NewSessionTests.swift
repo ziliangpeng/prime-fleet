@@ -1184,6 +1184,34 @@ private final class MutableClock: @unchecked Sendable {
     #expect(vm.selectedKey == "fake-session-research")
 }
 
+@Test @MainActor func provisionalRowRetiresWhenSessionIsFirstListedAsABot() async throws {
+    let dir = makeTempDir()
+    let lister = FakeLister(sessions: [])
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+    try #require(await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: nil))
+    // The roster lags: a provisional Sessions row stands in (#36).
+    try #require(vm.recentEntries.map(\.key) == ["fake-session-new-1"])
+
+    // The plain session becomes a bot: fleet.json gains its entry and the
+    // roster lists the session, so it appears only as a bot row.
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-session-new-1", "status": "active"}
+        """#)
+    lister.setSessions([listRow("new-live-1", durableId: "fake-session-new-1", lifecycle: "draft")])
+    await vm.refreshNow()
+
+    // The provisional Sessions row retired instead of being resurrected by
+    // the provisional merge; the session lives only as a bot (#413).
+    #expect(vm.recentEntries.isEmpty)
+    #expect(vm.activeBots.map(\.key).contains("bot-beta"))
+    #expect(vm.activeBots.first { $0.key == "bot-beta" }?.activeSessionId == "new-live-1")
+}
+
 @Test @MainActor func createSessionFailureShowsErrorAndChangesNothing() async throws {
     let dir = makeTempDir()
     let lister = FakeLister(sessions: [

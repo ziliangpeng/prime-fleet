@@ -274,14 +274,34 @@ public struct SidebarEntry: Equatable, Identifiable, Sendable {
 }
 
 /// Display name for an unnamed session (issue #24): the first characters of
-/// its first message, as a single line, truncated (requirements/ui/sidebar/rows.md).
+/// its first message, as a single line, truncated (requirements/system/roster.md).
+/// A leading line carrying the retired effort feature's tag (issue #413) is
+/// skipped, so sessions created during that feature's window keep distinct
+/// titles instead of all showing the same tag.
 public enum SessionDisplayName {
     public static let maxLength = 48
+
+    /// The exact tag lines the removed effort feature (#399) wrote at the
+    /// start of a session's first message.
+    private static let retiredEffortTagLines: Set<String> = [
+        "[agent-effort: interactive]", "[agent-effort: balanced]", "[agent-effort: deep]",
+    ]
 
     public static func from(firstMessage: String?) -> String? {
         guard let firstMessage else { return nil }
         let firstLine = firstMessage.prefix { !$0.isNewline }
-        let collapsed = firstLine.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !firstLine.isEmpty else { return nil }
+        if retiredEffortTagLines.contains(firstLine.trimmingCharacters(in: .whitespaces)) {
+            return firstMessage.dropFirst(firstLine.count).split(
+                omittingEmptySubsequences: false, whereSeparator: \.isNewline
+            ).lazy.compactMap { title(fromLine: $0) }.first
+                ?? title(fromLine: firstLine)
+        }
+        return title(fromLine: firstLine)
+    }
+
+    private static func title(fromLine line: some StringProtocol) -> String? {
+        let collapsed = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !collapsed.isEmpty else { return nil }
         if collapsed.count <= maxLength { return collapsed }
         return String(collapsed.prefix(maxLength)) + "…"
