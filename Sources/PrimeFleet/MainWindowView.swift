@@ -420,6 +420,8 @@ struct MainWindowView: View {
         focusState.isQuickSearchOpen = false
         quickSearchFlow.isPresented = false
         if restoreFocus {
+            // Re-issue a suppressed request only on dismissal without modal preemption (issue #448).
+            viewModel.reissuePendingInputFocus()
             restoreFocusAfterDismiss(prior)
         }
     }
@@ -430,6 +432,8 @@ struct MainWindowView: View {
         quickSearchState.dismiss()
         focusState.isQuickSearchOpen = false
         quickSearchFlow.isPresented = false
+        // Re-issue a suppressed request whether or not the result still exists (issue #448).
+        viewModel.reissuePendingInputFocus()
         guard viewModel.selectSearchResult(entry, in: tab) else {
             restoreFocusAfterDismiss(prior)
             return

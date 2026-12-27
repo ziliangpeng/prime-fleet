@@ -223,7 +223,8 @@ struct QuietInstrumentComposerView: View {
                         isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),
                         focusToken: context.rebirthDialog.blocksMainWindow ? nil : viewModel.pendingInputFocusRequestID,
                         consumeFocusToken: viewModel.consumeInputFocusRequest,
-                        canActivate: { !context.rebirthDialog.blocksMainWindow },
+                        // Keep the token pending while quick search owns focus (issue #448).
+                        canActivate: { !context.rebirthDialog.blocksMainWindow && !context.focusState.isQuickSearchOpen },
                         fontSize: 13.5,
                         fontWeight: .regular,
                         textColor: QuietInstrumentPalette.ink,
