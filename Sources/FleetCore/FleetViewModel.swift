@@ -3118,6 +3118,10 @@ public final class FleetViewModel {
         if target.kind == .sessions, let liveId = target.activeSessionId {
             return entriesByList[.sessions]?.values.first { $0.activeSessionId == liveId }
         }
+        if target.kind.isBotList {
+            let matches = activeBots.filter { $0.sessionId == target.sessionId }
+            if matches.count == 1 { return matches.first }
+        }
         return nil
     }
 
@@ -5505,6 +5509,14 @@ public final class FleetViewModel {
             previous: previousBotByPostRenameKey,
             nextByList: nextByBotList
         )
+        // Follow the renamed row for delivery and its wake wait, not a replacement session.
+        for (clipID, var attempt) in transcribingVoiceClips where attempt.target.kind.isBotList {
+            guard let rename = snapshot.renames.first(where: { $0.from == attempt.target.key }),
+                  let renamed = SidebarListKind.botLists.lazy.compactMap({ nextByBotList[$0]?[rename.to] })
+                      .first(where: { $0.sessionId == attempt.target.sessionId }) else { continue }
+            attempt.target = renamed
+            transcribingVoiceClips[clipID] = attempt
+        }
         for list in SidebarListKind.botLists {
             entriesByList[list] = applyingRosterRows(
                 list: list,
