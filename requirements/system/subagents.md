@@ -62,6 +62,7 @@ Clock skew (negative difference) clamps at zero. Duration formatting and accessi
 - A loaded child is attached via [Daemon client](daemon-client.md) only while it is actively viewed in the main pane, and detached immediately on leaving.
 - Nothing is ever sent to a child session.
 - New children appearing in the roster never move the current selection.
+- Opening a child's detail view fetches its active heartbeats (`cron_list` for the child's session id, issue #421); the result lands only on the child the fetch was started for, and leaving the child view (or the child falling back after disappearing from the roster) clears it. A failed or unsupported query just hides the readout.
 
 ### Failed-descendant attention
 

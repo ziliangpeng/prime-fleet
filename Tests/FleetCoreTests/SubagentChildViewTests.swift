@@ -212,18 +212,30 @@ private final class FakeChildSender: SessionSender, @unchecked Sendable {
 /// A status controller that only answers `get_session_stats`.
 private struct FakeChildStatusController: SessionStatusController {
     let statsBySession: [String: ContextStats]
+    var heartbeatJobsBySession: [String: [HeartbeatJob]] = [:]
+    var failingHeartbeatSessionIds: Set<String> = []
+    private let heartbeatCalls = AsyncStream<String>.makeStream()
+    var requestedHeartbeatIds: AsyncStream<String> { heartbeatCalls.stream }
 
     func availableModels(activeSessionId: String) async throws -> [AvailableModel] { [] }
     func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
         AvailableModel(provider: provider, id: modelId)
     }
     func setThinkingLevel(activeSessionId: String, level: String) async throws {}
-    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] { [] }
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] {
+        heartbeatCalls.continuation.yield(activeSessionId)
+        if failingHeartbeatSessionIds.contains(activeSessionId) {
+            throw HeartbeatFetchFailed()
+        }
+        return heartbeatJobsBySession[activeSessionId] ?? []
+    }
     func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
     func contextStats(activeSessionId: String) async throws -> ContextStats? {
         statsBySession[activeSessionId]
     }
 }
+
+private struct HeartbeatFetchFailed: Error {}
 
 // MARK: - Fixture rows
 
@@ -1983,4 +1995,139 @@ private enum ChildReloadPath: CaseIterable {
     #expect(childAttachCount() == 4)
     #expect(vm.connectionState == .attached)
     #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
+}
+
+// MARK: - Child heartbeats (issue #421)
+
+/// A one-shot gate for `heartbeats` calls: each call parks on a
+/// continuation the test resumes, so a fetch can be left in flight across a
+/// view switch (landing guard, issue #421). The test never awaits the
+/// stream directly — it polls the parked list through the bounded
+/// `waitUntil`, so a lost request fails the test instead of hanging the
+/// runner (the suite once wedged an hour on an unbounded stream await).
+private final class GatedHeartbeatController: SessionStatusController, @unchecked Sendable {
+    struct Pending {
+        let sessionID: String
+        let reply: CheckedContinuation<[HeartbeatJob], Error>
+    }
+
+    private let lock = NSLock()
+    private var parked: [Pending] = []
+
+    var parkedRequests: [Pending] {
+        lock.lock()
+        defer { lock.unlock() }
+        return parked
+    }
+
+    /// Resume every parked request whose session id matches, removing them
+    /// so no continuation can be resumed twice. Returns how many were
+    /// released.
+    @discardableResult
+    func resume(sessionID: String, jobs: [HeartbeatJob]) -> Int {
+        lock.lock()
+        let matching = parked.filter { $0.sessionID == sessionID }
+        parked.removeAll { $0.sessionID == sessionID }
+        lock.unlock()
+        for pending in matching {
+            pending.reply.resume(returning: jobs)
+        }
+        return matching.count
+    }
+
+    func resumeAll(_ jobs: [HeartbeatJob]) {
+        lock.lock()
+        let all = parked
+        parked = []
+        lock.unlock()
+        for pending in all {
+            pending.reply.resume(returning: jobs)
+        }
+    }
+
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] {
+        try await withCheckedThrowingContinuation { reply in
+            lock.lock()
+            parked.append(Pending(sessionID: activeSessionId, reply: reply))
+            lock.unlock()
+        }
+    }
+
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel] { [] }
+    func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
+        AvailableModel(provider: provider, id: modelId)
+    }
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {}
+    func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
+    func contextStats(activeSessionId: String) async throws -> ContextStats? { nil }
+}
+
+@Test @MainActor func childHeartbeatFetchSurvivesSlowResponsesAcrossViewSwitches() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+    ])
+    let status = GatedHeartbeatController()
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, statusController: status)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+
+    // The root's own proactive fetch parks first (issue #111); release it
+    // so the next parked request is the child view's (issue #421).
+    status.resume(sessionID: "root-1", jobs: [])
+
+    // The fetch for sub-1 stays in flight while the view moves to sub-2.
+    vm.selectSubagentNode("sub-1")
+    guard await waitUntil({ status.parkedRequests.contains { $0.sessionID == "sub-1" } }) else {
+        Issue.record("expected a heartbeat fetch for sub-1")
+        status.resumeAll([])
+        vm.stop()
+        return
+    }
+    vm.selectSubagentNode("sub-2")
+    guard await waitUntil({ status.parkedRequests.contains { $0.sessionID == "sub-2" } }) else {
+        Issue.record("expected a heartbeat fetch for sub-2")
+        status.resumeAll([])
+        vm.stop()
+        return
+    }
+
+    // The stale sub-1 response never lands on the sub-2 view; the sub-2
+    // response does.
+    status.resume(sessionID: "sub-1", jobs: [HeartbeatJob(label: "stale", scheduleExpression: "*/5 * * * *")])
+    #expect(await waitUntil { vm.childHeartbeatJobs.isEmpty })
+    status.resume(sessionID: "sub-2", jobs: [HeartbeatJob(label: "fresh", scheduleExpression: "*/5 * * * *")])
+    #expect(await waitUntil { vm.childHeartbeatJobs.count == 1 })
+    #expect(vm.childHeartbeatJobs.first?.label == "fresh")
+
+    // And back to the root: the item clears even without a fresh response.
+    vm.selectSubagentNode(nil)
+    #expect(await waitUntil { vm.childHeartbeatJobs.isEmpty })
+    // Release whatever is still parked so no continuation leaks.
+    status.resumeAll([])
+    vm.stop()
+}
+
+@Test @MainActor func childHeartbeatFetchStaysEmptyOnFailure() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+    ])
+    var status = FakeChildStatusController(statsBySession: [:])
+    status.failingHeartbeatSessionIds = ["sub-1"]
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, statusController: status)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    // A failed query leaves the ⏱ item hidden rather than erroring the
+    // child view.
+    try await Task.sleep(nanoseconds: 200_000_000)
+    #expect(vm.childHeartbeatJobs.isEmpty)
+    vm.stop()
 }

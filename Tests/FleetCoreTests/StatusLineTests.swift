@@ -380,3 +380,25 @@ private func row(_ fields: String) -> JSONValue {
     #expect(StatusLineFormat.subagentTooltip(idleOnly) == "Idle (1): worker-alpha\nShow the subagent tree (Cmd+Option+I)")
     #expect(StatusLineFormat.subagentTooltip(nil) == "Show the subagent tree (Cmd+Option+I)")
 }
+
+
+// MARK: - Heartbeat label (issue #421: the child status row reuses it)
+
+@Test func heartbeatLabelFormatsOneJobSeveralJobsAndEmpty() {
+    // One job: label and schedule when known (issue #111's convention).
+    #expect(
+        StatusLineFormat.heartbeatLabel([HeartbeatJob(label: "watch", scheduleExpression: "*/5 * * * *")])
+            == "watch (*/5 * * * *)")
+    // Label without a schedule, schedule without a label, and neither.
+    #expect(StatusLineFormat.heartbeatLabel([HeartbeatJob(label: "watch")]) == "watch")
+    #expect(StatusLineFormat.heartbeatLabel([HeartbeatJob(scheduleExpression: "*/5 * * * *")]) == "heartbeat (*/5 * * * *)")
+    #expect(StatusLineFormat.heartbeatLabel([HeartbeatJob()]) == "heartbeat")
+    // Several jobs collapse into a count; zero jobs never render an item
+    // (the child status row hides the ⏱ readout entirely, issue #421).
+    #expect(
+        StatusLineFormat.heartbeatLabel([
+            HeartbeatJob(label: "one", scheduleExpression: "*/4 * * * *"),
+            HeartbeatJob(label: "two", scheduleExpression: "*/9 * * * *"),
+        ]) == "2 heartbeats")
+    #expect(StatusLineFormat.heartbeatLabel([]) == "0 heartbeats")
+}
