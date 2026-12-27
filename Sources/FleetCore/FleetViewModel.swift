@@ -379,11 +379,20 @@ public final class FleetViewModel {
     /// Notice shown after the viewed child disappeared from the roster
     /// (issue #51); dismissed by the user.
     public private(set) var childViewNotice: String?
-    /// Final-answer previews of finished children (issue #51), keyed by the
-    /// child's `rlmChildId`: captured from the parent's
-    /// `rlm_child_terminal_notice` events and snapshots, and from the
-    /// child's own transcript when its worker stops while viewed.
-    private var childAnswerPreviews: [String: String] = [:]
+    /// Keys a captured final-answer preview by the verified parent's
+    /// durable session id and the child id within that parent (issue #323):
+    /// `rlmChildId` is unique per parent only, never daemon-wide, so the
+    /// parent must be part of the key.
+    private struct ChildAnswerPreviewKey: Hashable {
+        let parentID: String
+        let rlmChildId: String
+    }
+
+    /// Final-answer previews of finished children (issue #51): captured
+    /// from the attached root's child-terminal notices keyed by the root's
+    /// durable session id, and from a viewed child's transcript keyed by
+    /// the child's parent durable session id (issue #323).
+    private var childAnswerPreviews: [ChildAnswerPreviewKey: String] = [:]
 
     // MARK: - New-session sheet state (issue #27)
 
@@ -520,6 +529,11 @@ public final class FleetViewModel {
 
     /// Every root's subagent tree of the last roster snapshot (issue #50).
     private var subagentForest: SubagentForest = .empty
+    /// Durable session id by roster row key (issue #323): a row's key is its
+    /// live activeSessionId while the worker is loaded and its durable
+    /// sessionId once unloaded, so the answer-preview cache keys parents by
+    /// the stable durable id; identity when the row reports no durable id.
+    private var durableSessionIDByRowID: [String: String] = [:]
     /// Roster rows of archived sessions (issue #99): the active Sessions
     /// list hides them, the Archived footer lists them. Keyed by session key;
     /// rows the daemon stops reporting keep their last known shape.
@@ -4167,13 +4181,45 @@ public final class FleetViewModel {
     }
 
     /// The final-answer preview of a child (issue #51): the parent's
-    /// child-terminal notice when one was captured, else the roster row's
-    /// own preview field when a daemon reports one. `nil` hides the section.
+    /// child-terminal notice when one was captured for this exact parent
+    /// (by its durable session id) and child identity (issue #323), else
+    /// the roster row's own preview field when a daemon reports one.
+    /// `nil` hides the section.
     public func subagentAnswerPreview(for node: SubagentNode) -> String? {
-        if let childId = node.rlmChildId, let preview = childAnswerPreviews[childId] {
+        if let childId = node.rlmChildId, !childId.isEmpty,
+            let parentID = parentIDInSelectedTree(of: node.id),
+            let preview = childAnswerPreviews[
+                ChildAnswerPreviewKey(parentID: durableParentID(forRowID: parentID), rlmChildId: childId)
+            ]
+        {
             return preview
         }
         return node.answerPreview
+    }
+
+    /// Resolves a row key (live or durable) to the stable durable session
+    /// id, identity when unknown (issue #323).
+    private func durableParentID(forRowID rowID: String) -> String {
+        durableSessionIDByRowID[rowID] ?? rowID
+    }
+
+    /// The parent's tree-node id of `nodeID` inside `node`: `node.id` when a
+    /// direct child matches, otherwise the first deeper match; `nil` when
+    /// the subtree holds no such node (issue #323).
+    private func findParentID(of nodeID: String, in node: SubagentNode) -> String? {
+        for child in node.childNodes {
+            if child.id == nodeID { return node.id }
+            if let match = findParentID(of: nodeID, in: child) { return match }
+        }
+        return nil
+    }
+
+    /// The parent id of `nodeID` in the selected tree (issue #323): the
+    /// lookup-side half of the preview key. `nil` when no tree is selected
+    /// or the node is not listed in it.
+    private func parentIDInSelectedTree(of nodeID: String) -> String? {
+        guard let tree = selectedSubagentTree else { return nil }
+        return findParentID(of: nodeID, in: tree)
     }
 
     private func findNode(id: String, in node: SubagentNode) -> SubagentNode? {
@@ -4347,6 +4393,10 @@ public final class FleetViewModel {
         /// answer preview stays capturable even after a roster refresh
         /// deletes the node (issue #61).
         let rlmChildId: String?
+        /// The viewed child's parent DURABLE session id, resolved at attach
+        /// time, so the key survives the node disappearing or its row key
+        /// changing from live to durable on unload (issues #61, #323).
+        let parentID: String?
     }
 
     private var childTarget: ChildAttachTarget?
@@ -4367,7 +4417,15 @@ public final class FleetViewModel {
             teardownChildAttachment()
             return
         }
-        let target = ChildAttachTarget(nodeID: child.id, activeSessionId: child.id, rlmChildId: child.rlmChildId)
+        let path = viewedSubagentPath
+        let parentRowID = path.count >= 2 ? path[path.count - 2].id : nil
+        let parentID = parentRowID.map { durableParentID(forRowID: $0) }
+        let target = ChildAttachTarget(
+            nodeID: child.id,
+            activeSessionId: child.id,
+            rlmChildId: child.rlmChildId,
+            parentID: parentID
+        )
         if childTarget == target {
             switch childConnectionState {
             case .attaching, .attached, .reconnecting:
@@ -4468,8 +4526,13 @@ public final class FleetViewModel {
         if frame.type == "session_closed" {
             // The child's worker stopped (finished or was killed): keep its
             // final answer as the summary preview, detach, and let the roster
-            // refresh switch the view to the summary page (issue #51).
-            captureChildAnswerPreview(conversation: childConversation, rlmChildId: target.rlmChildId)
+            // refresh switch the view to the summary page (issue #51), keyed
+            // by the child's own parent (issue #323).
+            captureChildAnswerPreview(
+                conversation: childConversation,
+                parentIDs: childPreviewParentIDs(for: target),
+                rlmChildId: target.rlmChildId
+            )
             teardownChildAttachment()
             Task { [weak self] in
                 await self?.refreshNow()
@@ -4545,7 +4608,11 @@ public final class FleetViewModel {
         let handle = childActiveHandle
         childActiveHandle = nil
         if let target = childTarget {
-            captureChildAnswerPreview(conversation: childConversation, rlmChildId: target.rlmChildId)
+            captureChildAnswerPreview(
+                conversation: childConversation,
+                parentIDs: childPreviewParentIDs(for: target),
+                rlmChildId: target.rlmChildId
+            )
         }
         childTarget = nil
         if let handle {
@@ -4583,34 +4650,84 @@ public final class FleetViewModel {
         }
     }
 
+    /// The parent ids a viewed child's preview is keyed under (issue #323):
+    /// the attach-time durable parent from the target, plus the current-tree
+    /// parent of the viewed node when it still resolves (resolved to its
+    /// durable id) — covering both the normal case and the deleted-node case
+    /// (issue #61).
+    private func childPreviewParentIDs(for target: ChildAttachTarget) -> [String] {
+        var parents: [String] = []
+        if let attachParentID = target.parentID, !attachParentID.isEmpty {
+            parents.append(attachParentID)
+        }
+        if let currentParentID = parentIDInSelectedTree(of: target.nodeID) {
+            let durableID = durableParentID(forRowID: currentParentID)
+            if !durableID.isEmpty, !parents.contains(durableID) {
+                parents.append(durableID)
+            }
+        }
+        return parents
+    }
+
     /// Keep the child's last finalized assistant text as its answer preview
-    /// (issue #51), truncated to a sane length. Keyed by the `rlmChildId`
-    /// captured at attach time, so the preview survives a roster refresh
-    /// that deletes the node (issue #61).
-    private func captureChildAnswerPreview(conversation: ConversationModel, rlmChildId: String?) {
+    /// (issue #51), truncated to a sane length. Keyed by the verified
+    /// parent's durable session id and the `rlmChildId` captured at attach
+    /// time, so the preview survives a roster refresh that deletes the node
+    /// or flips the parent's row key from live to durable on unload
+    /// (issues #61, #323) without leaking to another parent's child
+    /// (issue #323).
+    private func captureChildAnswerPreview(
+        conversation: ConversationModel,
+        parentIDs: [String],
+        rlmChildId: String?
+    ) {
         guard let childId = rlmChildId, !childId.isEmpty else { return }
+        let keyParents = Set(parentIDs.filter { !$0.isEmpty })
+        guard !keyParents.isEmpty else { return }
         for item in conversation.items.reversed() {
             if case let .assistant(assistant) = item, !assistant.isStreaming, !assistant.text.isEmpty {
-                childAnswerPreviews[childId] = String(
-                    assistant.text.prefix(Self.childAnswerPreviewLength)
-                )
+                let preview = String(assistant.text.prefix(Self.childAnswerPreviewLength))
+                for parentID in keyParents {
+                    childAnswerPreviews[
+                        ChildAnswerPreviewKey(parentID: parentID, rlmChildId: childId)
+                    ] = preview
+                }
                 return
             }
         }
+    }
+
+    /// The durable id of the verified attached root's row (issue #323),
+    /// with the attach target's durable id then live id as fallbacks.
+    private func rootNoticeParentID(for target: AttachTarget) -> String {
+        if let durableID = durableSessionIDByRowID[target.activeSessionId], !durableID.isEmpty {
+            return durableID
+        }
+        if !target.sessionId.isEmpty {
+            return target.sessionId
+        }
+        return target.activeSessionId
     }
 
     /// Issue #51: the daemon tells the parent when a child terminates with a
     /// `rlm_child_terminal_notice` custom message carrying
     /// `details.childId` and `details.lastAssistantTextPreview`. Captured
     /// from the root's live events and attach snapshots, it is the summary
-    /// page's answer preview for children that finished unwatched.
-    private func captureChildTerminalNotice(_ frame: DaemonEventFrame) {
+    /// page's answer preview for children that finished unwatched. The
+    /// parent is the verified attached root (issue #323): the capture is
+    /// keyed by the root's durable session id, which matches the row key
+    /// both while the root is loaded and after its worker unloads.
+    private func captureChildTerminalNotice(_ frame: DaemonEventFrame, parentIDs: [String]) {
         guard frame.type == "session_event" else { return }
         guard let message = frame.value["event"]?["message"] else { return }
-        captureChildTerminalNotice(message: message)
+        captureChildTerminalNotice(message: message, parentIDs: parentIDs)
     }
 
-    private func captureChildTerminalNotice(message: JSONValue) {
+    /// Writes the notice's preview under every non-empty distinct parent id
+    /// (issue #323); the id names the verified root's durable session id,
+    /// which matches the row key both while the root is loaded and after its
+    /// worker unloads.
+    private func captureChildTerminalNotice(message: JSONValue, parentIDs: [String]) {
         guard message["role"]?.stringValue == "custom",
             message["customType"]?.stringValue == "rlm_child_terminal_notice",
             let details = message["details"],
@@ -4618,7 +4735,11 @@ public final class FleetViewModel {
             let preview = details["lastAssistantTextPreview"]?.stringValue,
             !preview.isEmpty
         else { return }
-        childAnswerPreviews[childId] = preview
+        for parentID in Set(parentIDs.filter { !$0.isEmpty }) {
+            childAnswerPreviews[
+                ChildAnswerPreviewKey(parentID: parentID, rlmChildId: childId)
+            ] = preview
+        }
     }
 
     /// Issue #51: opening a failed child (or a subtree containing a failure)
@@ -5130,6 +5251,14 @@ public final class FleetViewModel {
         // below (issue #51).
         let previousForest = subagentForest
         subagentForest = SubagentForest.build(rows: snapshot.rawSessions)
+        // The durable-id map follows the same rows (issue #323) and is
+        // replaced wholesale, like the forest.
+        var durableIDsByRowID: [String: String] = [:]
+        for row in snapshot.rawSessions {
+            durableIDsByRowID[row.activeSessionId] =
+                row.sessionId.flatMap { $0.isEmpty ? nil : $0 } ?? row.activeSessionId
+        }
+        durableSessionIDByRowID = durableIDsByRowID
 
         var stateChanged = false
 
@@ -5813,9 +5942,13 @@ public final class FleetViewModel {
                 }
                 // Children that finished before this attach left their
                 // terminal notices in the history: harvest their answer
-                // previews for the child summary pages (issue #51).
+                // previews for the child summary pages (issue #51), keyed by
+                // the verified root's durable session id (issue #323).
                 for message in result.snapshot.messages {
-                    self.captureChildTerminalNotice(message: message)
+                    self.captureChildTerminalNotice(
+                        message: message,
+                        parentIDs: [rootNoticeParentID(for: target)]
+                    )
                 }
                 // The thinking-level menu needs the session's supported levels
                 // (issue #38); absent in older snapshots.
@@ -5960,8 +6093,9 @@ public final class FleetViewModel {
 
         // A child's terminal notice carries its final answer preview for the
         // child summary page (issue #51); the notice still renders in the
-        // root transcript as before.
-        captureChildTerminalNotice(frame)
+        // root transcript as before. Keyed by the verified root's durable
+        // session id (issue #323).
+        captureChildTerminalNotice(frame, parentIDs: [rootNoticeParentID(for: target)])
         observeContinue(frame)
 
         let revision = conversation.itemsRevision
@@ -6363,7 +6497,10 @@ public final class FleetViewModel {
             rootFrameCoalescer = eventCoalescer
             conversation.load(snapshot: result.snapshot)
             for message in result.snapshot.messages {
-                captureChildTerminalNotice(message: message)
+                captureChildTerminalNotice(
+                    message: message,
+                    parentIDs: [rootNoticeParentID(for: target)]
+                )
             }
             reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
             attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
