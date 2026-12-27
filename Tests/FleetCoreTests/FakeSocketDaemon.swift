@@ -1,8 +1,11 @@
 import Foundation
+import Testing
 
 #if canImport(Darwin)
 import Darwin
 #endif
+
+@testable import FleetCore
 
 // Shared lifecycle for the single-client fake Unix-socket daemons used by the
 // tests (issue #37). Every fake daemon in this target is built on it, so there
@@ -185,6 +188,59 @@ class FakeSocketDaemon: @unchecked Sendable {
             let n = read(clientFD, &chunk, chunk.count)
             guard n > 0 else { break }
             buffer.append(contentsOf: chunk[..<n])
+        }
+    }
+}
+
+/// Fake daemon that answers one `attach` with a caller-scripted snapshot:
+/// fixed lines written before the attach response, the response `data`, and
+/// fixed lines written after it. `push` writes further lines once the attach
+/// script has played out. The script is static per instance, so every test
+/// controls its own frame order without sleeps (issue #331).
+final class ScriptedSnapshotDaemon: FakeSocketDaemon, @unchecked Sendable {
+    private let linesBeforeResponse: [String]
+    private let responseData: String
+    private let linesAfterResponse: [String]
+    private let lock = NSLock()
+    private var clientFD: Int32?
+
+    init(
+        linesBeforeResponse: [String] = [],
+        responseData: String,
+        linesAfterResponse: [String] = []
+    ) throws {
+        self.linesBeforeResponse = linesBeforeResponse
+        self.responseData = responseData
+        self.linesAfterResponse = linesAfterResponse
+        try super.init(pathPrefix: "pf-script")
+    }
+
+    /// Write one more JSONL line to the connected client.
+    func push(_ line: String) {
+        let fd = lock.withLock { clientFD }
+        if let fd {
+            writeAll(fd, line + "\n")
+        }
+    }
+
+    override func handle(line: String, fd: Int32) {
+        guard let data = line.data(using: .utf8),
+            let envelope = try? JSONDecoder().decode(JSONValue.self, from: data),
+            let id = envelope["id"]?.stringValue,
+            let type = envelope["command"]?["type"]?.stringValue
+        else { return }
+        lock.withLock { clientFD = fd }
+        switch type {
+        case "attach":
+            // Lines before the response arrive while the client still buffers
+            // snapshot frames; the reader thread is sequential, so a
+            // non-snapshot line placed before the response line is provably
+            // queued in the caller's event gate before the attach call can
+            // return.
+            let response = #"{"type":"response","id":"\#(id)","command":"attach","success":true,"data":\#(responseData)}"#
+            writeAll(fd, (linesBeforeResponse + [response] + linesAfterResponse).joined(separator: "\n") + "\n")
+        default:
+            writeAll(fd, #"{"type":"response","id":"\#(id)","command":"\#(type)","success":true,"data":{}}"# + "\n")
         }
     }
 }

@@ -248,6 +248,36 @@ import Testing
         #expect(await rig.sender.continueWrites.map(\.liveID) == [wireLiveID])
     }
 
+    @Test func continueEchoBeforeItsACKClearsTheBubbleOnce() async throws {
+        // #331 review: the Continue prompt goes out with the handoff, so its
+        // echo can arrive before the RPC settles — the bubble must clear on
+        // that echo, not stay as a duplicate until the request finishes.
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let action = try rig.availableAction()
+        let key = try #require(rig.vm.selectedKey)
+        await rig.sender.holdOutcomeAfterHandoff()
+
+        let request = try #require(rig.vm.activateContinue(action))
+        await rig.sender.listEntered.wait()
+        await rig.sender.releaseList.open()
+        await rig.sender.outcomeEntered.wait() // handed off, bubble created, ACK pending
+        #expect(rig.vm.pendingMessages(for: key).count == 1)
+
+        // The daemon echoes the Continue prompt before the RPC result.
+        rig.emitFailedRun(userContent: .string("[agent-effort: interactive]\nContinue from where you left off."))
+        try await awaitContinueState { rig.vm.pendingMessages(for: key).isEmpty }
+
+        // The settled ACK does not resurrect a duplicate bubble.
+        await rig.sender.releaseOutcome.open()
+        await request.value
+        #expect(rig.vm.pendingMessages(for: key).isEmpty)
+        #expect(await rig.sender.continueWrites.map(\.liveID) == [wireLiveID])
+    }
+
     @Test func parkedVoiceAndSettingsWorkBlockContinue() async throws {
         let rig = try ContinueRig()
         defer { rig.close() }
@@ -866,11 +896,16 @@ actor ContinueTestSender: ContinueSessionSender {
     let releaseList = ContinueLatch()
     let ordinaryEntered = RebirthTestSignal()
     let releaseOrdinary = ContinueLatch()
+    /// Hold `sendContinue` after the admission (prompt handed off, bubble
+    /// created) until released — the echo-before-ACK window (#331).
+    let outcomeEntered = RebirthTestSignal()
+    let releaseOutcome = ContinueLatch()
     private(set) var continueWrites: [Write] = []
     private(set) var ordinaryWrites: [Write] = []
     private(set) var openCalls = 0
     private var beforeAdmission: (@MainActor @Sendable () -> Void)?
     private var ordinarySender: DaemonSessionSender?
+    private var holdsOutcome = false
     let rows: [JSONValue]
 
     init(rows: [JSONValue]) { self.rows = rows }
@@ -880,6 +915,8 @@ actor ContinueTestSender: ContinueSessionSender {
     }
 
     func setOrdinarySender(_ sender: DaemonSessionSender) { ordinarySender = sender }
+
+    func holdOutcomeAfterHandoff() { holdsOutcome = true }
 
     func send(activeSessionId: String, message: String, mode: SendMode) async throws {
         ordinaryWrites.append(.init(liveID: activeSessionId, message: message, mode: mode))
@@ -909,6 +946,10 @@ actor ContinueTestSender: ContinueSessionSender {
         }
         for _ in 0..<writes {
             continueWrites.append(.init(liveID: activeSessionId, message: message, mode: .followUp))
+        }
+        if holdsOutcome {
+            outcomeEntered.signal()
+            await releaseOutcome.wait()
         }
         return writes == 0 ? .preAdmission : .accepted
     }

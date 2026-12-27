@@ -292,11 +292,17 @@ public final class DaemonClient: @unchecked Sendable {
         activeSessionId: String,
         capabilities: [String] = defaultAttachCapabilities,
         resumeCursor: ResumeCursor? = nil,
+        durableSessionId: String? = nil,
         timeout: TimeInterval = DaemonClient.requestTimeout,
         trace: AttachTrace? = nil
     ) async throws -> DaemonSnapshot {
         let lock = NSLock()
-        var assembler = SnapshotAssembler(activeSessionId: activeSessionId)
+        var assembler = SnapshotAssembler(
+            activeSessionId: activeSessionId,
+            resumeCursor: resumeCursor,
+            capabilities: capabilities,
+            durableSessionId: durableSessionId
+        )
         var latestState: SnapshotAssembler.State = .waitingForStream
         var tracedStreamID: String?
 
@@ -361,7 +367,10 @@ public final class DaemonClient: @unchecked Sendable {
         guard response.success else { throw ClientError.daemonRefusal(response.command, response.error) }
         let snapshotStarted = ContinuousClock.now
         lock.withLock {
-            latestState = assembler.applyAttachResponse(response.data ?? .null)
+            latestState = assembler.applyAttachResponse(
+                response.data ?? .null,
+                explicitSuccessfulAttach: response.isExplicitResponse && response.command == "attach"
+            )
         }
 
         let deadline = Date().addingTimeInterval(timeout)

@@ -157,6 +157,8 @@ struct QuietInstrumentMainPaneView: View {
             sessionId: entry.sessionId,
             items: items,
             itemsRevision: viewModel.conversationItemsRevision,
+            transcriptEpoch: viewModel.conversation.transcriptEpoch,
+            replacementRevision: viewModel.conversation.replacementRevision,
             pendingMessages: pending,
             isWorking: viewModel.isSelectedEntryWorking,
             isWaking: viewModel.isWaking(entry.key),
@@ -398,6 +400,14 @@ struct QuietInstrumentTranscriptView: View {
     let sessionId: String
     let items: [ConversationItem]
     var itemsRevision: UInt64 = 0
+    /// Row-identity epoch of the root transcript (issue #331): a bumped
+    /// epoch rebuilds every row. The child pane keeps its current behavior
+    /// with the default 0.
+    var transcriptEpoch: UInt64 = 0
+    /// Rises only when a transcript replacement was installed (issue #331):
+    /// the pinned window re-anchors on this signal, never on ordinary live
+    /// output. The child pane keeps the default 0.
+    var replacementRevision: UInt64 = 0
     let pendingMessages: [PendingMessage]
     let isWorking: Bool
     let isWaking: Bool
@@ -433,13 +443,25 @@ struct QuietInstrumentTranscriptView: View {
     /// The sidebar's current roster (issue #302): mentions become Tab stops
     /// only while their bot is in the sidebar, exactly like rendered links.
     @Environment(\.botLinkRoster) private var botLinkRoster
-    /// Tail snapshot of the previously observed revision (issue #71).
+    /// Tail snapshot of the previously observed revision (issue #71), plus
+    /// the full previous items for the replacement planner (issue #331).
     @State private var previousTailItem: ConversationItem?
     @State private var previousItemCount = 0
+    @State private var previousItems: [ConversationItem] = []
     private let bottomID = "quiet-instrument-bottom-anchor"
 
     private var windowedItems: ArraySlice<ConversationItem> {
         window.windowedItems(items)
+    }
+
+    /// Row identity combines the transcript epoch and the item id (issue
+    /// #331): a bumped epoch rebuilds the rows. Disclosure state is
+    /// positional, so the epoch handler below clears it with the rebuild —
+    /// otherwise an expansion would move to another row.
+    private var transcriptRows: [TranscriptRow] {
+        Array(windowedItems.enumerated().map { offset, item in
+            TranscriptRow(epoch: transcriptEpoch, index: offset, item: item)
+        })
     }
 
     private var undoActions: [VoiceClipAction] {
@@ -453,6 +475,7 @@ struct QuietInstrumentTranscriptView: View {
     private func recordTailBaseline() {
         previousTailItem = items.last
         previousItemCount = items.count
+        previousItems = items
     }
 
     var body: some View {
@@ -492,7 +515,9 @@ struct QuietInstrumentTranscriptView: View {
                         }
 
                         let timestampLayout = TranscriptTimestamps.layout(for: windowedItems)
-                        ForEach(Array(windowedItems.enumerated()), id: \.element.id) { index, item in
+                        ForEach(transcriptRows) { row in
+                            let index = row.index
+                            let item = row.item
                             let spawnLineOutcome: SubagentOutcome?
                             if case let .spawnLine(spawn) = item {
                                 spawnLineOutcome = spawnLineStatus(spawn)
@@ -597,6 +622,42 @@ struct QuietInstrumentTranscriptView: View {
                     recordTailBaseline()
                     syncTraceFocusState()
                 }
+                .onChange(of: transcriptEpoch) { _, _ in
+                    // A bumped epoch rebuilds every row's identity: the
+                    // positional disclosure state, native trace focus, and
+                    // bot-link focus die with the rows instead of moving to
+                    // another row (issues #331, #302).
+                    traceDisclosure.reset()
+                    if focusState == nil {
+                        focusedTraceControl = nil
+                    }
+                    focusState?.clearActivityTraceFocus()
+                    focusState?.clearBotLinkFocus()
+                    syncTraceFocusState()
+                }
+                .onChange(of: replacementRevision) { _, _ in
+                    // A transcript replacement is decided in one step
+                    // (issue #331): the plan's new pin and whether the tail
+                    // changed, both from the pre-replacement old pair — a
+                    // replacement that appends rows keeps the pin and still
+                    // offers "New messages". No baseline recording here: the
+                    // items revision handler below computes its tail
+                    // comparison against the same old baseline first; an
+                    // identical replacement leaves the baseline equal to the
+                    // items.
+                    let outcome = TranscriptWindow.replacementOutcome(
+                        oldItems: previousItems,
+                        newItems: items,
+                        previousTailItem: previousTailItem,
+                        previousItemCount: previousItemCount,
+                        pinnedStartIndex: window.pinnedStartIndex)
+                    window.reanchorPinnedStart(outcome.pinnedStartIndex)
+                    if outcome.tailChanged || follow.isFollowing {
+                        if follow.contentArrived() {
+                            scrollToBottom(proxy)
+                        }
+                    }
+                }
                 .onChange(of: itemsRevision) { _, _ in
                     let tailChanged = items.count != previousItemCount || items.last != previousTailItem
                     recordTailBaseline()
@@ -624,7 +685,13 @@ struct QuietInstrumentTranscriptView: View {
                     // message without fighting bottom-follow or expanding
                     // the transcript's render window (issue #302).
                     if let link {
-                        scrollToKeyboardControl(link.messageID, proxy: proxy)
+                        // The scroll target is the row's epoch-qualified id
+                        // (issue #331), built by the same function as the
+                        // row identity itself (issue #401).
+                        scrollToKeyboardControl(
+                            TranscriptRow.rowID(epoch: transcriptEpoch, itemID: link.messageID),
+                            proxy: proxy
+                        )
                     }
                 }
                 .preference(key: VoiceClipActionFocusPreference.self, value: .init(undos: undoActions))
@@ -830,6 +897,21 @@ private struct QuietShowEarlierButton: View {
 }
 
 // MARK: - Rows
+
+/// Identifiable transcript row for the main stack (issue #331): identity is
+/// the epoch-qualified item id, so a bumped epoch rebuilds the row and its
+/// ephemeral state.
+struct TranscriptRow: Identifiable {
+    let epoch: UInt64
+    let index: Int
+    let item: ConversationItem
+
+    /// The row identity in one place (issues #331, #401): `ForEach` identity
+    /// and keyboard scroll targets both go through it, so they cannot drift
+    /// apart when the qualification changes.
+    static func rowID(epoch: UInt64, itemID: String) -> String { "\(epoch)#\(itemID)" }
+    var id: String { Self.rowID(epoch: epoch, itemID: item.id) }
+}
 
 /// One transcript row (issue #149): the gutter time on a fixed 64 pt column,
 /// the item's bespoke body to its right. The design keeps "when" and "what"

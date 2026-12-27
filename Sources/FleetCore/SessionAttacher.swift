@@ -50,20 +50,39 @@ public protocol SessionAttacher: Sendable {
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult
 
+    /// The durable session id is captured before the request (never taken
+    /// from the response) and feeds the full-snapshot proof (#331).
     func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
         trace: AttachTrace?,
+        durableSessionId: String?,
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult
 }
 
 extension SessionAttacher {
+    /// Traced attach without a captured durable id (pre-#331 shape).
     public func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
         trace: AttachTrace?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        try await attach(
+            activeSessionId: activeSessionId, resumeCursor: resumeCursor, trace: trace,
+            durableSessionId: nil, onEvent: onEvent, onDisconnect: onDisconnect
+        )
+    }
+
+    /// Default: test fakes ignore the trace and the captured durable id.
+    public func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        trace: AttachTrace?,
+        durableSessionId: String?,
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
@@ -107,7 +126,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
     ) async throws -> AttachResult {
         try await attach(
             activeSessionId: activeSessionId, resumeCursor: resumeCursor, trace: nil,
-            onEvent: onEvent, onDisconnect: onDisconnect
+            durableSessionId: nil, onEvent: onEvent, onDisconnect: onDisconnect
         )
     }
 
@@ -115,6 +134,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
         trace: AttachTrace?,
+        durableSessionId: String?,
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
@@ -156,6 +176,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
             let snapshot = try await client.attach(
                 activeSessionId: activeSessionId,
                 resumeCursor: resumeCursor,
+                durableSessionId: durableSessionId,
                 timeout: attachTimeout,
                 trace: trace
             )
@@ -174,76 +195,6 @@ public struct DaemonSessionAttacher: SessionAttacher {
             _ = try? await client.detach(activeSessionId: activeSessionId, timeout: 0.3)
             client.disconnect()
             throw error
-        }
-    }
-}
-
-/// Buffers frames arriving between `connect` and `startDeliveringEvents()` so
-/// coalesced events after a snapshot are neither lost nor applied out of order.
-private final class EventGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private let onEvent: @Sendable (DaemonEventFrame) -> Void
-    private let onDisconnect: @Sendable () -> Void
-    private var started = false
-    private var cancelled = false
-    private var bufferedEvents: [DaemonEventFrame] = []
-    private var disconnectedPending = false
-
-    init(
-        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
-        onDisconnect: @escaping @Sendable () -> Void
-    ) {
-        self.onEvent = onEvent
-        self.onDisconnect = onDisconnect
-    }
-
-    func receiveEvent(_ frame: DaemonEventFrame) {
-        let shouldDeliver: Bool = lock.withLock {
-            if cancelled { return false }
-            if started { return true }
-            bufferedEvents.append(frame)
-            return false
-        }
-        if shouldDeliver {
-            onEvent(frame)
-        }
-    }
-
-    func receiveDisconnect() {
-        let shouldDeliver: Bool = lock.withLock {
-            if cancelled { return false }
-            if started { return true }
-            disconnectedPending = true
-            return false
-        }
-        if shouldDeliver {
-            onDisconnect()
-        }
-    }
-
-    func start() {
-        let (events, disconnected): ([DaemonEventFrame], Bool) = lock.withLock {
-            guard !cancelled, !started else { return ([], false) }
-            started = true
-            let events = bufferedEvents
-            bufferedEvents = []
-            let disconnected = disconnectedPending
-            disconnectedPending = false
-            return (events, disconnected)
-        }
-        for frame in events {
-            onEvent(frame)
-        }
-        if disconnected {
-            onDisconnect()
-        }
-    }
-
-    func cancel() {
-        lock.withLock {
-            cancelled = true
-            bufferedEvents = []
-            disconnectedPending = false
         }
     }
 }

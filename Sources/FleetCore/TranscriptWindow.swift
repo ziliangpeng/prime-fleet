@@ -44,6 +44,204 @@ public enum TranscriptWindow {
     }
 }
 
+
+extension TranscriptWindow {
+    /// How a new projected item list relates to the one it replaces
+    /// (issue #331).
+    public enum ReplacementClass: Equatable, Sendable {
+        /// The item arrays are equal: the new model state installs and the
+        /// published revision stays.
+        case identical
+        /// The old items are an exact prefix of the new ones.
+        case append
+        /// Anything else: rows moved, changed or vanished.
+        case diverged
+    }
+
+    /// One replacement decision (issue #331): the class, whether every item
+    /// id shared by both lists provably names the same row, and the pinned
+    /// start after the replacement (`nil` unpins).
+    public struct ReplacementPlan: Equatable, Sendable {
+        public let replacementClass: ReplacementClass
+        /// Every shared id names a row of the same kind with matching
+        /// evidence (tool call ids, the child id, or timestamp + text) that
+        /// occurs exactly once in both lists. `.identical` and `.append`
+        /// never move rows, so they report `true`.
+        public let sharedRowsProvable: Bool
+        public let pinnedStartIndex: Int?
+    }
+
+    /// Pure replacement planner (issue #331): the class and provable-row
+    /// verdict drive `ConversationModel.replace`; the pinned-start
+    /// adjustment drives the transcript view while the user reads history.
+    /// `pinnedStartIndex` is the window's pinned start; `nil` passes through
+    /// (nothing pinned, nothing to adjust). A start at or beyond the new
+    /// item count unpins.
+    public static func replacementPlan(
+        oldItems: [ConversationItem],
+        newItems: [ConversationItem],
+        pinnedStartIndex: Int?
+    ) -> ReplacementPlan {
+        func bounded(_ start: Int?) -> Int? {
+            guard let start, start < newItems.count else { return nil }
+            return max(0, start)
+        }
+        if oldItems == newItems {
+            return ReplacementPlan(
+                replacementClass: .identical, sharedRowsProvable: true,
+                pinnedStartIndex: bounded(pinnedStartIndex)
+            )
+        }
+        if newItems.count >= oldItems.count,
+            Array(newItems.prefix(oldItems.count)) == oldItems
+        {
+            return ReplacementPlan(
+                replacementClass: .append, sharedRowsProvable: true,
+                pinnedStartIndex: bounded(pinnedStartIndex)
+            )
+        }
+        return ReplacementPlan(
+            replacementClass: .diverged,
+            sharedRowsProvable: sharedRowsAreProvable(oldItems: oldItems, newItems: newItems),
+            pinnedStartIndex: bounded(pinnedStartIndex.flatMap {
+                replacementPinnedStart(oldItems: oldItems, newItems: newItems, oldStart: $0)
+            })
+        )
+    }
+
+    /// One decision for a transcript replacement (issue #331): the new
+    /// pinned start from the replacement plan, and whether the tail the user
+    /// last saw changed — both computed from the SAME pre-replacement old
+    /// items and tail baseline, so a replacement that appends rows keeps the
+    /// pin and still reports the tail change that offers "New messages".
+    public struct TranscriptReplacementOutcome: Equatable, Sendable {
+        public let pinnedStartIndex: Int?
+        public let tailChanged: Bool
+    }
+
+    public static func replacementOutcome(
+        oldItems: [ConversationItem],
+        newItems: [ConversationItem],
+        previousTailItem: ConversationItem?,
+        previousItemCount: Int,
+        pinnedStartIndex: Int?
+    ) -> TranscriptReplacementOutcome {
+        TranscriptReplacementOutcome(
+            pinnedStartIndex: replacementPlan(
+                oldItems: oldItems, newItems: newItems, pinnedStartIndex: pinnedStartIndex
+            ).pinnedStartIndex,
+            tailChanged: newItems.count != previousItemCount || newItems.last != previousTailItem
+        )
+    }
+
+    /// Decision 10's row check: every item id present in both lists must
+    /// name provably the same row, or the rows cannot keep their identity.
+    private static func sharedRowsAreProvable(oldItems: [ConversationItem], newItems: [ConversationItem]) -> Bool {
+        var oldByID: [String: [ConversationItem]] = [:]
+        for item in oldItems {
+            oldByID[item.id, default: []].append(item)
+        }
+        var newByID: [String: [ConversationItem]] = [:]
+        for item in newItems {
+            newByID[item.id, default: []].append(item)
+        }
+        let evidence = RowEvidence(oldItems: oldItems, newItems: newItems)
+        for (id, oldMatches) in oldByID where newByID[id] != nil {
+            guard oldMatches.count == 1, newByID[id]?.count == 1,
+                let old = oldMatches.first, let new = newByID[id]?.first,
+                evidence.matches(old, new)
+            else { return false }
+        }
+        return true
+    }
+
+    /// Decision 11: a provably-same start row keeps its new index; an
+    /// unprovable or vanished start keeps its distance from the end.
+    private static func replacementPinnedStart(
+        oldItems: [ConversationItem],
+        newItems: [ConversationItem],
+        oldStart: Int
+    ) -> Int? {
+        guard oldItems.indices.contains(oldStart) else { return nil }
+        let oldRow = oldItems[oldStart]
+        let matches = newItems.filter { $0.id == oldRow.id }
+        let evidence = RowEvidence(oldItems: oldItems, newItems: newItems)
+        if matches.count == 1, evidence.matches(oldRow, matches[0]) {
+            return newItems.firstIndex { $0.id == oldRow.id }
+        }
+        // Not provable: keep the same distance from the end.
+        let distanceFromEnd = oldItems.count - oldStart
+        return max(0, newItems.count - distanceFromEnd)
+    }
+
+    /// Evidence that two rows of the same kind are the same row (issue #331,
+    /// decision 10): the tool call ids of an activity group, the child id of
+    /// a spawn line, or timestamp + text of a message. A row without
+    /// evidence (missing timestamp, no tool call ids) proves nothing.
+    private static func evidenceTokens(of item: ConversationItem) -> Set<String>? {
+        switch item {
+        case let .startPrompt(message):
+            guard let timestamp = message.timestamp else { return nil }
+            return ["startPrompt|\(timestamp.timeIntervalSinceReferenceDate)|\(message.text)"]
+        case let .user(message):
+            guard let timestamp = message.timestamp else { return nil }
+            return ["user|\(timestamp.timeIntervalSinceReferenceDate)|\(message.text)"]
+        case let .assistant(message):
+            guard let timestamp = message.timestamp else { return nil }
+            return ["assistant|\(timestamp.timeIntervalSinceReferenceDate)|\(message.text)"]
+        case let .error(item):
+            guard let timestamp = item.timestamp else { return nil }
+            return ["error|\(timestamp.timeIntervalSinceReferenceDate)|\(item.message)"]
+        case let .compaction(item):
+            guard let timestamp = item.timestamp else { return nil }
+            return ["compaction|\(timestamp.timeIntervalSinceReferenceDate)|\(item.summary ?? "")"]
+        case let .spawnLine(spawn):
+            guard !spawn.rlmChildId.isEmpty else { return nil }
+            return ["spawn|child:\(spawn.rlmChildId)"]
+        case let .voiceClip(clip):
+            return ["voiceClip|\(clip.timestamp.timeIntervalSinceReferenceDate)|\(clip.transcript ?? "")"]
+        case let .activityGroup(group):
+            let tokens = group.entries.compactMap { entry -> String? in
+                guard let callID = entry.toolCallId, !callID.isEmpty else { return nil }
+                return "activity|tool:\(callID)"
+            }
+            return tokens.isEmpty ? nil : Set(tokens)
+        }
+    }
+
+    /// Matches one old row against one new row with the same id, counting
+    /// evidence occurrences across both lists: the evidence must be unique
+    /// in each list, or the match is ambiguous.
+    private struct RowEvidence {
+        private let oldCounts: [String: Int]
+        private let newCounts: [String: Int]
+
+        init(oldItems: [ConversationItem], newItems: [ConversationItem]) {
+            oldCounts = Self.counts(oldItems)
+            newCounts = Self.counts(newItems)
+        }
+
+        private static func counts(_ items: [ConversationItem]) -> [String: Int] {
+            var counts: [String: Int] = [:]
+            for item in items {
+                guard let tokens = TranscriptWindow.evidenceTokens(of: item) else { continue }
+                for token in tokens {
+                    counts[token, default: 0] += 1
+                }
+            }
+            return counts
+        }
+
+        func matches(_ old: ConversationItem, _ new: ConversationItem) -> Bool {
+            guard let tokens = TranscriptWindow.evidenceTokens(of: old),
+                tokens == TranscriptWindow.evidenceTokens(of: new),
+                tokens.allSatisfy({ oldCounts[$0] == 1 && newCounts[$0] == 1 })
+            else { return false }
+            return true
+        }
+    }
+}
+
 /// Mutable render-window state for one transcript view (issues #71, #73).
 ///
 /// The window is bottom-anchored while the user follows the tail: it shows
@@ -89,6 +287,17 @@ public struct TranscriptWindowState: Equatable, Sendable {
     /// "New messages" clicked): re-anchor the window to the bottom.
     public mutating func unpin() {
         pinnedStartIndex = nil
+    }
+
+    /// A transcript replacement re-anchors the pinned start (issue #331):
+    /// `start` is the planner's new start index; `nil` releases the pin so
+    /// the view falls back to the latest messages.
+    public mutating func reanchorPinnedStart(_ start: Int?) {
+        guard let start else {
+            pinnedStartIndex = nil
+            return
+        }
+        pinnedStartIndex = max(0, start)
     }
 
     /// One "Show earlier messages" click. Bottom-anchored: the window grows

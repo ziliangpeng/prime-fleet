@@ -63,6 +63,7 @@ The multi-line message editor below the main transcript, with send controls, **O
 
 - **Rebirth isolation on failure**: send results never update a reborn replacement session's draft or error line ([Identity](../system/identity.md)).
 - **Quote Selection safety**: Quote Selection never quotes text from editable fields and never leaves changed clipboard contents behind.
+- **Quote pill identity**: the floating Quote pill is bound to the session and the row epoch it captured ([Conversation model](../system/conversation-model.md#transcript-replacement)). A change of either closes the pill, and a click with stale values does nothing; a plain re-projection closes it only when the selection no longer reads the same captured text.
 - **Per-row drafts**: drafts stay per sidebar row in memory while the app runs and are not overwritten by **OK** quick replies or inline BTW drafts.
 
 ## 6. Unshipped approved targets

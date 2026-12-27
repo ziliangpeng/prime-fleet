@@ -98,6 +98,10 @@ private final class FakeAttachedHandle: AttachedSessionHandle, @unchecked Sendab
         if canSend { onEvent(frame) }
     }
 
+    func isDetached() -> Bool {
+        lock.withLock { detached }
+    }
+
     func triggerDisconnect() {
         let canSend = lock.withLock { started && !detached }
         if canSend { onDisconnect() }
@@ -108,6 +112,7 @@ private final class FakeSessionAttacher: SessionAttacher, @unchecked Sendable {
     struct Call: Sendable {
         let activeSessionId: String
         let resumeCursor: ResumeCursor?
+        let durableSessionId: String?
     }
 
     private let lock = NSLock()
@@ -115,6 +120,8 @@ private final class FakeSessionAttacher: SessionAttacher, @unchecked Sendable {
     private var failure: Error?
     private var recordedCalls: [Call] = []
     private var latestHandles: [String: FakeAttachedHandle] = [:]
+    private var holdsNextAttach = false
+    private var heldReleases: [CheckedContinuation<Void, Never>] = []
 
     init(snapshots: [String: DaemonSnapshot] = [:]) {
         self.snapshots = snapshots
@@ -136,22 +143,72 @@ private final class FakeSessionAttacher: SessionAttacher, @unchecked Sendable {
         lock.withLock { latestHandles[activeSessionId] }
     }
 
+    /// Hold the next attach's response until `releaseHeldAttach()` (#331
+    /// commit-staleness tests: the result arrives after the world moved on).
+    func holdNextAttach() {
+        lock.withLock { holdsNextAttach = true }
+    }
+
+    func releaseHeldAttach() {
+        let held: [CheckedContinuation<Void, Never>] = lock.withLock {
+            holdsNextAttach = false
+            let continuations = heldReleases
+            heldReleases = []
+            return continuations
+        }
+        held.forEach { $0.resume() }
+    }
+
     func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
-        let (snapshot, failure): (DaemonSnapshot?, Error?) = lock.withLock {
-            recordedCalls.append(Call(activeSessionId: activeSessionId, resumeCursor: resumeCursor))
-            return (snapshots[activeSessionId], self.failure)
+        try await attachRecorded(
+            activeSessionId: activeSessionId, resumeCursor: resumeCursor, durableSessionId: nil,
+            onEvent: onEvent, onDisconnect: onDisconnect)
+    }
+
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        trace: AttachTrace?,
+        durableSessionId: String?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        try await attachRecorded(
+            activeSessionId: activeSessionId, resumeCursor: resumeCursor, durableSessionId: durableSessionId,
+            onEvent: onEvent, onDisconnect: onDisconnect)
+    }
+
+    private func attachRecorded(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        durableSessionId: String?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let (snapshot, failure, hold): (DaemonSnapshot?, Error?, Bool) = lock.withLock {
+            recordedCalls.append(Call(activeSessionId: activeSessionId, resumeCursor: resumeCursor,
+                                      durableSessionId: durableSessionId))
+            return (snapshots[activeSessionId], self.failure, holdsNextAttach)
+        }
+        // The handle exists before an optional hold so tests can observe the
+        // held attachment's handle while its result is still in flight.
+        let handle = FakeAttachedHandle(onEvent: onEvent, onDisconnect: onDisconnect)
+        lock.withLock { latestHandles[activeSessionId] = handle }
+        if hold {
+            lock.withLock { holdsNextAttach = false }
+            await withCheckedContinuation { continuation in
+                lock.withLock { heldReleases.append(continuation) }
+            }
         }
         if let failure { throw failure }
         guard let snapshot else {
             throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
         }
-        let handle = FakeAttachedHandle(onEvent: onEvent, onDisconnect: onDisconnect)
-        lock.withLock { latestHandles[activeSessionId] = handle }
         return AttachResult(snapshot: snapshot, handle: handle)
     }
 }
@@ -160,7 +217,8 @@ private func fakeSnapshot(
     sessionId: String,
     messages: [JSONValue] = [],
     working: Bool = false,
-    sequence: UInt64 = 1
+    sequence: UInt64 = 1,
+    generation: String = "g1"
 ) -> DaemonSnapshot {
     DaemonSnapshot(
         activeSessionId: sessionId,
@@ -173,7 +231,7 @@ private func fakeSnapshot(
         ]),
         messages: messages,
         lastEventSequence: sequence,
-        lastEventGeneration: "g1",
+        lastEventGeneration: generation,
         chunkCount: 1
     )
 }
@@ -1220,11 +1278,13 @@ func botLinkRejectsCapturedNameAfterRetireOrRename(rename: Bool) async throws {
     #expect(try Data(contentsOf: fixture.fleetFile.url) == replacement)
 }
 
-// Exercise the synthetic replay-only compatibility path. This does not imply
-// that the Rust daemon replays historical assistant ends on reconnect.
+// A root reconnect installs a fresh full snapshot (#331): the unfinished
+// live text is not in the daemon's saved history, so it disappears until a
+// new update re-creates it — still unlinked; only a real `message_end`
+// makes bot links appear.
 @Test(arguments: [false, true]) @MainActor
-func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: Bool) async throws {
-    let dir = makeTempDir("pf-bot-link-replay")
+func rootReconnectReplacesUnfinishedTextAndOnlyAnAssistantEndLinksIt(endArrives: Bool) async throws {
+    let dir = makeTempDir("pf-bot-link-reconnect")
     defer { try? FileManager.default.removeItem(at: dir) }
     let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name":"bot-alpha","sessionId":"fake-alpha","status":"active"}"#)
     let lister = FakeSessionLister(sessions: [
@@ -1265,34 +1325,44 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
     }
     await vm.refreshNow()
     try #require(await waitUntil { vm.connectionState == .attached })
+    // The attach carries the row's captured durable id (#331).
+    #expect(attacher.calls().last?.durableSessionId == "fake-alpha")
     #expect(mentions() == [["bot-alpha"]])
     let original = try #require(attacher.latestHandle(for: "live-alpha"))
     original.sendEvent(frame("message_update", sequence: 2, message: live))
     try #require(await waitUntil { mentions() == [["bot-alpha"], []] })
 
-    attacher.setSnapshot(fakeSnapshot(sessionId: "live-alpha", sequence: 2), for: "live-alpha")
+    // The reconnect asks for a fresh full snapshot with no cursor; the saved
+    // history only contains the finished message, so the unfinished text is
+    // gone. The old view stays readable until the commit.
+    attacher.setSnapshot(fakeSnapshot(sessionId: "live-alpha", messages: [message(history)], sequence: 3),
+                         for: "live-alpha")
     original.triggerDisconnect()
-    try #require(await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached })
-    #expect(attacher.calls().last?.resumeCursor?.sequence == 2)
-    #expect(attacher.calls().last?.resumeCursor?.generation == "g1")
+    try #require(await waitUntil { vm.connectionState == .reconnecting("Reconnecting to daemon…") })
     #expect(mentions() == [["bot-alpha"], []])
+    try #require(await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached })
+    #expect(attacher.calls().last?.resumeCursor == nil)
+    #expect(mentions() == [["bot-alpha"]])
     let replay = try #require(attacher.latestHandle(for: "live-alpha"))
-    if replaysEnd {
-        replay.sendEvent(frame("message_end", sequence: 3, message: live))
+    // A new update brings the unfinished text back, still unlinked.
+    replay.sendEvent(frame("message_update", sequence: 4, message: live))
+    try #require(await waitUntil { mentions() == [["bot-alpha"], []] })
+    if endArrives {
+        replay.sendEvent(frame("message_end", sequence: 5, message: live))
         try #require(await waitUntil { mentions() == [["bot-alpha"], ["bot-alpha"]] })
     } else {
-        replay.sendEvent(frame("agent_end", sequence: 3))
-        try #require(await waitUntil { vm.conversation.resumeCursor?.sequence == 3 })
+        replay.sendEvent(frame("agent_end", sequence: 5))
+        try #require(await waitUntil { vm.conversation.resumeCursor?.sequence == 5 })
         #expect(mentions() == [["bot-alpha"], []])
     }
 
     // An offline roster update also retains the loaded conversation. The
-    // next online attach can load persisted history (rather than replay).
+    // next online attach loads persisted history (no cursor either).
     lister.setSessions([])
     await vm.refreshNow()
     #expect(vm.connectionState == .offline)
-    #expect(mentions() == [["bot-alpha"], replaysEnd ? ["bot-alpha"] : []])
-    attacher.setSnapshot(fakeSnapshot(sessionId: "live-alpha", messages: [message(history), message(live)], sequence: 4),
+    #expect(mentions() == [["bot-alpha"], endArrives ? ["bot-alpha"] : []])
+    attacher.setSnapshot(fakeSnapshot(sessionId: "live-alpha", messages: [message(history), message(live)], sequence: 6),
                          for: "live-alpha")
     lister.setSessions([DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-alpha", hasLiveWorker: true)])
     await vm.refreshNow()
@@ -1303,7 +1373,7 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
 
 // MARK: - Offline bot, auto-attach on online, live streaming, reconnect, daemon error
 
-@Test @MainActor func offlineBotTransitionsToAttachedAndStreamsLiveEventsAndReconnects() async throws {
+@Test @MainActor func offlineBotReconnectsByFullSnapshotReplacement() async throws {
     let dir = makeTempDir("pf-stream")
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "fake-alpha", "status": "active"}
@@ -1311,13 +1381,16 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
 
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
     let lister = FakeSessionLister(sessions: []) // initially offline
+    func user(_ text: String) -> JSONValue {
+        .object(["role": .string("user"), "content": .string(text)])
+    }
+    func assistant(_ text: String) -> JSONValue {
+        .object(["role": .string("assistant"), "content": .string(text)])
+    }
     let attacher = FakeSessionAttacher(snapshots: [
         "fake-alpha": fakeSnapshot(
             sessionId: "fake-alpha",
-            messages: [
-                .object(["role": .string("user"), "content": .string("Start prompt")]),
-                .object(["role": .string("assistant"), "content": .string("Initial reply")]),
-            ],
+            messages: [user("Start prompt"), assistant("Initial reply")],
             sequence: 5
         ),
     ])
@@ -1335,7 +1408,7 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
     #expect(vm.connectionState == .offline)
     #expect(attacher.calls().isEmpty)
 
-    // Bot comes online -> automatically attaches.
+    // Bot comes online -> automatically attaches with no cursor.
     lister.setSessions([
         DaemonSessionInfo(activeSessionId: "fake-alpha", sessionId: "fake-alpha", activity: "idle", hasLiveWorker: true),
     ])
@@ -1346,7 +1419,7 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
     #expect(attacher.calls().count == 1)
     #expect(attacher.calls()[0].resumeCursor == nil)
 
-    // Push a live assistant streaming update.
+    // Push a live assistant streaming update: the session goes busy.
     let firstHandle = attacher.latestHandle(for: "fake-alpha")!
     firstHandle.sendEvent(
         DaemonEventFrame(
@@ -1368,29 +1441,88 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
             ])
         )
     )
-    let streamed = await waitUntil { vm.conversation.items.count == 3 && vm.isSelectedEntryWorking }
+    let streamed = await waitUntil { vm.conversation.items.count == 3 && vm.conversation.isWorking }
     #expect(streamed)
 
-    // Simulate unexpected disconnect -> reconnects with resumeCursor (g1, seq 6).
+    // Reconnect: the root asks for a fresh full snapshot with NO cursor; the
+    // full content replaces the streaming row, and the idle header moves the
+    // session busy -> idle as soon as the snapshot installs (#331).
+    attacher.setSnapshot(
+        DaemonSnapshot(
+            activeSessionId: "fake-alpha",
+            sessionFile: "/tmp/fake-alpha.jsonl",
+            snapshot: .object([
+                "state": .object([
+                    "status": .string("idle"),
+                    "isStreaming": .bool(false),
+                ]),
+            ]),
+            messages: [user("Start prompt"), assistant("Initial reply"), assistant("Final reply")],
+            lastEventSequence: 7,
+            lastEventGeneration: "g1",
+            chunkCount: 1
+        ),
+        for: "fake-alpha"
+    )
+    firstHandle.triggerDisconnect()
+    let noticedDrop = await waitUntil { vm.connectionState == .reconnecting("Reconnecting to daemon…") }
+    #expect(noticedDrop)
+    #expect(vm.conversation.items.count == 3) // old view readable until the commit
+    let reconnected = await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached }
+    #expect(reconnected)
+    #expect(attacher.calls()[1].resumeCursor == nil)
+    #expect(vm.conversation.isWorking == false)
+    let texts = vm.conversation.items.compactMap { item -> String? in
+        guard case let .assistant(a) = item else { return nil }
+        return a.text
+    }
+    #expect(texts == ["Initial reply", "Final reply"])
+
+    // A busy snapshot header moves idle -> busy on install, before any event.
+    attacher.setSnapshot(
+        DaemonSnapshot(
+            activeSessionId: "fake-alpha",
+            sessionFile: "/tmp/fake-alpha.jsonl",
+            snapshot: .object([
+                "state": .object([
+                    "status": .string("working"),
+                    "isStreaming": .bool(true),
+                ]),
+            ]),
+            messages: [user("Start prompt"), assistant("Initial reply"), assistant("Final reply")],
+            lastEventSequence: 8,
+            lastEventGeneration: "g1",
+            chunkCount: 1
+        ),
+        for: "fake-alpha"
+    )
+    let secondHandle = attacher.latestHandle(for: "fake-alpha")!
+    secondHandle.triggerDisconnect()
+    let reconnectedBusy = await waitUntil {
+        attacher.calls().count == 3 && vm.connectionState == .attached && vm.conversation.isWorking
+    }
+    #expect(reconnectedBusy)
+    #expect(attacher.calls()[2].resumeCursor == nil)
+
+    // A truly empty full snapshot clears the view.
     attacher.setSnapshot(
         DaemonSnapshot(
             activeSessionId: "fake-alpha",
             sessionFile: "/tmp/fake-alpha.jsonl",
             snapshot: .object([:]),
             messages: [],
-            lastEventSequence: 6,
+            lastEventSequence: 9,
             lastEventGeneration: "g1",
-            chunkCount: 0
+            chunkCount: 1
         ),
         for: "fake-alpha"
     )
-    firstHandle.triggerDisconnect()
-    let reconnected = await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached }
-    #expect(reconnected)
-    #expect(attacher.calls()[1].resumeCursor?.generation == "g1")
-    #expect(attacher.calls()[1].resumeCursor?.sequence == 6)
-    // Existing items preserved when reconnect response is an empty replay delta.
-    #expect(vm.conversation.items.count == 3)
+    let thirdHandle = attacher.latestHandle(for: "fake-alpha")!
+    thirdHandle.triggerDisconnect()
+    let cleared = await waitUntil {
+        attacher.calls().count == 4 && vm.connectionState == .attached && vm.conversation.items.isEmpty
+    }
+    #expect(cleared)
 
     // Daemon becomes unreachable on roster refresh -> keeps last good bots and reports failure.
     lister.setFailure(DaemonClient.ClientError.connectFailed("/tmp/missing.sock"))
@@ -1502,13 +1634,16 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
     vm.pin("bot-alpha")
     #expect(vm.pinnedEntries.map(\.key) == ["bot-alpha"])
 
-    // Disconnect client sockets -> FleetViewModel reconnects with resumeCursor over Unix socket.
+    // Disconnect client sockets -> FleetViewModel reconnects over the Unix
+    // socket with a fresh full snapshot: no resume cursor for the root (#331).
+    let attachCountBeforeDrop = demo.server.recordedAttachCursors().count
     demo.server.disconnectAllClients()
-    let reconnectedWithCursor = await waitUntil {
-        demo.server.recordedAttachCursors().contains { $0?.generation == "demo-g1" }
+    let reconnectedFresh = await waitUntil {
+        demo.server.recordedAttachCursors().count > attachCountBeforeDrop
             && vm.connectionState == .attached
     }
-    #expect(reconnectedWithCursor)
+    #expect(reconnectedFresh)
+    #expect(demo.server.recordedAttachCursors().last! == nil)
 
     // Select offline bot-gamma -> switches cleanly to .offline.
     vm.select("bot-gamma")
@@ -1541,9 +1676,9 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
     #expect(vm2.pinnedEntries.map(\.key) == ["bot-alpha"])
 }
 
-// MARK: - Live reconnect with resumeCursor over the fake Unix socket (issue #11)
+// MARK: - Live reconnect with a fresh full snapshot over the fake Unix socket (#331)
 
-@Test @MainActor func socketDropReconnectsWithExactResumeCursorAndKeepsStreaming() async throws {
+@Test @MainActor func socketDropReconnectsWithFreshFullSnapshotAndStreamsOnce() async throws {
     let dir = makeTempDir("pf-reconnect-e2e")
     let demo = try DemoEnvironment(
         agentDirectory: dir,
@@ -1565,6 +1700,7 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
     #expect(attached)
     let attachCountBefore = demo.server.recordedAttachCursors().count
     #expect(attachCountBefore >= 1)
+    #expect(demo.server.recordedAttachCursors().last! == nil) // the root never sends a cursor
 
     // A live event over the socket: the conversation tracks its cursor.
     demo.server.pushEvent(
@@ -1587,9 +1723,18 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
     let cursor = vm.conversation.resumeCursor
     #expect(cursor?.generation == "demo-g1")
 
+    // While the daemon is unreachable it still saves the session's history:
+    // a message completed during the outage lands in the saved transcript.
+    var alpha = DemoFixtures.defaultSessions().first { $0.activeSessionId == "fake-session-alpha" }!
+    alpha.messages.append(.object([
+        "role": .string("assistant"),
+        "content": .array([.object(["type": .string("text"), "text": .string("Saved while offline")])]),
+    ]))
+    demo.server.upsertSession(alpha)
+
     // The daemon drops every client socket. The view model notices, then
-    // reconnects on its backoff schedule and re-attaches with the exact
-    // cursor of the last applied event — not a fresh attach.
+    // reconnects on its backoff schedule with a fresh full attach — no
+    // resume cursor (#331).
     demo.server.disconnectAllClients()
     let noticedDrop = await waitUntil { vm.connectionState == .reconnecting("Reconnecting to daemon…") }
     #expect(noticedDrop)
@@ -1597,12 +1742,18 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
         vm.connectionState == .attached && demo.server.recordedAttachCursors().count > attachCountBefore
     }
     #expect(reconnected)
-    let secondCursor = demo.server.recordedAttachCursors().last ?? nil
-    #expect(secondCursor?.activeSessionId == "fake-session-alpha")
-    #expect(secondCursor?.generation == "demo-g1")
-    #expect(secondCursor?.sequence == cursor?.sequence)
+    #expect(demo.server.recordedAttachCursors().count == attachCountBefore + 1)
+    #expect(demo.server.recordedAttachCursors().last! == nil)
+    // The message saved during the outage appears through the full snapshot.
+    let gotSaved = await waitUntil {
+        vm.conversation.items.contains { item in
+            if case let .assistant(a) = item { return a.text == "Saved while offline" }
+            return false
+        }
+    }
+    #expect(gotSaved)
 
-    // The reconnected attachment keeps streaming live events.
+    // The first new live event on the reconnected socket appears exactly once.
     demo.server.pushEvent(
         activeSessionId: "fake-session-alpha",
         event: .object([
@@ -1614,12 +1765,352 @@ func botLinkReplayReconnectRequiresAnAssistantEndToLinkRetainedText(replaysEnd: 
         ])
     )
     let streamed = await waitUntil {
-        vm.conversation.items.contains { item in
+        let count = vm.conversation.items.filter { item in
             if case let .assistant(a) = item { return a.text == "After the drop" }
             return false
-        }
+        }.count
+        return count == 1
     }
     #expect(streamed)
+}
+
+// MARK: - Error-state retry backoff, durable-id capture, stale results (#331)
+
+private final class MutableClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date = Date(timeIntervalSince1970: 1_700_000_000)
+
+    func advance(_ seconds: TimeInterval) {
+        lock.withLock { date = date.addingTimeInterval(seconds) }
+    }
+
+    var now: Date {
+        lock.withLock { date }
+    }
+}
+
+@Test @MainActor func errorStateRetriesBackOffAcrossRosterTicksButManualRetryIsImmediate() async throws {
+    let dir = makeTempDir("pf-error-backoff")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name":"bot-alpha","sessionId":"fake-alpha","status":"active"}"#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-alpha", hasLiveWorker: true),
+    ])
+    let clock = MutableClock()
+    struct AttachFailed: Error {}
+    let attacher = FakeSessionAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha", messages: [
+            .object(["role": .string("user"), "content": .string("Hello")]),
+        ]),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        reconnectDelay: 60,
+        now: { clock.now }
+    )
+    defer { vm.stop() }
+
+    // The first attach fails: the row lands in .error.
+    attacher.setFailure(AttachFailed())
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState != .attaching && vm.connectionState != .none })
+    guard case .error = vm.connectionState else {
+        Issue.record("expected .error after a failed first attach")
+        return
+    }
+    let failedAt = attacher.calls().count
+    #expect(failedAt == 1)
+
+    // Roster ticks inside the backoff window (60 s for one failure) do not retry.
+    clock.advance(10)
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.rosterFailure == nil })
+    #expect(attacher.calls().count == failedAt)
+
+    // A manual Retry attaches at once and succeeds; the counter resets.
+    attacher.setFailure(nil)
+    vm.retryAttach()
+    try #require(await waitUntil { vm.connectionState == .attached })
+    #expect(attacher.calls().count == failedAt + 1)
+
+    // Failing again: one consecutive failure waits the base window (60 s).
+    attacher.setFailure(AttachFailed())
+    vm.retryAttach()
+    try #require(await waitUntil {
+        if case .error = vm.connectionState { return true }
+        return false
+    })
+    clock.advance(30)
+    await vm.refreshNow()
+    #expect(attacher.calls().count == failedAt + 2) // still inside the window
+    clock.advance(31)
+    await vm.refreshNow()
+    try #require(await waitUntil { attacher.calls().count == failedAt + 3 })
+    if case .error = vm.connectionState {
+        // The backed-off retry failed again, as expected.
+    } else {
+        Issue.record("expected .error after the backed-off retry")
+    }
+}
+
+@Test @MainActor func retryAfterFailedReconnectReplacesLoadedTranscript() async throws {
+    // A failed attach lands in the error state with the transcript still
+    // loaded; the next retry installs over that transcript without the
+    // reconnect flag, so the install must still go through the replacement
+    // planner (#331 review): a diverged snapshot with an unprovable shared
+    // row raises the row epoch, and a shorter snapshot installs fewer items.
+    let dir = makeTempDir("pf-retry-replace")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name": "bot-alpha", "sessionId": "fake-alpha", "status": "active"}"#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-alpha", sessionId: "fake-alpha", activity: "idle", hasLiveWorker: true),
+    ])
+    func user(_ text: String) -> JSONValue {
+        .object(["role": .string("user"), "content": .string(text)])
+    }
+    func assistant(_ text: String) -> JSONValue {
+        .object(["role": .string("assistant"), "content": .string(text)])
+    }
+    let attacher = FakeSessionAttacher(snapshots: [
+        "fake-alpha": fakeSnapshot(
+            sessionId: "fake-alpha",
+            messages: [user("One"), assistant("Two")],
+            sequence: 5
+        ),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        reconnectDelay: 0.02
+    )
+    defer { vm.stop() }
+
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached })
+    #expect(vm.conversation.items.count == 2)
+    let epochAfterFirstInstall = vm.conversation.transcriptEpoch
+
+    // The retry of a failed attach fails too: the row lands in the error
+    // state while the loaded transcript stays visible.
+    struct DaemonDown: Error {}
+    attacher.setFailure(DaemonDown())
+    vm.retryAttach()
+    try #require(await waitUntil {
+        if case .error = vm.connectionState { return true }
+        return false
+    })
+    #expect(vm.conversation.items.count == 2)
+
+    // The next retry is not a reconnect install, yet it goes through the
+    // planner: the shared first row changed under the same generated id, so
+    // the row epoch rises (expanded state and the quote pill rebind).
+    attacher.setFailure(nil)
+    attacher.setSnapshot(
+        fakeSnapshot(
+            sessionId: "fake-alpha",
+            messages: [user("One edited"), assistant("Two")],
+            sequence: 5
+        ),
+        for: "fake-alpha"
+    )
+    vm.retryAttach()
+    try #require(await waitUntil {
+        vm.connectionState == .attached && vm.conversation.items.count == 2
+    })
+    #expect(vm.conversation.transcriptEpoch == epochAfterFirstInstall + 1)
+    // The session's first user row collapses into the start-prompt item.
+    switch vm.conversation.items.first {
+    case let .startPrompt(first), let .user(first):
+        #expect(first.text == "One edited")
+    default:
+        Issue.record("expected the edited user row first")
+    }
+
+    // A shorter (non-empty shrink) snapshot installs fewer items.
+    attacher.setSnapshot(
+        fakeSnapshot(
+            sessionId: "fake-alpha",
+            messages: [assistant("Two")],
+            sequence: 6
+        ),
+        for: "fake-alpha"
+    )
+    vm.retryAttach()
+    try #require(await waitUntil {
+        vm.connectionState == .attached && vm.conversation.items.count == 1
+    })
+    if case let .assistant(only) = vm.conversation.items.first {
+        #expect(only.text == "Two")
+    } else {
+        Issue.record("expected the kept assistant row only")
+    }
+}
+
+@Test @MainActor func theGenerationRingResetsWhenTheRowsLiveIdChanges() async throws {
+    // The ring belongs to the live id (#331): a new live id for the same
+    // row starts an empty ring, so its daemon's generations (which start
+    // over) are not mistaken for the old worker's.
+    let dir = makeTempDir("pf-ring-liveid")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}"#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-1", sessionId: "fake-session-alpha",
+                          activity: "idle", hasLiveWorker: true),
+    ])
+    func user(_ text: String) -> JSONValue {
+        .object(["role": .string("user"), "content": .string(text)])
+    }
+    let attacher = FakeSessionAttacher(snapshots: [
+        "live-1": fakeSnapshot(sessionId: "live-1", messages: [user("One")],
+                               sequence: 10, generation: "g1"),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        reconnectDelay: 0.02
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached })
+
+    // A reconnect commits a second generation for live-1: ring [g1, g2].
+    attacher.setSnapshot(
+        fakeSnapshot(sessionId: "live-1", messages: [user("One")],
+                     sequence: 20, generation: "g2"),
+        for: "live-1"
+    )
+    try #require(attacher.latestHandle(for: "live-1")).triggerDisconnect()
+    try #require(await waitUntil { vm.conversation.lastEventGeneration == "g2" })
+
+    // The row comes back under a NEW live id (worker replaced while
+    // offline); its daemon's generations start over at g1.
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "live-2", sessionId: "fake-session-alpha",
+                          activity: "idle", hasLiveWorker: true),
+    ])
+    attacher.setSnapshot(
+        fakeSnapshot(sessionId: "live-2", messages: [user("One")],
+                     sequence: 5, generation: "g1"),
+        for: "live-2"
+    )
+    await vm.refreshNow()
+    try #require(await waitUntil {
+        vm.connectionState == .attached && vm.conversation.lastEventSequence == 5
+    })
+
+    // A frame of the NEW live id's g2 is unknown — the old ring's g2 must
+    // not apply — so exactly one immediate fresh full attach follows.
+    let handle = try #require(attacher.latestHandle(for: "live-2"))
+    handle.sendEvent(DaemonEventFrame(
+        type: "session_event",
+        value: .object([
+            "type": .string("session_event"),
+            "activeSessionId": .string("live-2"),
+            "event": .object(["type": .string("agent_start")]),
+            "meta": .object([
+                "sequence": .int(6),
+                "cursor": .object(["generation": .string("g2"), "sequence": .int(6)]),
+            ]),
+        ])
+    ))
+    let attachesBefore = attacher.calls().filter { $0.activeSessionId == "live-2" }.count
+    try #require(await waitUntil {
+        attacher.calls().filter { $0.activeSessionId == "live-2" }.count == attachesBefore + 1
+    })
+    try #require(await waitUntil { vm.connectionState == .attached })
+}
+
+@Test @MainActor func rootAttachCarriesTheRowsCapturedDurableId() async throws {
+    let dir = makeTempDir("pf-durable-capture")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name": "bot-unused", "sessionId": "fake-unused", "status": "retired"}"#)
+    // A live-only session row has no durable id; a confirmed row carries it.
+    // Both attach without a resume cursor (#331).
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-legacy", sessionId: nil, name: "legacy session",
+                          hasLiveWorker: true, lastActivityAt: isoDate("2026-01-02T00:00:00Z")),
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-alpha", name: "confirmed session",
+                          hasLiveWorker: true, lastActivityAt: isoDate("2026-01-01T00:00:00Z")),
+    ])
+    let attacher = FakeSessionAttacher(snapshots: [
+        "live-legacy": fakeSnapshot(sessionId: "live-legacy"),
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        reconnectDelay: 0
+    )
+    defer { vm.stop() }
+    vm.setVisibleList(.sessions)
+    await vm.refreshNow()
+    // The most recent session row auto-selects: the live-only row, whose
+    // durable id is unknown at capture time.
+    try #require(await waitUntil { vm.connectionState == .attached })
+    #expect(attacher.calls().last?.durableSessionId == nil)
+    #expect(attacher.calls().last?.resumeCursor == nil)
+
+    vm.select("fake-alpha")
+    try #require(await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached })
+    #expect(attacher.calls().last?.durableSessionId == "fake-alpha")
+    #expect(attacher.calls().last?.resumeCursor == nil)
+}
+
+@Test @MainActor func lateAttachResultAfterReselectDetachesOnceAndInstallsNothing() async throws {
+    let dir = makeTempDir("pf-stale-result")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-alpha", "status": "active"},
+        {"name": "bot-beta", "sessionId": "fake-beta", "status": "active"}
+        """#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-alpha", hasLiveWorker: true),
+        DaemonSessionInfo(activeSessionId: "live-beta", sessionId: "fake-beta", hasLiveWorker: true),
+    ])
+    let attacher = FakeSessionAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha", messages: [
+            .object(["role": .string("user"), "content": .string("Alpha first")]),
+        ]),
+        "live-beta": fakeSnapshot(sessionId: "live-beta", messages: [
+            .object(["role": .string("user"), "content": .string("Beta history")]),
+        ]),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        reconnectDelay: 0
+    )
+    defer { vm.stop() }
+
+    // Hold bot-alpha's first attach (A) while the user moves to beta (B) and
+    // back to alpha (A): the delayed A result must detach once and install
+    // nothing — the conversation shows the second alpha attach's history.
+    attacher.holdNextAttach()
+    await vm.refreshNow() // auto-selects bot-alpha; the attach is held
+    try #require(await waitUntil { attacher.calls().count == 1 })
+    let heldHandleID = attacher.latestHandle(for: "live-alpha")
+
+    // A fresh alpha snapshot for the re-attach (distinct content).
+    attacher.setSnapshot(fakeSnapshot(sessionId: "live-alpha", messages: [
+        .object(["role": .string("user"), "content": .string("Alpha first")]),
+        .object(["role": .string("user"), "content": .string("Alpha second")]),
+    ], sequence: 2), for: "live-alpha")
+
+    vm.select("bot-beta")
+    try #require(await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached })
+    vm.select("bot-alpha")
+    try #require(await waitUntil { attacher.calls().count == 3 && vm.connectionState == .attached })
+    #expect(vm.conversation.items.count == 2) // the second alpha attach's history
+
+    // Release the held first attach: stale, detached once, nothing installed.
+    attacher.releaseHeldAttach()
+    try #require(await waitUntil { heldHandleID?.isDetached() == true })
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    #expect(attacher.calls().count == 3) // no fourth attach
+    #expect(vm.connectionState == .attached)
+    #expect(vm.conversation.items.count == 2) // still the second attach's content
+    #expect(attacher.latestHandle(for: "live-alpha")?.isDetached() == false)
 }
 
 // MARK: - Sidebar menu "Go to …" items name their target row (issue #11)
@@ -2025,10 +2516,11 @@ private actor TimedTestAttacher: SessionAttacher {
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
         try await attach(activeSessionId: activeSessionId, resumeCursor: resumeCursor, trace: nil,
-                         onEvent: onEvent, onDisconnect: onDisconnect)
+                         durableSessionId: nil, onEvent: onEvent, onDisconnect: onDisconnect)
     }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?, trace: AttachTrace?,
+                durableSessionId: String?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
         trace?.end(.queueWait)

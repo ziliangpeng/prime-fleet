@@ -67,11 +67,14 @@ private final class FakeChildLister: SessionLister, @unchecked Sendable {
 private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable {
     private let lock = NSLock()
     private let onEvent: @Sendable (DaemonEventFrame) -> Void
+    private let onDisconnect: @Sendable () -> Void
     private var started = false
     private(set) var detached = false
 
-    init(onEvent: @escaping @Sendable (DaemonEventFrame) -> Void) {
+    init(onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+         onDisconnect: @escaping @Sendable () -> Void = {}) {
         self.onEvent = onEvent
+        self.onDisconnect = onDisconnect
     }
 
     func startDeliveringEvents() {
@@ -97,6 +100,11 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
         lock.withLock { detached }
     }
 
+    func triggerDisconnect() {
+        let canSend = lock.withLock { started && !detached }
+        if canSend { onDisconnect() }
+    }
+
     func blockingDetaches() -> Int {
         lock.withLock { blockingDetachCount }
     }
@@ -112,6 +120,7 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
     private var snapshots: [String: DaemonSnapshot]
     private var handles: [String: FakeChildHandle] = [:]
     private var attachedIds: [String] = []
+    private var cursors: [ResumeCursor?] = []
 
     init(snapshots: [String: DaemonSnapshot] = [:]) {
         self.snapshots = snapshots
@@ -129,6 +138,10 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
         lock.withLock { attachedIds }
     }
 
+    func recordedCursors() -> [ResumeCursor?] {
+        lock.withLock { cursors }
+    }
+
     func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
@@ -137,12 +150,13 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
     ) async throws -> AttachResult {
         let snapshot: DaemonSnapshot? = lock.withLock {
             attachedIds.append(activeSessionId)
+            cursors.append(resumeCursor)
             return snapshots[activeSessionId]
         }
         guard let snapshot else {
             throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
         }
-        let handle = FakeChildHandle(onEvent: onEvent)
+        let handle = FakeChildHandle(onEvent: onEvent, onDisconnect: onDisconnect)
         lock.withLock { handles[activeSessionId] = handle }
         return AttachResult(snapshot: snapshot, handle: handle)
     }
@@ -1298,6 +1312,87 @@ private func offlineParentRow() -> DaemonSessionInfo {
     })
     #expect(vm.conversation.items.count == rootItemsBefore)
     vm.stop()
+}
+
+// MARK: - Child reconnect keeps its cursor (#331)
+
+@Test @MainActor func droppedChildReconnectsWithItsCursorAndAppliesTheNextEventOnce() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Child hello.")]),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    try #require(await waitUntil { !vm.childConversation.items.isEmpty })
+
+    // A live event advances the child's own cursor.
+    let firstHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    firstHandle.push(
+        sessionEventFrame(
+            sessionId: "sub-1",
+            sequence: 2,
+            event: .object([
+                "type": .string("message_end"),
+                "message": assistantMessage("Child live reply."),
+            ])
+        )
+    )
+    try #require(await waitUntil { vm.childConversation.resumeCursor?.sequence == 2 })
+    #expect(vm.childConversation.resumeCursor?.generation == "g1")
+    let childItemsAfterLive = vm.childConversation.items
+
+    // The drop replays nothing: the child reconnects with ITS cursor and
+    // keeps its items on the empty replay.
+    attacher.setSnapshot(
+        DaemonSnapshot(
+            activeSessionId: "sub-1",
+            sessionFile: "/tmp/pf-child/sub-1.jsonl",
+            snapshot: .object([:]),
+            messages: [],
+            lastEventSequence: 2,
+            lastEventGeneration: "g1",
+            chunkCount: 1
+        ),
+        for: "sub-1"
+    )
+    firstHandle.triggerDisconnect()
+    // Root attach + child attach + child reconnect = three recorded attaches.
+    try #require(await waitUntil {
+        attacher.recordedCursors().count == 3 && vm.childConnectionState == .attached
+    })
+    let reconnectCursor = attacher.recordedCursors().last ?? nil
+    #expect(reconnectCursor?.sequence == 2)
+    #expect(reconnectCursor?.generation == "g1")
+    #expect(vm.childConversation.items == childItemsAfterLive)
+
+    // The next event on the reconnected child applies once, in order.
+    let replayHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    replayHandle.push(
+        sessionEventFrame(
+            sessionId: "sub-1",
+            sequence: 3,
+            event: .object([
+                "type": .string("message_end"),
+                "message": assistantMessage("Child after reconnect."),
+            ])
+        )
+    )
+    let applied = await waitUntil {
+        let count = vm.childConversation.items.filter { item in
+            if case let .assistant(a) = item { return a.text == "Child after reconnect." }
+            return false
+        }.count
+        return count == 1
+    }
+    #expect(applied)
+    #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
 }
 
 @Test @MainActor func childContextStatsFollowTheViewedChild() async throws {

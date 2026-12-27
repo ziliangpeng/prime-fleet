@@ -68,6 +68,7 @@ The main content pane displaying the selected root session's header, transcript 
 | Scroll up | Transcript is following bottom | Pauses auto-follow so new output does not pull the viewport away |
 | Click **New messages** | Scrolled up with new output | Scrolls to the latest messages and resumes following bottom |
 | Click **Retry** | Wake failed | Starts the wake immediately without waiting for a dwell |
+| Transcript replaced while reading history | A replacement lands ([Conversation model](../system/conversation-model.md#transcript-replacement)) | Keeps the reading position: a provably-same start row keeps its new index, otherwise the same distance from the end; a start that fell off the new list unpins to the latest messages |
 | Activate **Continue** | The native button is available | Claims that action; does not touch the draft |
 
 ## 5. Edge cases and invariants

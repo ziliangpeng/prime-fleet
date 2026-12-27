@@ -403,6 +403,9 @@ public struct DaemonSnapshot: Equatable, Sendable {
     public var lastEventSequence: UInt64?
     public var lastEventGeneration: String?
     public var chunkCount: Int
+    /// Whether this snapshot is provably a complete full snapshot (issue
+    /// #331); nil on snapshots assembled before any proof was recorded.
+    public var proof: FullSnapshotProof?
     // The ordinary activeSessionId may be synthesized from the request.
     var hasVerifiedAttachIdentity = false
 
@@ -439,6 +442,187 @@ public struct DaemonSnapshot: Equatable, Sendable {
     }
 }
 
+
+/// Whether an assembled snapshot is provably a complete full snapshot of the
+/// attached root session (issue #331). The verdict is decided only from raw
+/// wire facts — the attach request, the attach response `data`, and the
+/// accepted `session_snapshot_*` frames up to the first end frame — never
+/// from assembled display fields, so a projection can never fabricate a
+/// proof. A missing field is simply not proven; display never changes.
+public struct FullSnapshotProof: Equatable, Sendable {
+    /// The raw facts the verdict was decided from.
+    public struct Facts: Equatable, Sendable {
+        /// The live session id the attach requested.
+        public var requestedSessionId: String
+        /// The resume cursor sent with the attach command; a full snapshot
+        /// request sends none.
+        public var sentResumeCursor: ResumeCursor?
+        /// The capabilities sent with the attach command.
+        public var sentCapabilities: [String]
+        /// The durable session id captured before the attach; nil when the
+        /// caller captured none (the durable condition then stays unproven).
+        public var durableSessionId: String?
+        /// Whether the attach response was an explicit successful `attach`
+        /// response. The assembler never sees the envelope, so the caller
+        /// asserts this fact.
+        public var explicitSuccessfulAttach: Bool
+        /// The attach response `data` payload, raw.
+        public var attachData: JSONValue?
+        /// The accepted `session_snapshot_*` frames in arrival order, from
+        /// observer installation up to (and including) the first end frame;
+        /// later frames say nothing.
+        public var frames: [DaemonEventFrame]
+
+        public init(
+            requestedSessionId: String,
+            sentResumeCursor: ResumeCursor?,
+            sentCapabilities: [String],
+            durableSessionId: String?,
+            explicitSuccessfulAttach: Bool,
+            attachData: JSONValue?,
+            frames: [DaemonEventFrame]
+        ) {
+            self.requestedSessionId = requestedSessionId
+            self.sentResumeCursor = sentResumeCursor
+            self.sentCapabilities = sentCapabilities
+            self.durableSessionId = durableSessionId
+            self.explicitSuccessfulAttach = explicitSuccessfulAttach
+            self.attachData = attachData
+            self.frames = frames
+        }
+    }
+
+    public let facts: Facts
+    public let proven: Bool
+
+    /// Pure evaluation from raw wire facts only (issue #331 WP5): one verdict
+    /// over the request, the response, every stream frame, the order, the
+    /// chunk indexes, the counts, the cursor, the live and durable ids, the
+    /// root markers and the absence of a history truncation marker.
+    public static func evaluate(_ facts: Facts) -> FullSnapshotProof {
+        FullSnapshotProof(facts: facts, proven: isProven(facts))
+    }
+
+    private struct Cursor: Equatable {
+        var generation: String
+        var sequence: Int
+    }
+
+    /// Wire integer rule (issue #331): an exact whole number >= 0. `1`,
+    /// `1.0` and `1e0` all decode to 1; `1.5`, negatives, strings, booleans,
+    /// null and out-of-Int64 values are not counts.
+    private static func wholeNumber(_ value: JSONValue?) -> Int? {
+        guard let value, let integer = value.intValue, integer >= 0 else { return nil }
+        return Int(integer)
+    }
+
+    private static func cursor(_ value: JSONValue?) -> Cursor? {
+        guard let generation = value?["generation"]?.stringValue, !generation.isEmpty,
+            let sequence = wholeNumber(value?["sequence"])
+        else { return nil }
+        return Cursor(generation: generation, sequence: sequence)
+    }
+
+    /// A field counts as absent when missing or explicitly null.
+    private static func absent(_ value: JSONValue?) -> Bool {
+        value == nil || value == .null
+    }
+
+    private static func isProven(_ facts: Facts) -> Bool {
+        // Request: a full snapshot, not a windowed or resumed one.
+        guard facts.sentResumeCursor == nil,
+            !facts.sentCapabilities.contains("windowed_snapshot"),
+            facts.explicitSuccessfulAttach,
+            let data = facts.attachData
+        else { return false }
+
+        // Response: explicit identity for the request and a real stream id.
+        guard data["activeSessionId"] == .string(facts.requestedSessionId),
+            let streamID = data["snapshotStream"]?["id"]?.stringValue,
+            !streamID.isEmpty
+        else { return false }
+
+        // Every recorded frame must be part of the stream: begin, chunk or
+        // end, explicitly addressed to the request and the response stream.
+        let frames = facts.frames
+        let begins = frames.filter { $0.type == "session_snapshot_begin" }
+        let chunks = frames.filter { $0.type == "session_snapshot_chunk" }
+        let ends = frames.filter { $0.type == "session_snapshot_end" }
+        guard begins.count + chunks.count + ends.count == frames.count,
+            begins.count == 1, ends.count == 1,
+            let begin = begins.first, let end = ends.first,
+            frames.first?.type == "session_snapshot_begin",
+            frames.last?.type == "session_snapshot_end"
+        else { return false }
+        for frame in frames {
+            guard frame.value["activeSessionId"] == .string(facts.requestedSessionId),
+                frame.value["snapshotId"] == .string(streamID)
+            else { return false }
+        }
+
+        // Order and purpose: one begin for attach, then the chunks, then one end.
+        guard begin.value["purpose"] == .string("attach") else { return false }
+
+        // Chunks: explicit indexes 0..<n in order, each with a messages array.
+        var receivedMessages = 0
+        for (position, chunk) in chunks.enumerated() {
+            guard wholeNumber(chunk.value["index"]) == position,
+                let messages = chunk.value["messages"]?.arrayValue
+            else { return false }
+            receivedMessages += messages.count
+        }
+
+        // Counts: response, begin and end agree with what was received.
+        guard wholeNumber(data["snapshotStream"]?["messageCount"]) == receivedMessages,
+            wholeNumber(begin.value["messageCount"]) == receivedMessages,
+            wholeNumber(end.value["chunkCount"]) == chunks.count
+        else { return false }
+
+        // Cursor: the same non-empty generation and sequence in the response,
+        // the begin snapshot and the end frame, with `lastEventSequence`
+        // equal to it in all three.
+        let snapshot = begin.value["snapshot"] ?? .null
+        guard let dataCursor = cursor(data["lastEventCursor"]),
+            let beginCursor = cursor(snapshot["lastEventCursor"]),
+            let endCursor = cursor(end.value["lastEventCursor"]),
+            dataCursor == beginCursor, beginCursor == endCursor,
+            wholeNumber(data["lastEventSequence"]) == dataCursor.sequence,
+            wholeNumber(snapshot["lastEventSequence"]) == beginCursor.sequence,
+            wholeNumber(end.value["lastEventSequence"]) == endCursor.sequence
+        else { return false }
+
+        // Live id: the begin snapshot and its state and summary name the request.
+        guard snapshot["activeSessionId"] == .string(facts.requestedSessionId),
+            snapshot["state"]?["activeSessionId"] == .string(facts.requestedSessionId),
+            snapshot["summary"]?["activeSessionId"] == .string(facts.requestedSessionId)
+        else { return false }
+
+        // Durable id: captured before the attach, and matching state and summary.
+        guard let durableID = facts.durableSessionId, !durableID.isEmpty,
+            snapshot["state"]?["sessionId"] == .string(durableID),
+            snapshot["summary"]?["sessionId"] == .string(durableID)
+        else { return false }
+
+        // Root markers, from the summary only; a `parentSessionPath` alone
+        // does not disqualify a root.
+        let summary = snapshot["summary"] ?? .null
+        guard summary["rlmDepth"] == .int(0),
+            absent(summary["runtimeKind"]) || summary["runtimeKind"] == .string("top-level"),
+            ["rlmChildId", "parentActiveSessionId", "parentSessionId"].allSatisfy({ absent(summary[$0]) }),
+            summary["workerState"] == .string("ready"),
+            let workerID = summary["workerInstanceId"]?.stringValue, !workerID.isEmpty
+        else { return false }
+
+        // Whole history: no truncation marker in the response or the begin snapshot.
+        guard absent(data["historyBeforeEntryId"]),
+            absent(data["snapshot"]?["historyBeforeEntryId"]),
+            absent(snapshot["historyBeforeEntryId"])
+        else { return false }
+
+        return true
+    }
+}
+
 /// Assembles a chunked (or inline) snapshot from an `attach` response and
 /// subsequent `session_snapshot_*` frames.
 public struct SnapshotAssembler: Sendable {
@@ -461,16 +645,37 @@ public struct SnapshotAssembler: Sendable {
     private var beginFrame: DaemonEventFrame?
     private var endFrame: DaemonEventFrame?
     private var failureReason: String?
+    // Request facts for the full-snapshot proof (issue #331): the assembler
+    // never sees the command envelope, so the caller supplies what was sent.
+    private let sentResumeCursor: ResumeCursor?
+    private let sentCapabilities: [String]
+    private let durableSessionId: String?
+    private var attachExplicitSuccess = false
+    /// Accepted `session_snapshot_*` frames in arrival order, up to the first
+    /// end frame — the raw facts the proof is decided from.
+    private var proofFrames: [DaemonEventFrame] = []
 
-    public init(activeSessionId: String) {
+    public init(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor? = nil,
+        capabilities: [String] = defaultAttachCapabilities,
+        durableSessionId: String? = nil
+    ) {
         self.requestedSessionId = activeSessionId
+        self.sentResumeCursor = resumeCursor
+        self.sentCapabilities = capabilities
+        self.durableSessionId = durableSessionId
     }
 
     /// Record the `attach` response `data` payload. Returns `.completed`
     /// immediately if the snapshot was delivered inline (no `snapshotStream`)
     /// or if all streamed frames had already arrived before this call.
-    public mutating func applyAttachResponse(_ data: JSONValue) -> State {
+    public mutating func applyAttachResponse(
+        _ data: JSONValue,
+        explicitSuccessfulAttach: Bool = false
+    ) -> State {
         attachData = data
+        attachExplicitSuccess = explicitSuccessfulAttach
         expectedSnapshotId = Self.streamID(in: data)
         let queued = bufferedFrames
         bufferedFrames = []
@@ -534,6 +739,9 @@ public struct SnapshotAssembler: Sendable {
 
     private mutating func ingest(_ frame: DaemonEventFrame) {
         guard Self.accepts(frame.snapshotId, streamID: expectedSnapshotId) else { return }
+        if endFrame == nil {
+            proofFrames.append(frame)
+        }
         switch Terminal(rawValue: frame.type) {
         case .end:
             endFrame = frame
@@ -558,6 +766,20 @@ public struct SnapshotAssembler: Sendable {
         default:
             break
         }
+    }
+
+    /// The proof is computed at completion, from the raw request and wire
+    /// facts recorded along the way (issue #331).
+    private func attachProof() -> FullSnapshotProof {
+        FullSnapshotProof.evaluate(.init(
+            requestedSessionId: requestedSessionId,
+            sentResumeCursor: sentResumeCursor,
+            sentCapabilities: sentCapabilities,
+            durableSessionId: durableSessionId,
+            explicitSuccessfulAttach: attachExplicitSuccess,
+            attachData: attachData,
+            frames: proofFrames
+        ))
     }
 
     public func currentState() -> State {
@@ -597,6 +819,7 @@ public struct SnapshotAssembler: Sendable {
             snapshot.hasVerifiedAttachIdentity = data["activeSessionId"] == .string(requestedSessionId)
                 && beginFrame?.activeSessionId == requestedSessionId && beginFrame?.snapshotId == expectedSnapshotId
                 && end.activeSessionId == requestedSessionId && end.snapshotId == expectedSnapshotId
+            snapshot.proof = attachProof()
             return .completed(snapshot)
         }
 
@@ -611,6 +834,7 @@ public struct SnapshotAssembler: Sendable {
             messages: inlineMessages, lastEventSequence: lastSeq, lastEventGeneration: lastGen, chunkCount: 0
         )
         snapshot.hasVerifiedAttachIdentity = data["activeSessionId"] == .string(requestedSessionId)
+        snapshot.proof = attachProof()
         return .completed(snapshot)
     }
 }

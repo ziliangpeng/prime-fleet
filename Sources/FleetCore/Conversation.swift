@@ -452,6 +452,16 @@ public struct ConversationModel: Equatable, Sendable {
     /// arrays, which costs a full item-by-item diff of a multi-thousand-item
     /// transcript per change. Excluded from `==`: it is history, not content.
     public private(set) var itemsRevision: UInt64 = 0
+    /// Identity epoch of the projected rows (issue #331): rises when a
+    /// replacement cannot prove that a shared row is the same row, so views
+    /// rebuild row identity instead of moving expanded state to another
+    /// row. Monotonic for the model's lifetime; excluded from `==`.
+    public private(set) var transcriptEpoch: UInt64 = 0
+    /// Rises only when a transcript replacement was installed through
+    /// `replace` — never on a first `load` or an ordinary live `apply`
+    /// (issue #331): the view re-anchors a pinned reading position on this
+    /// signal, so live output never moves the pin. Excluded from `==`.
+    public private(set) var replacementRevision: UInt64 = 0
     public private(set) var isWorking: Bool = false
     public private(set) var lastEventSequence: UInt64?
     public private(set) var lastEventGeneration: String?
@@ -540,6 +550,41 @@ public struct ConversationModel: Equatable, Sendable {
         self.maxActivityDetailLength = max(1, maxActivityDetailLength)
         self.clock = clock
         load(snapshot: snapshot)
+    }
+
+    /// Install a replacement snapshot (issue #331): a fresh full snapshot
+    /// replaces the projected content while keeping the published revision
+    /// when the rows did not move, and raising the row epoch when a shared
+    /// row cannot be proven the same. Over a fresh model it degenerates to a
+    /// first install; `load` remains the direct install for other callers.
+    public mutating func replace(snapshot: DaemonSnapshot) {
+        let oldRevision = itemsRevision
+        let oldEpoch = transcriptEpoch
+        let oldReplacementRevision = replacementRevision
+        var replacement = self
+        replacement.load(snapshot: snapshot)
+        let plan = TranscriptWindow.replacementPlan(
+            oldItems: items,
+            newItems: replacement.items,
+            pinnedStartIndex: nil
+        )
+        self = replacement
+        replacementRevision = oldReplacementRevision &+ 1
+        // Decision 10: identical content keeps the published revision (the
+        // first install still publishes); append and diverged raise it. A
+        // diverged replacement with an unprovable shared row raises the
+        // epoch so the view rebuilds row identity.
+        switch plan.replacementClass {
+        case .identical:
+            itemsRevision = oldRevision == 0 ? oldRevision &+ 1 : oldRevision
+        case .append, .diverged:
+            itemsRevision = oldRevision &+ 1
+        }
+        if plan.replacementClass == .diverged, !plan.sharedRowsProvable {
+            transcriptEpoch = oldEpoch &+ 1
+        } else {
+            transcriptEpoch = oldEpoch
+        }
     }
 
     /// Replace the conversation state with an attach snapshot.

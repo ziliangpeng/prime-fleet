@@ -164,9 +164,14 @@ private final class FakeHandle: AttachedSessionHandle, @unchecked Sendable {
 private final class FakeAttacher: SessionAttacher, @unchecked Sendable {
     private let lock = NSLock()
     private var snapshots: [String: DaemonSnapshot]
+    private var attachedIds: [String] = []
 
     init(snapshots: [String: DaemonSnapshot] = [:]) {
         self.snapshots = snapshots
+    }
+
+    func recordedAttachedIds() -> [String] {
+        lock.withLock { attachedIds }
     }
 
     func attach(
@@ -175,7 +180,10 @@ private final class FakeAttacher: SessionAttacher, @unchecked Sendable {
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
-        let snapshot: DaemonSnapshot? = lock.withLock { snapshots[activeSessionId] }
+        let snapshot: DaemonSnapshot? = lock.withLock {
+            attachedIds.append(activeSessionId)
+            return snapshots[activeSessionId]
+        }
         guard let snapshot else {
             throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
         }
@@ -751,6 +759,76 @@ private enum ProjectedSessionTabSwitch: CaseIterable {
     gate.openGate()
     try? await Task.sleep(nanoseconds: 50_000_000)
     #expect(sender.recordedOpens().count == 1)
+}
+
+@Test @MainActor func aWakeRacedByARosterAttachReusesThatAttach() async throws {
+    let dir = makeTempDir()
+    let clock = MutableClock()
+    let dwellGate = GateSleep()
+    let openGate = GateSleep()
+    let sender = FakeSender(openGate: openGate)
+    let lister = CountingLister(sessions: [
+        onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha"),
+    ])
+    let attacher = FakeAttacher(snapshots: [
+        "woken-session-1": fakeSnapshot(
+            sessionId: "woken-session-1",
+            messages: [.object(["role": .string("user"), "content": .string("Old prompt")])]
+        ),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(
+            fleetFile: writeFleetJSON(
+                dir,
+                botsJSON: #"""
+                    {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+                    {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}
+                    """#
+            ),
+            lister: lister
+        ),
+        attacher: attacher,
+        sender: sender,
+        sessionPath: { AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path },
+        now: { clock.date },
+        sleep: { try await dwellGate.sleep(seconds: $0) }
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+
+    // The dwell fires and the wake's open is in flight (held). Meanwhile a
+    // roster refresh sees the daemon already opened the row under the live id
+    // the wake will return: the roster attach wins the race.
+    vm.select("bot-gamma")
+    #expect(vm.isDwellingWake("bot-gamma"))
+    clock.date = clock.date.addingTimeInterval(WakeCoordinator.dwellDuration)
+    dwellGate.openGate()
+    let openArrived = await waitUntil { sender.recordedOpens().count == 1 }
+    #expect(openArrived)
+
+    lister.setSessions([
+        onlineBot(name: "bot-alpha", sessionId: "fake-session-alpha"),
+        DaemonSessionInfo(
+            activeSessionId: "woken-session-1",
+            sessionId: "fake-session-gamma",
+            name: "bot-gamma",
+            activity: "idle",
+            hasLiveWorker: true
+        ),
+    ])
+    await vm.refreshNow()
+    let rosterAttached = await waitUntil { vm.connectionState == .attached }
+    #expect(rosterAttached)
+    #expect(attacher.recordedAttachedIds().filter { $0 == "woken-session-1" } == ["woken-session-1"])
+
+    // The wake's open returns the same live id: wake reuses that attach
+    // instead of starting a second one (#331). (The initial auto-selected
+    // bot-alpha row also attached once, before bot-gamma was selected.)
+    openGate.openGate()
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    #expect(attacher.recordedAttachedIds().filter { $0 == "woken-session-1" } == ["woken-session-1"])
+    #expect(vm.connectionState == .attached)
 }
 
 // MARK: - Failure, Retry, reselect
