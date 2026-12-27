@@ -6,7 +6,7 @@ Rules for every agent (and human) working in this repository.
 
 1. Read this file fully. Section 0 overrides everything else.
 2. Before picking up, reviewing or merging any Issue or PR, read [FACTORY.md](FACTORY.md).
-3. Optional background and defaults: <https://github.com/ziliangpeng/software-factory> (private).
+3. Optional background and defaults: <https://github.com/ziliangpeng/software-factory/tree/prime-fleet-version-1/docs> (private).
    If you cannot open it, continue: this file and `FACTORY.md` are sufficient.
 
 Precedence: section 0 > the rest of this file > `FACTORY.md` > the shared factory. The factory
@@ -24,8 +24,10 @@ Never put any of these into the repository, commit messages, Issues, PRs or CI o
 
 - Real names of bots, sessions, people, teams, projects, employers or customers.
 - Real conversation content, transcripts, logs or state files copied from a real machine.
-- Absolute paths with a user name, private paths, host names, IP addresses, internal URLs or service
-  names. Generic installation paths common to all users, such as `~/Applications/`, are fine.
+- Absolute paths with a user name (`/Users/<name>/...`, `/home/<name>/...`), or any path that reveals how
+  the owner's home folder is organised (personal project folders, output folders), host names, IP addresses,
+  internal URLs or service names. Generic paths that are the same on every Mac or every Prime Agent install
+  (`~/.prime/agent/...`, `~/Library/Application Support/...`, `~/Applications/`) are fine.
 - Named model assignments, private decision IDs, personal preferences, or other private context.
 - Credentials of any kind: API keys, tokens, cookies, `.env` contents, SSH keys.
 - Screenshots of a real fleet.
@@ -33,7 +35,7 @@ Never put any of these into the repository, commit messages, Issues, PRs or CI o
 Instead:
 
 - Derive all paths at runtime from the home directory (`FileManager.default.homeDirectoryForCurrentUser`).
-  Document only generic paths.
+  Document only generic paths, such as `~/.prime/agent/...`.
 - Test fixtures use obviously fake data. Tests never message a real bot. Use an isolated fixture,
   a dedicated test endpoint, or a throwaway test session that cannot reach real bots.
 - Run `python3 scripts/check_hygiene.py` before every commit and push. CI runs it too.

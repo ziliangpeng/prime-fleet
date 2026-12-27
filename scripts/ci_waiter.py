@@ -28,7 +28,10 @@ class CommandError(RuntimeError):
 
 
 def command(*args):
-    result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    try:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise CommandError(f"{' '.join(args[:2])}: timed out after 120s") from exc
     if result.returncode:
         detail = result.stderr.strip() or f"exit {result.returncode}"
         raise CommandError(f"{' '.join(args[1:3])}: {detail}")
@@ -58,7 +61,10 @@ class GitHub:
     def api(self, path, *, pages=False):
         args = ("--paginate", "--slurp") if pages else ()
         data = command(self.gh, "api", "--hostname", "github.com", f"repos/{self.repo}/{path}", *args)
-        return json.loads(data)
+        try:
+            return json.loads(data)
+        except ValueError as exc:
+            raise CommandError(f"{path}: invalid JSON from gh") from exc
 
     def pulls(self):
         return (pr for page in self.api("pulls?state=open&per_page=100", pages=True) for pr in page)
@@ -106,7 +112,7 @@ def has_label(pr, label):
 
 
 def classify(github, run):
-    jobs = [job for job in github.jobs(run) if job["conclusion"] != "success"]
+    jobs = [job for job in github.jobs(run) if job["conclusion"] not in {"success", "skipped"}]
     if any(job["conclusion"] in {"failure", "startup_failure", "timed_out"} for job in jobs):
         return "real failure; no auto-retry"
     if any(job["conclusion"] == "cancelled" and job["steps"] for job in jobs):
@@ -142,7 +148,7 @@ def check_pr(github, pr, args, retries, now):
     prefix = f"run {run_id}: "
     if run["status"] != "completed":
         age = now - timestamp(run["run_started_at"] or run["created_at"])
-        hung = " (possibly hung)" if age > HUNG_SECONDS else ""
+        hung = " (possibly hung or waiting for a runner; check jobs)" if age > HUNG_SECONDS else ""
         return prefix + run["status"] + hung
     if run["conclusion"] == "success":
         return prefix + "hosted green"
