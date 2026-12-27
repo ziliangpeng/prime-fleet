@@ -25,7 +25,7 @@ import Testing
 
     func press(_ key: Int, _ flags: NSEvent.ModifierFlags = []) {
         let consumed = FocusCycleKeyMonitor.intercept(
-            in: window, keyCode: key, flags: flags, usesNativeTab: false,
+            in: window, keyCode: key, flags: flags, focusMode: .custom,
             setAppFocus: { _ in }, focusState: focus,
             hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false }, hasQuickReply: { true },
             activateVoiceButton: { micActivations += 1 }, voiceInputState: { .idle },
