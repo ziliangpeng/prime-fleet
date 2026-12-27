@@ -730,6 +730,16 @@ struct QuietSidebarRow: View {
 
     private var isSelectedRow: Bool { isSelected }
 
+    private var lifecycleActionTitle: String { entry.kind.isBotList ? "Retire bot" : "Archive session" }
+
+    var lifecycleActionAccessibility: SidebarActionAccessibility? {
+        guard isHovered || isSelectedRow else { return nil }
+        return SidebarActionAccessibility(
+            label: "\(lifecycleActionTitle), \(entry.displayName)",
+            activate: onRetireOrArchive
+        )
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             statusDot
@@ -797,14 +807,15 @@ struct QuietSidebarRow: View {
                     .layoutPriority(3)
             }
 
-            if isHovered || isSelectedRow {
+            if let action = lifecycleActionAccessibility {
                 Image(systemName: "archivebox")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(QuietInstrumentPalette.ink2)
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
-                    .onTapGesture { onRetireOrArchive() }
-                    .help(entry.kind.isBotList ? "Retire bot" : "Archive session")
+                    .onTapGesture(perform: action.activate)
+                    .help(lifecycleActionTitle)
+                    .modifier(action)
             }
 
             if let shortcutNumber {

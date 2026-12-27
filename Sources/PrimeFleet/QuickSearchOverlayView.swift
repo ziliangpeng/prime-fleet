@@ -136,13 +136,10 @@ struct QuickSearchOverlayView: View {
                                 entry: entry,
                                 tab: tab,
                                 tint: viewModel.rowStatusTint(for: entry),
-                                isHighlighted: entry.listID == state.highlightedEntryID
+                                highlightedEntryID: state.highlightedEntryID,
+                                onActivate: onSelect
                             )
                             .id(entry.listID)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                onSelect(entry, tab)
-                            }
                         }
                     }
                     .padding(6)
@@ -183,11 +180,22 @@ struct QuickSearchOverlayView: View {
     }
 }
 
-private struct QuickSearchResultRow: View {
+struct QuickSearchResultRow: View {
     let entry: SidebarEntry
     let tab: SidebarListKind
     let tint: SidebarRowStatusTint
-    let isHighlighted: Bool
+    let highlightedEntryID: SidebarEntryID?
+    let onActivate: (SidebarEntry, SidebarListKind) -> Void
+
+    private var isHighlighted: Bool { entry.listID == highlightedEntryID }
+
+    var actionAccessibility: SidebarActionAccessibility {
+        SidebarActionAccessibility(
+            label: "\(entry.displayName), \(tab.title)",
+            isSelected: isHighlighted,
+            activate: { onActivate(entry, tab) }
+        )
+    }
 
     private var statusDotColor: Color {
         switch tint {
@@ -201,6 +209,7 @@ private struct QuickSearchResultRow: View {
     }
 
     var body: some View {
+        let action = actionAccessibility
         HStack(spacing: 8) {
             Circle()
                 .fill(entry.isOnline || tint != .idle ? statusDotColor : .clear)
@@ -242,7 +251,8 @@ private struct QuickSearchResultRow: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(isHighlighted ? QuietInstrumentPalette.selection : .clear)
         )
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(entry.displayName), \(tab.title)")
+        .contentShape(Rectangle())
+        .onTapGesture(perform: action.activate)
+        .modifier(action)
     }
 }
