@@ -39,9 +39,17 @@ None.
 ### Build and test
 
 - Must build and test with only the Xcode Command Line Tools.
-- `scripts/test.sh` adds the flags needed for Swift Testing under Command Line Tools; on machines
-  with Xcode it runs plain `swift test`.
-- Tests use Swift Testing (`import Testing`).
+- `scripts/test.sh` adds the flags needed for Swift Testing under Command Line Tools. It buffers
+  SwiftPM output until the run ends and uses `python3` to verify the Swift Testing event file.
+  The gate requires a final verdict consistent with SwiftPM's exit status, ordered and complete
+  lifecycle events for tests, suites and parameterized cases, and at least one test run. An
+  interrupt, failure to capture the console, missing or inconsistent events, or a filter that
+  runs no tests fails the gate. The log ends with counts for tests and suites.
+- `scripts/test.sh --raw` forwards arguments and streams unvalidated output for interactive
+  diagnostics. Do not use `--raw` for a test gate. The `list` and `last` subcommands and single
+  SwiftPM information flags (help, version, list, coverage path) pass through without validation.
+- Tests use Swift Testing (`import Testing`). Run `python3 scripts/test_test_rig.py` to check the
+  test wrapper with a fake SwiftPM runner.
 - `scripts/build.sh` builds release, assembles and signs `PrimeFleet.app`. It only builds;
   installing or upgrading an installed app is [deployment](platform/deployment.md)'s job.
 - Write the build stamp only to the assembled bundle's `Info.plist` before signing. Do not change
