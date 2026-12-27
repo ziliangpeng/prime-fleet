@@ -164,7 +164,7 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
     private var failure: Error?
     private var nextFailure: Error?
     private var handles: [String: FakeChildHandle] = [:]
-    private var attachedIds: [String] = []
+    private var attachCalls: [(id: String, startedAt: ContinuousClock.Instant)] = []
     private var cursors: [ResumeCursor?] = []
     private var holdsNextAttach = false
     private var heldAttachRelease: (@Sendable () -> Void)?
@@ -191,7 +191,11 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
     }
 
     func recordedAttachedIds() -> [String] {
-        lock.withLock { attachedIds }
+        lock.withLock { attachCalls.map(\.id) }
+    }
+
+    func recordedAttachTimes(for id: String) -> [ContinuousClock.Instant] {
+        lock.withLock { attachCalls.filter { $0.id == id }.map(\.startedAt) }
     }
 
     func recordedCursors() -> [ResumeCursor?] {
@@ -226,7 +230,7 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
     ) async throws -> AttachResult {
         let (snapshot, failure): (DaemonSnapshot?, Error?) = await withCheckedContinuation { continuation in
             let release: (() -> Void)? = lock.withLock {
-                attachedIds.append(activeSessionId)
+                attachCalls.append((activeSessionId, .now))
                 cursors.append(resumeCursor)
                 if let nextFailure {
                     self.nextFailure = nil
@@ -2254,6 +2258,117 @@ func childResumeWithDifferentKnownSnapshotGenerationLoadsTheSnapshot(previousGen
     #expect(attacher.recordedCursors().allSatisfy { $0 == nil })
 }
 
+// MARK: - Root and child live-attachment recovery
+
+private enum LiveAttachment: String, CaseIterable {
+    case root, child
+
+    var id: String { self == .root ? "root-1" : "sub-1" }
+
+    @MainActor func state(in vm: FleetViewModel) -> ConversationConnectionState {
+        self == .root ? vm.connectionState : vm.childConnectionState
+    }
+
+    @MainActor func conversation(in vm: FleetViewModel) -> ConversationModel {
+        self == .root ? vm.conversation : vm.childConversation
+    }
+}
+
+@MainActor
+private func attachForLiveRecoveryTest(
+    _ attachment: LiveAttachment, dir: URL, reconnectDelay: TimeInterval
+) async throws -> (FleetViewModel, FakeChildAttacher, FakeChildHandle) {
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, reconnectDelay: reconnectDelay)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    if attachment == .child {
+        vm.selectSubagentNode("sub-1")
+        try #require(await waitUntil { vm.childConnectionState == .attached })
+    }
+    let handle = try #require(attacher.latestHandle(for: attachment.id))
+    return (vm, attacher, handle)
+}
+
+@Test(arguments: LiveAttachment.allCases) @MainActor
+private func daemonClosingAndSocketCloseScheduleOneReconnect(_ attachment: LiveAttachment) async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (vm, attacher, handle) = try await attachForLiveRecoveryTest(attachment, dir: dir, reconnectDelay: 0.05)
+    defer { vm.stop() }
+
+    // If duplicates count, this burst pushes the delay to the 30 s cap,
+    // well past waitUntil's deadline. One drop should use the 50 ms base.
+    let closing = DaemonEventFrame(type: "daemon_closing", value: .object([:]))
+    for _ in 0..<12 { handle.push(closing) }
+    handle.triggerDisconnect()
+
+    try #require(await waitUntil {
+        attacher.recordedAttachTimes(for: attachment.id).count > 1 && attachment.state(in: vm) == .attached
+    })
+    #expect(attacher.recordedAttachTimes(for: attachment.id).count == 2)
+}
+
+@Test(arguments: LiveAttachment.allCases) @MainActor
+private func failedLiveReconnectsBackOffAndEventuallyRecover(_ attachment: LiveAttachment) async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let baseMs = 50
+    let (vm, attacher, handle) = try await attachForLiveRecoveryTest(
+        attachment, dir: dir, reconnectDelay: Double(baseMs) / 1_000)
+    defer { vm.stop() }
+    struct AttachFailed: Error {}
+
+    attacher.setFailure(AttachFailed())
+    let droppedAt = ContinuousClock.now
+    handle.triggerDisconnect()
+    try #require(await waitUntil { attacher.recordedAttachTimes(for: attachment.id).count >= 4 })
+    attacher.setFailure(nil)
+    try #require(await waitUntil { attachment.state(in: vm) == .attached })
+
+    // Check lower bounds only: actor or executor load may extend any delay.
+    let retries = Array(attacher.recordedAttachTimes(for: attachment.id).dropFirst())
+    try #require(retries.count >= 4) // At least three failures, then a success.
+    let previous = [droppedAt] + retries
+    for attempt in 0..<3 {
+        #expect(previous[attempt].duration(to: retries[attempt]) >= .milliseconds(baseMs * (1 << attempt)))
+    }
+}
+
+@Test(arguments: LiveAttachment.allCases, ["other-live-id", nil] as [String?]) @MainActor
+private func sessionClosedWithWrongOrMissingIDLeavesAttachmentIntact(
+    _ attachment: LiveAttachment, closingID: String?
+) async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (vm, attacher, handle) = try await attachForLiveRecoveryTest(attachment, dir: dir, reconnectDelay: 1)
+    defer { vm.stop() }
+    let payload: [String: JSONValue] = closingID.map { ["activeSessionId": .string($0)] } ?? [:]
+    handle.push(DaemonEventFrame(type: "session_closed", value: .object(payload)))
+
+    // FIFO delivery: rendering this message on the original handle proves
+    // the preceding close was processed without tearing down the attachment.
+    let text = "The original attachment still receives messages."
+    handle.push(sessionEventFrame(sessionId: attachment.id, sequence: 2, event: .object([
+        "type": .string("message_end"), "message": assistantMessage(text),
+    ])))
+    try #require(await waitUntil {
+        attachment.conversation(in: vm).items.contains { item in
+            if case let .assistant(message) = item { return message.text == text }
+            return false
+        }
+    })
+    #expect(attachment.state(in: vm) == .attached)
+    #expect(attacher.latestHandle(for: attachment.id) === handle)
+    #expect(!handle.isDetached())
+    #expect(attacher.recordedAttachTimes(for: attachment.id).count == 1)
+}
+
 @Test @MainActor func childContextStatsFollowTheViewedChild() async throws {
     let dir = makeTempDir()
     let lister = FakeChildLister(sessions: defaultRows())
@@ -2596,6 +2711,47 @@ func childResumeWithDifferentKnownSnapshotGenerationLoadsTheSnapshot(previousGen
     // The root attachment is undisturbed throughout.
     #expect(vm.connectionState == .attached)
     #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
+}
+
+@Test @MainActor func changingFailedChildTargetResetsAttachBackoff() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeChildLister(sessions: defaultRows())
+    let clock = MutableClock()
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1-1": fakeSnapshot(sessionId: "sub-1-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, reconnectDelay: 10, now: { clock.now })
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+
+    struct AttachFailed: Error {}
+    attacher.setFailure(AttachFailed())
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil {
+        if case .error = vm.childConnectionState { return true }
+        return false
+    })
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1"])
+
+    vm.selectSubagentNode("sub-1-1")
+    #expect(vm.childConnectionState == .attaching)
+    try #require(await waitUntil {
+        if case .error = vm.childConnectionState { return true }
+        return false
+    })
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1", "sub-1-1"])
+
+    // There was no intervening success. With a reset the new target waits
+    // 20 s; if it inherits the old failure it waits the capped 30 s.
+    clock.advance(25)
+    attacher.setFailure(nil)
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1", "sub-1-1", "sub-1-1"])
 }
 
 @Test @MainActor func consecutiveFailingChildAttachRetriesGrowTheBackoffWindow() async throws {

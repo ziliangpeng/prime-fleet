@@ -589,6 +589,8 @@ public final class FleetViewModel {
     private var reconnectAttempts: Int = 0
     /// Consecutive failed reconnect attempts of the child attachment (backoff).
     private var childReconnectAttempts: Int = 0
+    @ObservationIgnored private var reconnectScheduledGeneration: UInt64?
+    @ObservationIgnored private var childReconnectScheduledGeneration: UInt64?
     /// Consecutive failed first attaches of the viewed child (error-state
     /// backoff, mirroring the root's #331 rule): roster ticks retry no
     /// earlier than `ReconnectBackoff` allows, while a manual Retry,
@@ -4839,6 +4841,7 @@ public final class FleetViewModel {
         }
 
         if frame.type == "session_closed" {
+            guard frame.activeSessionId == target.activeSessionId else { return }
             // The child's worker stopped (finished or was killed): keep its
             // final answer as the summary preview, detach, and let the roster
             // refresh switch the view to the summary page (issue #51), keyed
@@ -4908,6 +4911,8 @@ public final class FleetViewModel {
         generation: UInt64, target: ChildAttachTarget, mode: ChildAttachMode, reason: String
     ) {
         guard childAttachGeneration == generation, childTarget == target else { return }
+        guard childReconnectScheduledGeneration != generation else { return }
+        childReconnectScheduledGeneration = generation
         childConnectionState = .reconnecting(reason)
         // Same exponential backoff as the root attachment (issue #61).
         let delay = ReconnectBackoff.delay(base: reconnectDelay, attempt: childReconnectAttempts)
@@ -6596,33 +6601,32 @@ public final class FleetViewModel {
         }
 
         if frame.type == "session_closed" {
-            if frame.activeSessionId == target.activeSessionId {
-                // Rust's explicit kill clears the lane before this notice.
-                // A shutdown/recovery close is not a delivery/cancel receipt.
-                if frame.value["reason"] == .string("killed") {
-                    if let root = continueEpisode?.root, root.liveID == target.activeSessionId {
-                        continuePendingPrompts = continuePendingPrompts.filter { token, pending in
-                            inFlightSends[token] != nil || pending.identity.liveID != root.liveID
-                                || pending.workerID != root.workerID
-                        }
-                        pruneConsumedContinueEchoes()
+            guard frame.activeSessionId == target.activeSessionId else { return }
+            // Rust's explicit kill clears the lane before this notice.
+            // A shutdown/recovery close is not a delivery/cancel receipt.
+            if frame.value["reason"] == .string("killed") {
+                if let root = continueEpisode?.root, root.liveID == target.activeSessionId {
+                    continuePendingPrompts = continuePendingPrompts.filter { token, pending in
+                        inFlightSends[token] != nil || pending.identity.liveID != root.liveID
+                            || pending.workerID != root.workerID
                     }
-                    pendingSendEvidence.removeAll {
-                        $0.identity.liveID == target.activeSessionId && inFlightSends[$0.token] == nil
-                    }
-                    pruneConsumedPendingEchoes()
+                    pruneConsumedContinueEchoes()
                 }
-                if tracksSideQuestionWork, let closingIdentity = rootAttachment?.sideQuestionRoute {
-                    attachedSideQuestionRuns = attachedSideQuestionRuns.filter {
-                        !Self.sameSideQuestionRoute($0.key.identity, closingIdentity)
-                    }
-                    for (runID, owner) in localSideQuestionWork where sideQuestionStartsInFlight[runID] == nil
-                        && Self.sameSideQuestionRoute(owner.identity, closingIdentity) {
-                        noteLocalSideQuestionSettlement(runID: runID, identity: owner.identity)
-                        localSideQuestionWork.removeValue(forKey: runID)
-                    }
-                    pruneRetainedSideQuestionAttachments()
+                pendingSendEvidence.removeAll {
+                    $0.identity.liveID == target.activeSessionId && inFlightSends[$0.token] == nil
                 }
+                pruneConsumedPendingEchoes()
+            }
+            if tracksSideQuestionWork, let closingIdentity = rootAttachment?.sideQuestionRoute {
+                attachedSideQuestionRuns = attachedSideQuestionRuns.filter {
+                    !Self.sameSideQuestionRoute($0.key.identity, closingIdentity)
+                }
+                for (runID, owner) in localSideQuestionWork where sideQuestionStartsInFlight[runID] == nil
+                    && Self.sameSideQuestionRoute(owner.identity, closingIdentity) {
+                    noteLocalSideQuestionSettlement(runID: runID, identity: owner.identity)
+                    localSideQuestionWork.removeValue(forKey: runID)
+                }
+                pruneRetainedSideQuestionAttachments()
             }
             _ = conversation.apply(frame)
             projectTurnLatency()
@@ -6866,6 +6870,9 @@ public final class FleetViewModel {
 
     private func scheduleReconnect(generation: UInt64, target: AttachTarget, reason: String) {
         guard attachGeneration == generation, currentTarget == target else { return }
+        // A closing frame and a later socket close can report the same drop.
+        guard reconnectScheduledGeneration != generation else { return }
+        reconnectScheduledGeneration = generation
         connectionState = .reconnecting(reason)
         resetContinueAttachment()
         invalidateUndispatchedRebirths()
