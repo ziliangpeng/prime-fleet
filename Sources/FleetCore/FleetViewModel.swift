@@ -115,6 +115,10 @@ public enum ConversationConnectionState: Equatable, Sendable {
     case error(String)
 }
 
+public enum TranscriptSource: Equatable, Sendable {
+    case none, saved, live
+}
+
 /// Which form the loaded child pane shows for a connection state (#344): a
 /// pure mapping so tests can assert the presentation without a render
 /// harness (the `QuietContinueTail.showsButton` pattern); the child view
@@ -165,6 +169,12 @@ public final class FleetViewModel {
     public private(set) var botLinkNotice: String?
     public private(set) var hasLoadedRoster: Bool = false
     public private(set) var conversation: ConversationModel = ConversationModel()
+    public private(set) var transcriptSource: TranscriptSource = .none
+    public private(set) var savedTranscriptRefreshError: String?
+    public private(set) var showsSavedTranscriptUpdatingTag = false
+    @ObservationIgnored private var presentedSavedTranscript: TranscriptCacheEntry?
+    @ObservationIgnored private var rejectedSavedTranscript = false
+    @ObservationIgnored private var savedTagTask: Task<Void, Never>?
     public private(set) var connectionState: ConversationConnectionState = .none
     public private(set) var state: AppState
     public private(set) var draftsByEntry: [SidebarEntryID: String] = [:]
@@ -178,6 +188,7 @@ public final class FleetViewModel {
     public let isDemoMode: Bool
 
     private static let rebirthRequestsEnabledDefaultsKey = "rebirthRequestsEnabled"
+    private static let transcriptCacheEnabledDefaultsKey = "transcriptCacheEnabled"
     private var rebirthEnabled = false
     private var rebirthEvidence: RebirthEvidence?
     private var rebirthHasMatchingAttach = false
@@ -192,7 +203,13 @@ public final class FleetViewModel {
     private var stagedRebirth: RebirthConfirmation?
     private var rebirthOperations: [String: RebirthOperation] = [:]
     private var explicitSettingsWrites: [String: Int] = [:]
+    private var modelSwitchClaims: [String: Int] = [:]
     private var rebirthSettingsRevision: [String: UInt64] = [:]
+    @ObservationIgnored private var sendSettingsRevisions: [String: UInt64] = [:]
+    @ObservationIgnored private var guardedActions: [UUID: GuardedAction] = [:]
+    @ObservationIgnored private var guardedEcho = GuardedEchoReconciler()
+    @ObservationIgnored private var provenSendCommit: (ProvenAttachment, GuardedSendModel?)?
+    @ObservationIgnored var sendAdmissionClock: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     private struct RebirthOperation {
         enum Phase { case requesting, dispatched, requested, deliveryUnknown, notSent }
@@ -329,7 +346,9 @@ public final class FleetViewModel {
     }
 
     public var isRecordingSideQuestion: Bool {
-        if case .recording = voiceInputState { return isSideQuestionModeActive }
+        if case .recording = voiceInputState {
+            return isSideQuestionModeActive
+        }
         return false
     }
 
@@ -514,6 +533,8 @@ public final class FleetViewModel {
     private let store: StateStore
     private let rosterService: RosterService
     private let attacher: any SessionAttacher
+    private let transcriptCache: TranscriptCache?
+    private let sleep: @Sendable (TimeInterval) async throws -> Void
     private let sender: any SessionSender
     private let creator: any SessionCreator
     private let statusController: (any SessionStatusController)?
@@ -581,7 +602,6 @@ public final class FleetViewModel {
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
     private let reconnectDelay: TimeInterval
-    private let sleep: @Sendable (TimeInterval) async throws -> Void
     @ObservationIgnored private var rootReplacementPacing = ReplacementAttachPacing()
     @ObservationIgnored private var childReplacementPacing = ReplacementAttachPacing()
     private let activityFlag = ActiveFlag(isActive: true)
@@ -670,6 +690,7 @@ public final class FleetViewModel {
     /// The row the current voice recording belongs to (issue #115); the
     /// observable state only carries its key for the UI.
     private var voiceTarget: SidebarEntry?
+    private var voiceStartedFromSavedCopy = false
     /// The temporary WAV of the current voice recording (issue #115),
     /// deleted on every exit path (sent, cancelled, failed).
     private var voiceAudioURL: URL?
@@ -682,6 +703,7 @@ public final class FleetViewModel {
     private struct VoiceTranscriptionAttempt {
         var target: SidebarEntry
         var clip: VoiceClipItem
+        let guarded: GuardedAction?
     }
 
     // Even a legacy clip's active retry belongs to the session that started it.
@@ -699,8 +721,9 @@ public final class FleetViewModel {
     private var unsavedVoiceTranscriptIDs: Set<String> = []
     private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
+    private var loadedDurableSessionId: String?
     private var attachGeneration: UInt64 = 0
-    private var attachTask: Task<Void, Never>?
+    private(set) var attachTask: Task<Void, Never>?
     @ObservationIgnored private var switchingModels: Set<String> = []
     private struct ModelSwitchEvidence {
         let revision = UUID()
@@ -777,12 +800,14 @@ public final class FleetViewModel {
         },
         turnLatencyTracer: TurnLatencyTracer? = nil,
         rpcMetrics: DaemonRPCMetrics? = nil,
-        fixedBotNames: [String] = []
+        fixedBotNames: [String] = [],
+        transcriptCache: TranscriptCache? = nil
     ) {
         self.fixedBotNames = fixedBotNames
         self.store = store
         self.rosterService = rosterService
         self.attacher = attacher
+        self.transcriptCache = isDemoMode ? nil : transcriptCache
         self.sender = sender
         self.turnLatencyTracer = turnLatencyTracer
         self.rpcMetrics = isDemoMode ? nil : rpcMetrics
@@ -903,6 +928,8 @@ public final class FleetViewModel {
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: agentDirectory).path
         }
+        let cacheEnabled = !isDemoMode && (userDefaults.object(forKey: transcriptCacheEnabledDefaultsKey) == nil
+            || userDefaults.bool(forKey: transcriptCacheEnabledDefaultsKey))
         let viewModel = FleetViewModel(
             store: stateStore,
             rosterService: rosterService,
@@ -917,7 +944,8 @@ public final class FleetViewModel {
             isDemoMode: isDemoMode,
             turnLatencyTracer: isDemoMode ? nil : TurnLatencyTracer(),
             rpcMetrics: resolvedRPCMetrics,
-            fixedBotNames: isDemoMode ? [] : loadFixedBotNames(from: userDefaults)
+            fixedBotNames: isDemoMode ? [] : loadFixedBotNames(from: userDefaults),
+            transcriptCache: cacheEnabled ? TranscriptCache() : nil
         )
         if !isDemoMode, userDefaults.bool(forKey: rebirthRequestsEnabledDefaultsKey) {
             viewModel.enableRebirth()
@@ -1233,6 +1261,7 @@ public final class FleetViewModel {
 
     /// Stop periodic refreshes and detach from any attached session cleanly.
     public func stop() {
+        refuseGuarded(.quit) { _ in true }
         isStarted = false
         refresher?.stop()
         refresher = nil
@@ -1252,6 +1281,7 @@ public final class FleetViewModel {
         detachTimeout: TimeInterval = 0.5,
         metricsFlushTimeout: TimeInterval = OTLPMetricsExporter.defaultQuitFlushTimeout
     ) {
+        refuseGuarded(.quit) { _ in true }
         isStarted = false
         refresher?.stop()
         refresher = nil
@@ -1526,6 +1556,7 @@ public final class FleetViewModel {
 
     /// Retry attaching to the selected online row.
     public func retryAttach() {
+        if rejectedSavedTranscript { clearSavedTranscript() }
         syncAttachmentForSelection(forceReconnect: true, trigger: .userRetry)
     }
 
@@ -1582,6 +1613,7 @@ public final class FleetViewModel {
               rebirthIdleRoot(for: entry) != nil else { return nil }
         let phase = rebirthOperations[confirmation.sessionId]?.phase
         guard phase == nil || phase == .notSent else { return nil }
+        refuseGuarded(.rebirth) { $0.token.facts.durableSessionId == confirmation.sessionId }
         rebirthOperations[confirmation.sessionId] = .init(token: confirmation.token, phase: .requesting)
         return Task { [weak self] in
             guard let self else { return }
@@ -1886,7 +1918,8 @@ public final class FleetViewModel {
         noteContinueWork(LocalWorkIdentity(durableID: durableID, liveID: liveID))
     }
 
-    private func trackContinueDelivery(_ token: UUID, liveID: String, wireText: String) {
+    private func trackContinueDelivery(_ token: UUID, liveID: String, wireText: String,
+                                       boundary: SendEchoBoundary? = nil) {
         guard sender is any ContinueSessionSender, let send = inFlightSends[token] else { return }
         let root = continueEpisode?.root
         continuePendingPrompts[token] = ContinuePendingPrompt(
@@ -1894,7 +1927,8 @@ public final class FleetViewModel {
             workerID: root?.liveID == liveID && root?.durableID == send.identity.durableID
                 ? root?.workerID : nil,
             wireText: wireText,
-            dispatchedAt: now(), dispatchUptime: .now)
+            dispatchedAt: boundary.map { Date(timeIntervalSince1970: Double($0.wallMilliseconds) / 1000) } ?? now(),
+            dispatchUptime: boundary?.receipt ?? .now)
     }
 
     private func reconcileContinuePendingPrompts(from snapshot: DaemonSnapshot, root: ContinueRoot) {
@@ -2092,6 +2126,10 @@ public final class FleetViewModel {
         return isWaking(key)
     }
 
+    public func isPreparingSavedSend(_ key: String) -> Bool {
+        pendingMessagesByEntry[visibleRuntimeID(for: key)]?.contains(where: \.isPreparing) == true
+    }
+
     public var isSelectedEntrySending: Bool {
         guard let key = selectedKey else { return false }
         return isSending(key)
@@ -2145,86 +2183,139 @@ public final class FleetViewModel {
         return .sendUnsentVoiceClips
     }
 
-    /// Dispatch a composer submission (Return, Option+Return, or composer Send
-    /// button) through `composerSubmitAction(for:)`.
-    public func submitComposer(
-        for targetKey: String? = nil,
-        mode: SendMode = .steer
-    ) async {
-        guard let key = targetKey ?? selectedKey else { return }
+    /// Claim the composer action in the key/button handler, before its task can run.
+    @discardableResult
+    public func beginSendAction(for targetKey: String? = nil, mode: SendMode = .steer) -> Task<Void, Never>? {
+        guard let key = targetKey ?? selectedKey else { return nil }
         switch composerSubmitAction(for: key) {
-        case .none:
-            return
-        case .sendDraft:
-            await sendMessage(for: key, mode: mode)
-        case .sendUnsentVoiceClips:
-            await sendUnsentVoiceClips(for: key, mode: mode)
+        case .none: return nil
+        case .sendDraft: return beginDraftSend(for: key, mode: mode)
+        case .sendUnsentVoiceClips: return beginUnsentVoiceClipsSend(for: key, mode: mode)
         }
     }
 
-    /// Submit the selected row's current draft through the daemon.
+    public func submitComposer(for targetKey: String? = nil, mode: SendMode = .steer) async {
+        await beginSendAction(for: targetKey, mode: mode)?.value
+    }
+
     public func sendMessage(mode: SendMode = .steer) async {
         guard let key = selectedKey else { return }
         await sendMessage(for: key, mode: mode)
     }
 
-    /// Submit a row's draft as a genuine user message (requirements/system/sending.md).
-    /// Wakes an offline row automatically (`openSavedSession` — the
-    /// daemon list row's `sessionFile` for sessions, the transcript path for
-    /// bots), attaches so live events arrive immediately, records `lastSentAt`,
-    /// and updates Recent ordering. On failure, keeps the text in the draft and
-    /// sets an error line without changing `lastSentAt`.
     public func sendMessage(for key: String, mode: SendMode = .steer) async {
-        // Read-only guard: nothing is ever sent to a subagent child
-        // (issue #51) — even if a caller bypasses the read-only composer.
-        guard !isViewingSubagentChild else { return }
-        let originalDraft = draft(for: key)
-        let messageText = originalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !messageText.isEmpty else { return }
+        await beginDraftSend(for: key, mode: mode)?.value
+    }
+
+    private func beginDraftSend(for key: String, mode: SendMode) -> Task<Void, Never>? {
+        guard !isViewingSubagentChild, canSendDraft(for: key),
+              let target = presentedEntry(forKey: key, in: visibleList) else { return nil }
+        let original = draft(for: key)
+        let text = original.trimmingCharacters(in: .whitespacesAndNewlines)
         if key == selectedKey {
-            if messageText.lowercased() == "/btw" {
+            if text.lowercased() == "/btw" {
                 setDraft("", for: key)
                 toggleSideQuestionMode()
-                return
+                return nil
             }
-            let explicitQuestion = SideQuestionInput.extractCommand(from: messageText)
+            let explicitQuestion = SideQuestionInput.extractCommand(from: text)
             if explicitQuestion != nil || isInlineSideQuestionComposerActive {
-                guard !sideQuestions.isRunning else { return }
                 setDraft("", for: key)
                 isSideQuestionModeActive = true
-                await submitSideQuestion(explicitQuestion ?? messageText)
-                return
+                return Task { await submitSideQuestion(explicitQuestion ?? text, for: target) }
             }
         }
-        _ = await deliverMessage(
-            messageText,
-            mode: mode,
-            list: visibleRuntimeID(for: key).list,
-            key: key,
-            draftToRestoreOnFailure: originalDraft
-        )
+        let send = captureSend(target: target, text: text, mode: mode, draft: original)
+        return Task { await runCapturedSend(send) }
     }
 
     public func canSendQuickReply(for key: String) -> Bool {
         presentedEntry(forKey: key, in: visibleList) != nil && !isSending(key) && !isWaking(key)
     }
 
-    /// Send a short reply without consuming or replacing the composer's draft.
-    public func sendQuickReply(
-        _ text: String,
-        for targetKey: String? = nil,
-        mode: SendMode = .steer
-    ) async {
-        guard !isViewingSubagentChild else { return }
-        let messageText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !messageText.isEmpty, let key = targetKey ?? selectedKey else { return }
-        _ = await deliverMessage(
-            messageText,
-            mode: mode,
-            list: visibleRuntimeID(for: key).list,
-            key: key,
-            draftToRestoreOnFailure: nil
-        )
+    @discardableResult
+    public func beginQuickReply(_ text: String, for targetKey: String? = nil,
+                                mode: SendMode = .steer) -> Task<Void, Never>? {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isViewingSubagentChild, !text.isEmpty, let key = targetKey ?? selectedKey,
+              canSendQuickReply(for: key), let target = presentedEntry(forKey: key, in: visibleList) else { return nil }
+        let send = captureSend(target: target, text: text, mode: mode)
+        return Task { await runCapturedSend(send) }
+    }
+
+    public func sendQuickReply(_ text: String, for targetKey: String? = nil, mode: SendMode = .steer) async {
+        await beginQuickReply(text, for: targetKey, mode: mode)?.value
+    }
+
+    private func captureSend(target: SidebarEntry, text: String, mode: SendMode,
+                             draft: String? = nil, clips: [VoiceClipItem] = []) -> CapturedSend {
+        if draft != nil { draftsByEntry.removeValue(forKey: target.listID) }
+        let guarded = makeGuardedAction(for: target, draft: draft, publishError: true)
+        if let guarded {
+            guarded.expectedClips = clips
+            prepareGuardedBubble(guarded, text: text, mode: mode)
+        }
+        return CapturedSend(target: target, text: text, mode: mode, originalDraft: draft, guarded: guarded)
+    }
+
+    @discardableResult
+    private func runCapturedSend(_ send: CapturedSend) async -> DeliveryOutcome {
+        let row = send.target.listID
+        let outcome = await deliverMessage(send.text, mode: send.mode, list: row.list, key: row.key,
+                                           draftToRestoreOnFailure: send.originalDraft, captured: send)
+        if case .busy = outcome, let draft = send.originalDraft,
+           entriesByList[row.list]?[row.key]?.sessionId == send.target.sessionId,
+           draftsByEntry[row]?.isEmpty ?? true {
+            draftsByEntry[row] = draft
+        }
+        return outcome
+    }
+
+    private struct CapturedSend {
+        let target: SidebarEntry
+        let text: String
+        let mode: SendMode
+        let originalDraft: String?
+        let guarded: GuardedAction?
+    }
+
+    @MainActor
+    private final class GuardedAction {
+        let id = UUID()
+        let token: SendAdmissionToken
+        let target: SidebarEntry
+        let originalDraft: String?
+        let publishError: Bool
+        var text: String?
+        var mode: SendMode = .steer
+        var expectedClips: [VoiceClipItem] = []
+        var openedLiveID: String?
+        var model: GuardedSendModel?
+        var completion: CheckedContinuation<DeliveryOutcome, Never>?
+        var progress: CheckedContinuation<Void, Never>?
+        var deadline: Task<Void, Never>?
+        var worker: Task<Void, Never>?
+        var ownsWake = false
+        let pressedAt: ContinuousClock.Instant = .now
+        let clickedAt: Date
+        var pendingShownAt: ContinuousClock.Instant?
+        var trace: TurnLatencyTracer.Turn?
+        var outcome: DeliveryOutcome?
+
+        init(token: SendAdmissionToken, target: SidebarEntry, originalDraft: String?, publishError: Bool, clickedAt: Date) {
+            self.token = token
+            self.target = target
+            self.originalDraft = originalDraft
+            self.publishError = publishError
+            self.clickedAt = clickedAt
+            self.model = GuardedSendModel(provider: token.facts.modelProvider, id: token.facts.modelId)
+        }
+
+        func noteProgress() {
+            let waiting = progress
+            progress = nil
+            waiting?.resume()
+        }
     }
 
     private enum DeliveryOutcome {
@@ -2339,10 +2430,15 @@ public final class FleetViewModel {
         key: String,
         draftToRestoreOnFailure: String?,
         publishSendError: Bool = true,
-        rebirth: RebirthConfirmation? = nil
+        rebirth: RebirthConfirmation? = nil,
+        captured: CapturedSend? = nil
     ) async -> DeliveryOutcome {
+        if let guarded = captured?.guarded {
+            return await deliverGuarded(guarded, text: messageText, mode: mode)
+        }
         let id = SidebarEntryID(list, key)
-        guard let entry = entriesByList[list]?[key] else { return .targetMissing }
+        guard let entry = entriesByList[list]?[key],
+              captured.map({ $0.target.sessionId == entry.sessionId }) != false else { return .targetMissing }
         guard !sendingEntries.contains(id), !wakeCoordinator.isWaking(id) else { return .busy }
 
         if let rebirth {
@@ -2366,7 +2462,7 @@ public final class FleetViewModel {
         if publishSendError {
             sendErrorByEntry.removeValue(forKey: id)
         }
-        if draftToRestoreOnFailure != nil {
+        if draftToRestoreOnFailure != nil, captured == nil {
             draftsByEntry.removeValue(forKey: id)
         }
         let baseline = computePendingBaseline(for: id, text: messageText)
@@ -2531,6 +2627,321 @@ public final class FleetViewModel {
             return .failed(message)
         }
         return .sent
+    }
+
+    // Saved-copy sends never enter the ordinary dispatch path.
+
+    private static let savedSendRefusal = "Not sent: the conversation could not be refreshed."
+
+    private func isShowingSavedTranscript(for entry: SidebarEntry) -> Bool {
+        transcriptSource == .saved && entry.durableSessionId != nil
+            && loadedDurableSessionId == entry.durableSessionId
+    }
+
+    private func makeGuardedAction(for target: SidebarEntry, force: Bool = false,
+                                   draft: String? = nil, publishError: Bool) -> GuardedAction? {
+        guard force || isShowingSavedTranscript(for: target), let durableID = target.durableSessionId else { return nil }
+        let liveID = target.isOnline ? target.activeSessionId : nil
+        let saved = presentedSavedTranscript
+        let worker = liveID != nil && liveID == saved?.liveSessionId ? saved?.workerInstanceId : nil
+        let facts = SendActionFacts(durableSessionId: durableID, liveSessionId: liveID,
+                                    workerInstanceId: worker, modelProvider: liveID == nil ? nil : target.status?.modelProvider,
+                                    modelId: liveID == nil ? nil : target.status?.modelId,
+                                    settingsRevision: sendSettingsRevisions[durableID, default: 0])
+        let action = GuardedAction(token: SendAdmissionToken(facts: facts, clock: sendAdmissionClock),
+                                   target: target, originalDraft: draft, publishError: publishError, clickedAt: now())
+        guardedActions[action.id] = action
+        if selectedEntry?.durableSessionId != durableID {
+            refuseGuarded(action, .otherRootSelected)
+        } else if liveID.map({ switchingModels.contains($0) || modelSwitchClaims[$0] != nil }) == true {
+            refuseGuarded(action, .settingsChanged)
+        } else if retiringBotSessionIDs.contains(durableID) || archivingSessionIDs.contains(durableID) {
+            refuseGuarded(action, .attachmentRevoked)
+        } else if let commit = provenSendCommit {
+            bindGuarded(action, to: commit.0, model: commit.1)
+        }
+        return action
+    }
+
+    private func prepareGuardedBubble(_ action: GuardedAction, text: String, mode: SendMode) {
+        guard !action.token.isSettled, action.text == nil else { return }
+        action.text = text
+        action.mode = mode
+        action.pendingShownAt = .now
+        let id = action.target.listID
+        var pending = PendingMessage(id: action.id, text: text, mode: mode, sentAt: now())
+        pending.guardedDurableID = action.token.facts.durableSessionId
+        inFlightSends[action.id] = InFlightSend(row: id, sessionId: action.target.sessionId,
+                                                identity: LocalWorkIdentity(action.target), isRebirth: false)
+        pendingMessagesByEntry[id, default: []].append(pending)
+        if action.publishError { sendErrorByEntry.removeValue(forKey: id) }
+    }
+
+    private func deliverGuarded(_ action: GuardedAction, text: String, mode: SendMode) async -> DeliveryOutcome {
+        if let outcome = action.outcome { return outcome }
+        if Task.isCancelled { refuseGuarded(action, .cancelled) }
+        if let outcome = action.outcome { return outcome }
+        prepareGuardedBubble(action, text: text, mode: mode)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard action.completion == nil, action.worker == nil else {
+                    continuation.resume(returning: .busy)
+                    return
+                }
+                action.completion = continuation
+                action.worker = Task { [weak self] in await self?.runGuarded(action) }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.refuseGuarded(action, .cancelled) }
+        }
+    }
+
+    private func beginGuardedDeadline(_ action: GuardedAction) {
+        guard action.deadline == nil, action.token.beginDelivery(),
+              let expires = action.token.limitExpiresAt else { return }
+        let sleep = self.sleep
+        let clock = sendAdmissionClock
+        action.deadline = Task { [weak self] in
+            do { try await sleep(max(0, expires - clock())) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            if action.token.settleLimitIfExpired() { self.finishGuardedRefusal(action) }
+        }
+    }
+
+    private func runGuarded(_ action: GuardedAction) async {
+        let facts = action.token.facts
+        guard !action.token.isSettled, let text = action.text,
+              let guardedSender = sender as? any GuardedSessionSender else {
+            refuseGuarded(action, .attachFailed)
+            return
+        }
+        if facts.liveSessionId == nil, action.openedLiveID == nil {
+            if activeWakeTasks[action.target.listID] != nil {
+                while !action.token.isSettled, action.openedLiveID == nil {
+                    await withCheckedContinuation { action.progress = $0 }
+                }
+            } else {
+                action.ownsWake = true
+                wakeCoordinator.markWaking(action.target.listID)
+                do {
+                    _ = try await wake(entry: action.target, mayInstall: {
+                        !action.token.isSettled && !Task.isCancelled
+                    }, waitForAttach: false)
+                } catch {
+                    refuseGuarded(action, .attachFailed)
+                    return
+                }
+            }
+        } else {
+            beginGuardedDeadline(action)
+        }
+        guard !action.token.isSettled else { return }
+        if action.token.currentAttachment == nil, case .waiting = action.token.state {
+            switch connectionState {
+            case .error, .none:
+                // A failed attempt from before delivery does not consume this action.
+                syncAttachmentForSelection(forceReconnect: true, trigger: .userRetry)
+            case .attached:
+                noteGuardedAttachFailure(facts.durableSessionId, rejected: true)
+            default: break
+            }
+        }
+        while !action.token.isSettled {
+            if let attachment = action.token.currentAttachment,
+               explicitSettingsWrites[attachment.liveSessionId] == nil { break }
+            await withCheckedContinuation { action.progress = $0 }
+        }
+        guard !action.token.isSettled, let attachment = action.token.currentAttachment else { return }
+        if action.token.settleLimitIfExpired() { finishGuardedRefusal(action); return }
+        let result = await guardedSender.sendGuarded(activeSessionId: attachment.liveSessionId, message: text,
+                                                     mode: action.mode) { [weak self] list, submit in
+            self?.handoffGuarded(action, attachment: attachment, text: text, list: list, submit: submit) == true
+        }
+        guard action.token.state == .handedOff else {
+            refuseGuarded(action, .attachmentRevoked)
+            return
+        }
+        switch result {
+        case .accepted:
+            action.trace?.accepted()
+            if let index = pendingSendEvidence.firstIndex(where: { $0.token == action.id }) {
+                pendingSendEvidence[index].acknowledgedAt = .now
+                if pendingSendEvidence[index].workerInstanceID != rebirthAttachedInstanceID {
+                    pendingSendEvidence[index].workerInstanceID = nil
+                }
+            }
+            if text.hasPrefix("/"), let row = inFlightSends[action.id]?.row,
+               let index = pendingMessagesByEntry[row]?.firstIndex(where: { $0.id == action.id }) {
+                pendingMessagesByEntry[row]?[index].guardedDurableID = nil
+                pendingMessagesByEntry[row]?[index].echoBoundary = nil
+            }
+            settleGuarded(action, .sent)
+        case .daemonRefusal:
+            continuePendingPrompts.removeValue(forKey: action.id)
+            pendingSendEvidence.removeAll { $0.token == action.id }
+            pruneConsumedPendingEchoes()
+            settleGuarded(action, .failed("The daemon refused the message."))
+        default:
+            settleGuarded(action, .failed("Delivery could not be confirmed."))
+        }
+    }
+
+    private func handoffGuarded(_ action: GuardedAction, attachment: ProvenAttachment, text: String,
+                                list: GuardedSendList, submit: () -> Bool) -> Bool {
+        let facts = action.token.facts
+        guard !Task.isCancelled, action.token.canAttemptHandoff(), action.token.currentAttachment == attachment,
+              attachGeneration == attachment.attachGeneration, connectionState == .attached,
+              selectedEntry?.durableSessionId == attachment.durableSessionId,
+              sendSettingsRevisions[facts.durableSessionId, default: 0] == facts.settingsRevision,
+              explicitSettingsWrites[attachment.liveSessionId] == nil,
+              !switchingModels.contains(attachment.liveSessionId), modelSwitchClaims[attachment.liveSessionId] == nil,
+              !retiringBotSessionIDs.contains(facts.durableSessionId), !archivingSessionIDs.contains(facts.durableSessionId),
+              let activeHandle, let model = action.model, list.matches(attachment, model: model),
+              let entry = selectedEntry, let row = inFlightSends[action.id]?.row,
+              let index = pendingMessagesByEntry[row]?.firstIndex(where: { $0.id == action.id }),
+              action.expectedClips.allSatisfy({ expected in
+                  unsentVoiceClips(for: entry).contains { $0.id == expected.id && $0.transcript == expected.transcript && $0.isReadyToSend }
+              }) else { return false }
+        let now = self.now
+        var boundary: SendEchoBoundary?
+        guard activeHandle.handoffIfNotRevoked({
+            boundary = SendEchoBoundary(wall: now())
+            return submit()
+        }), let boundary else { return false }
+        action.token.recordHandoff()
+        action.deadline?.cancel()
+        action.deadline = nil
+        inFlightSends[action.id]?.dispatched = true
+        let identity = LocalWorkIdentity(durableID: attachment.durableSessionId, liveID: attachment.liveSessionId)
+        inFlightSends[action.id]?.identity = identity
+        if action.ownsWake {
+            wakeCoordinator.endWake(row)
+            action.ownsWake = false
+        }
+        pendingMessagesByEntry[row]?[index].echoBoundary = boundary
+        let baseline = computePendingBaseline(for: row, text: text)
+        pendingMessagesByEntry[row]?[index].baselineMatchingCount = max(0, baseline - 1)
+        noteContinueWork(identity)
+        trackContinueDelivery(action.id, liveID: attachment.liveSessionId, wireText: text, boundary: boundary)
+        if rebirthEnabled {
+            pendingSendEvidence.append(PendingSendEvidence(
+                token: action.id, identity: identity, workerInstanceID: attachment.workerInstanceId,
+                wireText: text, dispatchedAt: Date(timeIntervalSince1970: Double(boundary.wallMilliseconds) / 1000),
+                dispatchedUptime: boundary.receipt
+            ))
+        }
+        if let tracer = turnLatencyTracer {
+            let metadata = TurnLatencyTracer.SendMetadata.from(entry: entry)
+            let trace = TurnLatencyTracer.Turn(tracer: tracer, wasOffline: facts.liveSessionId == nil,
+                                               wasBusy: isWorking(entry), mode: action.mode,
+                                               sessionId: metadata.sessionId, model: metadata.model,
+                                               thinkingLevel: metadata.thinkingLevel, startedAt: action.pressedAt,
+                                               clickedAt: action.clickedAt)
+            trace.pendingShown(at: action.pendingShownAt ?? action.pressedAt)
+            trace.dispatched(at: boundary.receipt)
+            waitingTurnTraces.append(.init(turn: trace, sentText: text, awaitingPreviousAgentEnd: trace.wasBusy))
+            action.trace = trace
+        }
+        return true
+    }
+
+    private func settleGuarded(_ action: GuardedAction, _ outcome: DeliveryOutcome) {
+        guard action.outcome == nil else { return }
+        action.outcome = outcome
+        action.deadline?.cancel()
+        action.deadline = nil
+        action.worker = nil
+        guardedActions.removeValue(forKey: action.id)
+        action.noteProgress()
+        let row = inFlightSends[action.id]?.row ?? action.target.listID
+        let current = finishSend(action.id, didWake: false)
+        if action.ownsWake { wakeCoordinator.endWake(row) }
+        if case .sent = outcome {
+            if let current { recordAcceptedMainSend(current) }
+            if action.token.facts.liveSessionId == nil { Task { await refreshNow() } }
+        } else if case let .failed(reason) = outcome {
+            if let trace = action.trace {
+                trace.sendFailed()
+                waitingTurnTraces.removeAll { $0.turn.id == trace.id }
+                if activeTurnTrace?.turn.id == trace.id { activeTurnTrace = nil }
+            }
+            removePendingMessage(id: action.id, for: row)
+            if entriesByList[row.list]?[row.key]?.durableSessionId == action.token.facts.durableSessionId {
+                if let draft = action.originalDraft, draftsByEntry[row]?.isEmpty ?? true { draftsByEntry[row] = draft }
+                if action.publishError { sendErrorByEntry[row] = reason }
+            }
+        }
+        let continuation = action.completion
+        action.completion = nil
+        continuation?.resume(returning: outcome)
+    }
+
+    private func refuseGuarded(_ action: GuardedAction, _ cause: SendRefusalCause) {
+        if action.token.refuse(cause) { finishGuardedRefusal(action) }
+    }
+
+    private func finishGuardedRefusal(_ action: GuardedAction) {
+        action.worker?.cancel()
+        let message = action.token.state == .refused(.settingsChanged)
+            ? SendPreparationError.settingsChanged.description : Self.savedSendRefusal
+        settleGuarded(action, .failed(message))
+    }
+
+    private func refuseGuarded(_ cause: SendRefusalCause, matching test: (GuardedAction) -> Bool) {
+        for action in Array(guardedActions.values) where test(action) { refuseGuarded(action, cause) }
+    }
+
+    private func noteGuardedAttachFailure(_ durableID: String?, rejected: Bool = false) {
+        for action in Array(guardedActions.values) where action.token.facts.durableSessionId == durableID {
+            let refused = rejected ? action.token.noteAttachRejected() : action.token.noteAttachFailed()
+            if refused { finishGuardedRefusal(action) }
+        }
+    }
+
+    private func noteGuardedOpen(_ liveID: String, durableID: String?) {
+        for action in Array(guardedActions.values) where action.token.facts.durableSessionId == durableID
+            && action.token.facts.liveSessionId == nil && !action.token.isSettled {
+            if let opened = action.openedLiveID, opened != liveID {
+                refuseGuarded(action, .attachmentRevoked)
+                continue
+            }
+            action.openedLiveID = liveID
+            action.noteProgress()
+            if action.worker != nil { beginGuardedDeadline(action) }
+            if let commit = provenSendCommit { bindGuarded(action, to: commit.0, model: commit.1) }
+        }
+    }
+
+    private func bindGuarded(_ action: GuardedAction, to attachment: ProvenAttachment, model: GuardedSendModel?) {
+        let facts = action.token.facts
+        guard !action.token.isSettled, facts.durableSessionId == attachment.durableSessionId else { return }
+        if facts.liveSessionId == nil {
+            guard let opened = action.openedLiveID else { return }
+            guard opened == attachment.liveSessionId else { refuseGuarded(action, .attachmentRevoked); return }
+            guard let model else { refuseGuarded(action, .modelChanged); return }
+            action.model = model
+        } else {
+            guard let expected = action.model, expected == model else { refuseGuarded(action, .modelChanged); return }
+        }
+        if case .refused = action.token.recordProvenCommit(attachment) { finishGuardedRefusal(action) }
+        action.noteProgress()
+    }
+
+    private func recordGuardedCommit(_ snapshot: DaemonSnapshot, durableID: String?, generation: UInt64) {
+        guard transcriptCache != nil else { return }
+        guard snapshot.proof?.proven == true, let durableID else {
+            noteGuardedAttachFailure(durableID, rejected: true)
+            return
+        }
+        let summary = snapshot.snapshot["summary"]
+        let fromSummary = GuardedSendModel(summary)
+        let fromState = GuardedSendModel(snapshot.snapshot["state"])
+        let model = fromState == fromSummary ? fromState : nil
+        let attachment = ProvenAttachment(durableSessionId: durableID, liveSessionId: snapshot.activeSessionId,
+                                          workerInstanceId: summary?["workerInstanceId"]?.stringValue,
+                                          attachGeneration: generation)
+        provenSendCommit = (attachment, model)
+        for action in Array(guardedActions.values) { bindGuarded(action, to: attachment, model: model) }
     }
 
     // MARK: - Side question actions (issue #235)
@@ -2974,7 +3385,9 @@ public final class FleetViewModel {
     private func discardableVoiceClip(_ clipID: String) -> VoiceClipItem? {
         guard let clip = selectedVoiceClip(clipID), clip.isUnsent, !clip.isTranscribing,
             transcribingVoiceClips[clipID] == nil, let sessionId = clip.sessionId,
-            inFlightVoiceBatchSends[sessionId]?.clipIDs.contains(clipID) != true
+            (inFlightVoiceBatchSends[sessionId]?.clipIDs.contains(clipID) != true
+                || guardedActions.values.contains { $0.token.facts.durableSessionId == sessionId
+                    && !$0.token.isSettled && $0.expectedClips.contains(where: { $0.id == clipID }) })
         else { return nil }
         return clip
     }
@@ -2985,6 +3398,11 @@ public final class FleetViewModel {
             return
         }
         updateVoiceClip(clipID: clip.id) { $0.deliveryState = discarded ? .discarded : .unsent }
+        if discarded {
+            for action in Array(guardedActions.values) where action.expectedClips.contains(where: { $0.id == clip.id }) {
+                refuseGuarded(action, .cancelled)
+            }
+        }
         if voiceInputError == VoiceInputError.discardStatusNotSaved.errorDescription
             || (discarded && voiceInputError == clip.transcriptionError)
         {
@@ -3009,52 +3427,42 @@ public final class FleetViewModel {
     /// target session in recording order joined by blank lines (`\n\n`), issuing
     /// exactly one daemon `prompt`. Clips are marked `.sent` only when the
     /// daemon accepts the prompt; errors preserve all unsent clips and drafts.
-    public func sendUnsentVoiceClips(
-        for targetKey: String? = nil,
-        mode: SendMode = .steer
-    ) async {
-        guard !isViewingSubagentChild else { return }
-        guard let key = targetKey ?? selectedKey else { return }
-        guard let target = presentedEntry(forKey: key, in: visibleList) else { return }
+    public func sendUnsentVoiceClips(for targetKey: String? = nil, mode: SendMode = .steer) async {
+        await beginUnsentVoiceClipsSend(for: targetKey, mode: mode)?.value
+    }
+
+    @discardableResult
+    public func beginUnsentVoiceClipsSend(for targetKey: String? = nil, mode: SendMode = .steer) -> Task<Void, Never>? {
+        guard let key = targetKey ?? selectedKey, canSendUnsentVoiceClips(for: key),
+              let target = presentedEntry(forKey: key, in: visibleList) else { return nil }
         let initialSessionId = target.sessionId
 
-        guard inFlightVoiceBatchSends[initialSessionId] == nil,
-            !isSending(key),
-            !isWaking(key)
-        else { return }
-
-        let sessionUnsent = unsentVoiceClips(for: target)
-        guard !sessionUnsent.contains(where: \.isTranscribing) else { return }
-
-        let readyClips = sessionUnsent.filter(\.isReadyToSend)
-        guard !readyClips.isEmpty else { return }
+        let readyClips = unsentVoiceClips(for: target).filter(\.isReadyToSend)
 
         let clipIDs = Set(readyClips.map(\.id))
         let joinedTranscript = readyClips
             .compactMap { $0.transcript?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
-        guard !joinedTranscript.isEmpty else { return }
-
-        noteContinueWork(LocalWorkIdentity(target))
+        guard !joinedTranscript.isEmpty else { return nil }
+        let send = captureSend(target: target, text: joinedTranscript, mode: mode, clips: readyClips)
+        if send.guarded == nil { noteContinueWork(LocalWorkIdentity(target)) }
         inFlightVoiceBatchSends[initialSessionId] = VoiceBatchSend(clipIDs: clipIDs, identity: LocalWorkIdentity(target))
         if selectedEntry?.listID == target.listID, selectedEntry?.sessionId == initialSessionId {
             voiceInputError = nil
         }
+        return Task { await finishVoiceBatch(send, clipIDs: clipIDs) }
+    }
+
+    private func finishVoiceBatch(_ send: CapturedSend, clipIDs: Set<String>) async {
+        let initialSessionId = send.target.sessionId
         defer {
             for (sessionKey, batch) in inFlightVoiceBatchSends where batch.clipIDs == clipIDs {
                 inFlightVoiceBatchSends.removeValue(forKey: sessionKey)
             }
         }
 
-        switch await deliverMessage(
-            joinedTranscript,
-            mode: mode,
-            list: target.kind,
-            key: target.key,
-            draftToRestoreOnFailure: nil,
-            publishSendError: true
-        ) {
+        switch await runCapturedSend(send) {
         case .sent:
             for clipID in clipIDs {
                 updateVoiceClip(clipID: clipID) {
@@ -3088,9 +3496,11 @@ public final class FleetViewModel {
         return !isSending(entry.key) && !isWaking(entry.key)
     }
 
-    public func toggleVoiceRecording() async {
+    public func toggleVoiceRecording() async { beginToggleVoiceRecording() }
+
+    public func beginToggleVoiceRecording() {
         if case .recording = voiceInputState {
-            await stopAndSendVoiceRecording()
+            beginStopVoiceRecording()
         } else if canToggleVoiceRecording, let entry = selectedEntry {
             startVoiceRecording(for: entry)
         }
@@ -3117,6 +3527,7 @@ public final class FleetViewModel {
         }
         noteContinueWork(LocalWorkIdentity(entry))
         voiceTarget = entry
+        voiceStartedFromSavedCopy = isShowingSavedTranscript(for: entry)
         voiceInputError = nil
         voiceInputState = .recording(targetKey: entry.key, startedAt: now())
         if !(entriesByList[entry.kind]?[entry.key] ?? entry).isOnline {
@@ -3143,7 +3554,9 @@ public final class FleetViewModel {
     /// idle immediately. The clip shows progress while the transcript is
     /// generated and delivered to the recorded row. If either step fails,
     /// the playable clip stays available for retry.
-    public func stopAndSendVoiceRecording() async {
+    public func stopAndSendVoiceRecording() async { beginStopVoiceRecording() }
+
+    public func beginStopVoiceRecording() {
         guard case .recording = voiceInputState, let target = voiceTarget else {
             return
         }
@@ -3159,8 +3572,8 @@ public final class FleetViewModel {
         }
         voiceAudioURL = audioURL
 
-        // The destination shown when the recording ends is the destination
-        // of that recording, even if mode or selection changes during STT.
+        // Stop fixes the route from the active mode, but the thread belongs to
+        // the recording's original row, not the current selection.
         if isSideQuestionModeActive {
             transcribingSideQuestions[LocalWorkIdentity(target), default: 0] += 1
             voiceTarget = nil
@@ -3215,7 +3628,10 @@ public final class FleetViewModel {
         removeEvictedVoiceClips(saved.evictedClipIDs)
         var clip = saved.clip
         clip.isTranscribing = true
-        launchVoiceTranscription(clip: clip, target: target)
+        let current = currentBotOrSessionEntry(for: target).flatMap { $0.sessionId == target.sessionId ? $0 : nil }
+        let guarded = deliveryState == .autoSend
+            ? makeGuardedAction(for: current ?? target, force: voiceStartedFromSavedCopy, publishError: false) : nil
+        launchVoiceTranscription(clip: clip, target: target, guarded: guarded)
         if entriesByList[target.kind]?[target.key]?.sessionId == target.sessionId {
             if voiceClipsByKey[target.key] != nil {
                 voiceClipsByKey[target.key]?.append(clip)
@@ -3288,7 +3704,8 @@ public final class FleetViewModel {
         retry.isTranscribing = true
         retry.transcriptionError = nil
         updateVoiceClip(clipID: clipID) { $0 = retry }
-        launchVoiceTranscription(clip: retry, target: target)
+        let guarded = retry.deliveryState == .autoSend ? makeGuardedAction(for: target, publishError: false) : nil
+        launchVoiceTranscription(clip: retry, target: target, guarded: guarded)
     }
 
     private func currentBotOrSessionEntry(for target: SidebarEntry) -> SidebarEntry? {
@@ -3353,9 +3770,9 @@ public final class FleetViewModel {
         }
     }
 
-    private func launchVoiceTranscription(clip: VoiceClipItem, target: SidebarEntry) {
+    private func launchVoiceTranscription(clip: VoiceClipItem, target: SidebarEntry, guarded: GuardedAction?) {
         noteContinueWork(LocalWorkIdentity(target))
-        transcribingVoiceClips[clip.id] = VoiceTranscriptionAttempt(target: target, clip: clip)
+        transcribingVoiceClips[clip.id] = VoiceTranscriptionAttempt(target: target, clip: clip, guarded: guarded)
         voiceTranscriptionTasks.append(
             Task { [weak self] in
                 await self?.transcribeAndDeliver(clip: clip)
@@ -3364,7 +3781,9 @@ public final class FleetViewModel {
     }
 
     private func transcribeAndDeliver(clip: VoiceClipItem) async {
+        let guarded = transcribingVoiceClips[clip.id]?.guarded
         defer {
+            if let guarded, !guarded.token.isSettled { refuseGuarded(guarded, .cancelled) }
             updateVoiceClip(clipID: clip.id) { $0.isTranscribing = false }
             transcribingVoiceClips.removeValue(forKey: clip.id)
         }
@@ -3396,25 +3815,18 @@ public final class FleetViewModel {
                 }
                 return
             }
-            if let row = transcribingVoiceClips[clip.id]?.target.listID, let wake = activeWakeTasks[row] {
+            if guarded == nil, let row = transcribingVoiceClips[clip.id]?.target.listID, let wake = activeWakeTasks[row] {
                 await wake.task.value
             }
             // A reborn bot can reuse the row key, but must not receive a
             // transcript recorded for the previous session.
             guard let target = transcribingVoiceClips[clip.id]?.target,
-                entriesByList[target.kind]?[target.key]?.sessionId == target.sessionId
-            else {
+                  guarded != nil || entriesByList[target.kind]?[target.key]?.sessionId == target.sessionId else {
                 throw VoiceInputError.targetMissing
             }
-            // Use the typed send pipeline without touching the unsent draft.
-            switch await deliverMessage(
-                text,
-                mode: .steer,
-                list: target.kind,
-                key: target.key,
-                draftToRestoreOnFailure: nil,
-                publishSendError: false
-            ) {
+            let captured = CapturedSend(target: target, text: text, mode: .steer, originalDraft: nil, guarded: guarded)
+            switch await deliverMessage(text, mode: .steer, list: target.kind, key: target.key,
+                                        draftToRestoreOnFailure: nil, publishSendError: false, captured: captured) {
             case .sent:
                 updateVoiceClip(clipID: clip.id) {
                     $0.transcriptionDuration = duration
@@ -3586,12 +3998,15 @@ public final class FleetViewModel {
     /// woken session so history loads and live events arrive (a send needs the
     /// history first for exact pending-bubble reconciliation; the dwell wake
     /// attaches like a send-wake). Returns the live `activeSessionId`.
-    private func wake(entry: SidebarEntry, onOpened: (String) -> Void = { _ in }) async throws -> String {
+    private func wake(entry: SidebarEntry, mayInstall: () -> Bool = { true }, waitForAttach: Bool = true,
+                      onOpened: (String) -> Void = { _ in }) async throws -> String {
         // The coordinator opens the saved session and records the roster
         // overlay state; the view model applies it to its fresh row and
         // attaches when the row is selected.
-        let wokenId = try await openTimedWake(entry)
+        let wokenId = try await openTimedWake(entry, mayInstall: mayInstall)
+        guard mayInstall() else { throw CancellationError() }
         onOpened(wokenId)
+        noteGuardedOpen(wokenId, durableID: entry.durableSessionId)
         // A roster refresh may have updated, moved across bot tabs, or replaced
         // the row while the open was in flight. Apply the live ID only to the same session.
         guard let current = currentBotOrSessionEntry(for: entry), current.sessionId == entry.sessionId else {
@@ -3610,6 +4025,10 @@ public final class FleetViewModel {
         )
         recomputeSections(currentList)
         if selectedEntry?.listID == current.listID {
+            guard waitForAttach else {
+                syncAttachmentForSelection(forceReconnect: false, trigger: .wake)
+                return wokenId
+            }
             await attachForWake(
                 list: currentList,
                 key: currentKey,
@@ -3666,13 +4085,16 @@ public final class FleetViewModel {
                 }
             }
             do {
-                _ = try await self.wake(entry: entry) { liveID in
+                _ = try await self.wake(entry: entry, onOpened: { liveID in
                     self.standaloneWakeTargets[token] = LocalWorkIdentity(durableID: entry.durableSessionId, liveID: liveID)
-                }
+                })
                 Task { [weak self] in
                     await self?.refreshNow()
                 }
             } catch {
+                self.refuseGuarded(.attachFailed) {
+                    $0.token.facts.durableSessionId == entry.durableSessionId && $0.openedLiveID == nil
+                }
                 if let current = self.currentBotOrSessionEntry(for: entry),
                     current.sessionId == entry.sessionId
                 {
@@ -3759,6 +4181,8 @@ public final class FleetViewModel {
             return nil
         }
         retiringBotSessionIDs.insert(sessionId)
+        transcriptCache?.noteArchiveOrRetireStarted(durableSessionId: sessionId)
+        refuseGuarded(.retire) { $0.token.facts.durableSessionId == sessionId }
         noteContinueRootStop(durableID: sessionId, liveID: bot.activeSessionId)
         if let rebirth = rebirthOperations[sessionId], rebirth.phase == .requesting {
             rebirthOperations[sessionId]?.phase = .notSent
@@ -3766,12 +4190,16 @@ public final class FleetViewModel {
         }
         return Task { [weak self] in
             guard let self else { return }
-            defer { self.retiringBotSessionIDs.remove(sessionId) }
+            defer {
+                self.retiringBotSessionIDs.remove(sessionId)
+                self.transcriptCache?.noteArchiveOrRetireFinished(durableSessionId: sessionId)
+            }
             let target = await self.rosterService.retireWorkerTarget(sessionId: sessionId)
             do {
                 try fleetStore.verifyRetireTarget(named: bot.key, sessionId: sessionId)
                 let stopVerified = await self.stopRetiringBot(target)
                 try fleetStore.retireBot(named: bot.key, sessionId: sessionId, at: self.now())
+                self.removeSavedTranscript(durableID: sessionId)
                 if !stopVerified {
                     self.lifecycleNotice = .unverifiedRetireStop(sessionId: sessionId, botName: bot.displayName)
                 } else if case .unverifiedRetireStop(sessionId: sessionId, botName: _) = self.lifecycleNotice {
@@ -3820,11 +4248,18 @@ public final class FleetViewModel {
         let liveID = entry.isOnline ? entry.activeSessionId : nil
         if let durableID, archivingSessionIDs.contains(durableID) { return }
         if let liveID, archivingLiveIDs.contains(liveID) { return }
-        if let durableID { archivingSessionIDs.insert(durableID) }
+        if let durableID {
+            archivingSessionIDs.insert(durableID)
+            transcriptCache?.noteArchiveOrRetireStarted(durableSessionId: durableID)
+            refuseGuarded(.archive) { $0.token.facts.durableSessionId == durableID }
+        }
         if let liveID { archivingLiveIDs.insert(liveID) }
         noteContinueRootStop(durableID: durableID, liveID: liveID)
         defer {
-            if let durableID { archivingSessionIDs.remove(durableID) }
+            if let durableID {
+                archivingSessionIDs.remove(durableID)
+                transcriptCache?.noteArchiveOrRetireFinished(durableSessionId: durableID)
+            }
             if let liveID { archivingLiveIDs.remove(liveID) }
         }
         await stopWorkerIfOnline(entry)
@@ -3833,6 +4268,7 @@ public final class FleetViewModel {
         }
         // The row leaves the active list now; its draft and pending bubbles
         // die with it (a Restore starts fresh).
+        if let durableID { removeSavedTranscript(durableID: durableID) }
         let previousSelection = selectedEntry?.listID
         archivedEntries[key] = entry
         entriesByList[.sessions]?.removeValue(forKey: key)
@@ -3987,12 +4423,19 @@ public final class FleetViewModel {
     private func endExplicitSettingsWrite(_ activeID: String) {
         guard let count = explicitSettingsWrites[activeID] else { return }
         explicitSettingsWrites[activeID] = count == 1 ? nil : count - 1
+        for action in guardedActions.values where action.token.currentAttachment?.liveSessionId == activeID {
+            action.noteProgress()
+        }
+    }
+
+    private func noteSendSettingsPick(_ entry: SidebarEntry) {
+        guard let durableID = entry.durableSessionId else { return }
+        sendSettingsRevisions[durableID, default: 0] &+= 1
+        refuseGuarded(.settingsChanged) { $0.token.facts.durableSessionId == durableID }
     }
 
     private func writeThinkingLevel(_ level: ThinkingLevel, activeId: String,
                                     using statusController: any SessionStatusController) async {
-        beginExplicitSettingsWrite(activeId)
-        defer { endExplicitSettingsWrite(activeId) }
         do {
             try await statusController.setThinkingLevel(activeSessionId: activeId, level: level.rawValue)
             await refreshNow()
@@ -4039,8 +4482,12 @@ public final class FleetViewModel {
     /// (`contextStats`), in which case the warning dialog is staged as
     /// `pendingModelSwitch` and nothing is sent until confirmed. Unknown
     /// window or unknown context size never blocks the switch.
-    public func switchModel(to model: AvailableModel) async {
-        guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return }
+    public func switchModel(to model: AvailableModel) async { await beginModelSwitch(to: model)?.value }
+
+    @discardableResult
+    public func beginModelSwitch(to model: AvailableModel) -> Task<Void, Never>? {
+        guard let entry = selectedEntry, entry.isOnline, entry.activeSessionId != nil else { return nil }
+        noteSendSettingsPick(entry)
         if let window = model.contextWindow,
             let tokens = contextStats?.contextTokens,
             window > 0,
@@ -4054,9 +4501,9 @@ public final class FleetViewModel {
                 contextTokens: tokens,
                 targetContextWindow: window
             )
-            return
+            return nil
         }
-        await performModelSwitch(model)
+        return startModelSwitch(model, entry: entry)
     }
 
     /// Send the confirmed `set_model` and refresh the roster (the daemon sends
@@ -4069,16 +4516,22 @@ public final class FleetViewModel {
     /// afterwards would find it already cancelled and silently send nothing
     /// (that race is why the switch "did nothing"). `nil` sends nothing.
     public func confirmModelSwitch(_ pending: PendingModelSwitch?) async {
+        await beginConfirmedModelSwitch(pending)?.value
+    }
+
+    @discardableResult
+    public func beginConfirmedModelSwitch(_ pending: PendingModelSwitch?) -> Task<Void, Never>? {
         guard let pending,
             let entry = selectedEntry,
             entry.isOnline,
             entry.activeSessionId != nil
         else {
             pendingModelSwitch = nil
-            return
+            return nil
         }
         pendingModelSwitch = nil
-        await performModelSwitch(pending.toModel)
+        noteSendSettingsPick(entry)
+        return startModelSwitch(pending.toModel, entry: entry)
     }
 
     /// Dismiss the context-window warning without sending anything.
@@ -4088,12 +4541,20 @@ public final class FleetViewModel {
 
     /// Send `set_model` for the selected entry, then refresh the roster and
     /// the context stats (the window may have changed).
-    private func performModelSwitch(_ model: AvailableModel) async {
-        guard let statusController,
-            let entry = selectedEntry,
-            entry.isOnline,
-            let activeId = entry.activeSessionId
-        else { return }
+    private func startModelSwitch(_ model: AvailableModel, entry: SidebarEntry) -> Task<Void, Never>? {
+        guard let activeID = entry.activeSessionId else { return nil }
+        modelSwitchClaims[activeID, default: 0] += 1
+        return Task {
+            defer {
+                let remaining = modelSwitchClaims[activeID, default: 1] - 1
+                modelSwitchClaims[activeID] = remaining == 0 ? nil : remaining
+            }
+            await performModelSwitch(model, entry: entry, activeId: activeID)
+        }
+    }
+
+    private func performModelSwitch(_ model: AvailableModel, entry: SidebarEntry, activeId: String) async {
+        guard let statusController else { return }
         guard switchingModels.insert(activeId).inserted else { return }
         beginExplicitSettingsWrite(activeId)
         defer {
@@ -4142,17 +4603,20 @@ public final class FleetViewModel {
     /// `set_thinking_level` command is sent immediately — the change is
     /// non-destructive, so there is no confirmation dialog — and the roster
     /// refreshes after success (the daemon sends no session event).
-    public func setThinkingLevel(to level: ThinkingLevel) async {
-        guard let statusController,
-            let entry = selectedEntry,
-            entry.isOnline,
-            let activeId = entry.activeSessionId
-        else { return }
+    public func setThinkingLevel(to level: ThinkingLevel) async { await beginThinkingChange(to: level)?.value }
+
+    @discardableResult
+    public func beginThinkingChange(to level: ThinkingLevel) -> Task<Void, Never>? {
+        guard let entry = selectedEntry, entry.isOnline, let activeId = entry.activeSessionId else { return nil }
+        noteSendSettingsPick(entry)
+        guard let statusController else { return nil }
         beginExplicitSettingsWrite(activeId)
-        defer { endExplicitSettingsWrite(activeId) }
         statusActionError = nil
-        guard entriesByList[entry.kind]?[entry.key]?.activeSessionId == activeId else { return }
-        await writeThinkingLevel(level, activeId: activeId, using: statusController)
+        return Task {
+            defer { endExplicitSettingsWrite(activeId) }
+            guard entriesByList[entry.kind]?[entry.key]?.activeSessionId == activeId else { return }
+            await writeThinkingLevel(level, activeId: activeId, using: statusController)
+        }
     }
 
     public func clearStatusActionError() {
@@ -5868,6 +6332,12 @@ public final class FleetViewModel {
         for list in SidebarListKind.allCases {
             recomputeSections(list)
         }
+        if snapshot.failure == nil, let transcriptCache {
+            let visible = Set(SidebarListKind.allCases.flatMap {
+                presentedEntries(in: $0).compactMap(\.durableSessionId)
+            })
+            transcriptCache.retainOnly(visibleDurableSessionIds: visible)
+        }
         // Pending bubbles of rows the user switched away from have no
         // attached transcript to reconcile against, so the roster's row
         // state stands in (#62). Runs before `updateUnread` refreshes
@@ -6185,17 +6655,19 @@ public final class FleetViewModel {
             hasTimedSelection = true
             let selection = SelectionTiming(metrics: metrics, clock: conversationTimingClock, start: start)
             selectionTiming = selection
-            if passive, !entry.isOnline { selection.installed(.offlineIdle) }
+            if passive, !entry.isOnline, entry.durableSessionId.flatMap({ transcriptCache?.entry(durableSessionId: $0) }) == nil {
+                selection.installed(.offlineIdle)
+            }
         }
         timingPresentationRevision &+= 1
     }
 
-    private func openTimedWake(_ entry: SidebarEntry) async throws -> String {
+    private func openTimedWake(_ entry: SidebarEntry, mayInstall: () -> Bool = { true }) async throws -> String {
         let isCurrent = {
             self.currentBotOrSessionEntry(for: entry).map { $0.sessionId == entry.sessionId } ?? true
         }
         guard let metrics = timingMetrics, timedSelectionIdentity == TimedSelectionIdentity(entry)
-            else { return try await wakeCoordinator.wake(entry: entry, isCurrent: isCurrent) }
+            else { return try await wakeCoordinator.wake(entry: entry, isCurrent: { isCurrent() && mayInstall() }) }
         let selection = selectionTiming
         selection?.begin(.wake)
         wakeTiming?.cancel()
@@ -6203,7 +6675,7 @@ public final class FleetViewModel {
         wakeTiming = trace
         defer { if wakeTiming === trace { wakeTiming = nil } }
         do {
-            let liveID = try await wakeCoordinator.wake(entry: entry, isCurrent: isCurrent)
+            let liveID = try await wakeCoordinator.wake(entry: entry, isCurrent: { isCurrent() && mayInstall() })
             trace.finishWake()
             selection?.end(.wake)
             return liveID
@@ -6297,12 +6769,68 @@ public final class FleetViewModel {
 
     // MARK: - Attachment & streaming
 
+    private func isLoadedSession(_ entry: SidebarEntry) -> Bool {
+        if let durable = entry.durableSessionId, let loaded = loadedDurableSessionId {
+            return durable == loaded
+        }
+        return loadedTarget == entry.listID && loadedSessionId == entry.sessionId
+    }
+
+    private func publishSavedTranscript(for entry: SidebarEntry) {
+        guard let durableID = entry.durableSessionId,
+              !archivingSessionIDs.contains(durableID), !retiringBotSessionIDs.contains(durableID),
+              let saved = transcriptCache?.entry(durableSessionId: durableID) else { return }
+        conversation.replace(with: saved.conversation)
+        presentedSavedTranscript = saved
+        transcriptSource = .saved
+        selectionTiming?.savedCopyInstalled()
+        timingPresentationRevision &+= 1
+    }
+
+    private func clearSavedTranscript() {
+        guard transcriptSource == .saved else { return }
+        resetSavedTranscriptPresentation()
+        conversation.replace(with: ConversationModel())
+        transcriptSource = .none
+    }
+
+    private func resetSavedTranscriptPresentation() {
+        savedTagTask?.cancel()
+        savedTagTask = nil
+        presentedSavedTranscript = nil
+        savedTranscriptRefreshError = nil
+        showsSavedTranscriptUpdatingTag = false
+        rejectedSavedTranscript = false
+    }
+
+    private func removeSavedTranscript(durableID: String) {
+        transcriptCache?.remove(durableSessionId: durableID)
+        if loadedDurableSessionId == durableID { clearSavedTranscript() }
+    }
+
+    private func delaySavedTranscriptUpdatingTag() {
+        guard transcriptSource == .saved, savedTagTask == nil else { return }
+        let sleep = self.sleep
+        savedTagTask = Task { [weak self] in
+            do { try await sleep(0.3) } catch { return }
+            guard !Task.isCancelled, let self, self.transcriptSource == .saved else { return }
+            self.showsSavedTranscriptUpdatingTag = true
+        }
+    }
+
+    private func recordSavedTranscriptRefreshFailure(_ reason: String) {
+        if transcriptSource == .saved { savedTranscriptRefreshError = reason }
+    }
+
     private func syncAttachmentForSelection(forceReconnect: Bool, refreshContextOnAttach: Bool = true,
                                             trigger: AttachTrigger = .selection, sidebarNavigation: Bool = false) {
+        let selectedDurableID = selectedEntry?.durableSessionId
+        refuseGuarded(.otherRootSelected) { $0.token.facts.durableSessionId != selectedDurableID }
         guard let entry = selectedEntry else {
             teardownAttachment(resetConversation: true, retainSideQuestionListener: sidebarNavigation && !forceReconnect)
             loadedTarget = nil
             loadedSessionId = nil
+            loadedDurableSessionId = nil
             rootGenerationRing = []
             rootGenerationRingLiveID = nil
             connectionState = .none
@@ -6310,7 +6838,7 @@ public final class FleetViewModel {
         }
 
         guard let activeSessionId = entry.activeSessionId, entry.isOnline else {
-            let sameLoadedSession = loadedTarget == entry.listID && loadedSessionId == entry.sessionId
+            let sameLoadedSession = isLoadedSession(entry)
             teardownAttachment(resetConversation: !sameLoadedSession,
                                retainSideQuestionListener: sidebarNavigation && !forceReconnect && !sameLoadedSession)
             // The generation ring belongs to the row: leaving the row clears
@@ -6318,9 +6846,14 @@ public final class FleetViewModel {
             if !sameLoadedSession {
                 rootGenerationRing = []
                 rootGenerationRingLiveID = nil
+                publishSavedTranscript(for: entry)
             }
+            savedTagTask?.cancel()
+            savedTagTask = nil
+            showsSavedTranscriptUpdatingTag = false
             loadedTarget = entry.listID
             loadedSessionId = entry.sessionId
+            loadedDurableSessionId = entry.durableSessionId
             connectionState = .offline
             contextStatsGeneration &+= 1
             contextStats = nil
@@ -6362,15 +6895,17 @@ public final class FleetViewModel {
             attachRetryAttempts = 0
             attachRetryFailedAt = nil
         }
-        let isNewSession = loadedTarget != entry.listID || loadedSessionId != entry.sessionId
+        let isNewSession = !isLoadedSession(entry)
         teardownAttachment(resetConversation: isNewSession,
                            retainSideQuestionListener: sidebarNavigation && !forceReconnect && isNewSession)
         if isNewSession {
             rootGenerationRing = []
             rootGenerationRingLiveID = nil
+            publishSavedTranscript(for: entry)
         }
         loadedTarget = entry.listID
         loadedSessionId = entry.sessionId
+        loadedDurableSessionId = entry.durableSessionId
         currentTarget = target
 
         // The first attach belongs to the selection, even when its row was
@@ -6400,7 +6935,9 @@ public final class FleetViewModel {
             connectionState = .attaching
         }
 
+        delaySavedTranscriptUpdatingTag()
         let attacher = self.attacher
+        let priorEventGenerations = rootGenerationRingLiveID == target.activeSessionId ? rootGenerationRing : []
 
         // Issue #71: frames hop to the main actor through the coalescer, not
         // one Task per frame (streaming bursts otherwise peg the main thread).
@@ -6421,6 +6958,7 @@ public final class FleetViewModel {
                     resumeCursor: nil,
                     trace: trace,
                     durableSessionId: request.durableSessionId,
+                    priorEventGenerations: priorEventGenerations,
                     onEvent: { frame in
                         eventCoalescer.enqueue(frame)
                     },
@@ -6449,6 +6987,8 @@ public final class FleetViewModel {
                     return
                 }
                 self.recordAttachFailure(error, trace: trace, selection: selection)
+                self.recordSavedTranscriptRefreshFailure(String(describing: error))
+                self.noteGuardedAttachFailure(request.durableSessionId)
                 if isReconnect {
                     self.scheduleReconnect(
                         generation: generation,
@@ -6491,6 +7031,28 @@ public final class FleetViewModel {
             return
         }
 
+        if let saved = presentedSavedTranscript {
+            let snapshot = result.snapshot
+            let worker = snapshot.snapshot["summary"]?["workerInstanceId"]?.stringValue
+            let regressed = snapshot.activeSessionId == saved.liveSessionId
+                && worker == saved.workerInstanceId
+                && snapshot.lastEventGeneration == saved.lastEventGeneration
+                && (snapshot.lastEventSequence ?? 0) < (saved.lastEventSequence ?? 0)
+            if snapshot.proof?.proven != true || regressed {
+                if let id = request.durableSessionId { transcriptCache?.remove(durableSessionId: id) }
+                let reason = regressed ? "The snapshot is older than the saved copy." : "The snapshot could not be verified."
+                rejectedSavedTranscript = true
+                recordSavedTranscriptRefreshFailure(reason)
+                noteGuardedAttachFailure(request.durableSessionId, rejected: true)
+                recordAttachFailure(DaemonClient.ClientError.snapshotFailed(reason), trace: trace, selection: selection)
+                attachRetryAttempts += 1
+                attachRetryFailedAt = now()
+                connectionState = .error(reason)
+                await result.handle.detach()
+                return
+            }
+        }
+
         trace?.beginLoad()
         let replacedHandle = activeHandle
         let settlementRoute = Self.sideQuestionRoute(request, snapshot: result.snapshot)
@@ -6507,7 +7069,17 @@ public final class FleetViewModel {
         // transcript, and over a fresh model the planner degenerates to a
         // first install. The child path keeps `load`. The new snapshot's
         // header decides the working state (#331).
-        conversation.replace(snapshot: result.snapshot)
+        if let transcriptCache, let id = request.durableSessionId {
+            let loaded = ConversationModel(snapshot: result.snapshot)
+            conversation.replace(with: loaded)
+            if !archivingSessionIDs.contains(id), !retiringBotSessionIDs.contains(id) {
+                transcriptCache.store(durableSessionId: id, snapshot: result.snapshot, conversation: loaded)
+            }
+        } else {
+            conversation.replace(snapshot: result.snapshot)
+        }
+        resetSavedTranscriptPresentation()
+        transcriptSource = .live
         Self.commitGenerationRing(&rootGenerationRing, owner: &rootGenerationRingLiveID,
                                   liveID: target.activeSessionId, snapshot: result.snapshot)
         // Children that finished before this attach left their
@@ -6530,6 +7102,7 @@ public final class FleetViewModel {
         captureRebirthAttachHint(from: result.snapshot)
         reconcilePendingSendEvidence(from: result.snapshot, target: target)
         connectionState = .attached
+        recordGuardedCommit(result.snapshot, durableID: request.durableSessionId, generation: generation)
         reconnectAttempts = 0
         attachRetryAttempts = 0
         attachRetryFailedAt = nil
@@ -6634,6 +7207,16 @@ public final class FleetViewModel {
             return
         }
         guard attachGeneration == generation, currentTarget == target else { return }
+        let bindingChanged = frame.type == "session_binding"
+            && frame.value["previousActiveSessionId"] == .string(target.activeSessionId)
+        if bindingChanged || frame.type == "daemon_closing"
+            || ((frame.activeSessionId == nil || frame.activeSessionId == target.activeSessionId)
+                && ["session_replaced", "session_resynced", "session_attached", "session_detached", "session_closed"].contains(frame.type)) {
+            refuseGuarded(.attachmentRevoked) { $0.token.currentAttachment?.attachGeneration == generation }
+        }
+        // The upstream topology reset covers both binding and topology
+        // changes (see `rootAttachmentTopologyChanged`); the guarded-send
+        // revocation above is the #319 addition.
         if Self.rootAttachmentTopologyChanged(frame, liveID: target.activeSessionId) {
             rootAttachment?.sideQuestionRoute = nil
             resetContinueAttachment()
@@ -6756,6 +7339,10 @@ public final class FleetViewModel {
                 scheduleWorkerReplacementReconnect(generation: generation, target: target)
                 return
             }
+        }
+
+        if frame.sessionEventType == "session_info_changed" || frame.sessionEventType == "service_tier_changed" {
+            refuseGuarded(.modelChanged) { $0.token.currentAttachment?.attachGeneration == generation }
         }
 
         // A child's terminal notice carries its final answer preview for the
@@ -6950,6 +7537,8 @@ public final class FleetViewModel {
         guard attachGeneration == generation, currentTarget == target,
             workerReplacementScheduledGeneration != generation else { return }
         rootAttachment = nil
+        provenSendCommit = nil
+        refuseGuarded(.attachmentDisconnected) { $0.token.currentAttachment?.attachGeneration == generation }
         stopTracingAttachment()
         scheduleReconnect(generation: generation, target: target, reason: "Reconnecting to daemon…")
     }
@@ -6999,6 +7588,8 @@ public final class FleetViewModel {
         // the replacement starts): schedule once per attach generation.
         if workerReplacementScheduledGeneration == generation { return }
         workerReplacementScheduledGeneration = generation
+        provenSendCommit = nil
+        refuseGuarded(.workerChanged) { $0.token.currentAttachment?.attachGeneration == generation }
         let delay = rootReplacementPacing.nextDelay(liveID: target.activeSessionId, now: now(), base: reconnectDelay)
         let handle = activeHandle
         rootAttachment = nil
@@ -7127,6 +7718,8 @@ public final class FleetViewModel {
     }
 
     private func attachmentChanged() {
+        provenSendCommit = nil
+        refuseGuarded(.newerAttach) { $0.token.currentAttachment != nil }
         resetContinueAttachment()
         guard rebirthEnabled else { return }
         invalidateUndispatchedRebirths()
@@ -7181,6 +7774,8 @@ public final class FleetViewModel {
             }
         }
         if resetConversation {
+            resetSavedTranscriptPresentation()
+            transcriptSource = .none
             conversation = ConversationModel()
             reportedThinkingLevels = nil
         }
@@ -7230,7 +7825,11 @@ public final class FleetViewModel {
         }
         // The durable id was captured before the open call (#331).
         let request = AttachRequest(target: target, durableSessionId: durableSessionId, trigger: .wake)
-        let isNewSession = loadedTarget != id || loadedSessionId != sessionId
+        let isNewSession = if let durableSessionId, let loadedDurableSessionId {
+            durableSessionId != loadedDurableSessionId
+        } else {
+            loadedTarget != id || loadedSessionId != sessionId
+        }
         teardownAttachment(resetConversation: isNewSession)
         if isNewSession {
             rootGenerationRing = []
@@ -7238,6 +7837,7 @@ public final class FleetViewModel {
         }
         loadedTarget = id
         loadedSessionId = sessionId
+        loadedDurableSessionId = durableSessionId
         currentTarget = target
         let trace = beginAttachTiming(.wake)
         let selection = selectionTiming
@@ -7248,6 +7848,7 @@ public final class FleetViewModel {
         // Any new attach supersedes a pending worker replacement.
         workerReplacementScheduledGeneration = nil
         connectionState = .attaching
+        delaySavedTranscriptUpdatingTag()
 
         // Issue #71: batched main-actor hops, like the root attachment.
         let eventCoalescer = DaemonFrameCoalescer(
@@ -7264,6 +7865,7 @@ public final class FleetViewModel {
                 resumeCursor: nil,
                 trace: trace,
                 durableSessionId: request.durableSessionId,
+                priorEventGenerations: rootGenerationRingLiveID == activeSessionId ? rootGenerationRing : [],
                 onEvent: { frame in
                     eventCoalescer.enqueue(frame)
                 },
@@ -7287,6 +7889,8 @@ public final class FleetViewModel {
             // refresh or user retry will attach cleanly.
             if attachGeneration == generation, currentTarget == target {
                 recordAttachFailure(error, trace: trace, selection: selection)
+                recordSavedTranscriptRefreshFailure(String(describing: error))
+                noteGuardedAttachFailure(request.durableSessionId)
                 attachRetryAttempts += 1
                 attachRetryFailedAt = now()
                 connectionState = .error(String(describing: error))
@@ -7485,6 +8089,7 @@ public final class FleetViewModel {
         } else {
             pendingMessagesByEntry[entryID] = list
         }
+        pruneGuardedEchoes()
     }
 
     /// Reconcile pending bubbles of rows without a live attachment (#62):
@@ -7505,6 +8110,7 @@ public final class FleetViewModel {
             else { continue }
             let wasWorking = previousWorking[id] ?? false
             let remaining = pendings.filter { pending in
+                if pending.guardedDurableID != nil { return true }
                 let newerActivity = entry.lastActivityAt.map { $0 > pending.sentAt } ?? false
                 return !(newerActivity || wasWorking)
             }
@@ -7521,7 +8127,14 @@ public final class FleetViewModel {
             let existing = pendingMessagesByEntry[id],
             !existing.isEmpty
         else { return }
+        let matched: Set<UUID>
+        if transcriptSource == .live, let durableID = loadedDurableSessionId {
+            matched = guardedEcho.matchingBubbles(durableID: durableID, items: conversation.items, pending: existing)
+        } else {
+            matched = []
+        }
         let remaining = existing.filter { pending in
+            if pending.guardedDurableID != nil { return !matched.contains(pending.id) }
             // A send whose prompt has not gone out on the wire cannot have
             // its echo in the transcript yet: a snapshot copy of its text is
             // an earlier copy (history), so the bubble stays until its own
@@ -7538,6 +8151,11 @@ public final class FleetViewModel {
         } else if remaining != existing {
             pendingMessagesByEntry[id] = remaining
         }
+        pruneGuardedEchoes()
+    }
+
+    private func pruneGuardedEchoes() {
+        guardedEcho.retainOnly(Set(pendingMessagesByEntry.values.flatMap { $0.compactMap(\.guardedDurableID) }))
     }
 
     private func matchingUserMessageCount(for normalizedText: String) -> Int {

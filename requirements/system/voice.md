@@ -70,12 +70,17 @@ Audio capture, peak normalization, clip store persistence, session-scoped clip p
 - A roster refresh reloads the selected row's clips whenever its durable session ID changes.
 - A reborn bot switches immediately to the new session's clips even while it stays selected; the previous session still shows its tagged clips when opened.
 - **Legacy clips** (older `index.json` entries without `sessionId`): remain readable and match by `targetKey`. Hide legacy clips timestamped more than `60 seconds` before the earliest timestamp in the loaded transcript; keep clips within that grace period and clips still transcribing for the selected session. With no transcript timestamp, keep the legacy clips. Retrying a legacy clip does not bypass the `60 seconds` cutoff in a replacement session.
-- **History-load gate**: hold saved clips back while an offline row has no loaded history or its initial attach is still loading an empty transcript — saved clips never appear alone before history loads. Show them with the transcript once the load resolves. Reconnecting when history is already loaded does not hide those clips.
+- **History-load gate**: hold saved clips back while an offline row has no loaded history or its initial attach is still loading an empty transcript — saved clips never appear alone before history loads. Show them with the transcript once the load resolves. Reconnecting when history is already loaded does not hide those clips. A visible [saved transcript](transcript-cache.md) also counts as loaded history.
 
 ### Transcription delivery
 
-- **Discard and Undo** are local actions scoped to the selected durable session. Discard is refused for the clip while it is transcribing or included in an in-flight batch. A discarded clip cannot be retried or delivered; Undo restores eligibility under the existing `unsent` rules but does not start transcription or a send. See [Voice UI](../ui/voice.md) for the controls.
+- **Discard and Undo** are local actions scoped to the selected durable session. Discard is refused for the clip while it is transcribing or included in an in-flight batch after handoff. Discarding a captured clip before a guarded handoff refuses the batch ([Sending](sending.md#sending-from-a-saved-transcript)). A discarded clip cannot be retried or delivered; Undo restores eligibility under the existing `unsent` rules but does not start transcription or a send. See [Voice UI](../ui/voice.md) for the controls.
 - **Single-clip default (`autoSend`)**: delivers the finished transcript automatically to the original session via the shared main-send path as `steer` ([Sending](sending.md)), without changing the composer draft. Waits for an in-flight wake to finish before delivering ([Waking](waking.md)) and never delivers to a reborn replacement session. See [Accepted-clip persistence](#accepted-clip-persistence).
+- At Stop, active BTW mode routes the transcription to the recording's original session's side
+  thread, even if another row is now selected. It never creates a main clip or sends a main prompt.
+  For a main auto-send, a saved copy at Start or Stop makes the action guarded, including during
+  transcription. Clip Retry is a new action for its owning row and follows that row's current
+  admission rules.
 - **Multi-clip batch send (`unsent` → `sent`)**:
   - Recording mode defaults to single-clip (`isMultiClipVoiceMode = false`, in-memory toggle). The mode is read when a recording stops, so toggling it during a main recording decides that clip's disposition (`unsent` vs `autoSend`) at Stop; BTW routing always takes precedence over the toggle.
   - Stopping a multi-clip recording saves and transcribes the clip into `deliveryState = unsent` with its stored `transcript`, without issuing a daemon `prompt`. Additional separate recordings can start immediately even while earlier clips are still transcribing.

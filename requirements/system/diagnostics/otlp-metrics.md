@@ -42,13 +42,14 @@ Opt-in export of daemon RPC latency, root conversation timing, and aggregate sid
 | Resource | Same as daemon RPC metrics | Same `ResourceMetrics`; no new resource labels |
 | Scope | `primefleet.conversation` (no version) | Separate from app-wide daemon phases |
 | Attach duration | `primefleet.attach.phase.duration` (histogram, `s`): `primefleet.attach.phase`, `primefleet.attach.trigger`, `primefleet.connect.round` (connect phases only), `error.type` (non-`ok` only) | Same cumulative explicit bounds as daemon RPC metrics |
-| Selection duration | `primefleet.selection.phase.duration` (histogram, `s`): `primefleet.selection.phase`, `primefleet.selection.start`, `primefleet.selection.result` (totals only, if known), `error.type` (non-`ok` only) | Same cumulative explicit bounds as daemon RPC metrics |
+| Selection duration | `primefleet.selection.phase.duration` (histogram, `s`): `primefleet.selection.phase`, `primefleet.selection.start`, `primefleet.selection.source`, `primefleet.selection.result` (totals only, if known), `error.type` (non-`ok` only) | Same cumulative explicit bounds as daemon RPC metrics |
 | Slow attempts | `primefleet.attach.slow` (cumulative monotonic integer sum, `{attempt}`): `primefleet.attach.phase`, `primefleet.attach.trigger` | No zero series, round, or error labels |
 
 Phase values are defined by the timing boundaries below. Other label values are closed:
 
 - `primefleet.attach.trigger`: `selection`, `user_retry`, `roster`, `reconnect`, `wake`.
 - `primefleet.connect.round`: `first`, `second`.
+- `primefleet.selection.source`: `memory` if a saved copy was published at selection, `none` otherwise.
 - `primefleet.selection.start`: `launch`, `online`, `offline`. `launch` takes precedence for the first selection.
 - `primefleet.selection.result`: `transcript`, `empty`, `offline_idle`.
 - `error.type`: the same finite non-`ok` values as daemon RPC metrics.
@@ -114,7 +115,7 @@ An attempt starts when the attach work begins, including attach after waking a r
 | `first_roster` | App start | First successful roster applied |
 | `dwell` | Dwell starts | It fires or is cancelled |
 | `wake` | Open request starts | It returns |
-| `visible_total` | Selection | Transcript or empty state presented |
+| `visible_total` | Selection | Saved copy, live transcript or empty state first presented |
 | `live_total` | Selection | Live snapshot installed |
 
 - Track a selection through its first success or failure, or until the row is left. Later attempts use their own trigger. Selecting the same root through another tab is not a new selection. An offline row restored at launch does not dwell; it ends as `offline_idle`, not an error.

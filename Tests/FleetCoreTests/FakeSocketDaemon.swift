@@ -168,9 +168,13 @@ class FakeSocketDaemon: @unchecked Sendable {
     private func serve() {
         guard !lock.withLock({ stopped }) else { return }
         let clientFD = accept(listenFD, nil, nil)
-        lock.withLock { acceptDone = true }
+        let greetingAllowed = lock.withLock {
+            acceptDone = true
+            return !stopped
+        }
         guard clientFD >= 0 else { return }
         defer { close(clientFD) }
+        guard greetingAllowed else { return }
         #if canImport(Darwin)
         var noSignal: Int32 = 1
         _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))

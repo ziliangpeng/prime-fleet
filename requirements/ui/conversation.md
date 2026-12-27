@@ -54,6 +54,8 @@ The main content pane displaying the selected root session's header, transcript 
 | Reading history | User scrolls up away from bottom | Viewport stays anchored where the user is reading; shows **New messages** when the transcript tail changes; **Show earlier messages** expands older history | User scrolls to bottom or clicks **New messages** |
 | Dwell countdown | Offline row selected and dwelling ([Waking](../system/waking.md)) | Shows live countdown note (`Waking in 1 s…`, the dwell's remaining seconds); replaces the transcript while offline with no loaded history | Dwell completes, is cancelled, or row comes online |
 | Waking | Wake in progress ([Waking](../system/waking.md)) | Shows `Waking…` | Wake succeeds and attaches, or wake fails |
+| Saved copy | A repeat selection finds a [cached transcript](../system/transcript-cache.md) | Shows it in place. After a 300 ms refresh wait, overlays `Saved copy · updating…`; offline, dwelling or waking, overlays `Saved copy` and keeps the wake strip. | Live snapshot replaces it, manual Retry after rejection, or selection changes |
+| Saved copy refresh failed | Refresh fails or its result is rejected | Above the copy shows `Showing a saved copy. Could not refresh: <reason>` and **Retry**; the banner stays during automatic retries. | Refresh installs, Retry clears a rejected copy, or selection changes |
 | Wake failed | Wake returns an error | Shows the reason and a **Retry** button above the transcript, leaving history and pending messages visible. With neither history nor pending messages, shows the same reason and action in the empty state. | User clicks **Retry** (wakes immediately) or selects another row |
 | Continue available | Sending presents an eligible action | Shows **Continue** without replacing the selectable error | Explicit activation or eligibility loss |
 | Continue pending | Activation was claimed | Shows a disabled **Continue** | Delivery outcome or identity change |
@@ -67,12 +69,16 @@ The main content pane displaying the selected root session's header, transcript 
 | Click **Show earlier messages** | Older history exists outside the current window | Expands the rendered transcript window (including pre-compaction history) |
 | Scroll up | Transcript is following bottom | Pauses auto-follow so new output does not pull the viewport away |
 | Click **New messages** | Scrolled up with new output | Scrolls to the latest messages and resumes following bottom |
+| Click **Retry** | Saved copy refresh failed | Retries attach. An attach failure keeps the saved view; a rejected result clears it for this retry. |
 | Click **Retry** | Wake failed | Starts the wake immediately without waiting for a dwell |
 | Transcript replaced while reading history | A replacement lands ([Conversation model](../system/conversation-model.md#transcript-replacement)) | Keeps the reading position: a provably-same start row keeps its new index, otherwise the same distance from the end; a start that fell off the new list unpins to the latest messages |
 | Activate **Continue** | The native button is available | Claims that action; does not touch the draft |
 
 ## 5. Edge cases and invariants
 
+- The saved copy tag is an overlay and does not shift the transcript. VoiceOver reads it as
+  `Showing a saved copy.` or `Showing a saved copy. Updating.` and announces a failure once.
+  Only the root transcript, not the header, composer or focus host, is keyed by session ID.
 - **Continue is distinct from wake Retry**: no Continue in wake-only or read-only child views. No new shortcut or change to follow behavior or the keyboard focus cycle. Focus, hover, and view changes do not activate the button.
 - **Pre-compaction history**: the transcript includes history before context compactions, accessible via **Show earlier messages**.
 - **Wake failure and manual-wake rules**: no auto-retry, dwell-restart rules, and the absence of manual wake controls are owned by [Waking](../system/waking.md).

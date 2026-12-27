@@ -87,6 +87,9 @@ and polite detach.
   (model, cursor, connection state, retry counters, event delivery start). A stale result —
   superseded attach, changed target or durable ID, or cancellation — detaches once and is dropped;
   wake reuses an attach that already runs or finished for the returned live ID.
+- If a saved copy is shown, an unproven result or a lower sequence under the same live ID,
+  worker and generation is rejected before install. The result detaches once, starts no event
+  delivery and binds no attachment or action. The view enters the attach error state.
 - On reconnect the loaded transcript stays visible until the fresh snapshot arrives, and the new
   snapshot's header decides the working state.
 - An empty full snapshot clears the view on every root reconnect, whatever caused the reconnect.

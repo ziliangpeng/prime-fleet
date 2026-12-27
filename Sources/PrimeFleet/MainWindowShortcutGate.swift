@@ -56,12 +56,15 @@ struct MainWindowMenuActions {
         return false
     }
 
-    func perform(_ command: Command) {
+    @discardableResult
+    func perform(_ command: Command) -> Task<Void, Never>? {
         perform(command) { shortcutGate.state }
     }
 
     @discardableResult
-    func perform(_ command: Command, state: @escaping @MainActor () -> MainWindowShortcutState) -> Task<Void, Never>? {
+    func perform(
+        _ command: Command, state: @escaping @MainActor () -> MainWindowShortcutState
+    ) -> Task<Void, Never>? {
         // An enabled NSMenu item can dispatch its key equivalent even when
         // the event is for an attached sheet. Check again at action time.
         guard state().allowsShortcuts else { return nil }

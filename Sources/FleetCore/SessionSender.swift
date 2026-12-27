@@ -12,7 +12,11 @@ public struct PendingMessage: Equatable, Sendable, Identifiable {
     /// Number of matching user messages already in the transcript (plus earlier
     /// pending messages with the same text) before this send. The bubble clears
     /// once the transcript count exceeds this baseline.
-    public let baselineMatchingCount: Int
+    public internal(set) var baselineMatchingCount: Int
+    var guardedDurableID: String? = nil
+    var echoBoundary: SendEchoBoundary? = nil
+    var echoEffort: String? = nil
+    public var isPreparing: Bool { guardedDurableID != nil && echoBoundary == nil }
 
     public init(
         id: UUID = UUID(),
@@ -26,6 +30,110 @@ public struct PendingMessage: Equatable, Sendable, Identifiable {
         self.mode = mode
         self.sentAt = sentAt
         self.baselineMatchingCount = baselineMatchingCount
+    }
+}
+
+struct SendEchoBoundary: Equatable, Sendable {
+    let receipt: ContinuousClock.Instant
+    let wallMilliseconds: Int64
+
+    init(receipt: ContinuousClock.Instant = .now, wall: Date = Date()) {
+        self.receipt = receipt
+        self.wallMilliseconds = Int64((wall.timeIntervalSince1970 * 1000).rounded(.down))
+    }
+}
+
+struct GuardedEchoReconciler {
+    private struct Signature: Hashable {
+        let text: String
+        let timestamp: Date?
+        let effort: String?
+    }
+
+    private struct Witness: Hashable {
+        let signature: Signature
+        let occurrence: Int
+    }
+
+    private var usedRows: [String: Set<Witness>] = [:]
+
+    mutating func matchingBubbles(durableID: String, items: [ConversationItem],
+                                  pending: [PendingMessage]) -> Set<UUID> {
+        var pending = pending.filter { $0.guardedDurableID == durableID && !$0.isPreparing }
+        guard !pending.isEmpty else { return [] }
+        var consumed: Set<UUID> = []
+        var occurrences: [Signature: Int] = [:]
+        for item in items {
+            let user: UserMessageItem
+            switch item {
+            case let .startPrompt(row), let .user(row): user = row
+            default: continue
+            }
+            let signature = Signature(text: user.text, timestamp: user.timestamp, effort: user.echoEffort)
+            let occurrence = occurrences[signature, default: 0]
+            occurrences[signature] = occurrence + 1
+            let witness = Witness(signature: signature, occurrence: occurrence)
+            guard usedRows[durableID]?.contains(witness) != true,
+                  let index = pending.firstIndex(where: { bubble in
+                      guard let boundary = bubble.echoBoundary, bubble.text == signature.text,
+                            bubble.echoEffort == signature.effort else { return false }
+                      if let receipt = user.echoReceipt, receipt <= boundary.receipt { return false }
+                      if let timestamp = user.timestamp {
+                          return timestamp.timeIntervalSince1970 * 1000 >= Double(boundary.wallMilliseconds) - 0.001
+                      }
+                      return user.echoReceipt != nil
+                  }) else { continue }
+            usedRows[durableID, default: []].insert(witness)
+            consumed.insert(pending.remove(at: index).id)
+            if pending.isEmpty { break }
+        }
+        return consumed
+    }
+
+    mutating func retainOnly(_ durableIDs: Set<String>) {
+        usedRows = usedRows.filter { durableIDs.contains($0.key) }
+    }
+}
+
+struct GuardedSendModel: Equatable, Sendable {
+    let provider: String
+    let id: String
+
+    init?(provider: String?, id: String?) {
+        guard let provider, !provider.isEmpty, let id, !id.isEmpty else { return nil }
+        self.provider = provider
+        self.id = id
+    }
+
+    init?(_ node: JSONValue?) {
+        self.init(provider: node?["model"]?["provider"]?.stringValue, id: node?["model"]?["id"]?.stringValue)
+    }
+}
+
+struct GuardedSendList: Sendable {
+    let rows: [JSONValue]
+
+    init?(_ response: DaemonResponse) {
+        guard let rows = response.strictSessionRows, response.errorInfo == nil || response.errorInfo == .null else {
+            return nil
+        }
+        self.rows = rows
+    }
+
+    func matches(_ attachment: ProvenAttachment, model: GuardedSendModel) -> Bool {
+        let live = JSONValue.string(attachment.liveSessionId)
+        let durable = JSONValue.string(attachment.durableSessionId)
+        let candidates = rows.filter { row in
+            [row["activeSessionId"], row["sessionId"]].contains { $0 == live || $0 == durable }
+        }
+        guard candidates.count == 1, let row = candidates.first,
+              let workerID = attachment.workerInstanceId, !workerID.isEmpty else { return false }
+        func absent(_ field: String) -> Bool { row[field] == nil || row[field] == .null }
+        return row["activeSessionId"] == live && row["sessionId"] == durable
+            && row["workerInstanceId"] == .string(workerID) && row["workerState"] == .string("ready")
+            && row["rlmDepth"] == .int(0) && (absent("runtimeKind") || row["runtimeKind"] == .string("top-level"))
+            && ["rlmChildId", "parentActiveSessionId", "parentSessionId", "historyBeforeEntryId"].allSatisfy(absent)
+            && GuardedSendModel(row) == model
     }
 }
 
@@ -176,6 +284,13 @@ protocol ContinueSessionSender: SessionSender {
                       admit: ContinueAdmission) async -> RebirthDeliveryOutcome
 }
 
+typealias GuardedPromptAdmission = @MainActor @Sendable (GuardedSendList, () -> Bool) -> Bool
+
+protocol GuardedSessionSender: SessionSender {
+    func sendGuarded(activeSessionId: String, message: String, mode: SendMode,
+                     admit: GuardedPromptAdmission) async -> RebirthDeliveryOutcome
+}
+
 struct MainPromptNotStarted: Error, CustomStringConvertible {
     let underlying: any Error
     var description: String { String(describing: underlying) }
@@ -206,7 +321,7 @@ private enum SideQuestionTransportError: Error, CustomStringConvertible {
 /// `socketPath` is given), opens a short-lived `DaemonClient`, and sends
 /// `prompt` (`streamingBehavior: followUp | steer`, `queueIfBusy: true`) or
 /// `create` (`sessionPath`) — matching the terminal UI.
-public struct DaemonSessionSender: RebirthSessionSender, ContinueSessionSender {
+public struct DaemonSessionSender: RebirthSessionSender, ContinueSessionSender, GuardedSessionSender {
     public let cliPath: String
     public let socketPath: String?
     public let handshakeTimeout: TimeInterval
@@ -277,6 +392,54 @@ public struct DaemonSessionSender: RebirthSessionSender, ContinueSessionSender {
         guard response.errorInfo == nil || response.errorInfo == .null else { return false }
         return response.error == "Unknown active session: \(activeSessionId)"
             || response.error == "no such session" || response.error == "no such session: \(activeSessionId)"
+    }
+
+    func sendGuarded(activeSessionId: String, message: String, mode: SendMode,
+                     admit: GuardedPromptAdmission) async -> RebirthDeliveryOutcome {
+        let client: DaemonClient
+        do {
+            try Task.checkCancellation()
+            client = try await connectClient()
+        } catch {
+            return .preHandshake
+        }
+        defer { client.disconnect() }
+        do {
+            try Task.checkCancellation()
+            let prepared = try await client.prepare(activeSessionId: activeSessionId, message: message,
+                                                    behavior: mode == .steer ? .steer : .followUp)
+            let list: GuardedSendList
+            do {
+                try Task.checkCancellation()
+                guard let verified = GuardedSendList(try await client.listResponse(all: false, timeout: requestTimeout)) else {
+                    await client.discard(prepared)
+                    return .preAdmission
+                }
+                list = verified
+            } catch {
+                await client.discard(prepared)
+                return .preAdmission
+            }
+            let receipt = await MainActor.run {
+                var receipt: DaemonClient.RequestReceipt?
+                if !Task.isCancelled {
+                    _ = admit(list) {
+                        guard receipt == nil else { return false }
+                        receipt = client.submit(prepared)
+                        return receipt != nil
+                    }
+                }
+                if receipt == nil { client.discard(prepared) }
+                return receipt
+            }
+            guard let receipt else { return .preAdmission }
+            guard let response = try? await client.waitForResponse(receipt, timeout: requestTimeout),
+                  response.isExplicitResponse, response.command == "prompt" else { return .postDispatchUnknown }
+            if response.success, response.errorInfo == nil || response.errorInfo == .null { return .accepted }
+            return Self.isUnadmittedPrompt(response, activeSessionId: activeSessionId) ? .daemonRefusal : .postDispatchUnknown
+        } catch {
+            return .preAdmission
+        }
     }
 
     func sendRebirth(activeSessionId: String, message: String, fleetFile: FleetFile,

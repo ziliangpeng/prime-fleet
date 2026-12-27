@@ -88,6 +88,7 @@ when behaviour, architecture, protocol, or persistence changes.
 | [system/identity.md](system/identity.md) | Keys per list, rebirth, rename, provisional rekey, identity and lifetime table, Continue attachment identity |
 | [system/persistence.md](system/persistence.md) | `state.json` schema, defaults, migration, atomic writes |
 | [system/conversation-model.md](system/conversation-model.md) | Snapshot and live events to transcript items, spawn line sources, Continue failure evidence |
+| [system/transcript-cache.md](system/transcript-cache.md) | Bounded in-memory copies of verified root transcripts |
 | [system/sending.md](system/sending.md) | Wire command, send mode, pending tracking, identity rules, wake-then-send, rebirth request delivery |
 | [system/sending/continue.md](system/sending/continue.md) | Continue prompt, sampled-idle and local-work admission, outcomes |
 | [system/waking.md](system/waking.md) | Dwell wake state machine, wake path, failure rule |

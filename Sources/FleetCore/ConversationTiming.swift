@@ -180,6 +180,7 @@ final class SelectionTiming {
     private var completed: Set<SelectionPhase> = []
     private(set) var readyToPresent = false
     private var result: SelectionResult?
+    private var source: SelectionSource = .none
     private var settled = false
 
     init(metrics: DaemonRPCMetrics, clock: ConversationTimingClock, start: SelectionStart) {
@@ -199,8 +200,14 @@ final class SelectionTiming {
     func end(_ phase: SelectionPhase, outcome: DaemonRPCMetrics.Outcome = .ok) {
         guard let since = open.removeValue(forKey: phase) else { return }
         completed.insert(phase)
-        metrics.recordSelection(phase: phase, start: start, result: resultForTotal(phase), outcome: outcome,
+        metrics.recordSelection(phase: phase, start: start, result: resultForTotal(phase), source: source, outcome: outcome,
                                 seconds: DaemonRPCMetrics.elapsedSeconds(from: since, to: clock.now()))
+    }
+
+    func savedCopyInstalled() {
+        guard !settled, open[.visibleTotal] != nil else { return }
+        source = .memory
+        readyToPresent = true
     }
 
     func installed(_ result: SelectionResult) {
@@ -208,7 +215,7 @@ final class SelectionTiming {
         self.result = result
         settled = true
         if result == .offlineIdle { open.removeValue(forKey: .liveTotal) } else { end(.liveTotal) }
-        readyToPresent = true
+        readyToPresent = open[.visibleTotal] != nil
     }
 
     func presented() {
@@ -220,7 +227,9 @@ final class SelectionTiming {
     func fail(_ outcome: DaemonRPCMetrics.Outcome) {
         guard !settled else { return }
         settled = true
-        for phase in Array(open.keys) { end(phase, outcome: outcome) }
+        for phase in Array(open.keys) where phase != .visibleTotal || source != .memory || !readyToPresent {
+            end(phase, outcome: outcome)
+        }
     }
 
     func cancel() {
@@ -230,7 +239,8 @@ final class SelectionTiming {
     }
 
     private func resultForTotal(_ phase: SelectionPhase) -> SelectionResult? {
-        phase == .visibleTotal || phase == .liveTotal ? result : nil
+        if phase == .visibleTotal && source == .memory { return .transcript }
+        return phase == .visibleTotal || phase == .liveTotal ? result : nil
     }
 }
 

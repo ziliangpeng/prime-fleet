@@ -82,6 +82,8 @@ None.
 
 ## 7. Related components
 
+- [Transcript cache](transcript-cache.md) — removal and lifetime of in-memory copies.
+
 - [Conversation](../ui/conversation.md) — renders the live dwell countdown, waking state, and Retry error surface.
 - [Sending](sending.md) — triggers immediate wake-then-send and shares the wake-and-attach path.
 - [Voice](voice.md) — triggers immediate wake on recording start and holds clips until history loads.

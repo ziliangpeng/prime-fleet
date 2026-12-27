@@ -48,6 +48,7 @@ system components.
 | [system/identity.md](system/identity.md) | Keys per list, rebirth, rename, provisional rekey, identity and lifetime table |
 | [system/persistence.md](system/persistence.md) | `state.json` schema, defaults, migration, atomic writes |
 | [system/conversation-model.md](system/conversation-model.md) | Snapshot and events to transcript items, spawn line sources |
+| [system/transcript-cache.md](system/transcript-cache.md) | Bounded in-memory copies of verified root transcripts |
 | [system/sending.md](system/sending.md) | Wire command, send mode, pending tracking, identity rules, wake-then-send |
 | [system/waking.md](system/waking.md) | Dwell wake state machine, wake path, failure rule |
 | [system/session-lifecycle.md](system/session-lifecycle.md) | Create, retire, reinstate, archive, restore; the single roster write |

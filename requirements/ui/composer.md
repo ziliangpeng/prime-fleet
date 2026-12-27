@@ -43,6 +43,7 @@ The multi-line message editor below the main transcript, with send controls, **O
 |---|---|---|---|
 | Idle / editing | Selected root session is ready | Multi-line editor with row's draft, **OK**, Mic (when voice enabled), and **Send** | User sends, starts recording, enters inline BTW mode, or switches row |
 | Waking on send | User submits (or clicks **OK**) to an offline row | Shows `waking…` while the wake runs ([Waking](../system/waking.md)) | Wake finishes and send proceeds, or fails |
+| Preparing delivery | A send waits for a live refresh of a saved copy | Send, **OK**, and Mic start are disabled for the sending row; the editor stays editable. An active recording can still be stopped. | The send hands off and completes, or admission refuses or times out |
 | Send failed | Send fails | Restores the original typed draft if no new draft was entered, and shows an error line on the sending row | User edits/retries or switches row |
 | Recording | Voice recording active | **OK** button is hidden; Mic slot becomes **Stop** ([Voice](voice.md)) | Recording stops or is cancelled |
 | Inline BTW mode | Side Question mode active in inline layout | Editor shows the side-question draft without overwriting the main draft ([Side questions](side-questions.md)) | User exits BTW mode or promotes to panel |

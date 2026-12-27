@@ -231,7 +231,8 @@ struct QuietInstrumentComposerView: View {
                         draftID: draftID,
                         dynamicHeight: $editorHeight,
                         isComposing: $isComposing,
-                        isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),
+                        isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending)
+                            && !viewModel.isPreparingSavedSend(entry.key),
                         focusToken: context.rebirthDialog.blocksMainWindow ? nil : viewModel.pendingInputFocusRequestID,
                         consumeFocusToken: viewModel.consumeInputFocusRequest,
                         // Keep the token pending while quick search owns focus (issue #448).
@@ -359,7 +360,7 @@ struct QuietInstrumentComposerView: View {
         Button {
             guard !context.rebirthDialog.blocksMainWindow else { return }
             if isRecording {
-                Task { await viewModel.stopAndSendVoiceRecording() }
+                viewModel.beginStopVoiceRecording()
             } else {
                 viewModel.startVoiceRecording(for: entry)
             }
@@ -472,7 +473,7 @@ struct QuietInstrumentComposerView: View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Button {
             guard !context.rebirthDialog.blocksMainWindow else { return }
-            Task { await viewModel.sendQuickReply("OK", for: entry.key) }
+            viewModel.beginQuickReply("OK", for: entry.key)
         } label: {
             Text("OK")
                 .font(.system(size: 11, weight: .semibold))
@@ -697,10 +698,10 @@ struct QuietInstrumentComposerView: View {
             viewModel.setDraft(text, for: entry.key)
         case let .switchModel(model):
             viewModel.setDraft("", for: entry.key)
-            Task { await viewModel.switchModel(to: model) }
+            viewModel.beginModelSwitch(to: model)
         case let .setThinking(level):
             viewModel.setDraft("", for: entry.key)
-            Task { await viewModel.setThinkingLevel(to: level) }
+            viewModel.beginThinkingChange(to: level)
         case .offline:
             break
         }
@@ -719,9 +720,7 @@ struct QuietInstrumentComposerView: View {
         guard !context.rebirthDialog.blocksMainWindow else { return }
         let targetKey = entry.key
         guard viewModel.composerSubmitAction(for: targetKey) != .none else { return }
-        Task {
-            await viewModel.submitComposer(for: targetKey, mode: mode)
-        }
+        viewModel.beginSendAction(for: targetKey, mode: mode)
     }
 
     /// One inline error line above the composer with its dismiss button.
@@ -881,7 +880,7 @@ private struct QuietUnsentVoiceClipsBar: View {
             Button {
                 guard !context.rebirthDialog.blocksMainWindow else { return }
                 let targetKey = entry.key
-                Task { await viewModel.sendUnsentVoiceClips(for: targetKey) }
+                viewModel.beginUnsentVoiceClipsSend(for: targetKey)
             } label: {
                 Text(presentation.sendButtonTitle)
                     .font(.system(size: 11.5, weight: .semibold))
@@ -1224,7 +1223,7 @@ struct QuietInstrumentStatusLine: View {
                         // pattern): the dismissal cancels the pending switch
                         // before a deferred Task could read it.
                         let pending = viewModel.pendingModelSwitch
-                        Task { await viewModel.confirmModelSwitch(pending) }
+                        viewModel.beginConfirmedModelSwitch(pending)
                     }
                     Button("Cancel", role: .cancel) {
                         viewModel.cancelModelSwitch()
@@ -1373,7 +1372,7 @@ struct QuietInstrumentStatusLine: View {
             }
             ForEach(viewModel.availableModels, id: \.modelID) { model in
                 Button {
-                    Task { await viewModel.switchModel(to: model) }
+                    viewModel.beginModelSwitch(to: model)
                 } label: {
                     HStack {
                         Text(model.displayName)
@@ -1406,7 +1405,7 @@ struct QuietInstrumentStatusLine: View {
         Menu {
             ForEach(display.selectableLevels, id: \.rawValue) { level in
                 Button {
-                    Task { await viewModel.setThinkingLevel(to: level) }
+                    viewModel.beginThinkingChange(to: level)
                 } label: {
                     HStack {
                         Text(level.label)

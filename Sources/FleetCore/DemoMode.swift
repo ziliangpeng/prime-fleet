@@ -669,12 +669,19 @@ public final class DemoDaemonServer: @unchecked Sendable {
                 "isCompacting": .bool(status.isCompacting), "isBashRunning": .bool(status.isBashRunning),
                 "sessionActions": actions,
             ]
+            if let provider = status.modelProvider, let modelID = status.modelId {
+                stateFields["model"] = .object(["provider": .string(provider), "id": .string(modelID)])
+            }
             if let levels = session.availableThinkingLevels {
                 stateFields["availableThinkingLevels"] = .array(levels.map { .string($0) })
             }
             var summaryFields = stateFields
             summaryFields["activity"] = .string(session.activity)
             summaryFields["workerInstanceId"] = .string("fixture-instance-\(activeId)")
+            if session.online { summaryFields["workerState"] = .string("ready") }
+            summaryFields["rlmDepth"] = .int(Int64(session.rlmDepth))
+            summaryFields["runtimeKind"] = .string(session.rlmDepth == 0 ? "top-level" : "subagent")
+            let cursor: JSONValue = .object(["generation": .string("demo-g1"), "sequence": .int(Int64(lastSeq))])
             summaryFields["isSessionActive"] = .bool(session.activity == "working" || status.queuedCount > 0 || status.isCompacting)
             summaryFields["isRunningTools"] = .bool(status.isRunningTools)
             summaryFields["isQuotaParked"] = .bool(status.isQuotaParked)
@@ -682,6 +689,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
             let header: JSONValue = .object([
                 "activeSessionId": .string(activeId),
                 "state": .object(stateFields), "summary": .object(summaryFields),
+                "lastEventCursor": cursor, "lastEventSequence": .int(Int64(lastSeq)),
             ])
             let frames: [JSONValue] = [
                 .object([
@@ -698,10 +706,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
                             "targetChunkBytes": .int(524_288),
                         ]),
                         "lastEventSequence": .int(Int64(lastSeq)),
-                        "lastEventCursor": .object([
-                            "generation": .string("demo-g1"),
-                            "sequence": .int(Int64(lastSeq)),
-                        ]),
+                        "lastEventCursor": cursor,
                     ]),
                 ]),
                 .object([
@@ -709,6 +714,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
                     "activeSessionId": .string(activeId),
                     "snapshotId": .string(snapshotId),
                     "snapshot": header,
+                    "purpose": .string("attach"),
                     "messageCount": .int(Int64(session.messages.count)),
                 ]),
                 .object([
@@ -724,10 +730,7 @@ public final class DemoDaemonServer: @unchecked Sendable {
                     "snapshotId": .string(snapshotId),
                     "chunkCount": .int(1),
                     "lastEventSequence": .int(Int64(lastSeq)),
-                    "lastEventCursor": .object([
-                        "generation": .string("demo-g1"),
-                        "sequence": .int(Int64(lastSeq)),
-                    ]),
+                    "lastEventCursor": cursor,
                 ]),
             ]
             let combined = frames.compactMap(encodeLine).joined()
