@@ -11,7 +11,7 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 ## 1. Purpose and boundaries
 
 - Owns: global shortcut registry, menu items bound to global shortcuts, list-scoped shortcut rule, exact-match key monitoring for `Cmd+N` / `Cmd+Shift+N`, `F` / `Cmd+F`, and `Cmd+Shift+E`, window-wide `Tab` / `Shift+Tab` focus cycle, and `Esc` precedence order.
-- Does not own: component-local keys active only inside a focused control — quick search `Up`/`Down`/`Return`/`Tab` → [Quick search](sidebar/quick-search.md); composer Return/Shift+Return/Option+Return/Control+Return/Command/Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop, clip action, and unsent-clips disclosure activation → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
+- Does not own: component-local keys active only inside a focused control — quick search `Up`/`Down`/`Return`/`Tab` → [Quick search](sidebar/quick-search.md); composer Return/Shift+Return/Option+Return/Control+Return/Command+Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop, clip action, and unsent-clips disclosure activation → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
 
 ## 2. Model
 
