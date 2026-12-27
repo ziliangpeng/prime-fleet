@@ -50,6 +50,7 @@ None.
 - **No running tint from idle workers**: idle loaded workers never give their parent a green running sidebar tint ([Rows](sidebar/rows.md)).
 - **No image recoloring**: inline SVG diagrams and local images are placed on the light/dark media canvas without recoloring the media itself ([Markdown and media](conversation/markdown-and-media.md)).
 - **Code-only palette**: light and dark colors are defined directly in code (`AdaptiveColor` / palette types), with no asset catalogs.
+- **Sidebar contrast (WCAG AA)**: sidebar secondary text — section headers, idle relative times, empty-state and recovery-footer labels — and the offline status ring meet WCAG AA contrast against the sidebar ground in light and dark appearances: at least `4.5:1` for text and `3:1` for non-text indicators, using the ink-2 grey over the sidebar stone surface ([Rows](sidebar/rows.md)).
 
 ## 6. Unshipped approved targets
 
