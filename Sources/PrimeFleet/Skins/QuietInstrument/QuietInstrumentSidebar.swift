@@ -208,14 +208,15 @@ struct QuietInstrumentSidebarView: View {
         return .handled
     }
 
-    /// A section label: 11 pt semibold ink-3.
+    /// A section label: 11 pt semibold ink-2 (issue #420: secondary text
+    /// meets WCAG AA against the sidebar ground).
     private func sectionHeader(_ title: String, pinnedList: SidebarListKind? = nil) -> some View {
         HStack(spacing: 4) {
             Text(title)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(QuietInstrumentPalette.ink3)
+                .foregroundStyle(QuietInstrumentPalette.sidebarSecondary)
             if let pinnedList, viewModel.pinnedEntries.count >= 2 {
-                PinnedLockButton(ink: QuietInstrumentPalette.ink3, isLocked: viewModel.isPinnedOrderLocked) {
+                PinnedLockButton(ink: QuietInstrumentPalette.sidebarSecondary, isLocked: viewModel.isPinnedOrderLocked) {
                     viewModel.togglePinnedOrderLock(for: pinnedList)
                 }
             }
@@ -295,19 +296,19 @@ struct QuietInstrumentSidebarView: View {
         case .bots:
             Text("No active bots")
                 .font(.callout)
-                .foregroundStyle(QuietInstrumentPalette.ink3)
+                .foregroundStyle(QuietInstrumentPalette.sidebarSecondary)
         case .sessions:
             Text("No other sessions")
                 .font(.callout)
-                .foregroundStyle(QuietInstrumentPalette.ink3)
+                .foregroundStyle(QuietInstrumentPalette.sidebarSecondary)
         case .longRunning:
             Text("No long-running bots")
                 .font(.callout)
-                .foregroundStyle(QuietInstrumentPalette.ink3)
+                .foregroundStyle(QuietInstrumentPalette.sidebarSecondary)
         case .cron:
             Text("No cron bots")
                 .font(.callout)
-                .foregroundStyle(QuietInstrumentPalette.ink3)
+                .foregroundStyle(QuietInstrumentPalette.sidebarSecondary)
         }
     }
 
@@ -463,8 +464,9 @@ struct QuietInstrumentSidebarView: View {
         .padding(.vertical, 2)
     }
 
-    /// One footer row: a hollow dot, the ink-3 name, and the mini action
-    /// button (chip at rest, accent while hovered, per the design).
+    /// One footer row: a hollow dot, the ink-2 name, and the mini action
+    /// button (chip at rest, accent while hovered, per the design). The dot
+    /// and name keep WCAG AA contrast against the sidebar ground (issue #420).
     private func footerRow(
         name: String,
         action: @escaping () -> Void,
@@ -472,11 +474,11 @@ struct QuietInstrumentSidebarView: View {
     ) -> some View {
         HStack(spacing: 8) {
             Circle()
-                .stroke(QuietInstrumentPalette.ink4, lineWidth: 1.25)
+                .stroke(QuietInstrumentPalette.sidebarOfflineRing, lineWidth: 1.25)
                 .frame(width: 7, height: 7)
             Text(name)
                 .font(.system(size: 12))
-                .foregroundStyle(QuietInstrumentPalette.ink3)
+                .foregroundStyle(QuietInstrumentPalette.sidebarSecondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 4)
@@ -648,7 +650,7 @@ private struct QuietFooterHeader: View {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9))
-                    .foregroundStyle(QuietInstrumentPalette.ink3)
+                    .foregroundStyle(QuietInstrumentPalette.sidebarSecondary)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 Text(title)
                     .font(.system(size: 12))
@@ -832,7 +834,7 @@ struct QuietSidebarRow: View {
                 Text(lastActivityText)
                     .font(.system(size: 11))
                     .monospacedDigit()
-                    .foregroundStyle(statusTint == .idle ? QuietInstrumentPalette.ink3 : QuietInstrumentPalette.ink)
+                    .foregroundStyle(statusTint == .idle ? QuietInstrumentPalette.sidebarSecondary : QuietInstrumentPalette.ink)
                     .fixedSize()
                     .layoutPriority(3)
             }
@@ -906,7 +908,8 @@ struct QuietSidebarRow: View {
     }
 
     /// The row's status dot: the alive green with its soft glow ring when
-    /// online, a hollow ink-4 ring when offline.
+    /// online, a hollow ink-2 ring when offline (issue #420: the ring keeps
+    /// WCAG non-text contrast against the sidebar ground).
     @ViewBuilder
     private var statusDot: some View {
         if entry.isOnline {
@@ -921,7 +924,7 @@ struct QuietSidebarRow: View {
                 .help("online")
         } else {
             Circle()
-                .stroke(QuietInstrumentPalette.ink4, lineWidth: 1.25)
+                .stroke(QuietInstrumentPalette.sidebarOfflineRing, lineWidth: 1.25)
                 .frame(width: Self.dotWidth, height: Self.dotWidth)
                 .help("offline")
         }

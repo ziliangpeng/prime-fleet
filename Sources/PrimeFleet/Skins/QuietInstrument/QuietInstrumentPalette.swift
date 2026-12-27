@@ -71,6 +71,18 @@ enum QuietInstrumentPalette {
     static let ink3 = hex(0x8B8D96, 0x767884)
     static let ink4 = hex(0xB6B8C0, 0x4D4F59)
 
+    // MARK: - Sidebar accessibility tokens
+
+    /// Sidebar secondary text — section headers, idle relative times,
+    /// empty-state and recovery-footer labels — over the sidebar ground:
+    /// ink-2 measures ≥ 4.5:1 in light and dark (issue #420,
+    /// requirements/ui/visual-design.md "Sidebar contrast").
+    static let sidebarSecondary = ink2
+    /// The offline status ring's stroke, shared by the recovery footer's
+    /// hollow dots: ink-2 keeps ≥ 3:1 non-text contrast over the sidebar
+    /// ground in light and dark (issue #420).
+    static let sidebarOfflineRing = ink2
+
     // MARK: - Lines, fills and washes
 
     /// A hairline separator.
