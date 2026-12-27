@@ -77,6 +77,7 @@ The main content pane displaying the selected root session's header, transcript 
 - **Pre-compaction history**: the transcript includes history before context compactions, accessible via **Show earlier messages**.
 - **Wake failure and manual-wake rules**: no auto-retry, dwell-restart rules, and the absence of manual wake controls are owned by [Waking](../system/waking.md).
 - **Voice clip visibility during load**: holding saved voice clips back until history loads is owned by [Voice](../system/voice.md); the wake countdown replaces the transcript body while offline with no loaded history.
+- **Only upward movement pauses follow**: a user scroll pauses auto-follow only when the viewport actually moves up relative to the content; bottom-distance growth from new content arriving below the viewport (streaming output, lazy rows mounting) never counts as moving up — keyboard and live (trackpad) scrolls alike.
 
 ## 6. Unshipped approved targets
 
