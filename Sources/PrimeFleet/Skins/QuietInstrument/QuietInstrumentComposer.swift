@@ -138,6 +138,13 @@ struct QuietInstrumentComposerView: View {
                 }
                 syncPopoverOpenFlag()
             }
+            .onChange(of: unsentVoiceClips.isEmpty) { _, cleared in
+                // The unsent-clips bar sends and clears (issue #428): the
+                // surface hosting the playing clip's controls goes away
+                // with it, so playback stops. A batch that stays non-empty
+                // (one more clip, one discard) never stops playback.
+                if cleared { context.voiceClipPlayer.stop() }
+            }
             .onChange(of: viewModel.isInlineSideQuestionComposerActive) { _, active in
                 refreshSlashSession()
                 refreshMentionSession()
