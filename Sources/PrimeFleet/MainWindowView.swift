@@ -136,7 +136,11 @@ struct MainWindowView: View {
                 }
                 focusState.appFocus = newValue
             } else if !focusState.isVoiceButtonFocused && focusState.focusedActivityTraceControl == nil
-                        && focusState.focusedVoiceClipAction == nil {
+                        && focusState.focusedVoiceClipAction == nil
+                        && !focusState.isVoiceClipDisclosureFocused {
+                // The disclosure stop lives on the focus state like a clip
+                // action (issue #311): moving onto it drops the `@FocusState`
+                // to nil, which must not wipe the live stop.
                 focusState.appFocus = nil
             }
         }
