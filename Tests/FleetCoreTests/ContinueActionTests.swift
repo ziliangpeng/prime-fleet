@@ -1338,7 +1338,11 @@ private func continueRoot(_ overrides: [String: JSONValue?] = [:]) -> JSONValue 
 
 @MainActor
 func awaitContinueState(_ predicate: @MainActor () -> Bool) async throws {
-    let deadline = ContinuousClock.now + .seconds(3)
+    // The deadline is a hang guard only, sized for the nightly slow CI
+    // runners (individual tests 10 s+ wall; #409): the predicates track
+    // event-driven state, so a healthy run returns in milliseconds. A real
+    // stall fails here, or at the suite's per-test time limit.
+    let deadline = ContinuousClock.now + .seconds(30)
     while !predicate() && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
     try #require(predicate())
 }

@@ -74,7 +74,7 @@ private final class GateBox: @unchecked Sendable {
     #expect(recorder.entries == ["e1", "e2", "d", "e3"])
 }
 
-@Test func gateDeliversFrameArrivingDuringDrainAfterAllEarlierFrames() async {
+@Test(.timeLimit(.minutes(1))) func gateDeliversFrameArrivingDuringDrainAfterAllEarlierFrames() async {
     let recorder = DeliveryRecorder()
     let drainEntered = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
@@ -173,7 +173,7 @@ private final class GateBox: @unchecked Sendable {
     }
 }
 
-@Test func attacherHoldsThenDeliversSnapshotTailFramesInOrderOnce() async throws {
+@Test(.timeLimit(.minutes(1))) func attacherHoldsThenDeliversSnapshotTailFramesInOrderOnce() async throws {
     // Frame 101 rides in the same write as the snapshot, placed before the
     // attach response line: the reader thread dispatches it before the
     // response can resume the attach call, so it is queued in the gate when
@@ -193,6 +193,7 @@ private final class GateBox: @unchecked Sendable {
 
     let recorder = DeliveryRecorder()
     let deliveryEntered = DispatchSemaphore(value: 0)
+    let deliveredBoth = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
     let attacher = DaemonSessionAttacher(socketPath: server.socketPath)
     let result = try await attacher.attach(
@@ -201,6 +202,11 @@ private final class GateBox: @unchecked Sendable {
         onEvent: { frame in
             let n = frameNumber(frame)
             recorder.append("e\(n)")
+            if recorder.entries.count == 2 {
+                // Event-driven completion (#409): a wall-clock poll here
+                // false-fails on the nightly slow runners.
+                deliveredBoth.signal()
+            }
             if n == 101 {
                 deliveryEntered.signal()
                 release.wait()
@@ -218,11 +224,9 @@ private final class GateBox: @unchecked Sendable {
     _ = await drain.value
 
     // 102 may be drained from the queue or delivered live after the drain;
-    // either way the order is 101 then 102, each exactly once.
-    let deadline = Date().addingTimeInterval(5)
-    while recorder.entries.count < 2, Date() < deadline {
-        try await Task.sleep(nanoseconds: 10_000_000)
-    }
+    // either way the order is 101 then 102, each exactly once. The wait is
+    // event-driven; blockOn's bound is the hang guard (#409).
+    #expect(blockOn(deliveredBoth))
     #expect(recorder.entries == ["e101", "e102"])
 
     await result.handle.detach()

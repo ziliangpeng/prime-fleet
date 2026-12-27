@@ -132,7 +132,7 @@ final class FakeListDaemon: FakeSocketDaemon {
     #expect(sessions[1].lastActivityAt == RosterDates.parse("2026-01-02T03:04:05Z"))
 }
 
-@Test func daemonSessionListerHandshakeHonorsItsOwnTimeout() async throws {
+@Test(.timeLimit(.minutes(1))) func daemonSessionListerHandshakeHonorsItsOwnTimeout() async throws {
     // The lister is a one-shot connection per refresh: a daemon that accepts
     // but never greets must fail within `listTimeout`, not the 15 s timeout
     // the UI handshake uses.
@@ -153,12 +153,13 @@ final class FakeListDaemon: FakeSocketDaemon {
         Issue.record("unexpected error: \(error)")
     }
     // The wall bound is a hang guard only, sized for the nightly slow CI
-    // runners (individual tests 10 s+ wall; #392): the semantic guarantee is
-    // the error above. The lister's handshake budget is
-    // min(listTimeout, 15 s) by construction, so .handshakeTimeout proves
-    // the refresh's own budget fired — the 15 s UI handshake timeout cannot
-    // be the source under extreme scheduling noise, only a code regression
-    // could make it so, and a hang still fails here or at the time limit.
+    // runners (individual tests 10 s+ wall; #392). The semantic guarantee is
+    // the error above plus the construction: the lister's handshake budget
+    // is min(listTimeout, 15 s) (Roster.swift), so this path budgets the
+    // 0.5 s here. The error alone cannot tell the two budgets apart if that
+    // construction regresses — this wall bound is the backstop that would
+    // catch it on a runner slow enough to stretch the failure past it — and
+    // a hang still fails here or at the test's time limit.
     #expect(Date().timeIntervalSince(start) < 20)
 }
 
