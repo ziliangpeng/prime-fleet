@@ -470,6 +470,183 @@ private func clipItem(
     #expect(VoiceClipMerge.items(clips: [], into: base) == base)
 }
 
+// MARK: - Sub-second index timestamps (issue #446)
+
+/// Fractional fixture dates go through `RosterDates.parse`, which accepts
+/// both the daemon's forms; the `isoDate` helper force-unwraps a plain-only
+/// formatter and crashes on fractions.
+private func msDate(_ raw: String) -> Date {
+    RosterDates.parse(raw)!
+}
+
+/// Records corrupt-index callbacks so tests can assert none fired. The
+/// callback is `@Sendable`, so access is locked.
+private final class CorruptIndexCallRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [VoiceClipStore.CorruptIndexRecovery] = []
+
+    func record(_ event: VoiceClipStore.CorruptIndexRecovery) {
+        lock.withLock { calls.append(event) }
+    }
+
+    var all: [VoiceClipStore.CorruptIndexRecovery] { lock.withLock { calls } }
+}
+
+/// The `index.json.corrupt-*` recovery backups beside the index.
+private func corruptIndexBackups(in dir: URL) -> [URL] {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+    return names.filter { $0.hasPrefix("index.json.corrupt-") }
+        .map { dir.appendingPathComponent($0) }
+}
+
+@Test func storeRoundTripsMillisecondClipTimestamps() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(clipsDirectory: dir)
+    let clip = try store.save(
+        wavData: makeWavData(samples: [1_000]), targetKey: "bot-alpha",
+        timestamp: msDate("2026-02-01T10:00:00.600Z")
+    )
+
+    // The raw index carries the fraction, not a whole-second truncation.
+    let rawIndex = try String(
+        decoding: Data(contentsOf: dir.appendingPathComponent("index.json")), as: UTF8.self
+    )
+    #expect(rawIndex.contains("\"2026-02-01T10:00:00.600Z\""))
+
+    // A fresh store reloads the clip with its milliseconds intact.
+    let reloaded = try #require(VoiceClipStore(clipsDirectory: dir).clips(forKey: "bot-alpha").first)
+    #expect(reloaded.timestamp == clip.timestamp)
+    #expect(reloaded.timestamp == msDate("2026-02-01T10:00:00.600Z"))
+}
+
+@Test func sameSecondClipsSavedInReverseOrderStayDistinctAfterReload() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(clipsDirectory: dir)
+    let wav = makeWavData(samples: [1_000])
+
+    // Whole-second encoding made both clips reload as .000; saving the
+    // later one first also exercises the store's oldest-first re-sort.
+    let late = try store.save(wavData: wav, targetKey: "bot-alpha", timestamp: msDate("2026-02-01T10:00:00.700Z"))
+    let early = try store.save(wavData: wav, targetKey: "bot-alpha", timestamp: msDate("2026-02-01T10:00:00.200Z"))
+
+    let reloaded = VoiceClipStore(clipsDirectory: dir).clips(forKey: "bot-alpha")
+    #expect(reloaded.map(\.id) == [early.id, late.id])
+    #expect(reloaded[0].timestamp == msDate("2026-02-01T10:00:00.200Z"))
+    #expect(reloaded[1].timestamp == msDate("2026-02-01T10:00:00.700Z"))
+}
+
+@Test func saveNormalizesSubMillisecondTimestampsToWholeMilliseconds() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(clipsDirectory: dir)
+    // `now()` can carry sub-millisecond digits: .6004 would still sort
+    // above a transcript item at .600 after a reload, because the merge
+    // compares exactly with `<=` (issue #446).
+    let subMillisecond = msDate("2026-02-01T10:00:00.600Z").addingTimeInterval(0.0004)
+    let clip = try store.save(
+        wavData: makeWavData(samples: [1_000]), targetKey: "bot-alpha",
+        timestamp: subMillisecond
+    )
+
+    let itemAt600 = UserMessageItem(
+        id: "u1", text: "same millisecond", timestamp: msDate("2026-02-01T10:00:00.600Z")
+    )
+    let beforeReload = VoiceClipMerge.items(
+        clips: [clipItem(id: clip.id, timestamp: clip.timestamp)], into: [.user(itemAt600)]
+    )
+    #expect(beforeReload.map(\.id) == [clip.id, "u1"])
+
+    // The saved timestamp, the reloaded timestamp, and the merge order all
+    // agree — no bubble jump across a reload.
+    let reloadedClip = try #require(VoiceClipStore(clipsDirectory: dir).clips(forKey: "bot-alpha").first)
+    #expect(reloadedClip.timestamp == clip.timestamp)
+    let afterReload = VoiceClipMerge.items(clips: [reloadedClip], into: [.user(itemAt600)])
+    #expect(afterReload.map(\.id) == beforeReload.map(\.id))
+}
+
+@Test func wholeSecondIndexSurvivesAFractionalRewriteWithoutRecovery() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // A whole-second index as every pre-#446 build wrote it: one sent
+    // history clip and one unsent multi-clip draft with its transcript.
+    let legacy = #"""
+    {"version":1,"clips":[
+      {"id":"fake-old-clip","targetKey":"bot-alpha",
+       "timestamp":"2026-02-01T10:00:00Z","duration":1,"waveform":[0.5],
+       "deliveryState":"sent"},
+      {"id":"fake-draft-clip","targetKey":"bot-alpha",
+       "timestamp":"2026-02-01T10:01:00Z","duration":2,"waveform":[0.5],
+       "transcript":"Hello from a fake bot.","transcriptionDuration":1.4,
+       "deliveryState":"unsent"}
+    ]}
+    """#
+    try Data(legacy.utf8).write(to: dir.appendingPathComponent("index.json"))
+
+    // A new fractional save rewrites the index in place.
+    let reports = CorruptIndexCallRecorder()
+    let store = VoiceClipStore(clipsDirectory: dir) { reports.record($0) }
+    let newClip = try store.save(
+        wavData: makeWavData(samples: [1_000]), targetKey: "bot-alpha",
+        timestamp: msDate("2026-02-01T10:02:00.600Z")
+    )
+
+    // Every clip and field survives the rewrite; the old whole-second
+    // dates decode as .000 and the new one keeps its fraction. The rewrite
+    // is a plain migration, never the corrupt-index recovery path.
+    let reloaded = VoiceClipStore(clipsDirectory: dir).clips(forKey: "bot-alpha")
+    #expect(reloaded.map(\.id) == ["fake-old-clip", "fake-draft-clip", newClip.id])
+    #expect(reloaded.map(\.timestamp) == [
+        isoDate("2026-02-01T10:00:00Z"),
+        isoDate("2026-02-01T10:01:00Z"),
+        msDate("2026-02-01T10:02:00.600Z"),
+    ])
+    let oldClip = try #require(reloaded.first { $0.id == "fake-old-clip" })
+    #expect(oldClip.deliveryState == .sent)
+    let draft = try #require(reloaded.first { $0.id == "fake-draft-clip" })
+    #expect(draft.isUnsent)
+    #expect(draft.transcript == "Hello from a fake bot.")
+    #expect(draft.transcriptionDuration == 1.4)
+    #expect(draft.duration == 2)
+    #expect(corruptIndexBackups(in: dir).isEmpty)
+    #expect(reports.all.isEmpty)
+}
+
+@Test func issue446ClipKeepsItsPlaceBetweenFractionalTranscriptItems() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // The issue's acceptance case: transcript items at .300 and .900 in the
+    // same second, the clip recorded at .600 between them. Timestamps come
+    // through the production parser (`ConversationModel.messageTimestamp`,
+    // `Date.ISO8601FormatStyle`) exactly as a real attach snapshot does.
+    func messageAt(_ raw: String) -> Date {
+        ConversationModel.messageTimestamp(JSONValue.string(raw))!
+    }
+    let store = VoiceClipStore(clipsDirectory: dir)
+    let clip = try store.save(
+        wavData: makeWavData(samples: [1_000]), targetKey: "bot-alpha",
+        sessionId: "fake-session-alpha",
+        timestamp: messageAt("2026-06-01T12:00:00.600Z")
+    )
+    let base: [ConversationItem] = [
+        .user(UserMessageItem(id: "item-300", text: "earlier", timestamp: messageAt("2026-06-01T12:00:00.300Z"))),
+        .user(UserMessageItem(id: "item-900", text: "later", timestamp: messageAt("2026-06-01T12:00:00.900Z"))),
+    ]
+
+    // The in-memory merge already places the clip between the neighbors.
+    let mergedInMemory = VoiceClipMerge.items(clips: [clip], into: base)
+    #expect(mergedInMemory.map(\.id) == ["item-300", clip.id, "item-900"])
+
+    // A fresh store reloads the clip from index.json with its milliseconds
+    // intact, so the projection after a reload matches (no .000 jump above
+    // the .300 item).
+    let reloadedClips = VoiceClipStore(clipsDirectory: dir)
+        .clips(forKey: "bot-alpha", sessionId: "fake-session-alpha")
+    let mergedAfterReload = VoiceClipMerge.items(clips: reloadedClips, into: base)
+    #expect(mergedAfterReload.map(\.id) == ["item-300", clip.id, "item-900"])
+}
+
 
 // MARK: - VoiceClipDurationFormat (issue #160)
 

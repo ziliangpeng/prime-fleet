@@ -367,6 +367,15 @@ public struct VoiceClipStore: Sendable {
         wavData: Data, targetKey: String, sessionId: String?, timestamp: Date,
         deliveryState: VoiceClipDeliveryState, protecting activeClipIDs: Set<String>
     ) throws -> (clip: VoiceClipItem, evictedClipIDs: Set<String>) {
+        // Normalize to whole milliseconds (issue #446): the index encodes
+        // millisecond fractions, and `now()` can carry sub-millisecond
+        // digits. The fractional formatter rounds to the nearest
+        // millisecond (.6004 stays .600; .9996 rolls into the next
+        // second), so the stored value is exactly what a reload decodes
+        // and memory and disk stay in agreement — a clip recorded at
+        // .6004 cannot still jump above a transcript item at .600 after a
+        // reload (the merge compares exactly with `<=`).
+        let timestamp = RosterDates.parse(RosterDates.format(timestamp)) ?? timestamp
         var index = try loadIndex()
         let id = UUID().uuidString
         try FileManager.default.createDirectory(at: clipsDirectory, withIntermediateDirectories: true)
@@ -513,7 +522,9 @@ public struct VoiceClipStore: Sendable {
     /// a later save before its recovery copy exists. Other read errors
     /// (permissions and the like) propagate untouched, with no backup and no
     /// callback. A failed backup also throws: proceeding past an unbacked
-    /// corrupt file could let a save overwrite it.
+    /// corrupt file could let a save overwrite it. Timestamps decode from
+    /// fractional and plain ISO 8601 alike (issue #446), so whole-second
+    /// indexes from older builds read with `.000` milliseconds.
     private func loadIndex(allowFresh: Bool = true) throws -> IndexFile {
         let data: Data
         do {
@@ -522,7 +533,17 @@ public struct VoiceClipStore: Sendable {
             return IndexFile()
         }
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let raw = try container.decode(String.self)
+            guard let date = RosterDates.parse(raw) else {
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "expected an ISO 8601 date, got \(raw)"
+                )
+            }
+            return date
+        }
         do {
             return try decoder.decode(IndexFile.self, from: data)
         } catch {
@@ -557,7 +578,14 @@ public struct VoiceClipStore: Sendable {
 
     private func saveIndex(_ index: IndexFile) throws {
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        // Millisecond-fractional ISO 8601 (issue #446): whole-second
+        // encoding truncated every clip to `.000`, so a clip reloaded from
+        // disk lost its position among same-second transcript items and
+        // same-second clips collapsed to equal timestamps.
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(RosterDates.format(date))
+        }
         encoder.outputFormatting = [.sortedKeys]
         try FileManager.default.createDirectory(at: clipsDirectory, withIntermediateDirectories: true)
         try encoder.encode(index).write(to: indexURL, options: .atomic)
