@@ -52,7 +52,7 @@ Clock skew (negative difference) clamps at zero. Duration formatting and accessi
 |---|---|---|---|
 | Root view | Sidebar row selected (tree selection resets to root), or user selects root in tree / clicks root breadcrumb | Displays root conversation | User selects a child node in the tree |
 | Live child view | User selects a child whose worker is loaded | Attaches to the child session read-only only while viewed; omits any valid leading Agent Effort tag from the task view | User navigates away (detaches child); child unloads (→ Summary view); child disappears from roster (→ Fallback) |
-| Unloaded child summary | User selects an offline/unloaded child | Shows full task card plus final answer preview (from the parent's child-terminal notice data or the roster row); never wakes or loads the child | User navigates away; child comes online |
+| Unloaded child summary | User selects an offline/unloaded child | Shows full task card plus final answer preview (from the parent's child-terminal notice data, the roster row, or the viewed child's own transcript captured when its worker stopped while viewed); never wakes or loads the child | User navigates away; child comes online |
 | Missing-child fallback | Viewed descendant disappears from the roster | Falls back to its parent if still listed, otherwise to the root; records a notice if the previous path identifies the missing child (notice shown only when falling back to the root) | Normal navigation |
 
 ## 4. Interactions and contracts

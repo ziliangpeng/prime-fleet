@@ -29,7 +29,7 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 | Side / panel draft | Sidebar row + session identity | In memory only; independent of main composer draft |
 | Card visibility | Sidebar row + session identity | In memory only |
 | Running state and active `sideQuestionId` | Sidebar row + session identity | In memory only |
-| Stop-request error | Sidebar row + session identity | In memory only; latest failed stop request for the active run, cleared when the run settles or a stop succeeds |
+| Stop-request error | Sidebar row + session identity | In memory only; latest failed stop request for the active run, cleared when the run settles, a stop succeeds, or the user clears the thread (`Clear`) |
 
 ### Wire messages
 
