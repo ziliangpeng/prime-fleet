@@ -408,7 +408,7 @@ private struct SideQuestionMenuItem: View {
         .keyboardShortcut("b", modifiers: .command)
         .disabled(viewModel?.selectedEntry == nil || (
             viewModel?.isViewingSubagentChild == true && viewModel?.voiceInputState.targetKey == nil
-        ))
+        ) || menuActions.quickSearchFlow.isPresented)
     }
 }
 
@@ -431,7 +431,7 @@ private struct VoiceToggleMenuItem: View {
             menuActions.perform(.toggleVoice)
         }
         .keyboardShortcut("s", modifiers: .command)
-        .disabled(!(viewModel?.canToggleVoiceRecording ?? false))
+        .disabled(!(viewModel?.canToggleVoiceRecording ?? false) || menuActions.quickSearchFlow.isPresented)
     }
 }
 
