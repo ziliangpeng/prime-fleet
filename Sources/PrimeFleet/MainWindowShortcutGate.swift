@@ -51,6 +51,11 @@ struct MainWindowMenuActions {
     let quickCreate: (FleetViewModel) -> Void
     let quoteSelection: (FleetViewModel) -> Void
 
+    private static func isFindBotOrSession(_ command: Command) -> Bool {
+        if case .findBotOrSession = command { return true }
+        return false
+    }
+
     func perform(_ command: Command) {
         perform(command) { shortcutGate.state }
     }
@@ -60,6 +65,16 @@ struct MainWindowMenuActions {
         // An enabled NSMenu item can dispatch its key equivalent even when
         // the event is for an attached sheet. Check again at action time.
         guard state().allowsShortcuts else { return nil }
+
+        // The quick-search overlay owns the keyboard while presented, so menu
+        // key equivalents and menu clicks must not run behind it. The
+        // overlay's own key monitor passes non-Cmd+F combinations through to
+        // menu matching and is itself gated on allowsShortcuts, so this
+        // check must not go into isAppDialogBlocking (it would disable the
+        // monitor's overlay navigation too). The Find Bot or Session command
+        // stays allowed (while already open, the open path is a guarded
+        // no-op).
+        if quickSearchFlow.isPresented, !Self.isFindBotOrSession(command) { return nil }
 
         let viewModel = shortcutGate.viewModel
         switch command {
@@ -80,8 +95,9 @@ struct MainWindowMenuActions {
             if let viewModel { quoteSelection(viewModel) }
         case .toggleVoice:
             return Task {
-                // A modal can open before this task starts.
-                guard state().allowsShortcuts else { return }
+                // A modal or the quick-search overlay can open before this
+                // task starts.
+                guard state().allowsShortcuts, !quickSearchFlow.isPresented else { return }
                 await viewModel?.toggleVoiceRecording()
             }
         }

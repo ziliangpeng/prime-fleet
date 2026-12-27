@@ -271,4 +271,187 @@ import Testing
         exercise(Self.unblocked, shouldConsume: true)
         #expect(actions == ["create", "options", "cycle", "reverse", "composer", "record"])
     }
+
+    // MARK: - Quick-search overlay gate
+
+    private final class MenuActionCounters {
+        var quickCreates = 0
+        var quotes = 0
+    }
+
+    /// A demo view model plus the real menu-action rig, mirroring
+    /// `menuActionsRunOnlyWithAnUnblockedMainWindow`. No voice configuration,
+    /// so an unguarded voice toggle fails at the recorder config check and
+    /// surfaces `VoiceInputError.notConfigured` — the observable the overlay
+    /// gate must keep at `nil`.
+    private struct OverlayRig {
+        let root: URL
+        let demo: DemoEnvironment
+        let viewModel: FleetViewModel
+        let newSession: NewSessionFlow
+        let quickSearch: QuickSearchFlow
+        let menu: MainWindowMenuActions
+        let counters: MenuActionCounters
+
+        @MainActor func close() {
+            viewModel.stop()
+            demo.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    @MainActor
+    private static func makeOverlayRig() async throws -> OverlayRig {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pf-menu-overlay-\(UUID())")
+        let sessions = DemoFixtures.defaultSessions() + (1...9).map {
+            DemoSession(activeSessionId: "fake-slot-\($0)", sessionName: "Fake Slot \($0)")
+        }
+        let demo = try DemoEnvironment(agentDirectory: root, stateURL: root.appendingPathComponent("state.json"),
+                                       sessions: sessions, enablePeriodicDemoEvents: false,
+                                       includeRebirthFixture: true)
+        let viewModel = demo.makeViewModel()
+        let newSession = NewSessionFlow()
+        let quickSearch = QuickSearchFlow()
+        let gate = MainWindowShortcutGate(viewModel: viewModel, newSessionFlow: newSession,
+                                          rebirthDialog: RebirthDialog(), stateRecoveryAlert: StateRecoveryAlert(),
+                                          voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert())
+        let counters = MenuActionCounters()
+        let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: quickSearch,
+                                         quickCreate: { _ in counters.quickCreates += 1 },
+                                         quoteSelection: { _ in counters.quotes += 1 })
+        _ = try #require(await viewModel.refreshNow().failure == nil)
+        return OverlayRig(root: root, demo: demo, viewModel: viewModel, newSession: newSession,
+                          quickSearch: quickSearch, menu: menu, counters: counters)
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func quickSearchOverlayRefusesMainWindowMenuActions() async throws {
+        let rig = try await Self.makeOverlayRig()
+        defer { rig.close() }
+        let viewModel = rig.viewModel
+        func perform(_ command: MainWindowMenuActions.Command) {
+            rig.menu.perform(command) { Self.unblocked }
+        }
+
+        // A selected, pinnable bot row on the bots list makes every command's
+        // effect observable; the existing unblocked test proves each one
+        // really changes this state without the overlay.
+        viewModel.setVisibleList(.bots)
+        viewModel.select("bot-alpha")
+        try #require(viewModel.canPinSelectedEntry)
+        try #require(viewModel.canToggleVoiceRecording)
+        let wasPinned = viewModel.isSelectedEntryPinned
+        let wasSidebarVisible = viewModel.isSidebarVisible
+        let wasSideQuestionActive = viewModel.isSideQuestionModeActive
+        let wasSubagentPanelVisible = viewModel.isSubagentPanelVisible
+        let rootNode = try #require(viewModel.selectedSubagentTree)
+        let childNode = try #require(rootNode.childNodes.first)
+        let visibleList = viewModel.visibleList
+
+        rig.quickSearch.isPresented = true
+        perform(.toggleSidebar)
+        #expect(viewModel.isSidebarVisible == wasSidebarVisible)
+        // At the root with a bot selected, an unguarded Cmd+B would activate
+        // side-question mode and move focus into the hidden BTW draft (the
+        // Issue's lead symptom), so this root-level assertion pins the gate;
+        // the child-view selection for the parent-navigation check happens
+        // only after it.
+        perform(.toggleSideQuestion)
+        #expect(viewModel.isSideQuestionModeActive == wasSideQuestionActive)
+        perform(.toggleSubagentPanel)
+        #expect(viewModel.isSubagentPanelVisible == wasSubagentPanelVisible)
+        perform(.togglePin)
+        #expect(viewModel.isSelectedEntryPinned == wasPinned)
+        perform(.showList(.sessions))
+        #expect(viewModel.visibleList == visibleList)
+        perform(.switchList)
+        #expect(viewModel.visibleList == visibleList)
+        perform(.switchListBackward)
+        #expect(viewModel.visibleList == visibleList)
+        viewModel.selectSubagentNode(childNode.id)
+        perform(.goToParentSubagent)
+        #expect(viewModel.selectedSubagentNode?.id == childNode.id)
+        perform(.quickCreateSession)
+        #expect(rig.counters.quickCreates == 0)
+        perform(.presentNewSessionOptions)
+        #expect(!rig.newSession.isPresented)
+        perform(.quoteSelection)
+        #expect(rig.counters.quotes == 0)
+        viewModel.select(nil)
+        perform(.selectSidebarSlot(1))
+        #expect(viewModel.selectedKey == nil)
+
+        // The menu item that owns the overlay stays available while open.
+        perform(.findBotOrSession)
+        #expect(rig.quickSearch.openRequestCount == 1)
+
+        // Negative controls: with the overlay closed the same actions run.
+        rig.quickSearch.isPresented = false
+        perform(.toggleSidebar)
+        #expect(viewModel.isSidebarVisible != wasSidebarVisible)
+        // Back at the root with a bot selected, Cmd+B activates the mode.
+        viewModel.goToParentSubagentNode()
+        viewModel.select("bot-alpha")
+        perform(.toggleSideQuestion)
+        #expect(viewModel.isSideQuestionModeActive != wasSideQuestionActive)
+        viewModel.exitSideQuestionMode()
+
+        // The overlay's own navigation keys stay owned by the overlay monitor;
+        // full coverage in FleetCoreTests' QuickSearchTests
+        // `overlayKeyActionsHandleNavigationConfirmDismissAndIME`.
+        #expect(QuickSearchKeyLogic.overlayAction(
+            keyCode: 126, charactersIgnoringModifiers: nil,
+            commandPressed: false, shiftPressed: false, optionPressed: false, controlPressed: false,
+            hasMarkedText: false
+        ) == .moveUp)
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func quickSearchOverlayBlocksVoiceToggleAtActionTime() async throws {
+        let rig = try await Self.makeOverlayRig()
+        defer { rig.close() }
+        let viewModel = rig.viewModel
+        viewModel.setVisibleList(.bots)
+        viewModel.select("bot-alpha")
+        try #require(viewModel.canToggleVoiceRecording)
+        try #require(viewModel.state.voiceInput == nil)
+        #expect(viewModel.voiceInputError == nil)
+
+        rig.quickSearch.isPresented = true
+        await rig.menu.perform(.toggleVoice, state: { Self.unblocked })?.value
+        #expect(viewModel.state.voiceInput == nil)
+        #expect(viewModel.voiceInputError == nil)
+
+        // Negative control: without the overlay the same perform reaches the
+        // recorder config check and surfaces the fixture's missing config.
+        rig.quickSearch.isPresented = false
+        await rig.menu.perform(.toggleVoice, state: { Self.unblocked })?.value
+        #expect(viewModel.voiceInputError == VoiceInputError.notConfigured.errorDescription)
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func quickSearchOpenedBeforeTheVoiceTaskStartsBlocksTheToggle() async throws {
+        let rig = try await Self.makeOverlayRig()
+        defer { rig.close() }
+        let viewModel = rig.viewModel
+        viewModel.setVisibleList(.bots)
+        viewModel.select("bot-alpha")
+        try #require(viewModel.canToggleVoiceRecording)
+        try #require(viewModel.state.voiceInput == nil)
+        #expect(viewModel.voiceInputError == nil)
+
+        // The overlay opens between the menu dispatch and the task start; the
+        // task is main-actor isolated, so it cannot run before this
+        // suspension and reads the presented overlay.
+        let task = rig.menu.perform(.toggleVoice, state: { Self.unblocked })
+        rig.quickSearch.isPresented = true
+        await task?.value
+        #expect(viewModel.state.voiceInput == nil)
+        #expect(viewModel.voiceInputError == nil)
+
+        // Negative control: with the overlay closed the toggle runs.
+        rig.quickSearch.isPresented = false
+        await rig.menu.perform(.toggleVoice, state: { Self.unblocked })?.value
+        #expect(viewModel.voiceInputError == VoiceInputError.notConfigured.errorDescription)
+    }
 }
