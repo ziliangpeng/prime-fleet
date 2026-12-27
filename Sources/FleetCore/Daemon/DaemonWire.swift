@@ -637,6 +637,10 @@ public struct SnapshotAssembler: Sendable {
     private var expectedSnapshotId: String?
     private var bufferedFrames: [DaemonEventFrame] = []
     private var chunksByIndex: [Int: [JSONValue]] = [:]
+    /// Indexed chunks whose index was already delivered once; the later
+    /// chunk overwrote the earlier one in `chunksByIndex`, so the repeat is
+    /// recorded separately (issue #325).
+    private var repeatedChunkIndexes: Set<Int> = []
     /// Chunks that carry no `index`, kept in arrival order (frames on one
     /// socket always arrive in order). Counting them into `chunksByIndex`
     /// could collide with an explicitly indexed chunk.
@@ -691,9 +695,11 @@ public struct SnapshotAssembler: Sendable {
             return currentState()
         }
         if attachData == nil {
-            if Self.canBuffer(frame, for: requestedSessionId) {
-                bufferedFrames.append(frame)
-            }
+            // Buffer every snapshot frame: before the response names the
+            // stream there is no id to filter by, and dropping frames here
+            // would make the completeness verdict depend on delivery timing
+            // (issue #325). `ingest` filters once the response is applied.
+            bufferedFrames.append(frame)
             return .waitingForStream
         }
         ingest(frame)
@@ -704,7 +710,10 @@ public struct SnapshotAssembler: Sendable {
         data["snapshotStream"]?["id"]?.stringValue
     }
 
-    private static func canBuffer(_ frame: DaemonEventFrame, for sessionID: String) -> Bool {
+    /// Session match for frames no stream id can vouch for (an inline
+    /// response): a frame with no `activeSessionId` tag or one naming the
+    /// requested session. Chunked frames are matched by snapshot id instead.
+    private static func matchesRequestedSession(_ frame: DaemonEventFrame, for sessionID: String) -> Bool {
         frame.activeSessionId == nil || frame.activeSessionId == sessionID
     }
 
@@ -732,19 +741,34 @@ public struct SnapshotAssembler: Sendable {
     }
 
     func terminal(in frame: DaemonEventFrame, for streamID: String?) -> Terminal? {
-        guard attachData != nil || Self.canBuffer(frame, for: requestedSessionId),
-              Self.accepts(frame.snapshotId, streamID: streamID) else { return nil }
+        // The same acceptance rule as `ingest`, so the trace agrees with the
+        // assembler's verdict at any delivery timing.
+        guard Self.accepts(frame.snapshotId, streamID: streamID),
+            streamID != nil || Self.matchesRequestedSession(frame, for: requestedSessionId)
+        else { return nil }
         return Terminal(rawValue: frame.type)
     }
 
     private mutating func ingest(_ frame: DaemonEventFrame) {
-        guard Self.accepts(frame.snapshotId, streamID: expectedSnapshotId) else { return }
+        guard Self.accepts(frame.snapshotId, streamID: expectedSnapshotId),
+            expectedSnapshotId != nil || Self.matchesRequestedSession(frame, for: requestedSessionId)
+        else { return }
         if endFrame == nil {
             proofFrames.append(frame)
         }
         switch Terminal(rawValue: frame.type) {
         case .end:
+            // Completeness is decided once, at the first end frame of a
+            // named chunk stream: a late chunk still updates the assembled
+            // display, and a second end frame must not re-run the checks
+            // over the extended set. Inline snapshots have no chunk stream
+            // to validate.
+            let isFirstEnd = endFrame == nil
             endFrame = frame
+            if isFirstEnd, expectedSnapshotId != nil, failureReason == nil,
+                let reason = incompleteChunkStreamReason() {
+                failureReason = reason
+            }
             return
         case .failed:
             failureReason = frame.value["error"]?.stringValue ?? "snapshot transfer failed"
@@ -759,13 +783,43 @@ public struct SnapshotAssembler: Sendable {
         case "session_snapshot_chunk":
             let messages = frame.value["messages"]?.arrayValue ?? []
             if let rawIndex = frame.value["index"]?.intValue {
-                chunksByIndex[Int(rawIndex)] = messages
+                let index = Int(rawIndex)
+                if chunksByIndex[index] != nil {
+                    repeatedChunkIndexes.insert(index)
+                }
+                chunksByIndex[index] = messages
             } else {
                 unindexedChunks.append(messages)
             }
         default:
             break
         }
+    }
+
+    /// Completeness of the accepted chunk stream, decided once when the end
+    /// frame arrives (issue #325): a chunk index delivered more than once, an
+    /// index run that is not the contiguous 0-based sequence, or an advertised
+    /// `chunkCount` that disagrees with the chunks delivered fails the attach,
+    /// so a stream that fails these checks is never installed. A stream that
+    /// carries neither chunk indexes nor an advertised count (older daemons)
+    /// has nothing to validate against and passes.
+    private func incompleteChunkStreamReason() -> String? {
+        if let repeated = repeatedChunkIndexes.sorted().first {
+            return "snapshot chunk index \(repeated) was delivered more than once"
+        }
+        let indexes = chunksByIndex.keys.sorted()
+        if !indexes.isEmpty {
+            for (offset, index) in indexes.enumerated() where index != offset {
+                return index > offset
+                    ? "snapshot stream is missing chunk index \(offset)"
+                    : "snapshot stream has unexpected chunk index \(index)"
+            }
+        }
+        if let advertised = endFrame?.value["chunkCount"]?.intValue,
+            advertised != Int64(indexes.count + unindexedChunks.count) {
+            return "snapshot stream advertised \(advertised) chunks but delivered \(indexes.count + unindexedChunks.count)"
+        }
+        return nil
     }
 
     /// The proof is computed at completion, from the raw request and wire

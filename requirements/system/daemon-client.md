@@ -136,13 +136,29 @@ current viewed attach target and cleared on its teardown or change.
   keep their own rules. Callbacks from a superseded child subscription cannot change the viewed
   child after replacement starts.
 
+### Snapshot stream completeness
+
+- Before a chunked attach snapshot is accepted, the assembler validates it against the stream
+  metadata: a chunk index delivered more than once, an index run that is not the contiguous
+  0-based sequence, or an advertised `chunkCount` that disagrees with the chunks delivered, fails
+  the attach as a snapshot failure. The verdict is decided once, at the first end frame of the
+  stream. A stream that fails these checks is never installed; the
+  normal attach retry path re-requests a fresh full snapshot. Losses the checks cannot see (an
+  indexed stream whose last chunk is lost with no advertised count, a chunk with no messages
+  array, unindexed duplicates without a count) still pass; the full-snapshot proof records them
+  as not proven.
+- A stream that carries neither chunk indexes nor an advertised `chunkCount` (older daemons) has
+  nothing to validate against and is accepted as before. Inline (non-chunked) snapshots are not
+  affected.
+
 ### Full-snapshot proof
 
 - The snapshot assembler records whether an attach snapshot is provably a complete full snapshot of
   the attached root session, decided only from raw wire facts — the request, the attach response,
   and the accepted stream frames up to the end frame — never from assembled display fields.
 - A missing or unprovable field only means not proven; display and behaviour never change, and
-  nothing visible depends on the proof yet.
+  nothing visible depends on the proof yet. An incomplete chunk stream is the one exception: it
+  fails the attach before a proof verdict exists (see Snapshot stream completeness).
 
 ### Attach retries after failure
 

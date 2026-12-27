@@ -189,11 +189,9 @@ private enum SnapshotBreak: String, CaseIterable {
     case duplicateBegin
     case chunkBeforeBegin
     case beginPurposeReplay
-    case overwrittenChunkIndex
     case chunkMessagesAbsent
     case dataMessageCountWrong
     case beginMessageCountWrong
-    case endChunkCountWrong
     case beginCursorMissing
     case endLastEventSequenceMissing
     case cursorGenerationMismatch
@@ -245,16 +243,12 @@ private enum SnapshotBreak: String, CaseIterable {
             ]
         case .beginPurposeReplay:
             script.frameLines[0] = ProofRig.beginLine(purpose: "replay")
-        case .overwrittenChunkIndex:
-            script.frameLines[2] = ProofRig.chunkLine(position: 1, indexText: "0")
         case .chunkMessagesAbsent:
             script.frameLines[2] = ProofRig.chunkLine(position: 1, includeMessages: false)
         case .dataMessageCountWrong:
             script.responseData = ProofRig.responseData(messageCountText: "3")
         case .beginMessageCountWrong:
             script.frameLines[0] = ProofRig.beginLine(messageCountText: "3")
-        case .endChunkCountWrong:
-            script.frameLines[3] = ProofRig.endLine(chunkCountText: "3")
         case .beginCursorMissing:
             script.frameLines[0] = ProofRig.beginLine(
                 snapshot: ProofRig.headerText(cursor: nil)
@@ -342,6 +336,77 @@ private func fullSnapshotProofFailsWhenExactlyOneConditionBreaks(_ snapshotBreak
     #expect(snapshot.proof?.proven == false, "\(snapshotBreak.rawValue) must not be proven")
 }
 
+/// Incomplete chunk streams (issue #325) never reach a proof verdict: the
+/// assembler fails the attach outright, so a truncated transcript cannot be
+/// installed as a displayable, unproven snapshot.
+private enum SnapshotIncomplete: String, CaseIterable {
+    case duplicateChunkIndex
+    case missingChunkIndex
+    case negativeChunkIndex
+    case endChunkCountWrong
+
+    var script: ProofScript {
+        var script = ProofRig.script()
+        switch self {
+        case .duplicateChunkIndex:
+            // The third frame reuses index 0; the delivered set still looks
+            // contiguous, so only the recorded repeat catches it.
+            script.frameLines[2] = ProofRig.chunkLine(position: 1, indexText: "0")
+        case .missingChunkIndex:
+            script.frameLines[2] = ProofRig.chunkLine(position: 1, indexText: "2")
+        case .negativeChunkIndex:
+            script.frameLines[2] = ProofRig.chunkLine(position: 1, indexText: "-1")
+        case .endChunkCountWrong:
+            script.frameLines[3] = ProofRig.endLine(chunkCountText: "3")
+        }
+        return script
+    }
+}
+
+@Test(arguments: SnapshotIncomplete.allCases)
+private func snapshotCompletenessFailsIncompleteChunkStreams(_ incomplete: SnapshotIncomplete) async {
+    do {
+        _ = try await attachOverSocket(incomplete.script)
+        Issue.record("\(incomplete.rawValue) must fail the attach")
+    } catch let DaemonClient.ClientError.snapshotFailed(reason) {
+        #expect(!reason.isEmpty)
+    } catch {
+        Issue.record("\(incomplete.rawValue) failed with an unexpected error: \(error)")
+    }
+}
+
+@Test func snapshotCompletenessIsTimingIndependentForForeignSessionChunks() async throws {
+    // The same bytes must give the same verdict whether the reader buffers
+    // them before the attach response or delivers them after it: once the
+    // response names the stream, frames are matched by snapshot id, never
+    // dropped by session id first (a daemon stamps frames with the worker's
+    // resolved id, which may differ from the requested one).
+    let frames = [
+        ProofRig.beginLine(),
+        ProofRig.chunkLine(position: 0),
+        ProofRig.chunkLine(position: 1, activeID: "other-root"),
+        ProofRig.endLine(),
+    ]
+    for buffered in [false, true] {
+        let server = try ScriptedSnapshotDaemon(
+            linesBeforeResponse: buffered ? frames : [],
+            responseData: ProofRig.responseData(),
+            linesAfterResponse: buffered ? [] : frames
+        )
+        defer { server.stop() }
+        let client = DaemonClient(socketPath: server.socketPath, clientId: "proof-test")
+        defer { client.disconnect() }
+        try client.connect(timeout: 5)
+        let snapshot = try await client.attach(
+            activeSessionId: ProofRig.liveID,
+            durableSessionId: ProofRig.durableID,
+            timeout: 5
+        )
+        #expect(snapshot.messages.count == 2, buffered ? "buffered delivery" : "direct delivery")
+        #expect(snapshot.proof?.proven == false, buffered ? "buffered delivery" : "direct delivery")
+    }
+}
+
 @Test func fullSnapshotProofProvesRootWithParentSessionPath() async throws {
     var script = ProofRig.script()
     script.frameLines[0] = ProofRig.beginLine(
@@ -403,7 +468,7 @@ private enum IntegerTarget: String {
     var rejectedForms: [(String)] {
         switch self {
         case .dataMessageCount: return ["2.5", "\"2\"", "true", "null", "-2", "2e30"]
-        case .chunkIndex: return ["0.5", "\"0\"", "true", "null", "-1", "1e30"]
+        case .chunkIndex: return ["0.5", "\"0\"", "true", "null", "1e30"]
         case .cursorSequence: return ["5.5", "\"5\"", "true", "null", "-5", "5e30"]
         }
     }
