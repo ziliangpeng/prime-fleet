@@ -313,8 +313,7 @@ import Testing
         let newSession = NewSessionFlow()
         let quickSearch = QuickSearchFlow()
         let gate = MainWindowShortcutGate(viewModel: viewModel, newSessionFlow: newSession,
-                                          rebirthDialog: RebirthDialog(), stateRecoveryAlert: StateRecoveryAlert(),
-                                          voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert())
+                                          rebirthDialog: RebirthDialog(), recoveryAlerts: RecoveryAlerts())
         let counters = MenuActionCounters()
         let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: quickSearch,
                                          quickCreate: { _ in counters.quickCreates += 1 },
