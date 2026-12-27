@@ -65,7 +65,8 @@ final class AppRuntime {
     }
     var menuActions: MainWindowMenuActions {
         MainWindowMenuActions(shortcutGate: shortcutGate, quickSearchFlow: quickSearchFlow,
-                              quickCreate: newSessionFlow.quickCreate(viewModel:))
+                              quickCreate: newSessionFlow.quickCreate(viewModel:),
+                              quoteSelection: quoteSelectedTranscriptText(on:))
     }
     /// Tracks the Command modifier for the sidebar's Cmd+1…9 badges. Owned
     /// here for the whole app lifetime, so the monitor is installed once,
@@ -239,9 +240,8 @@ final class AppRuntime {
         )
     }
 
-    func quoteSelectedTranscriptText() {
-        guard !rebirthDialog.blocksMainWindow,
-            let viewModel, viewModel.selectedEntry != nil, !viewModel.isViewingSubagentChild,
+    private func quoteSelectedTranscriptText(on viewModel: FleetViewModel) {
+        guard viewModel.selectedEntry != nil, !viewModel.isViewingSubagentChild,
             let window = NSApp.keyWindow,
             let text = TranscriptSelectionQuoter.explicitSelection(in: window)
         else { return }
@@ -344,11 +344,10 @@ struct PrimeFleetApp: App {
             // Session.
             CommandGroup(replacing: .newItem) {}
             CommandGroup(replacing: .saveItem) {
-                VoiceToggleMenuItem(viewModel: runtime.viewModel, shortcutGate: runtime.shortcutGate)
+                VoiceToggleMenuItem(menuActions: runtime.menuActions)
             }
             CommandGroup(after: .pasteboard) {
-                QuoteSelectionMenuItem(runtime: runtime)
-                    .disabled(runtime.rebirthDialog.blocksMainWindow)
+                QuoteSelectionMenuItem(menuActions: runtime.menuActions)
             }
             SidebarCommands(menuActions: runtime.menuActions)
             ViewCommands(menuActions: runtime.menuActions)
@@ -414,8 +413,8 @@ private struct SideQuestionMenuItem: View {
 }
 
 private struct VoiceToggleMenuItem: View {
-    let viewModel: FleetViewModel?
-    let shortcutGate: MainWindowShortcutGate
+    let menuActions: MainWindowMenuActions
+    private var viewModel: FleetViewModel? { menuActions.shortcutGate.viewModel }
 
     private var title: String {
         if case .recording? = viewModel?.voiceInputState {
@@ -429,24 +428,23 @@ private struct VoiceToggleMenuItem: View {
 
     var body: some View {
         Button(title) {
-            guard shortcutGate.state.allowsShortcuts else { return }
-            Task {
-                guard shortcutGate.state.allowsShortcuts else { return }
-                await viewModel?.toggleVoiceRecording()
-            }
+            menuActions.perform(.toggleVoice)
         }
         .keyboardShortcut("s", modifiers: .command)
-        .disabled(shortcutGate.isAppDialogBlocking || !(viewModel?.canToggleVoiceRecording ?? false))
+        .disabled(!(viewModel?.canToggleVoiceRecording ?? false))
     }
 }
 
 private struct QuoteSelectionMenuItem: View {
-    let runtime: AppRuntime
+    let menuActions: MainWindowMenuActions
 
     var body: some View {
-        Button("Quote Selection", action: runtime.quoteSelectedTranscriptText)
-            .keyboardShortcut(TranscriptSelectionQuoter.shortcut, modifiers: .command)
-            .disabled(runtime.viewModel?.selectedEntry == nil || runtime.viewModel?.isViewingSubagentChild == true)
+        let viewModel = menuActions.shortcutGate.viewModel
+        Button("Quote Selection") {
+            menuActions.perform(.quoteSelection)
+        }
+        .keyboardShortcut(TranscriptSelectionQuoter.shortcut, modifiers: .command)
+        .disabled(viewModel?.selectedEntry == nil || viewModel?.isViewingSubagentChild == true)
     }
 }
 
@@ -519,11 +517,9 @@ private struct SidebarMenuItems: View {
         // Find item that could claim Cmd+E, verified with an in-process
         // event probe.
         Button("Switch List") {
-            guard shortcutGate.state.allowsShortcuts else { return }
-            viewModel?.toggleVisibleList()
+            menuActions.perform(.switchList)
         }
         .keyboardShortcut("e", modifiers: .command)
-        .disabled(shortcutGate.isAppDialogBlocking)
 
         // Issue #272: Cmd+Shift+E cycles the tabs in reverse (B → C → L → S → B).
         // The keyboard event is owned by ListToggleKeyMonitor (exact modifier
