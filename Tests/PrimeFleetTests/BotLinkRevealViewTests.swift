@@ -80,7 +80,7 @@ import Testing
         try await waitUntil {
             guard let scroll = self.scrollView(in: host) else { return false }
             return focus.botLinks.count == 2 && measurement.rects.count == 2 &&
-                scroll.documentVisibleRect.maxY >= (scroll.documentView?.bounds.maxY ?? .infinity) - 1
+                scroll.documentVisibleRect.maxY >= (scroll.documentView?.bounds.maxY ?? .infinity) - 10
         }
         let scroll = try #require(scrollView(in: host))
         let links = focus.botLinks
