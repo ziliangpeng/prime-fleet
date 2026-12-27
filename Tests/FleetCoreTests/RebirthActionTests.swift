@@ -2602,10 +2602,8 @@ private func waitUntil(
 }
 
 @MainActor
-func waitForAttachmentFixture(_ predicate: () -> Bool) async throws {
-    let deadline = ContinuousClock.now + .seconds(3)
-    while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
-    try #require(predicate())
+func waitForAttachmentFixture(_ predicate: @MainActor () -> Bool) async throws {
+    try await waitUntil(predicate)
 }
 
 // BTW has no conversation cursor. The MainActor cannot read the delivery

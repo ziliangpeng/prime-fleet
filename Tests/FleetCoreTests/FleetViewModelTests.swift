@@ -1501,7 +1501,8 @@ func rootReconnectReplacesUnfinishedTextAndOnlyAnAssistantEndLinksIt(endArrives:
     let reconnectedBusy = await waitUntil {
         attacher.calls().count == 3 && vm.connectionState == .attached && vm.conversation.isWorking
     }
-    #expect(reconnectedBusy)
+    #expect(reconnectedBusy, "Attach calls: \(attacher.calls().count), state: \(vm.connectionState), busy: \(vm.conversation.isWorking)")
+    guard attacher.calls().count > 2 else { return }
     #expect(attacher.calls()[2].resumeCursor == nil)
 
     // A truly empty full snapshot clears the view.
