@@ -342,6 +342,41 @@ import Testing
         try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 51 }
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func generationRingCapsAtFourAndAnEvictedGenerationBecomesUnknown() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        // Commit g1, then g2…g5 through held reconnects: the ring keeps the
+        // last four committed generations (g2–g5) and evicts g1.
+        await rig.attacher.setSnapshotCursor(generation: "g1", sequence: 10)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        try await waitForRebirthState { rig.vm.conversation.lastEventGeneration == "g1" }
+        // Plain reconnects commit one generation each (the cursor is set
+        // before the drop, so the fresh attach always carries it).
+        var sequence: UInt64 = 10
+        for generation in ["g2", "g3", "g4", "g5"] {
+            sequence += 10
+            await rig.attacher.setSnapshotCursor(generation: generation, sequence: sequence)
+            await rig.attacher.disconnect()
+            await rig.waitForAttachment()
+            try await waitForRebirthState { rig.vm.conversation.lastEventGeneration == generation }
+        }
+
+        // A frame of the evicted g1 is unknown, not ignored: one fresh full
+        // attach starts (had g1 stayed in the ring, nothing would attach).
+        let attachesBefore = await rig.attacher.attachCount
+        await rig.attacher.holdNextAttach()
+        _ = await rig.attacher.push("agent_start", activeID: "live-alpha", details: [:],
+                                    cursorGeneration: "g1", sequence: 99)
+        await rig.attacher.heldAttachArrived.wait()
+        #expect(await rig.attacher.attachCount == attachesBefore + 1)
+        await rig.attacher.setSnapshotCursor(generation: "g6", sequence: 100)
+        await rig.attacher.releaseHeldAttach.open()
+        await rig.waitForAttachment()
+        try await waitForRebirthState { rig.vm.conversation.lastEventGeneration == "g6" }
+    }
+
     enum UnverifiedAttach: CaseIterable, Sendable {
         case emptyData, mismatchingID, missingID, missingActivity, unknownActivity, wrongStateID, missingInstance
 

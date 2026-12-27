@@ -79,8 +79,7 @@ and polite detach.
 ### Root attach and reconnect
 
 - The root never sends a resume cursor: every root attach (selection, retry, reconnect, wake)
-  requests a fresh full snapshot. A viewed child keeps sending its last event cursor
-  ([subagents](subagents.md)).
+  requests a fresh full snapshot. A viewed child keeps sending its last event cursor.
 - Every root attach captures the row's durable session ID before the request, and the durable ID is
   never taken from the response.
 - One shared commit step installs every accepted attach result in a single main-actor turn
@@ -100,7 +99,7 @@ One check runs before every other use of a `session_event` frame for the attache
 | Snapshot generation, sequence above the watermark | Use once |
 | Sequence at or below the watermark | Ignore |
 | Generation of an earlier attachment of this live ID (the last 4 committed generations are kept; a snapshot without a generation, or leaving the row, clears them) | Ignore outright (no watermark move, no side effects) |
-| Unknown generation | Do not use; start one immediate fresh full attach through the reconnect path |
+| Unknown generation | Do not use; start one immediate fresh full attach through the reconnect path (relative to a committed generation) |
 
 - An unknown cursor generation means the worker was replaced: it is treated like a drop, not a
   failure — the current handle detaches once, the transcript stays visible, and one immediate

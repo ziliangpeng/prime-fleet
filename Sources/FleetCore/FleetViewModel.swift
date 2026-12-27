@@ -531,6 +531,10 @@ public final class FleetViewModel {
     /// ignored outright; a generation outside the ring is a worker
     /// replacement.
     @ObservationIgnored private var rootGenerationRing: [String] = []
+    /// The attach generation a worker-replacement reconnect was scheduled
+    /// for (#331): redelivered unknown-generation frames during the detach
+    /// window must not restart the pending replacement.
+    @ObservationIgnored private var workerReplacementScheduledGeneration: UInt64?
 
     private var refresher: RosterRefresher?
     /// Debounced streaming-render flush (issue #71): one scheduled task while
@@ -5940,6 +5944,8 @@ public final class FleetViewModel {
         attachmentChanged()
         attachGeneration += 1
         let generation = attachGeneration
+        // Any new attach supersedes a pending worker replacement.
+        workerReplacementScheduledGeneration = nil
         attachTask?.cancel()
 
         if !isReconnect {
@@ -5987,7 +5993,6 @@ public final class FleetViewModel {
                     request: request,
                     result: result,
                     generation: generation,
-                    isReconnect: isReconnect,
                     trace: trace,
                     selection: selection,
                     refreshContextOnAttach: refreshContextOnAttach,
@@ -6024,7 +6029,6 @@ public final class FleetViewModel {
         request: AttachRequest,
         result: AttachResult,
         generation: UInt64,
-        isReconnect: Bool,
         trace: AttachTrace?,
         selection: SelectionTiming?,
         refreshContextOnAttach: Bool,
@@ -6045,15 +6049,17 @@ public final class FleetViewModel {
         let replacedHandle = activeHandle
         activeHandle = result.handle
         rootFrameCoalescer = eventCoalescer
-        // A reconnect installs through the replacement planner (identical
-        // keeps the published revision, append/diverged bump it; an empty
-        // full snapshot clears the view); a first attach loads. The new
-        // snapshot's header decides the working state (#331).
-        if isReconnect {
-            conversation.replace(snapshot: result.snapshot)
-        } else {
-            conversation.load(snapshot: result.snapshot)
-        }
+        workerReplacementScheduledGeneration = nil
+        // Every root install goes through the replacement planner: identical
+        // content keeps the published revision, append/diverged bump it, an
+        // unprovable shared row raises the row epoch (so expanded state and
+        // the quote pill cannot move to another row), and an empty full
+        // snapshot clears the view. Reconnect retries, re-selection in the
+        // error state and wake can all install over an already-loaded
+        // transcript, and over a fresh model the planner degenerates to a
+        // first install. The new snapshot's header decides the working
+        // state (#331).
+        conversation.replace(snapshot: result.snapshot)
         Self.commitGenerationRing(&rootGenerationRing, snapshot: result.snapshot)
         // Children that finished before this attach left their
         // terminal notices in the history: harvest their answer
@@ -6477,6 +6483,11 @@ public final class FleetViewModel {
     /// enters the normal error/backoff path, so there is no retry storm.
     private func scheduleWorkerReplacementReconnect(generation: UInt64, target: AttachTarget) {
         guard attachGeneration == generation, currentTarget == target else { return }
+        // A redelivered unknown-generation frame during the detach window
+        // still passes the generation guard (a new attach bumps it only once
+        // the replacement starts): schedule once per attach generation.
+        if workerReplacementScheduledGeneration == generation { return }
+        workerReplacementScheduledGeneration = generation
         let handle = activeHandle
         activeHandle = nil
         stopTracingAttachment()
@@ -6644,6 +6655,7 @@ public final class FleetViewModel {
         attachedStatus = nil
         reconnectAttempts = 0
         rootGenerationRing = []
+        workerReplacementScheduledGeneration = nil
         let handle = activeHandle
         activeHandle = nil
         if let handle {
@@ -6693,6 +6705,8 @@ public final class FleetViewModel {
         let selection = selectionTiming
         attachGeneration += 1
         let generation = attachGeneration
+        // Any new attach supersedes a pending worker replacement.
+        workerReplacementScheduledGeneration = nil
         connectionState = .attaching
 
         // Issue #71: batched main-actor hops, like the root attachment.
@@ -6724,7 +6738,6 @@ public final class FleetViewModel {
                 request: request,
                 result: result,
                 generation: generation,
-                isReconnect: false,
                 trace: trace,
                 selection: selection,
                 refreshContextOnAttach: true,

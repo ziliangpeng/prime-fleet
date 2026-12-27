@@ -1853,6 +1853,99 @@ private final class MutableClock: @unchecked Sendable {
     }
 }
 
+@Test @MainActor func retryAfterFailedReconnectReplacesLoadedTranscript() async throws {
+    // A failed attach lands in the error state with the transcript still
+    // loaded; the next retry installs over that transcript without the
+    // reconnect flag, so the install must still go through the replacement
+    // planner (#331 review): a diverged snapshot with an unprovable shared
+    // row raises the row epoch, and a shorter snapshot installs fewer items.
+    let dir = makeTempDir("pf-retry-replace")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name": "bot-alpha", "sessionId": "fake-alpha", "status": "active"}"#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-alpha", sessionId: "fake-alpha", activity: "idle", hasLiveWorker: true),
+    ])
+    func user(_ text: String) -> JSONValue {
+        .object(["role": .string("user"), "content": .string(text)])
+    }
+    func assistant(_ text: String) -> JSONValue {
+        .object(["role": .string("assistant"), "content": .string(text)])
+    }
+    let attacher = FakeSessionAttacher(snapshots: [
+        "fake-alpha": fakeSnapshot(
+            sessionId: "fake-alpha",
+            messages: [user("One"), assistant("Two")],
+            sequence: 5
+        ),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        reconnectDelay: 0.02
+    )
+    defer { vm.stop() }
+
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached })
+    #expect(vm.conversation.items.count == 2)
+    let epochAfterFirstInstall = vm.conversation.transcriptEpoch
+
+    // The retry of a failed attach fails too: the row lands in the error
+    // state while the loaded transcript stays visible.
+    struct DaemonDown: Error {}
+    attacher.setFailure(DaemonDown())
+    vm.retryAttach()
+    try #require(await waitUntil {
+        if case .error = vm.connectionState { return true }
+        return false
+    })
+    #expect(vm.conversation.items.count == 2)
+
+    // The next retry is not a reconnect install, yet it goes through the
+    // planner: the shared first row changed under the same generated id, so
+    // the row epoch rises (expanded state and the quote pill rebind).
+    attacher.setFailure(nil)
+    attacher.setSnapshot(
+        fakeSnapshot(
+            sessionId: "fake-alpha",
+            messages: [user("One edited"), assistant("Two")],
+            sequence: 5
+        ),
+        for: "fake-alpha"
+    )
+    vm.retryAttach()
+    try #require(await waitUntil {
+        vm.connectionState == .attached && vm.conversation.items.count == 2
+    })
+    #expect(vm.conversation.transcriptEpoch == epochAfterFirstInstall + 1)
+    // The session's first user row collapses into the start-prompt item.
+    switch vm.conversation.items.first {
+    case let .startPrompt(first), let .user(first):
+        #expect(first.text == "One edited")
+    default:
+        Issue.record("expected the edited user row first")
+    }
+
+    // A shorter (non-empty shrink) snapshot installs fewer items.
+    attacher.setSnapshot(
+        fakeSnapshot(
+            sessionId: "fake-alpha",
+            messages: [assistant("Two")],
+            sequence: 6
+        ),
+        for: "fake-alpha"
+    )
+    vm.retryAttach()
+    try #require(await waitUntil {
+        vm.connectionState == .attached && vm.conversation.items.count == 1
+    })
+    if case let .assistant(only) = vm.conversation.items.first {
+        #expect(only.text == "Two")
+    } else {
+        Issue.record("expected the kept assistant row only")
+    }
+}
+
 @Test @MainActor func rootAttachCarriesTheRowsCapturedDurableId() async throws {
     let dir = makeTempDir("pf-durable-capture")
     let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name": "bot-unused", "sessionId": "fake-unused", "status": "retired"}"#)
