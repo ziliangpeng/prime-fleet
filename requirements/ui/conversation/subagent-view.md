@@ -28,7 +28,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
 |  Live read-only transcript   OR   Summary page (unloaded)    |  Body
 |                                                              |
 +--------------------------------------------------------------+
-| Read-only — talk to the parent                      [⑂ N]   |  Read-only footer
+| Read-only — talk to the parent    [model] [ctx] [⑂ N] [⏱ N] |  Read-only footer
 +--------------------------------------------------------------+
 ```
 

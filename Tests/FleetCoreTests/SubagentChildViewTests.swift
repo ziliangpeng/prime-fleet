@@ -2576,6 +2576,86 @@ private final class GatedHeartbeatController: SessionStatusController, @unchecke
 }
 
 
+// MARK: - heartbeats_changed forwards to the viewed child (issue #464)
+
+@Test @MainActor func heartbeatsChangedBroadcastRefreshesTheViewedChildsHeartbeatReadout() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let status = GatedHeartbeatController()
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, statusController: status)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    // The root's own proactive fetch parks first (issue #111); release it so
+    // the parked requests below are the child view's.
+    status.resume(sessionID: "root-1", jobs: [])
+
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { status.parkedRequests.contains { $0.sessionID == "sub-1" } })
+    status.resume(sessionID: "sub-1", jobs: [HeartbeatJob(label: "old", scheduleExpression: "*/5 * * * *")])
+    try #require(await waitUntil { vm.childHeartbeatJobs.map(\.label) == ["old"] })
+    let rootHandle = try #require(attacher.latestHandle(for: "root-1"))
+
+    // A bare heartbeats_changed broadcast — the daemon's shape, no session
+    // id — refetches the viewed child's readout while the child view stays
+    // open (issue #464), and the response lands on the same child.
+    rootHandle.push(DaemonEventFrame(
+        type: "heartbeats_changed",
+        value: .object(["type": .string("heartbeats_changed")])
+    ))
+    try #require(await waitUntil { status.parkedRequests.contains { $0.sessionID == "sub-1" } })
+    status.resume(sessionID: "sub-1", jobs: [HeartbeatJob(label: "fresh", scheduleExpression: "*/5 * * * *")])
+    try #require(await waitUntil { vm.childHeartbeatJobs.map(\.label) == ["fresh"] })
+
+    // A frame that names another session does not refetch the viewed child.
+    // (The root's own refetch still runs: the selected entry is online.)
+    rootHandle.push(DaemonEventFrame(
+        type: "heartbeats_changed",
+        value: .object([
+            "type": .string("heartbeats_changed"),
+            "activeSessionId": .string("sub-1-1"),
+        ])
+    ))
+    try #require(await waitUntil { status.parkedRequests.contains { $0.sessionID == "root-1" } })
+    status.resume(sessionID: "root-1", jobs: [])
+    try await Task.sleep(nanoseconds: 200_000_000)
+    #expect(!status.parkedRequests.contains { $0.sessionID == "sub-1" })
+    #expect(vm.childHeartbeatJobs.map(\.label) == ["fresh"])
+
+    // A frame that names the viewed child's session does refetch it.
+    rootHandle.push(DaemonEventFrame(
+        type: "heartbeats_changed",
+        value: .object([
+            "type": .string("heartbeats_changed"),
+            "activeSessionId": .string("sub-1"),
+        ])
+    ))
+    try #require(await waitUntil { status.parkedRequests.contains { $0.sessionID == "sub-1" } })
+    status.resume(sessionID: "sub-1", jobs: [HeartbeatJob(label: "named", scheduleExpression: "*/5 * * * *")])
+    try #require(await waitUntil { vm.childHeartbeatJobs.map(\.label) == ["named"] })
+
+    // With no child viewed, the same broadcast fetches nothing for a child
+    // and the readout stays cleared.
+    vm.selectSubagentNode(nil)
+    #expect(await waitUntil { vm.childHeartbeatJobs.isEmpty })
+    rootHandle.push(DaemonEventFrame(
+        type: "heartbeats_changed",
+        value: .object(["type": .string("heartbeats_changed")])
+    ))
+    try #require(await waitUntil { status.parkedRequests.contains { $0.sessionID == "root-1" } })
+    status.resume(sessionID: "root-1", jobs: [])
+    try await Task.sleep(nanoseconds: 200_000_000)
+    #expect(!status.parkedRequests.contains { $0.sessionID == "sub-1" })
+    #expect(vm.childHeartbeatJobs.isEmpty)
+    status.resumeAll([])
+}
+
 // MARK: - Shared flush task survives child teardown (#460)
 
 private func streamingDeltaEvent(_ text: String) -> JSONValue {
