@@ -6825,8 +6825,14 @@ public final class FleetViewModel {
         attachTask?.cancel()
         attachTask = nil
         if !rebirthEnabled { contextStatsRefreshTask?.cancel() }
-        streamingRenderFlushTask?.cancel()
-        streamingRenderFlushTask = nil
+        // The shared flush task is deliberately NOT cancelled here (#487,
+        // like the child teardown in #460): its body swallows cancellation
+        // and self-clears, so cancelling it only fires the flush early and
+        // can clobber a newer task's reference — breaking the one-pending-
+        // task invariant of the streaming render throttle (issue #71). A
+        // reset conversation has nothing pending left to flush; a kept one
+        // (stop, reconnect) is flushed on its own schedule — on the quit
+        // path the process exits first, which is harmless.
         stopTracingAttachment()
         currentTarget = nil
         reconnectAttempts = 0
