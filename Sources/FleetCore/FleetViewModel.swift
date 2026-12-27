@@ -3931,6 +3931,14 @@ public final class FleetViewModel {
         return true
     }
 
+    /// Re-issue a still-pending composer focus request (issue #448): the
+    /// quick-search overlay suppressed its consumption; once the overlay has
+    /// closed, bump the token so the composer claims focus exactly once.
+    public func reissuePendingInputFocus() {
+        guard pendingInputFocusRequestID != nil else { return }
+        inputFocusRequestID &+= 1
+    }
+
     /// The ⏱ popover opened/closed. Opening fetches the session's heartbeats
     /// (refreshing `runCount`/`nextRunAt`/`lastRunAt`); while open, a
     /// `heartbeats_changed` broadcast refetches them (#38).

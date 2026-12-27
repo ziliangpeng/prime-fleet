@@ -477,6 +477,53 @@ private func makeViewModel(
     #expect(vm.createSessionError == nil)
 }
 
+@Test @MainActor func reissuePendingInputFocusIsANoOpWithNothingPending() {
+    let dir = makeTempDir()
+    let lister = FakeLister(sessions: [])
+    let attacher = FakeAttacher()
+    let creator = FakeCreator()
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+
+    vm.reissuePendingInputFocus()
+    #expect(vm.inputFocusRequestID == 0)
+
+    vm.requestInputFocus()
+    #expect(vm.consumeInputFocusRequest(1))
+    #expect(vm.pendingInputFocusRequestID == nil)
+    vm.reissuePendingInputFocus()
+    #expect(vm.inputFocusRequestID == 1)
+}
+
+@Test @MainActor func reissuedPendingFocusTokenIsConsumableExactlyOnce() async throws {
+    let dir = makeTempDir()
+    let lister = FakeLister(sessions: [])
+    let attacher = FakeAttacher(snapshots: ["new-live-1": fakeSnapshot(sessionId: "new-live-1")])
+    let creator = FakeCreator()
+    creator.setDelay(nanoseconds: 0) { created in
+        lister.setSessions([
+            listRow(created.activeSessionId, durableId: created.sessionId, lifecycle: "draft"),
+        ])
+    }
+
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, creator: creator)
+    await vm.refreshNow()
+
+    let ok = await vm.createSession(cwd: "/tmp/pf-demo-work", modelSpec: "acme/model-x")
+    #expect(ok)
+    #expect(vm.inputFocusRequestID == 1)
+    #expect(vm.pendingInputFocusRequestID == 1)
+
+    vm.reissuePendingInputFocus()
+    #expect(vm.inputFocusRequestID == 2)
+    #expect(vm.pendingInputFocusRequestID == 2)
+    #expect(vm.consumeInputFocusRequest(2) == true)
+    #expect(vm.consumeInputFocusRequest(2) == false)
+    #expect(vm.pendingInputFocusRequestID == nil)
+
+    vm.reissuePendingInputFocus()
+    #expect(vm.inputFocusRequestID == 2)
+}
+
 @Test @MainActor func createSessionIgnoresDoubleSubmitAndCreatesOnce() async throws {
     let dir = makeTempDir()
     let lister = FakeLister(sessions: [])
