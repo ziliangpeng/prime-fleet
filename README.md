@@ -73,6 +73,22 @@ then restore the pre-deploy copy over `index.json`. Leave the WAV files in place
 older index also restores its pending statuses and omits metadata created after the backup. Check
 what was already sent before sending any clips that reappear as unsent.
 
+Builds with corrupt-index recovery handle an unreadable `index.json`
+differently: a byte-exact copy is kept beside it in the [configured voice
+clips directory](requirements/system/voice.md#configuration-and-storage) as
+`index.json.corrupt-<digest>`, and saving a new recording starts a fresh
+index. When saved clips disappear and such a backup has appeared, the index
+could not be read, not necessarily that it was damaged. To attempt a repair: quit the app, copy
+the current `index.json` aside, repair a *copy* of the matching
+`index.json.corrupt-<digest>` file (editing it in place breaks the digest
+check), and put the repaired copy at `index.json`, leaving the WAV files in
+place. Clips recorded after the recovery are absent from the restored index
+unless merged by hand. Check what was already sent before sending any clips
+that reappear as unsent. An empty or badly truncated backup cannot be
+repaired; the practical fallback is the `index.json.deploy-backup` from the
+last deploy (copy it aside before each deploy). The rule itself is owned by
+[Voice](requirements/system/voice.md#5-edge-cases-and-invariants).
+
 ## Optional app metrics
 
 Prime Fleet does not export metrics by default. To send aggregate daemon RPC timings and sidebar

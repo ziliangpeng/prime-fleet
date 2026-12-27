@@ -18,9 +18,11 @@ struct MainWindowShortcutGate {
     let newSessionFlow: NewSessionFlow
     let rebirthDialog: RebirthDialog
     let stateRecoveryAlert: StateRecoveryAlert
+    let voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert
 
     var isAppDialogBlocking: Bool {
         rebirthDialog.blocksMainWindow || newSessionFlow.isPresented || stateRecoveryAlert.recovery != nil
+            || voiceIndexRecoveryAlert.recovery != nil
             || viewModel?.pendingRetireBot != nil || viewModel?.pendingModelSwitch != nil
     }
 

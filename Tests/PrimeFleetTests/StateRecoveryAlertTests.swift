@@ -38,7 +38,11 @@ import Testing
     defer { demo.stop() }
     let alert = StateRecoveryAlert()
 
-    let viewModel = AppRuntime.makeStartupViewModel(for: .demo(demo), stateRecoveryAlert: alert)
+    let viewModel = AppRuntime.makeStartupViewModel(
+        for: .demo(demo),
+        stateRecoveryAlert: alert,
+        voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert()
+    )
 
     #expect(viewModel.visibleList == .bots)
     let recovery = try #require(await startupRecovery(in: alert))
@@ -107,7 +111,8 @@ private func makeProductionViewModel(in directory: URL, stateURL: URL, alert: St
             cliPath: directory.appendingPathComponent("fake-prime-agent").path,
             userDefaults: defaults
         ),
-        stateRecoveryAlert: alert
+        stateRecoveryAlert: alert,
+        voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert()
     )
 }
 

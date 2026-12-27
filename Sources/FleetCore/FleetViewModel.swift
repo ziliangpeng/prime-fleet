@@ -663,6 +663,7 @@ public final class FleetViewModel {
         voiceRecorder: any VoiceRecording = AVFoundationVoiceRecorder(),
         voiceTranscriber: any VoiceTranscribing = OpenAIVoiceTranscriber(),
         voiceClipStore: VoiceClipStore? = nil,
+        onCorruptIndex: @escaping @Sendable (VoiceClipStore.CorruptIndexRecovery) -> Void = { _ in },
         creator: any SessionCreator = DaemonSessionCreator(),
         statusController: (any SessionStatusController)? = nil,
         fleetStore: FleetStore? = nil,
@@ -697,13 +698,17 @@ public final class FleetViewModel {
         // directory (tilde-expanded, defaulting to the directory holding
         // `state.json`, issue #127) and the configured retention cap.
         let loaded = store.load()
+        // An injected store keeps its own corrupt-index callback (issue
+        // #340); the internally built one reports through this view model's
+        // `onCorruptIndex` so the app can present the recovery alert.
         self.voiceClipStore = voiceClipStore
             ?? VoiceClipStore(
                 clipsDirectory: VoiceClipStore.resolveClipsDirectory(
                     configuredPath: loaded.voiceClipsDirectory,
                     fallbackBaseDirectory: store.url.deletingLastPathComponent()
                 ),
-                maxClips: loaded.voiceClipsMaxCount ?? VoiceClipStore.defaultMaxClips
+                maxClips: loaded.voiceClipsMaxCount ?? VoiceClipStore.defaultMaxClips,
+                onCorruptIndex: onCorruptIndex
             )
         self.creator = creator
         self.statusController = statusController
@@ -752,7 +757,8 @@ public final class FleetViewModel {
         socketPath: String? = nil,
         isDemoMode: Bool = false,
         rpcMetrics: DaemonRPCMetrics? = nil,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        onCorruptIndex: @escaping @Sendable (VoiceClipStore.CorruptIndexRecovery) -> Void = { _ in }
     ) -> FleetViewModel {
         let fleetFile = FleetFile(agentDirectory: agentDirectory)
         let resolvedRPCMetrics = isDemoMode
@@ -806,6 +812,7 @@ public final class FleetViewModel {
             rosterService: rosterService,
             attacher: attacher,
             sender: sender,
+            onCorruptIndex: onCorruptIndex,
             creator: creator,
             statusController: statusController,
             fleetStore: FleetStore(url: fleetFile.url),
@@ -2907,11 +2914,21 @@ public final class FleetViewModel {
                 protecting: Set(transcribingVoiceClips.keys)
             )
         } catch {
-            try? FileManager.default.removeItem(at: audioURL)
+            // The recording is never deleted when the clip store refuses it
+            // (issue #340): it is moved into the clips directory (never left
+            // in the temporary directory, where the deploy recording check
+            // flags leftover capture files and open recordings) and the inline error
+            // names where it lives. If even that move fails, the file stays
+            // where the recorder left it — still named in the error.
+            let keptAt = keepFailedRecording(at: audioURL)
             voiceInputState = .idle
             voiceTarget = nil
             voiceAudioURL = nil
-            setVoiceInputError(error)
+            setVoiceInputError(
+                VoiceInputError.clipNotSaved(
+                    reason: error.localizedDescription, keptAt: keptAt
+                )
+            )
             return
         }
         try? FileManager.default.removeItem(at: audioURL)
@@ -2939,6 +2956,24 @@ public final class FleetViewModel {
         if let entry = selectedEntry, entry.sessionId == target.sessionId, entry.listID != target.listID {
             loadedVoiceClipSelection = nil
             syncVoiceClipsForSelection()
+        }
+    }
+
+    /// Moves a recording whose clip-store save failed into the clips
+    /// directory as `unsaved-<uuid>.wav` (issue #340), so the audio survives
+    /// without an `index.json` entry. Returns the destination on success, or
+    /// the original temporary location when the move itself fails.
+    private func keepFailedRecording(at audioURL: URL) -> URL {
+        let clipsDirectory = voiceClipStore.clipsDirectory
+        let destination = clipsDirectory.appendingPathComponent("unsaved-\(UUID().uuidString).wav")
+        do {
+            try FileManager.default.createDirectory(
+                at: clipsDirectory, withIntermediateDirectories: true
+            )
+            try FileManager.default.moveItem(at: audioURL, to: destination)
+            return destination
+        } catch {
+            return audioURL
         }
     }
 

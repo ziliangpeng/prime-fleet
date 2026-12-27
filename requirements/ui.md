@@ -28,7 +28,8 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
   renders one root interface and supplies the shared view model, voice playback, and relevant focus
   bindings. The UI uses a shared palette ([ui/visual-design.md](ui/visual-design.md)). No skin
   registry or per-skin behaviour is required. The shell presents the
-  [state recovery alert](system/persistence.md#3-states-and-transitions).
+  [state recovery alert](system/persistence.md#3-states-and-transitions) and the
+  [voice clip index recovery alert](system/voice.md#5-edge-cases-and-invariants).
 
 ## Component map
 
