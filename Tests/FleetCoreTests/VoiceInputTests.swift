@@ -436,17 +436,17 @@ func makeVoiceViewModel(
 
 // MARK: - Bearer token resolution
 
-@Test func bearerTokenPrefersCommandStdoutTrimmed() throws {
+@Test func bearerTokenPrefersCommandStdoutTrimmed() async throws {
     // A command with whitespace runs via /bin/sh -c.
     let config = VoiceInputConfig(
         endpointURL: "https://api.example.com/v1/audio/transcriptions",
         model: "whisper-1",
         apiKeyCommand: "/bin/echo   fake-token-123  "
     )
-    #expect(try OpenAIVoiceTranscriber.resolveBearerToken(config) == "fake-token-123")
+    #expect(try await OpenAIVoiceTranscriber.resolveBearerToken(config) == "fake-token-123")
 }
 
-@Test func bearerTokenRunsASpacelessCommandDirectly() throws {
+@Test func bearerTokenRunsASpacelessCommandDirectly() async throws {
     let dir = makeTempDir()
     let script = dir.appendingPathComponent("printtoken").path
     try "#!/bin/sh\necho direct-token\n".write(toFile: script, atomically: true, encoding: .utf8)
@@ -456,17 +456,17 @@ func makeVoiceViewModel(
         model: "whisper-1",
         apiKeyCommand: script
     )
-    #expect(try OpenAIVoiceTranscriber.resolveBearerToken(config) == "direct-token")
+    #expect(try await OpenAIVoiceTranscriber.resolveBearerToken(config) == "direct-token")
 }
 
-@Test func bearerTokenFromEnvVarAndFailingCommandThrows() throws {
+@Test func bearerTokenFromEnvVarAndFailingCommandThrows() async throws {
     setenv("PF_FAKE_VOICE_KEY", "env-token", 1)
     defer { unsetenv("PF_FAKE_VOICE_KEY") }
     let base = VoiceInputConfig(
         endpointURL: "https://api.example.com/v1/audio/transcriptions",
         model: "whisper-1"
     )
-    #expect(try OpenAIVoiceTranscriber.resolveBearerToken(
+    #expect(try await OpenAIVoiceTranscriber.resolveBearerToken(
         VoiceInputConfig(
             endpointURL: base.endpointURL,
             model: base.model,
@@ -474,7 +474,7 @@ func makeVoiceViewModel(
         )
     ) == "env-token")
     // A command wins over the environment variable.
-    #expect(try OpenAIVoiceTranscriber.resolveBearerToken(
+    #expect(try await OpenAIVoiceTranscriber.resolveBearerToken(
         VoiceInputConfig(
             endpointURL: base.endpointURL,
             model: base.model,
@@ -483,17 +483,100 @@ func makeVoiceViewModel(
         )
     ) == "command-token")
     // A failing command surfaces an error instead of a token.
-    #expect(throws: VoiceInputError.self) {
-        try OpenAIVoiceTranscriber.resolveBearerToken(
+    do {
+        _ = try await OpenAIVoiceTranscriber.resolveBearerToken(
             VoiceInputConfig(
                 endpointURL: base.endpointURL,
                 model: base.model,
-                apiKeyCommand: "/bin/false"
+                apiKeyCommand: "/usr/bin/false"
             )
         )
+        Issue.record("expected the failing command to throw")
+    } catch let error as VoiceInputError {
+        #expect(error.errorDescription?.contains("exited with status") == true)
     }
     // Neither configured: no auth header.
-    #expect(try OpenAIVoiceTranscriber.resolveBearerToken(base) == nil)
+    #expect(try await OpenAIVoiceTranscriber.resolveBearerToken(base) == nil)
+}
+
+// Issue #320: the token command runs off the main actor through
+// ChildProcessRunner — pipes drained concurrently, completion bounded.
+
+/// A fake helper script (temp dir, 0o755) printing only fake tokens.
+private func makeTokenHelper(_ name: String, _ body: String) throws -> String {
+    let dir = makeTempDir()
+    let script = dir.appendingPathComponent(name).path
+    try "#!/bin/sh\n\(body)\n".write(toFile: script, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+    return script
+}
+
+private func tokenHelperConfig(_ command: String) -> VoiceInputConfig {
+    VoiceInputConfig(
+        endpointURL: "https://api.example.com/v1/audio/transcriptions",
+        model: "whisper-1",
+        apiKeyCommand: command
+    )
+}
+
+@Test func slowHelperKeepsTheMainActorResponsive() async throws {
+    let script = try makeTokenHelper("slowtoken", "sleep 1.5\necho slow-token")
+    // While the helper blocks for 1.5 s, the main actor must stay available:
+    // a detached probe round-trips MainActor.run {} and records the worst
+    // hop. It would be ≥ 1.5 s if the token resolution ran on the actor.
+    let resolve = Task { @MainActor in try await OpenAIVoiceTranscriber.resolveBearerToken(tokenHelperConfig(script)) }
+    let probe = Task { () -> TimeInterval in
+        var worst: TimeInterval = 0
+        while !Task.isCancelled {
+            let start = Date()
+            await MainActor.run {}
+            worst = max(worst, Date().timeIntervalSince(start))
+        }
+        return worst
+    }
+    let token = try await resolve.value
+    probe.cancel()
+    let worstHop = await probe.value
+    #expect(token == "slow-token")
+    #expect(worstHop < 1.0)
+}
+
+@Test func helperWithLargeStdoutCompletes() async throws {
+    // 256 KB exceeds the OS pipe capacity: the runner must drain stdout
+    // while the child still runs, or the child never exits.
+    let script = try makeTokenHelper("bigstdout", "head -c 262144 /dev/zero | tr '\\0' 'a'")
+    let token = try await OpenAIVoiceTranscriber.resolveBearerToken(tokenHelperConfig(script))
+    #expect(token == String(repeating: "a", count: 262_144))
+}
+
+@Test func helperWithLargeStderrCompletes() async throws {
+    // Same for stderr: 256 KB on stderr must not deadlock the run; the
+    // short stdout token still comes back.
+    let script = try makeTokenHelper(
+        "bigstderr",
+        "head -c 262144 /dev/zero | tr '\\0' 'e' >&2\necho short-token"
+    )
+    let token = try await OpenAIVoiceTranscriber.resolveBearerToken(tokenHelperConfig(script))
+    #expect(token == "short-token")
+}
+
+@Test func helperExceedingInjectedDeadlineTimesOutQuickly() async throws {
+    // The production bound is 10 s; injecting 400 ms exercises the real
+    // spawn → drain → deadline → signal → error path without 10 s of wall
+    // clock. SIGTERM escalates to SIGKILL after 1 s, so the call must
+    // return well within a few seconds.
+    let script = try makeTokenHelper("sleeper", "sleep 60")
+    let start = Date()
+    do {
+        _ = try await OpenAIVoiceTranscriber.resolveBearerToken(
+            tokenHelperConfig(script),
+            commandLimit: .milliseconds(400)
+        )
+        Issue.record("expected the slow helper to time out")
+    } catch let error as VoiceInputError {
+        #expect(error.errorDescription?.contains("timed out") == true)
+    }
+    #expect(Date().timeIntervalSince(start) < 5)
 }
 
 // MARK: - ViewModel state machine

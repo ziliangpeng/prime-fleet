@@ -6,6 +6,7 @@
 /// called from it, so no non-Sendable AVFoundation object ever crosses an
 /// isolation boundary.
 import AVFoundation
+import Dispatch
 import Foundation
 
 /// Microphone capture (issue #115): start a recording into a fresh temporary
@@ -250,7 +251,7 @@ public final class OpenAIVoiceTranscriber: VoiceTranscribing {
             "multipart/form-data; boundary=\(boundary)",
             forHTTPHeaderField: "Content-Type"
         )
-        if let token = try Self.resolveBearerToken(config) {
+        if let token = try await Self.resolveBearerToken(config) {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = Self.buildMultipartBody(
@@ -279,10 +280,16 @@ public final class OpenAIVoiceTranscriber: VoiceTranscribing {
 
     /// Resolves the Bearer token (issue #115): `apiKeyCommand` wins — its
     /// trimmed stdout — else `apiKeyEnvVar` from the environment. Nil when
-    /// neither is configured (endpoints that need no auth).
-    public nonisolated static func resolveBearerToken(_ config: VoiceInputConfig) throws -> String? {
+    /// neither is configured (endpoints that need no auth). The command
+    /// branch is async and nonisolated (issue #320): the helper runs off
+    /// the main actor, bounded by `commandLimit`; the environment-variable
+    /// branch stays synchronous and quick.
+    public nonisolated static func resolveBearerToken(
+        _ config: VoiceInputConfig,
+        commandLimit: DispatchTimeInterval = .seconds(10)
+    ) async throws -> String? {
         if let command = config.apiKeyCommand, !command.isEmpty {
-            return try runCommand(command)
+            return try await runCommand(command, commandLimit: commandLimit)
         }
         if let name = config.apiKeyEnvVar,
             !name.isEmpty,
@@ -294,38 +301,59 @@ public final class OpenAIVoiceTranscriber: VoiceTranscribing {
         return nil
     }
 
-    /// Runs `command` and returns its trimmed stdout. A command without
-    /// whitespace runs as the executable path directly; anything else runs
-    /// via `/bin/sh -c`. Throws on a nonzero exit or an unrunnable command.
-    nonisolated static func runCommand(_ command: String) throws -> String {
-        let process = Process()
-        if command.contains(where: { $0.isWhitespace }) {
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", command]
-        } else {
-            process.executableURL = URL(fileURLWithPath: command)
-        }
-        let stdout = Pipe()
-        process.standardOutput = stdout
-        process.standardError = Pipe()
+    /// Runs `command` and returns its trimmed stdout (issues #115, #320). A
+    /// command without whitespace runs as the executable path directly;
+    /// anything else runs via `/bin/sh -c`; stdin is `/dev/null` and the
+    /// child inherits the parent environment. The child runs through
+    /// `ChildProcessRunner` — async and nonisolated, so a slow helper never
+    /// blocks the main actor — with stdout and stderr drained concurrently
+    /// while it runs and completion bounded by `commandLimit` (default 10 s,
+    /// matching `ChildProcessRunner`'s bound; SIGTERM, then
+    /// SIGKILL after 1 s; combined output capped at 1 MB). Failures report
+    /// only the exit status or the exceeded bound, never the command's
+    /// output, so a leaking credential never reaches an error message.
+    nonisolated static func runCommand(
+        _ command: String,
+        commandLimit: DispatchTimeInterval = .seconds(10)
+    ) async throws -> String {
+        let shell = command.contains(where: { $0.isWhitespace })
+        let runnerCommand = ChildProcessRunner.Command(
+            executable: shell ? "/bin/sh" : command,
+            arguments: shell ? ["-c", command] : [],
+            environment: ProcessInfo.processInfo.environment
+        )
+        let output: ChildProcessRunner.Output
         do {
-            try process.run()
+            output = try ChildProcessRunner().run(runnerCommand, limit: commandLimit)
+        } catch ChildProcessRunner.Failure.timedOut {
+            throw VoiceInputError.transcriptionFailed(
+                "API key command timed out after 10 seconds"
+            )
+        } catch ChildProcessRunner.Failure.outputLimit {
+            throw VoiceInputError.transcriptionFailed(
+                "API key command produced more than 1 MB of output"
+            )
+        } catch ChildProcessRunner.Failure.system(let code) {
+            throw VoiceInputError.transcriptionFailed(
+                "could not run the API key command (system error \(code))"
+            )
         } catch {
             throw VoiceInputError.transcriptionFailed(
                 "could not run the API key command: \(error.localizedDescription)"
             )
         }
-        process.waitUntilExit()
-        let output = String(
-            data: stdout.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8
-        ) ?? ""
-        guard process.terminationStatus == 0 else {
-            throw VoiceInputError.transcriptionFailed(
-                "API key command exited with status \(process.terminationStatus)"
-            )
+        guard output.status == 0 else {
+            // The runner reports the raw waitpid status; decode it (Darwin
+            // encodes a normal exit in bits 8…15 and a fatal signal in the
+            // low seven bits) so the message carries the exit status or the
+            // signal — never the command's output.
+            let detail = (output.status & 0x7f) == 0
+                ? "exited with status \((output.status >> 8) & 0xff)"
+                : "was terminated by signal \(output.status & 0x7f)"
+            throw VoiceInputError.transcriptionFailed("API key command \(detail)")
         }
-        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = String(data: output.stdout, encoding: .utf8) ?? ""
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Builds the multipart/form-data body (issue #115): a `model` field,

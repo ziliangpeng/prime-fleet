@@ -59,8 +59,14 @@ struct ChildProcessRunner: Sendable {
     var calls = Calls()
     var clock = Clock()
 
-    func run(_ command: Command) throws -> Output {
-        let slot = Slot(deadline: clock.now() + .seconds(Self.limitSeconds), now: clock.now)
+    /// `limit` is the completion bound for this run (deadline = now + limit);
+    /// the default matches `limitSeconds`. Injecting a shorter bound lets
+    /// tests exercise the real deadline path without 10 s of wall clock.
+    func run(
+        _ command: Command,
+        limit: DispatchTimeInterval = .seconds(limitSeconds)
+    ) throws -> Output {
+        let slot = Slot(deadline: clock.now() + limit, now: clock.now)
         let owner = Owner(calls: calls, clock: clock, slot: slot)
         clock.schedule(slot.deadline) { [weak owner] in owner?.expire() }
         owner.queue.async { owner.start(command) }
