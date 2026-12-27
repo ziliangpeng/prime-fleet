@@ -105,6 +105,16 @@ reason for dropping it; do not drop a blocking finding. Reviewers report finding
 chooses the disposition. Group deferred findings into at most one follow-up Issue per PR, search
 before filing, and batch follow-up work by area rather than growing a queue of individual fixes.
 
+Findings become Issues only under both tests: (a) a user could plausibly hit it, or it risks
+data loss, a wrong-target action, or a broken safety rule; and (b) it is outside the agreed
+scope of the PR under review. Everything else - non-blocking notes, latent or unreachable
+cases, style preferences, "for the record" remarks - goes into the review report or PR
+description, never into a new Issue. Before filing, search open and closed Issues and group
+with an existing one. Cap agent-filed open Issues at 10: at the cap, close or merge one before
+filing another. Value tiers on Issues: `t1-do-now` (user-visible reliability or data risk),
+`t2-do-later` (real but limited), `t3-low-value` (drop candidate), plus `owner-action` and
+`upstream-blocked`. The manager sets the tier; a reviewer proposes at most one tier in the report.
+
 | Change since review | What to repeat |
 | --- | --- |
 | A review fix | The reviewer who found the issue checks the fix; the manager may verify a text or small test fix. |
