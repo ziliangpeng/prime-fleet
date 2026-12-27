@@ -139,6 +139,7 @@ public final class FleetViewModel {
     /// Which sidebar list is visible; persisted in `state.sidebarList` (#24).
     public private(set) var visibleList: SidebarListKind
     public private(set) var rosterFailure: RosterFailure?
+    public private(set) var staffFailure: StaffFileError?
     public private(set) var botLinkNotice: String?
     public private(set) var hasLoadedRoster: Bool = false
     public private(set) var conversation: ConversationModel = ConversationModel()
@@ -598,6 +599,7 @@ public final class FleetViewModel {
     /// seen yet (the red dot, issue #50).
     private var subagentFailureKeys: Set<String> = []
     private let fixedBotNames: [String]
+    private var staffRoster: StaffRoster?
     private var entriesByList: [SidebarListKind: [String: SidebarEntry]] = [:]
     private var sectionsByList: [SidebarListKind: SidebarSections] = [:]
     private var selectedKeys: [SidebarListKind: String] = [:]
@@ -863,6 +865,11 @@ public final class FleetViewModel {
     }
 
     // MARK: - Computed helpers
+
+    /// Staff rows of the visible list with their place in the reporting tree.
+    public var staffRows: [StaffTreeRow] {
+        sectionsByList[visibleList]?.staff ?? []
+    }
 
     /// Fixed rows of the visible list (requirements/ui/sidebar.md).
     public var fixedEntries: [SidebarEntry] {
@@ -5054,6 +5061,7 @@ public final class FleetViewModel {
             if order > appliedRosterOrder {
                 appliedRosterOrder = order
                 rosterFailure = snapshot.failure
+                staffFailure = snapshot.staffFailure
             }
             // Failures can deliver an unseen successful row set. Apply it once,
             // independently of which request last updated the error indicator.
@@ -5061,6 +5069,7 @@ public final class FleetViewModel {
             appliedRosterRowOrder = rowOrder
         } else {
             rosterFailure = snapshot.failure
+            staffFailure = snapshot.staffFailure
         }
         let hasAuthoritativeRows = snapshot.rowOrder != nil || snapshot.failure == nil
         var replacedAttachedWorker = false
@@ -5219,10 +5228,16 @@ public final class FleetViewModel {
                 previousBots[key] = entry
             }
         }
+        staffRoster = snapshot.staffRoster
         for entry in snapshot.bots {
-            let targetList: SidebarListKind = entry.kind == .bots
-                ? SidebarListKind.botTab(for: entry.labels)
-                : (entry.kind.isBotList ? entry.kind : .bots)
+            let targetList: SidebarListKind
+            if staffRoster?.contains(entry.key) == true {
+                targetList = .bots
+            } else if entry.kind == .bots {
+                targetList = SidebarListKind.botTab(for: entry.labels)
+            } else {
+                targetList = entry.kind.isBotList ? entry.kind : .bots
+            }
             let normalized = entry.kind == targetList ? entry : entry.withKind(targetList)
             nextByBotList[targetList]?[normalized.key] = normalized
         }
@@ -6897,7 +6912,7 @@ public final class FleetViewModel {
         sectionsByList[list] = orderSidebar(
             entries,
             state: state.listState(list),
-            fixedBotNames: list == .bots ? fixedBotNames : []
+            staff: list == .bots ? staffRoster ?? StaffRoster(flat: fixedBotNames) : .empty
         )
     }
 

@@ -44,6 +44,7 @@ system components.
 | [system/platform.md](system/platform.md) | Targets, build, test, signing, runtime paths and overrides, run modes |
 | [system/daemon-client.md](system/daemon-client.md) | Discovery and cache, connection, attach/detach, protocol baseline |
 | [system/roster.md](system/roster.md) | Bot and session classification, row state, row fields, refresh cadence, failure rule |
+| [system/staff-roster.md](system/staff-roster.md) | `staff.json` schema, failure rule, reporting tree |
 | [system/identity.md](system/identity.md) | Keys per list, rebirth, rename, provisional rekey, identity and lifetime table |
 | [system/persistence.md](system/persistence.md) | `state.json` schema, defaults, migration, atomic writes |
 | [system/conversation-model.md](system/conversation-model.md) | Snapshot and events to transcript items, spawn line sources |

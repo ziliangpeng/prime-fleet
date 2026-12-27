@@ -603,6 +603,11 @@ public struct RosterSnapshot: Equatable, Sendable {
     public let retiredBots: [FleetEntry]
     /// Active fleet entries with previous durable IDs in `fleet.json`.
     let rebornBotNames: Set<String>
+    /// `nil` when `staff.json` does not exist.
+    var staffRoster: StaffRoster?
+    /// Set when `staff.json` could not be read; `staffRoster` is then the last good one.
+    /// Separate from `failure`: the bot and session rows are still fresh.
+    var staffFailure: StaffFileError?
     /// The daemon's raw `list` rows, subagents included: the source of the
     /// subagent tree panel (issue #50). Retained when a failure reuses known rows.
     public let rawSessions: [DaemonSessionInfo]
@@ -678,6 +683,7 @@ public final class RosterService: @unchecked Sendable {
     private let lock = NSLock()
     private var requestOrder: UInt64 = 0
     private var lastGoodSnapshot: RosterSnapshot?
+    private let staffFile: StaffFile
 
     public init(
         fleetFile: FleetFile,
@@ -685,6 +691,7 @@ public final class RosterService: @unchecked Sendable {
         offlineLastActivity: @escaping @Sendable (String) -> Date? = { _ in nil }
     ) {
         self.fleetFile = fleetFile
+        self.staffFile = StaffFile(nextTo: fleetFile)
         self.lister = lister
         self.offlineLastActivity = offlineLastActivity
     }
@@ -750,6 +757,12 @@ public final class RosterService: @unchecked Sendable {
             snapshot.rebirthEvidence = RebirthEvidence(fleetRows: fleetRows, daemonRows: daemonRows)
             snapshot.rebirthListStartedAt = listStartedAt
         }
+        do {
+            snapshot.staffRoster = try staffFile.load()
+        } catch {
+            snapshot.staffRoster = lock.withLock { lastGoodSnapshot?.staffRoster }
+            snapshot.staffFailure = error as? StaffFileError
+        }
         snapshot.requestOrder = order
         snapshot.rowOrder = order
         lock.withLock {
@@ -774,6 +787,8 @@ public final class RosterService: @unchecked Sendable {
         )
         snapshot.requestOrder = order
         snapshot.rowOrder = lastGood?.rowOrder
+        snapshot.staffRoster = lastGood?.staffRoster
+        snapshot.staffFailure = lastGood?.staffFailure
         return snapshot
     }
 }

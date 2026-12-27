@@ -98,7 +98,8 @@ extension View {
         for entry: SidebarEntry,
         cornerRadius: CGFloat,
         borderless: Bool = false,
-        selectionStyle: BotLabelPillsView.SelectionStyle = .normal
+        selectionStyle: BotLabelPillsView.SelectionStyle = .normal,
+        details: [String] = []
     ) -> some View {
         HStack(spacing: 0) {
             self
@@ -113,29 +114,26 @@ extension View {
                 )
             }
         }
-        .modifier(BotLabelSummary(entry: entry))
+        .modifier(BotLabelSummary(entry: entry, details: details))
         .layoutPriority(2)
     }
 }
 
 private struct BotLabelSummary: ViewModifier {
     let entry: SidebarEntry
+    let details: [String]
 
     func body(content: Content) -> some View {
-        if entry.labels.isEmpty {
+        if entry.labels.isEmpty && details.isEmpty {
             content
         } else {
-            let summary = labelSummary(entry.labels)
+            let parts = [entry.displayName] + details + (entry.labels.isEmpty ? [] : [labelSummary(entry.labels)])
             content
-                .help(sidebarBotLabelHelp(for: entry))
+                .help(parts.joined(separator: "\n"))
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Text(verbatim: "\(entry.displayName), \(summary)"))
+                .accessibilityLabel(Text(verbatim: parts.joined(separator: ", ")))
         }
     }
-}
-
-func sidebarBotLabelHelp(for entry: SidebarEntry) -> String {
-    entry.labels.isEmpty ? entry.displayName : "\(entry.displayName)\n\(labelSummary(entry.labels))"
 }
 
 private func labelSummary(_ labels: [BotLabel]) -> String {
