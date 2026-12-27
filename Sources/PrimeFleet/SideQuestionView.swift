@@ -327,6 +327,7 @@ private struct SideQuestionTurns: View {
                             ? MarkdownParser.parseForBotLinks(turn.answer) : (turn.blocks, nil)
                         AssistantMarkdownView(
                             blocks: parsed.blocks,
+                            messageID: turn.id,
                             linkable: linkable,
                             sourceGuards: parsed.botLinkGuards,
                             baseDirectory: workingDirectory

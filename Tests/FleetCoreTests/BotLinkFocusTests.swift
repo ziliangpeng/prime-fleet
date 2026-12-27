@@ -110,3 +110,32 @@ private func link(_ messageID: String, _ path: [Int], _ slot: InlineLocation.Slo
     #expect(link("m1", [0], .text, "bot-gone").mention(in: index.mentions) == nil)
     #expect(link("m1", [0], .text, "bot-alpha", 2).mention(in: index.mentions) == nil)
 }
+
+@Test func revealTargetsTheLinkItselfInsideAnOversizedMessage() {
+    // Issue #402: a reply taller than the viewport must reveal the focused
+    // link's own inline run, not center the whole message row (which can
+    // leave the link itself off-screen).
+    let text = String(repeating: "Filler paragraph.\n\n", count: 40) + "Deep link @bot-alpha here."
+    let items: [ConversationItem] = [
+        .assistant(AssistantMessageItem(id: "m1", text: text, isFinal: true)),
+    ]
+    let targets = BotLinkFocusTargets.targets(in: items, roster: roster)
+    let deep = targets.last
+    #expect(deep?.messageID == "m1")
+    #expect(deep?.name == "bot-alpha")
+    #expect(BotLinkReveal.target(for: deep!, liveLinks: targets) == .link(deep!))
+}
+
+@Test func revealFallsBackToTheMessageRowForStaleLinks() {
+    // A stale link (its bot left the sidebar, or the mention vanished) has
+    // no rendered anchor of its own, so the reveal keeps the message row.
+    let alpha = link("m1", [0], .text, "bot-alpha")
+    #expect(BotLinkReveal.target(for: alpha, liveLinks: []) == .message("m1"))
+
+    // A live sibling link in the same slot does not adopt a stale
+    // occurrence's anchor: identity includes the occurrence.
+    let first = link("m1", [0], .text, "bot-alpha", 0)
+    let second = link("m1", [0], .text, "bot-alpha", 1)
+    #expect(BotLinkReveal.target(for: first, liveLinks: [first]) == .link(first))
+    #expect(BotLinkReveal.target(for: second, liveLinks: [first]) == .message("m1"))
+}
