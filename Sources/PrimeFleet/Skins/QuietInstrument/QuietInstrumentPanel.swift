@@ -76,10 +76,10 @@ struct QuietInstrumentInspectorView: View {
                     }
             }
         }
-        // The panel records the open time exactly when it appears on screen
-        // (issue #61), so the red failure dot clears only on a real look.
-        .onAppear {
-            viewModel.markSubagentPanelOpened()
+        // This view stays mounted when the first tree arrives or the user switches roots.
+        // Observe the root, not roster updates to the same tree.
+        .onChange(of: tree?.id, initial: true) { _, rootID in
+            if rootID != nil { viewModel.markSubagentPanelOpened() }
         }
     }
 

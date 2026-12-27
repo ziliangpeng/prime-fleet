@@ -227,16 +227,19 @@ private struct FakeChildStatusController: SessionStatusController {
 
 // MARK: - Fixture rows
 
-private func rootRow(id: String = "root-1") -> DaemonSessionInfo {
-    DaemonSessionInfo(
+private func rootRow(
+    id: String = "root-1", sessionId: String? = nil, online: Bool = true
+) -> DaemonSessionInfo {
+    let durableID = sessionId ?? id
+    return DaemonSessionInfo(
         activeSessionId: id,
-        sessionId: id,
+        sessionId: durableID,
         name: "bot-alpha",
         activity: "idle",
-        hasLiveWorker: true,
+        hasLiveWorker: online,
         lastActivityAt: date(0),
         rlmDepth: 0,
-        sessionFile: "/tmp/pf-child/\(id).jsonl"
+        sessionFile: "/tmp/pf-child/\(durableID).jsonl"
     )
 }
 
@@ -1007,9 +1010,9 @@ private func liveParentRow() -> DaemonSessionInfo {
 
 /// The live grandchild under the live parent; same `rlmChildId` as the
 /// root's finished child, so only the parent key tells them apart.
-private func liveGrandchildRow() -> DaemonSessionInfo {
+private func liveGrandchildRow(id: String = "g-live") -> DaemonSessionInfo {
     childRow(
-        id: "g-live",
+        id: id,
         sessionId: "g-durable",
         sessionFile: "/tmp/pf-child/g.jsonl",
         parentFile: "/tmp/pf-child/sub-1.jsonl",
@@ -1090,17 +1093,19 @@ private func offlineParentRow() -> DaemonSessionInfo {
     // durable id, so the summary page still finds it.
     lister.setSessions([rootRow(), liveParentRow(), offlineGrandchildRow(), rootDupRow()])
     await vm.refreshNow()
-    vm.selectSubagentNode("g-durable")
+    #expect(vm.childViewNotice == nil)
     let grandchild = try #require(vm.viewedSubagentChild)
     #expect(grandchild.id == "g-durable")
-    #expect(grandchild.workerLoaded == false)
+    #expect(!grandchild.workerLoaded)
+    #expect(vm.childConnectionState == .none)
+    #expect(await waitUntil { attacher.latestHandle(for: "g-live")?.isDetached() == true })
     #expect(vm.subagentAnswerPreview(for: grandchild) == "Grandchild's own fake answer.")
 
     // The parent unloads next (its row key flips from live to durable as
     // well): the lookup still resolves the same durable parent id.
     lister.setSessions([rootRow(), offlineParentRow(), offlineGrandchildRow(), rootDupRow()])
     await vm.refreshNow()
-    vm.selectSubagentNode("g-durable")
+    #expect(vm.childViewNotice == nil)
     let reloadedGrandchild = try #require(vm.viewedSubagentChild)
     #expect(reloadedGrandchild.id == "g-durable")
     #expect(vm.subagentAnswerPreview(for: reloadedGrandchild) == "Grandchild's own fake answer.")
@@ -1141,9 +1146,11 @@ private func offlineParentRow() -> DaemonSessionInfo {
     // both row keys flipping at once.
     lister.setSessions([rootRow(), offlineParentRow(), offlineGrandchildRow(), rootDupRow()])
     await vm.refreshNow()
-    vm.selectSubagentNode("g-durable")
+    #expect(vm.childViewNotice == nil)
     let grandchild = try #require(vm.viewedSubagentChild)
-    #expect(grandchild.workerLoaded == false)
+    #expect(vm.viewedSubagentPath.map(\.id) == ["root-1", "sub-1-durable", "g-durable"])
+    #expect(!grandchild.workerLoaded)
+    #expect(vm.childConnectionState == .none)
     #expect(vm.subagentAnswerPreview(for: grandchild) == "Grandchild's own fake answer.")
 
     // The root's own child keeps its root-keyed notice.
@@ -1151,6 +1158,51 @@ private func offlineParentRow() -> DaemonSessionInfo {
     let rootDup = try #require(vm.viewedSubagentChild)
     #expect(vm.subagentAnswerPreview(for: rootDup) == "Root's dup finished with fake data.")
     vm.stop()
+}
+
+// MARK: - Reload keeps the selected child
+
+private enum ChildReloadPath: CaseIterable {
+    case fromSummary, throughSummary, betweenRefreshes
+}
+
+@Test(arguments: ChildReloadPath.allCases)
+@MainActor private func childReloadKeepsTheSameSelection(path: ChildReloadPath) async throws {
+    let offlineRows = [rootRow(), offlineParentRow(), offlineGrandchildRow(), rootDupRow()]
+    let liveRows = [rootRow(), liveParentRow(), liveGrandchildRow(), rootDupRow()]
+    let startsOffline = path == .fromSummary
+    let lister = FakeChildLister(sessions: startsOffline ? offlineRows : liveRows)
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "g-live": fakeSnapshot(sessionId: "g-live"),
+        "g-reloaded": fakeSnapshot(sessionId: "g-reloaded"),
+    ])
+    let vm = makeViewModel(dir: makeTempDir(), lister: lister, attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    vm.selectSubagentNode(startsOffline ? "g-durable" : "g-live")
+    if !startsOffline {
+        try #require(await waitUntil { vm.childConnectionState == .attached })
+    }
+    if path == .throughSummary {
+        lister.setSessions(offlineRows)
+        await vm.refreshNow()
+    }
+    if path != .betweenRefreshes {
+        #expect(vm.viewedSubagentChild?.id == "g-durable")
+        #expect(vm.viewedSubagentChild?.workerLoaded == false)
+        #expect(vm.childConnectionState == .none)
+        #expect(vm.childViewNotice == nil)
+    }
+
+    lister.setSessions([rootRow(), liveParentRow(), liveGrandchildRow(id: "g-reloaded"), rootDupRow()])
+    await vm.refreshNow()
+    #expect(vm.viewedSubagentPath.map(\.id) == ["root-1", "sub-1-live", "g-reloaded"])
+    #expect(vm.viewedSubagentChild?.workerLoaded == true)
+    #expect(vm.childViewNotice == nil)
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+    #expect(attacher.recordedAttachedIds().contains("g-reloaded"))
 }
 
 // MARK: - Deletion fallback and stable selection
@@ -1193,9 +1245,11 @@ private func offlineParentRow() -> DaemonSessionInfo {
 
 @Test @MainActor func deletedViewedChildFallsBackToItsParentWithANotice() async throws {
     let dir = makeTempDir()
-    let lister = FakeChildLister(sessions: defaultRows())
+    let initialRows = defaultRows() + [rootRow(id: "root-2")]
+    let lister = FakeChildLister(sessions: initialRows)
     let attacher = FakeChildAttacher(snapshots: [
         "root-1": fakeSnapshot(sessionId: "root-1"),
+        "root-2": fakeSnapshot(sessionId: "root-2"),
         "sub-1": fakeSnapshot(sessionId: "sub-1"),
         "sub-1-1": fakeSnapshot(sessionId: "sub-1-1"),
     ])
@@ -1207,7 +1261,7 @@ private func offlineParentRow() -> DaemonSessionInfo {
 
     // The grandchild's row disappears: the view falls back to its parent
     // (sub-1) and shows a notice (issue #51).
-    var rows = defaultRows()
+    var rows = initialRows
     rows.removeAll { $0.activeSessionId == "sub-1-1" }
     lister.setSessions(rows)
     await vm.refreshNow()
@@ -1227,6 +1281,10 @@ private func offlineParentRow() -> DaemonSessionInfo {
     #expect(!vm.isViewingSubagentChild)
     #expect(vm.selectedSubagentNode?.id == "root-1")
     #expect(vm.childViewNotice != nil)
+
+    try #require(vm.select(key: "root-2", in: .sessions))
+    #expect(vm.selectedSubagentNode?.id == "root-2")
+    #expect(vm.childViewNotice == nil)
     vm.stop()
 }
 
@@ -1263,6 +1321,32 @@ private func offlineParentRow() -> DaemonSessionInfo {
     vm.stop()
 }
 
+@Test @MainActor func selectingRootRowStaysOnRootWhenItsWorkerUnloads() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: [rootRow(id: "root-live", sessionId: "root-1"), liveParentRow()])
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-live": fakeSnapshot(sessionId: "root-live"),
+        "sub-1-live": fakeSnapshot(sessionId: "sub-1-live"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    vm.selectSubagentNode("sub-1-live")
+    try #require(vm.isViewingSubagentChild)
+
+    vm.selectSubagentNode("root-live")
+    #expect(vm.selectedSubagentNodeID == nil)
+    #expect(vm.viewedSubagentPath.map(\.id) == ["root-live"])
+
+    lister.setSessions([rootRow(online: false), offlineParentRow()])
+    await vm.refreshNow()
+    #expect(vm.selectedSubagentNodeID == nil)
+    #expect(vm.viewedSubagentPath.map(\.id) == ["root-1"])
+    #expect(!vm.isViewingSubagentChild)
+    #expect(vm.childViewNotice == nil)
+}
+
 // MARK: - Cmd+[ (go to parent)
 
 @Test @MainActor func goToParentWalksTheBreadcrumbUpwards() async throws {
@@ -1289,12 +1373,46 @@ private func offlineParentRow() -> DaemonSessionInfo {
     vm.goToParentSubagentNode()
     #expect(vm.selectedSubagentNode?.id == "sub-1")
     vm.goToParentSubagentNode()
+    #expect(vm.selectedSubagentNodeID == nil)
     #expect(vm.selectedSubagentNode?.id == "root-1")
     #expect(!vm.isViewingSubagentChild)
     vm.stop()
 }
 
 // MARK: - Failed child: red dot
+
+@Test @MainActor func panelSeenStateFollowsTheConfirmedSessionsKey() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let liveID = "root-live"
+    let durableID = "root-durable"
+    let rootFile = "/tmp/pf-child/root-durable.jsonl"
+    func root(sessionId: String?) -> DaemonSessionInfo {
+        DaemonSessionInfo(activeSessionId: liveID, sessionId: sessionId, hasLiveWorker: true, sessionFile: rootFile)
+    }
+    let failedChild = childRow(id: "sub-err", parentFile: rootFile, depth: 1, online: false, taskState: "error")
+    let lister = FakeChildLister(sessions: [root(sessionId: nil), failedChild])
+    let attacher = FakeChildAttacher(snapshots: [liveID: fakeSnapshot(sessionId: liveID)])
+    try store.save(AppState(sidebarList: .sessions))
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    try #require(vm.selectedKey == liveID)
+    try #require(vm.hasUnopenedSubagentFailure(liveID))
+    vm.markSubagentPanelOpened()
+    let seenAt = try #require(store.load().subagentPanelOpenedAt[liveID])
+    #expect(!vm.hasUnopenedSubagentFailure(liveID))
+
+    // The same worker remains live while the roster confirms its durable Sessions key.
+    lister.setSessions([root(sessionId: durableID), failedChild])
+    await vm.refreshNow()
+    try #require(vm.selectedKey == durableID)
+    try #require(vm.selectedSubagentTree?.errorDescendants.count == 1)
+    #expect(!vm.hasUnopenedSubagentFailure(durableID))
+    #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == false)
+    #expect(store.load().subagentPanelOpenedAt == [durableID: seenAt])
+}
 
 @Test @MainActor func openingAFailedChildClearsTheRedDot() async throws {
     let dir = makeTempDir()
