@@ -404,7 +404,8 @@ private struct QuietChildHeaderStrip: View {
 
 /// The child pane's footer (issue #51): the read-only notice card where the
 /// composer would be, plus the child's quiet status line — its model, ctx,
-/// and the root's ⑂ item.
+/// the root's ⑂ item, and, when it has active jobs, its own ⏱ heartbeats
+/// readout (issue #421).
 private struct QuietChildFooterBar: View {
     let context: SkinRootContext
     let node: SubagentNode
@@ -465,6 +466,14 @@ private struct QuietChildFooterBar: View {
                         empty: QuietInstrumentPalette.ink3
                     ))
                     .help(SubagentLinePresentation.tooltip(info))
+                }
+                if !viewModel.childHeartbeatJobs.isEmpty {
+                    // The viewed child's own heartbeats (issue #421),
+                    // read-only: same label convention as the root's ⏱
+                    // item, no popover.
+                    Text("⏱ \(StatusLineFormat.heartbeatLabel(viewModel.childHeartbeatJobs))")
+                        .foregroundStyle(QuietInstrumentPalette.accent)
+                        .help("Active heartbeats — read-only")
                 }
                 Spacer(minLength: 0)
             }

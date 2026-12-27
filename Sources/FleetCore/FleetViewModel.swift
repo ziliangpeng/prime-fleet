@@ -407,6 +407,9 @@ public final class FleetViewModel {
     /// Context size vs window of the viewed child (`get_session_stats`,
     /// issue #51); `nil` hides the child's ctx readout.
     public private(set) var childContextStats: ContextStats?
+    /// The viewed child's active heartbeat jobs (`cron_list` for its session
+    /// id, issue #421); empty hides the child status row's ⏱ item.
+    public private(set) var childHeartbeatJobs: [HeartbeatJob] = []
     /// Notice shown after the viewed child disappeared from the roster
     /// (issue #51); dismissed by the user.
     public private(set) var childViewNotice: String?
@@ -3961,6 +3964,35 @@ public final class FleetViewModel {
         }
     }
 
+    /// Fetch the viewed child's heartbeats (`cron_list` for its session id,
+    /// issue #421): the child status row shows the ⏱ item with the same
+    /// label convention as the root status bar. Called whenever the child
+    /// view opens or switches (also back to the root, which clears the
+    /// item); the result lands only on the child the fetch was started
+    /// for, so a slow response never leaks across a child switch. An older
+    /// daemon without `cron_list`, or a failed query, leaves the item
+    /// hidden.
+    public func loadChildHeartbeats() async {
+        childHeartbeatsGeneration &+= 1
+        guard let statusController, let child = viewedSubagentChild else {
+            childHeartbeatJobs = []
+            return
+        }
+        let generation = childHeartbeatsGeneration
+        do {
+            let jobs = try await statusController.heartbeats(activeSessionId: child.id)
+            guard childHeartbeatsGeneration == generation, viewedSubagentChild?.id == child.id else {
+                return
+            }
+            childHeartbeatJobs = jobs
+        } catch {
+            guard childHeartbeatsGeneration == generation, viewedSubagentChild?.id == child.id else {
+                return
+            }
+            childHeartbeatJobs = []
+        }
+    }
+
     // MARK: - Subagent tree panel (issue #50)
 
     /// The selected sidebar row's subagent tree, built from the last roster
@@ -4047,6 +4079,9 @@ public final class FleetViewModel {
         if wasViewingChild != isViewingSubagentChild { invalidateContinueEpisode() }
         markSubagentFailuresSeenIfViewingFailedChild()
         syncChildAttachment(trigger: .selection)
+        // Opening or leaving the child view refreshes its ⏱ item (issue
+        // #421); with no child viewed the fetch just clears it.
+        Task { await loadChildHeartbeats() }
     }
 
     /// Cmd+[ (issue #51): select the parent of the tree selection; a no-op
@@ -4272,6 +4307,9 @@ public final class FleetViewModel {
         // (issue #50).
         selectedSubagentNodeID = nil
         childViewNotice = nil
+        // The child view left with it, dropping its ⏱ item (issue #421).
+        childHeartbeatsGeneration &+= 1
+        childHeartbeatJobs = []
         contextStatsGeneration &+= 1
         contextStats = nil
     }
@@ -4327,6 +4365,9 @@ public final class FleetViewModel {
     private var childContextStatsGeneration: UInt64 = 0
     /// Debounced child context-stats fetch (issue #61), like the root's.
     private var childContextStatsRefreshTask: Task<Void, Never>?
+    /// Landing guard for the viewed child's heartbeat fetch (issue #421):
+    /// a response older than the latest selection change is dropped.
+    private var childHeartbeatsGeneration: UInt64 = 0
 
     /// Retry attaching to the viewed child after a failed first attach
     /// (#344): immediate, at once — no wake, no load; a child without a
@@ -4722,6 +4763,11 @@ public final class FleetViewModel {
             let selectedID = selectedSubagentNodeID,
             tree.path(to: selectedID) == nil
         else { return }
+
+        // The reconcile can re-point the selection (same session, new node
+        // id) or fall back to another node; either way the viewed child's ⏱
+        // item follows (issue #421).
+        defer { Task { await loadChildHeartbeats() } }
 
         var fallbackID: String?
         var childName: String?

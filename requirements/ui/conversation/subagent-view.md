@@ -37,14 +37,14 @@ Read-only child conversation or summary view that replaces the main pane when a 
   - Metadata: status (matching help and VoiceOver descriptions with the tree row; see [Subagent tree](../inspector/subagent-tree.md)), model, duration (same [format and help/accessibility labels as the tree](../inspector/subagent-tree.md)), `ctx`, and a `sidebar.right` tree-panel toggle.
 - **Collapsible task card**: shown above the live transcript when loaded, or shown in full on the summary page when unloaded (task text prepared by [Subagents](../../system/subagents.md)).
 - **Status banner** (loaded child): a slim amber connection strip above the live transcript while the child attachment reconnects, or after a failed attach when items are already rendered (the standalone error state covers the empty case; see §3).
-- **Read-only footer** (loaded child): replaces the composer with `Read-only — talk to the parent` and the counted `⑂` button.
+- **Read-only footer** (loaded child): replaces the composer with `Read-only — talk to the parent`, the counted `⑂` button, the child's model and `ctx` readouts, and — when the child has active heartbeats — a read-only `⏱` item using the same label convention as the root status bar ([Status line](../status-line.md); issue #421).
 - **Summary page** (unloaded child): full task card plus the final answer preview from [Subagents](../../system/subagents.md); no wake and no load button.
 
 ## 3. States and transitions
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Loaded child view | Selected child has a live worker | Tinted header, collapsible task card, live read-only transcript (uses [Activity trace](activity-trace.md)) with the reconnecting banner above it while reconnecting (items stay), read-only footer (`Read-only — talk to the parent` + `⑂`); a failed attach shows the standalone `Unable to attach` state with **Retry**, or the banner with **Retry** when items are already rendered | User navigates away, child unloads, or sidebar row changes |
+| Loaded child view | Selected child has a live worker | Tinted header, collapsible task card, live read-only transcript (uses [Activity trace](activity-trace.md)) with the reconnecting banner above it while reconnecting (items stay), read-only footer (`Read-only — talk to the parent`, `⑂`, model/`ctx`, and the child's `⏱` heartbeats when active); a failed attach shows the standalone `Unable to attach` state with **Retry**, or the banner with **Retry** when items are already rendered | User navigates away, child unloads, or sidebar row changes |
 | Unloaded child summary | Selected child has no live worker | Tinted header, full task card, final answer preview; no wake, no load button | User navigates away, child loads, or sidebar row changes |
 | Missing-child fallback | Viewed descendant disappears from the roster ([Subagents](../../system/subagents.md)) | Navigates to the fallback target and displays the missing-child notice when falling back to the root | User continues navigating |
 
