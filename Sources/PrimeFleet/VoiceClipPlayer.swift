@@ -138,10 +138,24 @@ public final class VoiceClipPlayer: NSObject, AVAudioPlayerDelegate {
 
     /// Playback finished (or failed): hop back to the main actor (the
     /// delegate method is nonisolated under Swift 6 strict concurrency)
-    /// and reset the tracked state.
+    /// and reset the tracked state — but only for the player this setup
+    /// captured (issue #461): a stale callback from a replaced player
+    /// must not reset the current one's state. The finished player is
+    /// kept alive across the hop: an `ObjectIdentifier` alone could be
+    /// reused by a new player allocated at the same address after the old
+    /// one is freed, which would let the stale callback through.
     nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        // `AVAudioPlayer` is not Sendable; holding the reference only for
+        // an identity comparison on the main actor is safe and keeps the
+        // object (and its address) alive until the comparison runs.
+        nonisolated(unsafe) let finished = player
         Task { @MainActor [weak self] in
-            self?.reset()
+            guard let self, self.player === finished else { return }
+            self.reset()
         }
     }
+
+    /// Test seam (issue #461): the current player instance, so tests can
+    /// fire the delegate callback for the real player and then replace it.
+    var currentPlayerForTesting: AVAudioPlayer? { player }
 }

@@ -537,16 +537,25 @@ private struct NoopSessionAttacher: SessionAttacher {
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
         let original = try Data(contentsOf: fleetFile.url)
         let synced = OSAllocatedUnfairLock(initialState: false)
+        // The roster staged file syncs first, the backup staged file second
+        // (issue #458); only the roster carries the retired status.
+        let syncCount = OSAllocatedUnfairLock(initialState: 0)
         var steps = FleetStore.WriteSteps()
         let sync = steps.sync
         steps.sync = { fd in
+            let isFirst = syncCount.withLock { $0 += 1; return $0 == 1 }
             let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
             try file.seek(toOffset: 0)
             let bytes = try file.readToEnd()
             let data = try #require(bytes)
-            let root = try JSONDecoder().decode(JSONValue.self, from: data)
-            #expect(root["bots"]?[0]?["status"]?.stringValue == "retired")
-            #expect(try Data(contentsOf: fleetFile.url) == original)
+            if isFirst {
+                let root = try JSONDecoder().decode(JSONValue.self, from: data)
+                #expect(root["bots"]?[0]?["status"]?.stringValue == "retired")
+                #expect(try Data(contentsOf: fleetFile.url) == original)
+            } else {
+                // The backup staged file holds the pre-edit snapshot.
+                #expect(data == original)
+            }
             try sync(fd)
             synced.withLock { $0 = true }
         }
@@ -676,6 +685,105 @@ private struct NoopSessionAttacher: SessionAttacher {
         }
         let entries = try fleetFile.load()
         #expect(entries.first { $0.name == "bot-beta" }?.retiredAt == date)
+    }
+
+    @Test func backupFileIsSyncedBeforeItsRename() throws {
+        // Issue #458: the staged `fleet.json.prev` backup is fsynced before
+        // its rename, matching the roster's own discipline. The injected
+        // steps record which file descriptor each phase touched, so the
+        // ordering is pinned without a real power-loss scenario.
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rosterURL = writeFleetJSON(dir, payload: demoFleetJSON).url
+        let backupURL = rosterURL.appendingPathExtension("prev")
+        var steps = FleetStore.WriteSteps()
+        // The injected steps are @Sendable, so shared state travels in
+        // lock-protected boxes instead of captured vars.
+        final class FDBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Int32 = -1
+            func set(_ fd: Int32) { lock.lock(); value = fd; lock.unlock() }
+            func get() -> Int32 { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        final class TraceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(String, Int32)] = []
+            func append(_ event: (String, Int32)) { lock.lock(); items.append(event); lock.unlock() }
+            func snapshot() -> [(String, Int32)] { lock.lock(); defer { lock.unlock() }; return items }
+        }
+        let rosterFD = FDBox(), backupFD = FDBox()
+        let events = TraceBox()
+        let stage = steps.stage
+        steps.stage = { data, file, staged in
+            // The backup stage carries the original roster bytes; the
+            // roster stage carries the edited ones.
+            let original = try Data(contentsOf: rosterURL)
+            if data == original { backupFD.set(file.fileDescriptor) }
+            else { rosterFD.set(file.fileDescriptor) }
+            try stage(data, file, staged)
+        }
+        let sync = steps.sync
+        steps.sync = { fd in
+            if fd == backupFD.get() {
+                // The backup fsync runs before its rename: no
+                // `fleet.json.prev` exists yet at this point.
+                #expect(!FileManager.default.fileExists(atPath: backupURL.path))
+            }
+            events.append(("sync", fd))
+            try sync(fd)
+        }
+        let replace = steps.replace
+        steps.replace = { staged, live in
+            events.append(("replace", -1))
+            try replace(staged, live)
+        }
+        let store = FleetStore(url: rosterURL, writeSteps: steps)
+
+        try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha", at: isoDate("2026-02-03T04:05:06Z"))
+
+        let trace = events.snapshot()
+        let backup = backupFD.get(), roster = rosterFD.get()
+        #expect(backup != -1 && roster != -1)
+        #expect(backup != roster)
+        // Both staged files are synced, and every sync happens before the
+        // live replacement; the backup sync itself asserts no
+        // `fleet.json.prev` exists yet, pinning the rename after the fsync.
+        #expect(trace.contains { $0 == ("sync", backup) })
+        #expect(trace.contains { $0 == ("sync", roster) })
+        #expect(trace.filter { $0.0 == "sync" }.count == 2)
+        #expect(trace.last?.0 == "replace")
+    }
+
+    @Test func backupSyncFailureLeavesTheRosterAndOldBackupReadable() throws {
+        // Issue #458: an fsync failure on the staged backup must behave
+        // like the other write failures — the live roster and any existing
+        // `fleet.json.prev` stay untouched and readable.
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rosterURL = writeFleetJSON(dir, payload: demoFleetJSON).url
+        let original = try Data(contentsOf: rosterURL)
+        let backup = rosterURL.appendingPathExtension("prev")
+        let earlierBackup = Data("fake earlier backup".utf8)
+        try earlierBackup.write(to: backup)
+        var steps = FleetStore.WriteSteps()
+        let sync = steps.sync
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        steps.sync = { fd in
+            // Throw on the second sync only — the staged backup file.
+            if count.withLock({ $0 += 1; return $0 }) == 2 {
+                throw POSIXError(.EIO)
+            }
+            try sync(fd)
+        }
+        let store = FleetStore(url: rosterURL, writeSteps: steps)
+
+        do {
+            try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha", at: isoDate("2026-02-03T04:05:06Z"))
+            Issue.record("expected the backup sync to fail")
+        } catch FleetStoreError.writeFailed {
+        }
+        #expect(try Data(contentsOf: rosterURL) == original)
+        #expect(try Data(contentsOf: backup) == earlierBackup)
     }
 }
 

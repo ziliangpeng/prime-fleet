@@ -78,7 +78,9 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
   that is a symlink or other non-regular file. This does not copy unrelated file metadata.
 - The writer reads back the encoded roster bytes and calls `fsync` on the staged roster file.
   It saves the original snapshot as `fleet.json.prev`, then atomically renames the synced file
-  over `fleet.json` without first unlinking or moving the original. If staging, verification,
+  over `fleet.json` without first unlinking or moving the original. The staged backup file is
+  `fsync`ed before its rename as well, which greatly reduces the risk that a power loss loses
+  the pre-edit snapshot. If staging, verification,
   permission handling, sync, backup, or replacement fails, the writer reports an error and leaves
   the original `fleet.json` readable at its normal path. The backup is not the live roster.
   This sync does not cover the directory entry or guarantee survival of sudden power loss.
