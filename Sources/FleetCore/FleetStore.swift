@@ -34,13 +34,17 @@ public enum FleetStoreError: Error, CustomStringConvertible, Equatable, Sendable
 /// working; only `status` and `retired` of the named bot change.
 public struct FleetStore: Sendable {
     struct WriteSteps: Sendable {
-        var stage: @Sendable (Data, URL) throws -> Void = {
-            try $0.write(to: $1, options: .withoutOverwriting)
+        var readRoster: @Sendable (FileHandle) throws -> Data? = { try $0.readToEnd() }
+        var stage: @Sendable (Data, FileHandle, URL) throws -> Void = { data, file, _ in
+            try file.write(contentsOf: data)
         }
-        var replace: @Sendable (URL, URL) throws -> Void = { staged, roster in
-            guard Darwin.rename(staged.path, roster.path) == 0 else {
+        var sync: @Sendable (Int32) throws -> Void = { fd in
+            guard Darwin.fsync(fd) == 0 else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
+        }
+        var replace: @Sendable (URL, URL) throws -> Void = { staged, roster in
+            try FleetStore.rename(staged, to: roster)
         }
     }
 
@@ -92,12 +96,34 @@ public struct FleetStore: Sendable {
         }
     }
 
-    private func loadRoster() throws -> (JSONValue, [JSONValue], Data) {
-        // A missing file retires nothing; say so instead of creating one.
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw FleetStoreError.unreadable("the file does not exist")
+    private func loadRoster(security: FileSecurity? = nil) throws -> (JSONValue, [JSONValue], Data) {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            let code = errno
+            if code == ELOOP, security != nil {
+                throw FleetStoreError.writeFailed("the live roster is a symbolic link")
+            }
+            let reason = code == ENOENT ? "the file does not exist" : "cannot open the file"
+            throw FleetStoreError.unreadable(reason)
         }
-        guard let data = try? Data(contentsOf: url),
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        // A writer can replace the path while this descriptor still identifies the original inode.
+        guard fstatx_np(fd, &info, security?.descriptor) == 0 else {
+            let reason = String(describing: NSError(domain: NSPOSIXErrorDomain, code: Int(errno)))
+            if security != nil { throw FleetStoreError.writeFailed(reason) }
+            throw FleetStoreError.unreadable(reason)
+        }
+        guard Self.isRegular(info.st_mode) else {
+            throw FleetStoreError.unreadable("not a regular file")
+        }
+        do {
+            try security?.prepareToCopy(mode: info.st_mode)
+        } catch {
+            throw FleetStoreError.writeFailed(String(describing: error))
+        }
+        guard let data = try? writeSteps.readRoster(file),
               let root = try? JSONDecoder().decode(JSONValue.self, from: data) else {
             throw FleetStoreError.unreadable("cannot read or parse the file")
         }
@@ -105,6 +131,10 @@ public struct FleetStore: Sendable {
             throw FleetStoreError.unreadable("no \"bots\" array")
         }
         return (root, bots, data)
+    }
+
+    private static func isRegular(_ mode: mode_t) -> Bool {
+        mode & mode_t(S_IFMT) == mode_t(S_IFREG)
     }
 
     private func activeBotIndex(in bots: [JSONValue], named name: String, sessionId: String) throws -> Int {
@@ -127,7 +157,13 @@ public struct FleetStore: Sendable {
         expectedDurableID: String? = nil,
         _ change: (inout [String: JSONValue]) -> Void
     ) throws {
-        let (root, originalBots, originalData) = try loadRoster()
+        let security: FileSecurity
+        do {
+            security = try FileSecurity()
+        } catch {
+            throw FleetStoreError.writeFailed(String(describing: error))
+        }
+        let (root, originalBots, originalData) = try loadRoster(security: security)
         var bots = originalBots
         let index: Int
         if let sessionId = expectedDurableID {
@@ -145,27 +181,122 @@ public struct FleetStore: Sendable {
 
         var rootFields = root.objectValue ?? [:]
         rootFields["bots"] = .array(bots)
-        try writeAtomically(.object(rootFields), replacing: originalData)
+        try writeAtomically(.object(rootFields), replacing: originalData, rosterSecurity: security)
     }
 
-    private func writeAtomically(_ value: JSONValue, replacing originalData: Data) throws {
+    private func writeAtomically(
+        _ value: JSONValue, replacing originalData: Data, rosterSecurity: FileSecurity
+    ) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let staged = url.appendingPathExtension("\(UUID().uuidString).tmp")
-        defer { try? FileManager.default.removeItem(at: staged) }
         do {
             let data = try encoder.encode(value)
-            try writeSteps.stage(data, staged)
-            guard try Data(contentsOf: staged) == data else {
-                throw FleetStoreError.writeFailed("temporary file verification failed")
+            let backupSecurity = try FileSecurity.read(at: backupURL) ?? rosterSecurity
+            let creationSecurity = try FileSecurity.privateCreation()
+            try withStagedFile(for: url, security: creationSecurity) { file, staged in
+                try writeSteps.stage(data, file, staged)
+                try file.seek(toOffset: 0)
+                guard try file.readToEnd() == data else {
+                    throw FleetStoreError.writeFailed("temporary file verification failed")
+                }
+                try withStagedFile(for: backupURL, security: creationSecurity) { backupFile, stagedBackup in
+                    try writeSteps.stage(originalData, backupFile, stagedBackup)
+
+                    try rosterSecurity.apply(to: file)
+                    try writeSteps.sync(file.fileDescriptor)
+                    try file.close()
+
+                    try backupSecurity.apply(to: backupFile)
+                    try backupFile.close()
+                    try Self.rename(stagedBackup, to: backupURL)
+                }
+                // One same-directory rename replaces the live path without unlinking it first.
+                try writeSteps.replace(staged, url)
             }
-            try originalData.write(to: backupURL, options: .atomic)
-            // One same-directory rename replaces the live path without unlinking it first.
-            try writeSteps.replace(staged, url)
         } catch let error as FleetStoreError {
             throw error
         } catch {
             throw FleetStoreError.writeFailed(String(describing: error))
+        }
+    }
+
+    private func withStagedFile(
+        for destination: URL, security: FileSecurity, _ use: (FileHandle, URL) throws -> Void
+    ) throws {
+        let staged = destination.appendingPathExtension("\(UUID().uuidString).tmp")
+        let fd = openx_np(staged.path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, security.descriptor)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { try? FileManager.default.removeItem(at: staged) }
+        try use(FileHandle(fileDescriptor: fd, closeOnDealloc: true), staged)
+    }
+
+    /// Darwin's security descriptor keeps the ACL and ownership together with the mode.
+    private final class FileSecurity {
+        let descriptor: filesec_t
+
+        init() throws {
+            guard let descriptor = filesec_init() else { throw Self.posixError() }
+            self.descriptor = descriptor
+        }
+
+        deinit { filesec_free(descriptor) }
+
+        static func privateCreation() throws -> FileSecurity {
+            let security = try FileSecurity()
+            try security.setMode(0o600)
+            // A mode alone does not prevent inherited grants when open creates the inode.
+            guard var acl = acl_init(0) else { throw posixError() }
+            let rawACL = UnsafeMutableRawPointer(acl)
+            defer { acl_free(rawACL) }
+            var flags: acl_flagset_t?
+            guard acl_get_flagset_np(rawACL, &flags) == 0,
+                  acl_add_flag_np(flags, ACL_FLAG_NO_INHERIT) == 0,
+                  acl_set_flagset_np(rawACL, flags) == 0,
+                  filesec_set_property(security.descriptor, FILESEC_ACL, &acl) == 0 else {
+                throw posixError()
+            }
+            return security
+        }
+
+        static func read(at url: URL) throws -> FileSecurity? {
+            let security = try FileSecurity()
+            var info = stat()
+            guard lstatx_np(url.path, &info, security.descriptor) == 0 else {
+                if errno == ENOENT { return nil }
+                throw posixError()
+            }
+            guard FleetStore.isRegular(info.st_mode) else {
+                throw FleetStoreError.writeFailed("\(url.lastPathComponent) is not a regular file")
+            }
+            try security.prepareToCopy(mode: info.st_mode)
+            return security
+        }
+
+        func prepareToCopy(mode: mode_t) throws {
+            try setMode(mode & 0o777)
+        }
+
+        func apply(to file: FileHandle) throws {
+            guard fchmodx_np(file.fileDescriptor, descriptor) == 0 else { throw Self.posixError() }
+        }
+
+        private func setMode(_ mode: mode_t) throws {
+            var mode = mode
+            guard filesec_set_property(descriptor, FILESEC_MODE, &mode) == 0 else {
+                throw Self.posixError()
+            }
+        }
+
+        private static func posixError() -> NSError {
+            NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
+    private static func rename(_ staged: URL, to destination: URL) throws {
+        guard Darwin.rename(staged.path, destination.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     }
 

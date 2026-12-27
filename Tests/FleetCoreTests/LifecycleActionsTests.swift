@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import os
 import Testing
 @testable import FleetCore
 
@@ -246,7 +248,7 @@ private struct NoopSessionAttacher: SessionAttacher {
 
 @Suite struct FleetStoreTests {
     private enum FailedWriteStep: String, CaseIterable, Sendable {
-        case stage, verification, swap
+        case stage, verification, sync, backup, swap
     }
 
     @Test(arguments: FailedWriteStep.allCases)
@@ -260,29 +262,32 @@ private struct NoopSessionAttacher: SessionAttacher {
         try earlierBackup.write(to: backup)
         var steps = FleetStore.WriteSteps()
         let write = steps.stage
-        steps.stage = { data, staged in
+        steps.stage = { data, file, staged in
             // Check before any write: moving the roster away and restoring it in catch is not atomic.
-            let stillLive = try? Data(contentsOf: rosterURL)
-            #expect(stillLive == original)
-            switch step {
-            case .stage:
-                try Data(data.prefix(4)).write(to: staged)
+            #expect(try Data(contentsOf: rosterURL) == original)
+            switch (data == original, step) {
+            case (true, .backup), (false, .stage):
+                try write(Data(data.prefix(4)), file, staged)
                 throw CocoaError(.fileWriteOutOfSpace)
-            case .verification:
-                try Data(data.prefix(4)).write(to: staged)
-            case .swap:
-                try write(data, staged)
+            case (false, .verification):
+                try write(Data(data.prefix(4)), file, staged)
+            default:
+                try write(data, file, staged)
             }
+        }
+        let sync = steps.sync
+        steps.sync = { fd in
+            #expect(try Data(contentsOf: rosterURL) == original)
+            if step == .sync { throw POSIXError(.EIO) }
+            try sync(fd)
         }
         let replace = steps.replace
         steps.replace = { staged, live in
             #expect(step == .swap)
-            let stillLive = try? Data(contentsOf: live)
-            #expect(stillLive == original)
-            let snapshot = try? Data(contentsOf: backup)
-            #expect(snapshot == original)
-            let replacement = try? FleetFile(url: staged).load()
-            #expect(replacement?.first { $0.name == "bot-alpha" }?.status == "retired")
+            #expect(try Data(contentsOf: live) == original)
+            #expect(try Data(contentsOf: backup) == original)
+            let replacement = try FleetFile(url: staged).load()
+            #expect(replacement.first { $0.name == "bot-alpha" }?.status == "retired")
             // Force the actual rename to fail without touching the live path.
             try FileManager.default.removeItem(at: staged)
             try replace(staged, live)
@@ -304,12 +309,253 @@ private struct NoopSessionAttacher: SessionAttacher {
         #expect(Set(contents) == ["fleet.json", "fleet.json.prev"])
     }
 
+    @Test(arguments: [false, true])
+    func preservesRosterAndBackupPermissionsWithPrivateStaging(existingBackup: Bool) throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rosterURL = writeFleetJSON(dir, payload: demoFleetJSON).url
+        let original = try Data(contentsOf: rosterURL)
+        let backup = rosterURL.appendingPathExtension("prev")
+        try Self.setPermissions(0o400, at: rosterURL)
+        if existingBackup {
+            try Data("fake earlier backup".utf8).write(to: backup)
+            try Self.setPermissions(0o000, at: backup)
+        }
+        var steps = FleetStore.WriteSteps()
+        let write = steps.stage
+        steps.stage = { data, file, staged in
+            let permissions = try Self.permissions(at: staged)
+            #expect(permissions & ~0o600 == 0)
+            #expect(try file.seekToEnd() == 0)
+            try write(data, file, staged)
+        }
+        let store = FleetStore(url: rosterURL, writeSteps: steps)
+
+        try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha")
+
+        #expect(try Self.permissions(at: rosterURL) == 0o400)
+        #expect(try Self.permissions(at: backup) == (existingBackup ? 0o000 : 0o400))
+        try Self.setPermissions(0o400, at: backup)
+        #expect(try Data(contentsOf: backup) == original)
+    }
+
+    @Test(arguments: [false, true])
+    func preservesRosterAndBackupAccessWithoutInheritingStagingACLs(existingBackup: Bool) throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rosterURL = writeFleetJSON(dir, payload: demoFleetJSON).url
+        let backup = rosterURL.appendingPathExtension("prev")
+        let parent = rosterURL.deletingLastPathComponent()
+        let original = try Data(contentsOf: rosterURL)
+        try Self.addACL("nobody deny read", to: rosterURL)
+        if existingBackup {
+            try Data("fake earlier backup".utf8).write(to: backup)
+        }
+        let originalACL = try Self.acl(at: rosterURL)
+        let rosterACL = try #require(originalACL)
+        // An ordinary new file under this fixture would grant read access despite its mode.
+        try Self.addACL("everyone allow read,file_inherit", to: parent)
+        let witness = parent.appendingPathComponent("inheritance-witness")
+        try Data().write(to: witness, options: .withoutOverwriting)
+        #expect(try Self.acl(at: witness) != nil)
+
+        var steps = FleetStore.WriteSteps()
+        let write = steps.stage
+        steps.stage = { data, file, staged in
+            #expect(try Self.acl(at: staged) == nil)
+            try write(data, file, staged)
+        }
+        let store = FleetStore(url: rosterURL, writeSteps: steps)
+        try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha")
+
+        #expect(try Self.acl(at: rosterURL) == rosterACL)
+        #expect(try Self.acl(at: backup) == (existingBackup ? nil : rosterACL))
+        #expect(try Data(contentsOf: backup) == original)
+    }
+
+    @Test(.enabled(if: alternateGroup != nil, "Requires membership in a second group"))
+    func keepsRestrictedFilesInTheirOriginalGroup() throws {
+        let otherGroup = try #require(Self.alternateGroup)
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rosterURL = writeFleetJSON(dir, payload: demoFleetJSON).url
+        let store = FleetStore(url: rosterURL)
+        try Data("fake earlier backup".utf8).write(to: store.backupURL)
+        let paths = [rosterURL, store.backupURL]
+        for path in paths { try Self.setPermissions(0o640, at: path) }
+        let parent = rosterURL.deletingLastPathComponent()
+        let groups = try paths.map { path in
+            let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
+            return try #require(attributes[.groupOwnerAccountID] as? Int)
+        }
+        try FileManager.default.setAttributes([.groupOwnerAccountID: Int(otherGroup)], ofItemAtPath: parent.path)
+        #expect(groups.allSatisfy { $0 != Int(otherGroup) })
+
+        try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha")
+
+        for (path, group) in zip(paths, groups) {
+            #expect(try Self.permissions(at: path) == 0o640)
+            let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
+            #expect(attributes[.groupOwnerAccountID] as? Int == group)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func refusesToPublishSymlinkTargetDataAtTheLinkPath(isBackup: Bool) throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rosterURL = writeFleetJSON(dir, payload: demoFleetJSON).url
+        let store = FleetStore(url: rosterURL)
+        let original = try Data(contentsOf: rosterURL)
+        let privateDir = dir.appendingPathComponent("private")
+        try FileManager.default.createDirectory(at: privateDir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let target = privateDir.appendingPathComponent("target.json")
+        let symlink = isBackup ? store.backupURL : rosterURL
+        if isBackup {
+            try original.write(to: target)
+        } else {
+            try FileManager.default.moveItem(at: symlink, to: target)
+        }
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: target)
+        if !isBackup {
+            #expect(throws: FleetStoreError.unreadable("cannot open the file")) {
+                try store.verifyRetireTarget(named: "bot-alpha", sessionId: "fake-session-alpha")
+            }
+        }
+
+        do {
+            try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha")
+            Issue.record("Expected a write failure for the symbolic link")
+        } catch FleetStoreError.writeFailed {
+            // Never copy the linked file's data to the more accessible link path.
+        }
+        #expect(try Data(contentsOf: rosterURL) == original)
+        #expect(try Data(contentsOf: target) == original)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: symlink.path) == target.path)
+    }
+
+    @Test(arguments: [false, true])
+    func keepsAccessSettingsFromTheOpenRosterAfterItsPathChanges(existingBackup: Bool) throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rosterURL = writeFleetJSON(dir, payload: demoFleetJSON).url
+        let original = try Data(contentsOf: rosterURL)
+        try Self.setPermissions(0o600, at: rosterURL)
+        let replacementURL = dir.appendingPathComponent("replacement.json")
+        let replacement = Data(demoFleetJSON.replacingOccurrences(of: "keep me", with: "external update").utf8)
+        try replacement.write(to: replacementURL)
+        try Self.setPermissions(0o644, at: replacementURL)
+        let backup = rosterURL.appendingPathExtension("prev")
+        if existingBackup {
+            try Data("fake earlier backup".utf8).write(to: backup)
+            try Self.setPermissions(0o400, at: backup)
+        }
+
+        var steps = FleetStore.WriteSteps()
+        let read = steps.readRoster
+        steps.readRoster = { file in
+            let data = try read(file)
+            #expect(data == original)
+            // Atomically publish a different inode after the reader opened the restricted snapshot.
+            if Darwin.rename(replacementURL.path, rosterURL.path) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            return data
+        }
+        let store = FleetStore(url: rosterURL, writeSteps: steps)
+        try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha")
+
+        #expect(try Self.permissions(at: rosterURL) == 0o600)
+        #expect(try Self.permissions(at: backup) == (existingBackup ? 0o400 : 0o600))
+        #expect(try Data(contentsOf: backup) == original)
+        let result = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: rosterURL))
+        #expect(result["fleetLayerField"]?.stringValue == "keep me")
+        #expect(result["bots"]?[0]?["status"]?.stringValue == "retired")
+    }
+
+    @Test func rejectsFIFOForBothVerificationAndMutationWithoutReadingIt() throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rosterURL = dir.appendingPathComponent("fleet.json")
+        try #require(mkfifo(rosterURL.path, 0o600) == 0)
+        var steps = FleetStore.WriteSteps()
+        steps.readRoster = { _ in
+            Issue.record("Must not read from the FIFO")
+            return nil
+        }
+        let store = FleetStore(url: rosterURL, writeSteps: steps)
+        #expect(throws: FleetStoreError.unreadable("not a regular file")) {
+            try store.verifyRetireTarget(named: "bot-alpha", sessionId: "fake-session-alpha")
+        }
+        #expect(throws: FleetStoreError.unreadable("not a regular file")) {
+            try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha")
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["fleet.json"])
+    }
+
+    private static var alternateGroup: gid_t? {
+        let count = getgroups(0, nil)
+        guard count > 0 else { return nil }
+        var groups = [gid_t](repeating: 0, count: Int(count))
+        guard getgroups(count, &groups) == count else { return nil }
+        return groups.first { $0 != getegid() }
+    }
+
+    private static func addACL(_ entry: String, to url: URL) throws {
+        let chmod = Process()
+        chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        chmod.arguments = ["+a", entry, url.path]
+        try chmod.run()
+        chmod.waitUntilExit()
+        try #require(chmod.terminationStatus == 0)
+    }
+
+    private static func acl(at url: URL) throws -> String? {
+        guard let acl = acl_get_file(url.path, ACL_TYPE_EXTENDED) else {
+            if errno == ENOENT { return nil }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        let text = try #require(acl_to_text(acl, nil))
+        defer { acl_free(text) }
+        return String(cString: text)
+    }
+
+    private static func permissions(at url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return try #require(attributes[.posixPermissions] as? Int)
+    }
+
+    private static func setPermissions(_ permissions: Int, at url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+    }
+
     @Test func retireWritesStatusTimestampAndBackupAtomically() throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-        let store = FleetStore(url: fleetFile.url)
         let original = try Data(contentsOf: fleetFile.url)
+        let synced = OSAllocatedUnfairLock(initialState: false)
+        var steps = FleetStore.WriteSteps()
+        let sync = steps.sync
+        steps.sync = { fd in
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            try file.seek(toOffset: 0)
+            let bytes = try file.readToEnd()
+            let data = try #require(bytes)
+            let root = try JSONDecoder().decode(JSONValue.self, from: data)
+            #expect(root["bots"]?[0]?["status"]?.stringValue == "retired")
+            #expect(try Data(contentsOf: fleetFile.url) == original)
+            try sync(fd)
+            synced.withLock { $0 = true }
+        }
+        let replace = steps.replace
+        steps.replace = { staged, live in
+            #expect(synced.withLock { $0 })
+            try replace(staged, live)
+        }
+        let store = FleetStore(url: fleetFile.url, writeSteps: steps)
         try Data("fake earlier backup".utf8).write(to: store.backupURL)
 
         try store.retireBot(named: "bot-alpha", sessionId: "fake-session-alpha", at: isoDate("2026-02-03T04:05:06Z"))
