@@ -764,8 +764,7 @@ private struct QuietUnsentVoiceClipsBar: View {
             .filter { viewModel.canDiscardVoiceClip($0.id) }
             .map { VoiceClipAction.discard($0.id) }
         let enabledDiscards = Set(discardActions)
-        let viewportHeight = CGFloat(min(presentation.visibleClips.count, UnsentVoiceClipsPresentation.collapsedLimit))
-            * Self.rowHeight
+        let viewportHeight = CGFloat(presentation.viewportRowCount) * Self.rowHeight
         VStack(alignment: .leading, spacing: 4) {
             header(presentation)
                 .fixedSize(horizontal: false, vertical: true)
