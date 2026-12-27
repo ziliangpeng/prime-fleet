@@ -58,7 +58,11 @@ private final class CallCounter: @unchecked Sendable {
     // A second start must not start a second loop.
     refresher.start()
 
-    guard await recorder.waitForCount(3, timeout: 30) else {
+    // 55 s, not 30: the stalling CI runner tier can freeze the process
+    // mid-run (an observed ~47 s stall on this suite, PR #417); the healthy
+    // cadence here is 3 updates in ~0.15 s, so the bound is a stall guard,
+    // sized just under the suite's one-minute per-test limits.
+    guard await recorder.waitForCount(3, timeout: 55) else {
         Issue.record("expected at least 3 updates, got \(recorder.count)")
         return
     }
@@ -152,15 +156,19 @@ final class FakeListDaemon: FakeSocketDaemon {
     } catch {
         Issue.record("unexpected error: \(error)")
     }
-    // The wall bound is a hang guard only, sized for the nightly slow CI
-    // runners (individual tests 10 s+ wall; #392). The semantic guarantee is
-    // the error above plus the construction: the lister's handshake budget
-    // is min(listTimeout, 15 s) (Roster.swift), so this path budgets the
-    // 0.5 s here. The error alone cannot tell the two budgets apart if that
-    // construction regresses — this wall bound is the backstop that would
-    // catch it on a runner slow enough to stretch the failure past it — and
-    // a hang still fails here or at the test's time limit.
-    #expect(Date().timeIntervalSince(start) < 20)
+    // The wall bound is a hang guard only. The nightly slow CI runners do
+    // not just schedule slowly — one tier stalls a test process mid-run:
+    // an observed failure measured 47 s of wall for this same 0.5 s budget
+    // (PR #417, run 52086468978), so any bound near that stall trips on a
+    // healthy handshake. 55 s sits above the observed stall and just under
+    // this test's one-minute time limit — the two together mean a real hang
+    // fails, while a stall recovers. The semantic guarantee is the error
+    // above plus the construction: the lister's handshake budget is
+    // min(listTimeout, 15 s) (Roster.swift), so this path budgets the 0.5 s
+    // here; the error alone cannot tell the two budgets apart if that
+    // construction regresses, and this bound is the backstop that would
+    // catch it on a runner slow enough to stretch the failure past it.
+    #expect(Date().timeIntervalSince(start) < 55)
 }
 
 @Test func daemonSessionListerReportsUnreachableSocket() async {

@@ -36,17 +36,36 @@ private func frameNumber(_ frame: DaemonEventFrame) -> Int {
     frame.value["n"]?.intValue.map(Int.init) ?? -1
 }
 
-/// Blocks the calling synchronous context until the semaphore fires. The
-/// drain and reader threads keep running, so this sequences their callbacks
-/// without sleeps.
-///
-/// The bound is a hang guard only, sized for the nightly slow CI runners
-/// where an individual test's thread scheduling alone can cost 10 s+ of
-/// wall time: the wait itself is event-driven (a delivered frame signals
-/// the semaphore), so a healthy run returns in milliseconds. A real hang
-/// still fails — first here, or at the suite's per-test time limit.
-private func blockOn(_ semaphore: DispatchSemaphore, timeout: TimeInterval = 45) -> Bool {
-    semaphore.wait(timeout: .now() + timeout) == .success
+/// Level-triggered async signal (issue #409): callbacks on arbitrary threads
+/// fire it; the test awaits it. Unlike a wall-clock-bounded semaphore wait,
+/// a runner that stalls the process mid-test cannot false-fail it — the
+/// signal arrives when the stall ends. A real hang is caught by the test's
+/// time limit.
+private final class TestSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func signal() {
+        let resume = lock.withLock {
+            fired = true
+            let waiter = waiter
+            self.waiter = nil
+            return waiter
+        }
+        resume?.resume()
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resume = lock.withLock {
+                if fired { return true }
+                waiter = continuation
+                return false
+            }
+            if resume { continuation.resume() }
+        }
+    }
 }
 
 /// Holder for a gate under construction, so the gate's own callback can
@@ -76,7 +95,7 @@ private final class GateBox: @unchecked Sendable {
 
 @Test(.timeLimit(.minutes(1))) func gateDeliversFrameArrivingDuringDrainAfterAllEarlierFrames() async {
     let recorder = DeliveryRecorder()
-    let drainEntered = DispatchSemaphore(value: 0)
+    let drainEntered = TestSignal()
     let release = DispatchSemaphore(value: 0)
     let gate = EventGate(
         onEvent: { frame in
@@ -94,7 +113,7 @@ private final class GateBox: @unchecked Sendable {
     gate.receiveEvent(numberedFrame(1))
     gate.receiveEvent(numberedFrame(2))
     let drain = Task.detached { gate.start() }
-    #expect(blockOn(drainEntered))
+    await drainEntered.wait()
     // Arrives while frame 1 is still being delivered: it must wait behind 1
     // and 2 and be delivered exactly once.
     gate.receiveEvent(numberedFrame(3))
@@ -192,8 +211,8 @@ private final class GateBox: @unchecked Sendable {
     defer { server.stop() }
 
     let recorder = DeliveryRecorder()
-    let deliveryEntered = DispatchSemaphore(value: 0)
-    let deliveredBoth = DispatchSemaphore(value: 0)
+    let deliveryEntered = TestSignal()
+    let deliveredBoth = TestSignal()
     let release = DispatchSemaphore(value: 0)
     let attacher = DaemonSessionAttacher(socketPath: server.socketPath)
     let result = try await attacher.attach(
@@ -218,15 +237,14 @@ private final class GateBox: @unchecked Sendable {
     #expect(recorder.entries.isEmpty)
 
     let drain = Task.detached { result.handle.startDeliveringEvents() }
-    #expect(blockOn(deliveryEntered))
+    await deliveryEntered.wait()
     server.push(#"{"type":"session_event","activeSessionId":"fake-1","n":102,"event":{"type":"turn_end"},"meta":{"sequence":102,"cursor":{"generation":"g1","sequence":102}}}"#)
     release.signal()
     _ = await drain.value
 
     // 102 may be drained from the queue or delivered live after the drain;
-    // either way the order is 101 then 102, each exactly once. The wait is
-    // event-driven; blockOn's bound is the hang guard (#409).
-    #expect(blockOn(deliveredBoth))
+    // either way the order is 101 then 102, each exactly once (#409).
+    await deliveredBoth.wait()
     #expect(recorder.entries == ["e101", "e102"])
 
     await result.handle.detach()
