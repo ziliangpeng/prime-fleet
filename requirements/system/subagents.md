@@ -15,7 +15,7 @@ Roster-derived subagent tree model, worker status and duration semantics, failed
 - Does not own: child header breadcrumb, task card, read-only footer, and summary layout → [Subagent view](../ui/conversation/subagent-view.md).
 - Does not own: sidebar root-row red dot rendering → [Sidebar rows](../ui/sidebar/rows.md).
 - Does not own: status-line `⑂` toggle rendering → [Status line](../ui/status-line.md).
-- Does not own: `state.json` schema for per-root last-open times → [Persistence](persistence.md).
+- Does not own: `state.json` schema for the per-root seen failed-descendant id sets → [Persistence](persistence.md).
 
 ## 2. Model
 
@@ -67,7 +67,7 @@ Clock skew (negative difference) clamps at zero. Duration formatting and accessi
 ### Failed-descendant attention
 
 - A root's sidebar row displays a failed-descendant red dot while an unopened failed descendant exists ([Sidebar rows](../ui/sidebar/rows.md)).
-- Clear a root's red dot when the visible Subagents panel opens or starts showing that root, including when the first roster arrives or the selection changes. A hidden panel (including while the BTW tab is displayed) does not clear the dot. The per-root last-open timestamp persists in `state.json` ([Persistence](persistence.md)). When the roster confirms a durable Sessions row key for the same session, the timestamp follows the row.
+- Clear a root's red dot when the visible Subagents panel opens or starts showing that root, including when the first roster arrives or the selection changes. A hidden panel (including while the BTW tab is displayed) does not clear the dot. The seen state is keyed by failure identity, not time: opening records the ids of the root's failed descendants (each row's live id and durable id) in `state.json` ([Persistence](persistence.md)), and the dot re-arms only when a failure with an unseen id appears — a roster refresh that only bumps an unloaded failed row's timestamps never re-arms it. When a seen descendant is observed running again, its ids leave the seen set, so a later failure of the same session re-arms the dot. When the roster confirms a durable Sessions row key for the same session, or a verified bot rename moves the row, the seen ids follow the row; a failed row that reappears under a different live session id stays seen.
 - Opening a failed child clears that child's red dot.
 
 ## 5. Edge cases and invariants
@@ -89,4 +89,4 @@ Clock skew (negative difference) clamps at zero. Duration formatting and accessi
 - [Sidebar rows](../ui/sidebar/rows.md) — displays the failed-descendant red dot on the root row.
 - [Roster](roster.md) — supplies `list --all` rows used to build the tree.
 - [Waking](waking.md) — confirms offline children never wake.
-- [Persistence](persistence.md) — persists per-root panel last-open times.
+- [Persistence](persistence.md) — persists the per-root seen failed-descendant id sets.

@@ -212,10 +212,14 @@ public struct AppState: Equatable, Sendable {
     public var sidebarList: SidebarListKind
     /// Whether the sidebar is shown. A missing preference means visible.
     public var sidebarVisible: Bool? = nil
-    /// When the subagent tree panel was last opened per sidebar key
-    /// (bot name / session id; issue #50): a failure older than this is
-    /// "seen", so the row's red dot is cleared.
-    public var subagentPanelOpenedAt: [String: Date]
+    /// Per sidebar key (bot name / session id), the session ids of failed
+    /// subagent descendants the user has already seen (issues #50, #473):
+    /// opening the panel on a root records the ids of its current failed
+    /// descendants (both each row's live id and its durable id), and the
+    /// red dot re-arms only for a failure whose id is not in the set — so
+    /// a roster refresh that only bumps a failed row's timestamps never
+    /// re-arms a cleared dot.
+    public var subagentSeenFailedChildren: [String: Set<String>]
     /// The subagent panel's user-chosen width in points (issue #64); nil
     /// means the default width (never dragged, or a state file from before
     /// the panel was resizable). The raw value is stored; readers clamp it
@@ -250,7 +254,7 @@ public struct AppState: Equatable, Sendable {
         longRunningList: SidebarListState = SidebarListState(),
         cronList: SidebarListState = SidebarListState(),
         sidebarList: SidebarListKind = .bots,
-        subagentPanelOpenedAt: [String: Date] = [:],
+        subagentSeenFailedChildren: [String: Set<String>] = [:],
         subagentPanelWidth: Double? = nil,
         sideQuestionLayoutMode: SideQuestionLayoutMode = .inline,
         archivedSessionKeys: [String] = [],
@@ -270,7 +274,7 @@ public struct AppState: Equatable, Sendable {
         self.longRunningList = longRunningList
         self.cronList = cronList
         self.sidebarList = sidebarList
-        self.subagentPanelOpenedAt = subagentPanelOpenedAt
+        self.subagentSeenFailedChildren = subagentSeenFailedChildren
         self.subagentPanelWidth = subagentPanelWidth
         self.sideQuestionLayoutMode = sideQuestionLayoutMode
         self.archivedSessionKeys = archivedSessionKeys
@@ -292,7 +296,7 @@ extension AppState: Codable {
         case cronList = "cron"
         case sidebarList
         case sidebarVisible
-        case subagentPanelOpenedAt
+        case subagentSeenFailedChildren
         case version
         case subagentPanelWidth
         case sideQuestionLayoutMode
@@ -332,7 +336,14 @@ extension AppState: Codable {
             ?? SidebarListState()
         sidebarList = try c.decodeIfPresent(SidebarListKind.self, forKey: .sidebarList) ?? .bots
         sidebarVisible = try c.decodeIfPresent(Bool.self, forKey: .sidebarVisible)
-        subagentPanelOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .subagentPanelOpenedAt) ?? [:]
+        // Issue #473: tolerant like the rest — a missing or wrongly typed
+        // key degrades to "nothing seen". The legacy `subagentPanelOpenedAt`
+        // timestamps (issue #50) are not in `CodingKeys`, so old `state.json`
+        // files load cleanly; their seen state is dropped once and the next
+        // panel open records the identity-keyed form.
+        subagentSeenFailedChildren = (try? c.decodeIfPresent(
+            [String: Set<String>].self, forKey: .subagentSeenFailedChildren
+        )) ?? [:]
         subagentPanelWidth = try c.decodeIfPresent(Double.self, forKey: .subagentPanelWidth)
         sideQuestionLayoutMode = (try? c.decodeIfPresent(SideQuestionLayoutMode.self, forKey: .sideQuestionLayoutMode)) ?? .inline
         // A legacy `"timestampMode"` key (issue #76, removed by #124) is not
@@ -371,7 +382,9 @@ extension AppState: Codable {
         }
         try c.encode(sidebarList, forKey: .sidebarList)
         try c.encodeIfPresent(sidebarVisible, forKey: .sidebarVisible)
-        try c.encode(subagentPanelOpenedAt, forKey: .subagentPanelOpenedAt)
+        if !subagentSeenFailedChildren.isEmpty {
+            try c.encode(subagentSeenFailedChildren.mapValues { $0.sorted() }, forKey: .subagentSeenFailedChildren)
+        }
         try c.encodeIfPresent(subagentPanelWidth, forKey: .subagentPanelWidth)
         try c.encode(sideQuestionLayoutMode, forKey: .sideQuestionLayoutMode)
         if !archivedSessionKeys.isEmpty {
@@ -460,6 +473,8 @@ public extension AppState {
     }
 
     /// Moves records from old names to new names after roster renames (requirements/system/identity.md).
+    /// The seen failed-descendant ids follow the rename (issue #473): the
+    /// set is keyed by bot name, so a renamed bot keeps its cleared dots.
     mutating func applyRenames(_ renames: [Rename]) {
         for list in SidebarListKind.botLists {
             var listState = listState(list)
@@ -467,6 +482,11 @@ public extension AppState {
                 listState.moveRecord(from: rename.from, to: rename.to)
             }
             updateList(list, with: listState)
+        }
+        for rename in renames {
+            if let seen = subagentSeenFailedChildren.removeValue(forKey: rename.from) {
+                subagentSeenFailedChildren[rename.to] = seen.union(subagentSeenFailedChildren[rename.to] ?? [])
+            }
         }
     }
 }

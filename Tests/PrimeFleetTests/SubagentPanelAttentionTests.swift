@@ -12,7 +12,7 @@ import Testing
         try await waitUntil { fixture.didAppear }
         try #require(fixture.viewModel.isSubagentPanelVisible)
         try #require(fixture.viewModel.selectedKey == nil)
-        #expect(fixture.store.load().subagentPanelOpenedAt.isEmpty)
+        #expect(fixture.store.load().subagentSeenFailedChildren.isEmpty)
 
         await fixture.viewModel.refreshNow()
 
@@ -20,7 +20,7 @@ import Testing
         try #require(fixture.viewModel.selectedSubagentTree?.errorDescendants.count == 1)
         try await waitUntil { !fixture.viewModel.hasUnopenedSubagentFailure("root-alpha") }
         #expect(fixture.viewModel.selectedSubagentLineInfo?.hasUnopenedFailure == false)
-        #expect(fixture.store.load().subagentPanelOpenedAt["root-alpha"] != nil)
+        #expect(fixture.store.load().subagentSeenFailedChildren["root-alpha"] == ["child-alpha"])
         #expect(fixture.viewModel.hasUnopenedSubagentFailure("root-beta"))
     }
 
@@ -38,7 +38,7 @@ import Testing
         try #require(fixture.viewModel.selectedKey == "root-beta")
         #expect(fixture.viewModel.isSubagentPanelVisible)
         try await waitUntil { !fixture.viewModel.hasUnopenedSubagentFailure("root-beta") }
-        #expect(fixture.store.load().subagentPanelOpenedAt["root-beta"] != nil)
+        #expect(fixture.store.load().subagentSeenFailedChildren["root-beta"] == ["child-beta"])
     }
 
     @Test(arguments: [false, true])
@@ -56,7 +56,7 @@ import Testing
         #expect(fixture.viewModel.isSubagentPanelVisible == showBTW)
         #expect(fixture.viewModel.hasUnopenedSubagentFailure("root-alpha"))
         #expect(fixture.viewModel.hasUnopenedSubagentFailure("root-beta"))
-        #expect(fixture.store.load().subagentPanelOpenedAt.isEmpty)
+        #expect(fixture.store.load().subagentSeenFailedChildren.isEmpty)
 
         if showBTW {
             fixture.viewModel.rightInspectorTab = .subagents

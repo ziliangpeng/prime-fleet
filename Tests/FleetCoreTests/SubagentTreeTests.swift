@@ -307,7 +307,7 @@ private func childRow(
         childRow(id: "sub-beta", name: "worker-beta", parentFile: parentFile, depth: 1),
     ]
     let tree = try #require(SubagentForest.build(rows: rows).trees["root-1"])
-    let info = SubagentLineInfo(tree: tree, panelOpenedAt: nil)
+    let info = SubagentLineInfo(tree: tree, seenFailedChildIDs: [])
     #expect(info.idleCount == 2)
     #expect(info.runningCount == 0)
     #expect(info.runningNames.isEmpty)
@@ -336,19 +336,20 @@ private func childRow(
     #expect(tree.latestFailureAt == date(160))
     #expect(tree.hasDescendants)
 
-    // The status line readout (issue #50): counts, names, red tint.
-    let unseen = SubagentLineInfo(tree: tree, panelOpenedAt: nil)
+    // The status line readout (issue #50): counts, names, red tint. The dot
+    // is keyed by failure identity (issue #473): the failed descendant's id.
+    let unseen = SubagentLineInfo(tree: tree, seenFailedChildIDs: [])
     #expect(unseen.idleCount == 1)
     #expect(unseen.countLabel == "2")
     #expect(unseen.runningCount == 2)
     #expect(unseen.runningNames == ["run-worker", "nested-worker"])
     #expect(unseen.idleNames == ["sub-idle"])
     #expect(unseen.hasUnopenedFailure == true)
-    // Opening after the failure clears the tint; opening before keeps it.
-    let seen = SubagentLineInfo(tree: tree, panelOpenedAt: date(200))
+    // The failed descendant seen: no tint. A different, unseen failure: tint.
+    let seen = SubagentLineInfo(tree: tree, seenFailedChildIDs: ["sub-err"])
     #expect(seen.hasUnopenedFailure == false)
-    let openedTooEarly = SubagentLineInfo(tree: tree, panelOpenedAt: date(100))
-    #expect(openedTooEarly.hasUnopenedFailure == true)
+    let otherFailure = SubagentLineInfo(tree: tree, seenFailedChildIDs: ["sub-other"])
+    #expect(otherFailure.hasUnopenedFailure == true)
 }
 
 // MARK: - Red dot
@@ -370,14 +371,33 @@ private func childRow(
         outcome: .idle, workerLoaded: true
     )
     // No tree at all, or no failures: no dot.
-    #expect(SubagentAttention.needsAttention(tree: nil, panelOpenedAt: nil) == false)
-    #expect(SubagentAttention.needsAttention(tree: healthy, panelOpenedAt: nil) == false)
-    // Never opened: dot.
-    #expect(SubagentAttention.needsAttention(tree: failing, panelOpenedAt: nil) == true)
-    // Opened after the failure: cleared.
-    #expect(SubagentAttention.needsAttention(tree: failing, panelOpenedAt: date(200)) == false)
-    // Opened before the failure: dot stays.
-    #expect(SubagentAttention.needsAttention(tree: failing, panelOpenedAt: date(100)) == true)
+    #expect(SubagentAttention.needsAttention(tree: nil, seenFailedChildIDs: []) == false)
+    #expect(SubagentAttention.needsAttention(tree: healthy, seenFailedChildIDs: []) == false)
+    // Never opened (empty seen set): dot.
+    #expect(SubagentAttention.needsAttention(tree: failing, seenFailedChildIDs: []) == true)
+    // The failed descendant's id seen: cleared, whatever the timestamps.
+    #expect(SubagentAttention.needsAttention(tree: failing, seenFailedChildIDs: ["sub-err"]) == false)
+    // Only a different id seen: the dot stays (a new failure re-arms it).
+    #expect(SubagentAttention.needsAttention(tree: failing, seenFailedChildIDs: ["sub-other"]) == true)
+}
+
+@Test func redDotIgnoresTimestampBumpsOnSeenFailures() {
+    // The #473 regression: a seen failed child unloads and a later roster
+    // refresh bumps its fallback `modified` timestamp past every earlier
+    // comparison point. Identity-keyed seen state ignores timestamps, so
+    // the dot stays cleared.
+    let unloadedBump = SubagentNode(
+        id: "sub-err", name: "cleanup-worker", depth: 1,
+        outcome: .error, workerLoaded: false,
+        lastActivityAt: date(999_999)
+    )
+    let tree = SubagentNode(
+        id: "root-1", name: "bot-alpha", depth: 0,
+        outcome: .idle, workerLoaded: false,
+        childNodes: [unloadedBump]
+    )
+    #expect(tree.latestFailureAt == date(999_999))
+    #expect(SubagentAttention.needsAttention(tree: tree, seenFailedChildIDs: ["sub-err"]) == false)
 }
 
 // MARK: - Layout (folding)
@@ -793,19 +813,33 @@ private func info(_ session: DemoSession) -> DaemonSessionInfo {
 
 // MARK: - State persistence
 
-@Test func subagentPanelOpenedAtPersistsInStateJSON() throws {
+@Test func subagentSeenFailedChildrenPersistsInStateJSON() throws {
     let dir = makeTempDir("pf-tree-state")
     let url = dir.appendingPathComponent("state.json")
     let store = StateStore(url: url)
     var state = AppState()
-    state.subagentPanelOpenedAt["bot-alpha"] = date(500)
+    state.subagentSeenFailedChildren["bot-alpha"] = ["sub-err", "sub-other"]
     try store.save(state)
 
     let loaded = store.load()
-    #expect(loaded.subagentPanelOpenedAt["bot-alpha"] == date(500))
-    // Older state files without the field load with an empty map.
+    #expect(loaded.subagentSeenFailedChildren["bot-alpha"] == ["sub-err", "sub-other"])
+    // Older state files without the field load with an empty map; a legacy
+    // `subagentPanelOpenedAt` timestamp file (issue #50) is dropped once.
     try Data(#"{"version": 1}"#.utf8).write(to: url)
-    #expect(store.load().subagentPanelOpenedAt.isEmpty)
+    #expect(store.load().subagentSeenFailedChildren.isEmpty)
+    let legacy = #"{"version": 2, "subagentPanelOpenedAt": {"bot-alpha": 500000000}"#
+    try Data((legacy + "}").utf8).write(to: url)
+    #expect(store.load().subagentSeenFailedChildren.isEmpty)
+}
+
+@Test func botRenameCarriesTheSeenFailedChildren() {
+    // N4: the seen set is keyed by bot name, so a roster rename moves it to
+    // the new name (issue #473) — a renamed bot keeps its cleared dots.
+    var state = AppState()
+    state.subagentSeenFailedChildren["bot-old"] = ["sub-err"]
+    state.applyRenames([Rename(from: "bot-old", to: "bot-new")])
+    #expect(state.subagentSeenFailedChildren["bot-new"] == ["sub-err"])
+    #expect(state.subagentSeenFailedChildren["bot-old"] == nil)
 }
 
 // MARK: - View model glue
@@ -818,7 +852,7 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
     func listSessions() async throws -> [DaemonSessionInfo] { sessions }
 }
 
-@Test @MainActor func panelOpenClearsTheRedDotAndPersistsTheOpenTime() async throws {
+@Test @MainActor func panelOpenClearsTheRedDotAndPersistsTheSeenIDs() async throws {
     let dir = makeTempDir("pf-vm-panel")
     let fleetFile = writeFleetJSON(
         dir,
@@ -861,17 +895,17 @@ private final class FakeTreeLister: SessionLister, @unchecked Sendable {
     vm.setSubagentPanelVisible(true)
     #expect(vm.isSubagentPanelVisible == true)
     #expect(vm.hasUnopenedSubagentFailure("bot-alpha"))
-    #expect(StateStore(url: dir.appendingPathComponent("state.json")).load().subagentPanelOpenedAt["bot-alpha"] == nil)
+    #expect(StateStore(url: dir.appendingPathComponent("state.json")).load().subagentSeenFailedChildren["bot-alpha"] == nil)
 
     // The panel appearing on screen (its `onAppear`) clears the dot and
-    // persists the open time.
+    // persists the seen ids of the root's failed descendants.
     vm.markSubagentPanelOpened()
     #expect(vm.hasUnopenedSubagentFailure("bot-alpha") == false)
     #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == false)
 
-    // The open time survived the store round-trip.
+    // The seen ids survived the store round-trip.
     let saved = StateStore(url: dir.appendingPathComponent("state.json")).load()
-    #expect(saved.subagentPanelOpenedAt["bot-alpha"] != nil)
+    #expect(saved.subagentSeenFailedChildren["bot-alpha"] == ["sub-err"])
 
     // Toggling hides the panel again without touching the red dot.
     vm.toggleSubagentPanel()
