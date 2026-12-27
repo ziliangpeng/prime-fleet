@@ -176,7 +176,7 @@ import Testing
     }
 }
 
-private let continueTestMessage = "[agent-effort: interactive]\nContinue from where you left off."
+private let continueTestMessage = "Continue from where you left off."
 
 @MainActor private final class ContinueTestGate {
     var open = true

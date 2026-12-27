@@ -31,10 +31,9 @@ import Testing
         daemon.listRelease.signal()
         await request.value
         #expect(daemon.commandTypes == ["list", "prompt"])
-        let expectedTier = tab == .sessions ? "interactive" : "balanced"
         #expect(daemon.commands.last == .object([
             "type": .string("prompt"), "activeSessionId": .string(wireLiveID),
-            "message": .string("[agent-effort: \(expectedTier)]\nContinue from where you left off."),
+            "message": .string("Continue from where you left off."),
             "streamingBehavior": .string("followUp"), "queueIfBusy": .bool(true),
         ]))
         #expect(rig.vm.draft(for: key) == "Unsent fixture draft")
@@ -190,7 +189,7 @@ import Testing
         #expect(!rig.vm.isSending(key))
         #expect(rig.vm.pendingMessages(for: key).count == 1)
         let ordinaryWrites = await rig.sender.ordinaryWrites
-        #expect(ordinaryWrites == [.init(liveID: wireLiveID, message: "[agent-effort: interactive]\nFixture competing prompt", mode: .steer)])
+        #expect(ordinaryWrites == [.init(liveID: wireLiveID, message: "Fixture competing prompt", mode: .steer)])
         #expect(rig.vm.activateContinue(action) == nil)
         try await rig.clearBubbleWithoutDelivery(key: key)
         #expect(rig.vm.selectedContinueAction == nil)
@@ -268,7 +267,7 @@ import Testing
         #expect(rig.vm.pendingMessages(for: key).count == 1)
 
         // The daemon echoes the Continue prompt before the RPC result.
-        rig.emitFailedRun(userContent: .string("[agent-effort: interactive]\nContinue from where you left off."))
+        rig.emitFailedRun(userContent: .string("Continue from where you left off."))
         try await awaitContinueState { rig.vm.pendingMessages(for: key).isEmpty }
 
         // The settled ACK does not resurrect a duplicate bubble.
@@ -279,7 +278,7 @@ import Testing
     }
 
     @Test func parkedVoiceAndSettingsWorkBlockContinue() async throws {
-        let rig = try ContinueRig()
+        let rig = try ContinueRig(statusController: ContinueStatusFixture())
         defer { rig.close() }
         await rig.refreshAndAttach()
         let entry = try #require(rig.vm.selectedEntry)
@@ -303,7 +302,7 @@ import Testing
         let valid = try rig.availableAction()
         let request = try #require(rig.vm.activateContinue(valid))
         await rig.sender.listEntered.wait()
-        await rig.vm.setAgentEffort(.deep)
+        await rig.vm.setThinkingLevel(to: .high)
         await rig.sender.releaseList.open()
         await request.value
         #expect(rig.vm.selectedContinueAction == nil)
@@ -450,7 +449,7 @@ import Testing
         await followUp.value
         try #require(continueDaemon.commandTypes == ["list", "prompt"])
         let wireText = try #require(continueDaemon.commands.last?["message"]?.stringValue)
-        await rig.vm.sendQuickReply(AgentEffortTag.strip(from: wireText).text)
+        await rig.vm.sendQuickReply(wireText)
         try #require(ordinaryDaemon.commandTypes == ["prompt"])
         try #require(ordinaryDaemon.commands.last?["message"] == .string(wireText))
         #expect(rig.vm.sendingEntries.isEmpty)
@@ -1142,6 +1141,17 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
     }
 }
 
+private struct ContinueStatusFixture: SessionStatusController {
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel] { [] }
+    func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
+        throw CancellationError()
+    }
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {}
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] { [] }
+    func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
+    func contextStats(activeSessionId: String) async throws -> ContextStats? { nil }
+}
+
 @MainActor
 final class ContinueRig {
     nonisolated static let generation = "fake-generation-alpha"
@@ -1171,7 +1181,7 @@ final class ContinueRig {
     private var sequence: UInt64 = 1
 
     init(tab: SidebarListKind = .sessions, sender: (any SessionSender)? = nil, aliasInBots: Bool = false,
-         rebirthEnabled: Bool = false) throws {
+         rebirthEnabled: Bool = false, statusController: (any SessionStatusController)? = nil) throws {
         self.tab = tab
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("pf-continue-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1189,7 +1199,8 @@ final class ContinueRig {
         roster = RosterService(fleetFile: fleet, lister: lister)
         vm = FleetViewModel(store: store,
             rosterService: roster, attacher: attach, sender: sender ?? self.sender,
-            voiceRecorder: ContinueTestRecorder(url: folder.appendingPathComponent("fixture.wav")), killer: nil,
+            voiceRecorder: ContinueTestRecorder(url: folder.appendingPathComponent("fixture.wav")),
+            statusController: statusController, killer: nil,
             sessionPath: { fixtureFolder.appendingPathComponent($0 + ".jsonl").path },
             isDemoMode: false, reconnectDelay: 0, now: { Date(timeIntervalSince1970: 1_700_000_000) })
         if rebirthEnabled { vm.enableRebirth() }

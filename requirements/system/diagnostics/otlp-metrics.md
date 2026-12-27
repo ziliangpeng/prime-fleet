@@ -101,7 +101,7 @@ An attempt starts when the attach work begins, including attach after waking a r
 | `total` | Attempt starts | Model installed or attempt fails |
 | `present` | Model installed | Next main run-loop turn after the view update (not a pixel measurement) |
 | `attaching_visible` | “Attaching...” view appears | It disappears or the attempt changes |
-| `post_attach` | Attached | Effort, context stats, and heartbeats finish |
+| `post_attach` | Attached | Context stats and heartbeats finish |
 
 - `discovery`, `socket_connect`, and `hello` always carry a connect round, including on failure. After a first connect fails, rediscovery is labeled `second` even if it fails or returns the same path. A second socket connect or hello occurs only when rediscovery returned a different path. These are measurements for this attempt; the app-wide daemon histograms are unchanged. Do not subtract percentiles from different histograms to derive a phase.
 - If the attempt changes while “Attaching...” stays visible, close the old observation and start one for the new attempt. `post_attach` does not hold the spinner; in the wake path, a waiting send still waits for it.

@@ -1,18 +1,17 @@
 # Status line
 
-The compact metadata and control bar beneath the composer showing the selected session's model, thinking level, Agent Effort, activity detail, subagent count, heartbeats, queue counts, rebirth request button, context usage, and `/btw` toggle.
+The compact metadata and control bar beneath the composer showing the selected session's model, thinking level, activity detail, subagent count, heartbeats, queue counts, rebirth request button, context usage, and `/btw` toggle.
 
 | | |
 |---|---|
 | Parent | [UI architecture](../ui.md) |
 | Subpages | None |
-| Code | `PrimeFleet`: `QuietInstrumentComposer`, `StatusLineHoverTooltip`, `AgentEffortMenu`; `FleetCore`: `SessionStatus`, `HoverTooltipState`, `ContextStats`, `StatusActions` |
+| Code | `PrimeFleet`: `QuietInstrumentComposer`, `StatusLineHoverTooltip`; `FleetCore`: `SessionStatus`, `HoverTooltipState`, `ContextStats`, `StatusActions` |
 
 ## 1. Purpose and boundaries
 
-- Owns: status line item list and display formats, `ctx` warning threshold (>= 80%), 250 ms hover bubble and native fallback tooltip, `⑂` item forms/colors/tooltip, heartbeat readout and read-only popover, model/thinking/Agent Effort menus, context-window shrink warning dialog, read-only thinking labels, and the Rebirth request item (placement, appearance, warning-color sharing, eligibility visibility, confirmation dialog, request status display, and narrow-layout behavior).
+- Owns: status line item list and display formats, `ctx` warning threshold (>= 80%), 250 ms hover bubble and native fallback tooltip, `⑂` item forms/colors/tooltip, heartbeat readout and read-only popover, model/thinking menus, context-window shrink warning dialog, read-only thinking labels, and the Rebirth request item (placement, appearance, warning-color sharing, eligibility visibility, confirmation dialog, request status display, and narrow-layout behavior).
 - Does not own: daemon `set_model`, `set_thinking_level`, `get_session_stats`, and `heartbeats_changed` refresh contracts → [Session controls](../system/session-controls.md).
-- Does not own: Agent Effort defaults, provenance, conversion promotion, and thinking-level sync → [Agent Effort](../system/agent-effort.md).
 - Does not own: Side Question mode toggle behavior → [Side questions](side-questions.md).
 - Does not own: subagent tree construction and failure tracking → [Subagents](../system/subagents.md).
 - Does not own: Rebirth request delivery, guarded prompt, busy predicate, and final admission → [Sending](../system/sending.md).
@@ -21,7 +20,7 @@ The compact metadata and control bar beneath the composer showing the selected s
 ## 2. Model
 
 ```
-[/btw]  [Model ▾]  [Thinking ▾]  [⚡ Balanced ▾]  [cron]  Rebirth  ctx 103k / 300k (34%)
+[/btw]  [Model ▾]  [Thinking ▾]  [cron]  Rebirth  ctx 103k / 300k (34%)
 ```
 
 Items that are false or empty are omitted.
@@ -30,7 +29,6 @@ Items that are false or empty are omitted.
 |---|---|---|---|
 | Model | `model.name`, falling back to `model.id` | Menu when editable; read-only offline | Shown offline when model is known |
 | Thinking level | Selectable level, or read-only `always on`, `none`, `backend decides`, `unknown` | Menu when selectable; read-only otherwise | Shown offline when known; derived from model metadata even without `thinkingLevel` |
-| Agent Effort | `⚡ Interactive`, `⚖️ Balanced`, `🔬 Deep` (checkmark on current tier) | Menu always shown, even offline or with no daemon status | Never switches models |
 | Activity detail | Most specific state: `compacting`, `quota parked`, `running bash`, `running tools`, `streaming` | Read-only | Shown when active |
 | Subagents (`⑂`) | `⑂ N` (running, accent), `⑂ M idle` (none running, secondary text), `⑂ 0` (dim) | Click toggles [Inspector](inspector.md) | Retained while root is offline if root has children; unopened failure tints `⑂` red (takes precedence) |
 | Heartbeats / cron | One active job: label + schedule when known; multiple jobs: count | Click opens read-only popover listing active jobs | Includes agent-owned heartbeats not flagged by the roster |
@@ -62,7 +60,6 @@ Items that are false or empty are omitted.
 |---|---|---|
 | Pick model in Model menu | Model editable | Invokes model switch ([Session controls](../system/session-controls.md)); shows the warning dialog naming both sizes when required; displays refusal as an error line |
 | Pick thinking level | Model has selectable thinking levels | Invokes thinking-level switch with no dialog ([Session controls](../system/session-controls.md)); displays refusal as an error line |
-| Pick Agent Effort tier | Any selected session (online or offline) | Saves tier (`⚡ Interactive`, `⚖️ Balanced`, or `🔬 Deep`); adjusts thinking level when online with confirmed selectable levels, without switching models ([Agent Effort](../system/agent-effort.md)) |
 | Hover `⑂` item | Subagent toggle visible | Tooltip lists running and idle totals with up to five names each, a `+M more` suffix if needed, the unopened failure notice when applicable, and the panel shortcut (`Cmd+Option+I`) |
 | Click `⑂` item | Root session selected | Toggles the [Inspector](inspector.md) without stealing composer focus |
 | Click heartbeat item | Active heartbeats present | Opens read-only heartbeat popover and triggers refresh |
@@ -71,10 +68,9 @@ Items that are false or empty are omitted.
 
 ## 5. Edge cases and invariants
 
-- **Offline resilience**: offline rows still show known model, read-only thinking readout, Agent Effort menu, and roster-driven `⑂` toggle.
+- **Offline resilience**: offline rows still show known model, read-only thinking readout, and roster-driven `⑂` toggle.
 - **Older daemons**: optional stats fields degrade cleanly — missing context stats simply hide `ctx` and expose totals via the native fallback tooltip.
 - **Switch policy**: confirmation thresholds, unknown-size handling, non-destructive thinking switches, and post-switch refreshes are owned by [Session controls](../system/session-controls.md).
-- **Thinking override independence**: owned by [Agent Effort](../system/agent-effort.md).
 - **Rebirth opt-in**: outside demo mode, the Rebirth item and its request path are off unless
   the `UserDefaults` Boolean `rebirthRequestsEnabled` is true. The value is read once at launch;
   an absent or false value disables both presentation and final admission. Changing it requires
@@ -84,8 +80,7 @@ Items that are false or empty are omitted.
 - **Rebirth warning color**: the item shares the `ctx` warning threshold (the displayed, rounded whole percent, `>= 80%`); at or above it the button and `ctx` both use palette amber, never red. Missing stats hide only `ctx` and keep the native totals fallback tooltip; an otherwise eligible button stays quiet in that trailing group.
 - **Rebirth stats binding**: the warning color follows the current attachment's
   context stats. The Rebirth opt-in also enables clearing or ignoring stale results when an
-  attachment or session is replaced, including under the same row key, and prevents context
-  initialization from a superseded attach after delayed Effort sync. With Rebirth off, ordinary
+  attachment or session is replaced, including under the same row key. With Rebirth off, ordinary
   context refresh behavior is unchanged.
 - **Rebirth narrow layout**: `Rebirth` and `ctx` stay unbroken, untruncated, and accessible. When the trailing group no longer fits at roughly 300 pt of actual composer width (measured after sidebar, inspector, and padding), the pair moves to a compact second control line ahead of any metadata that would squeeze their width. No whole-window breakpoint, no icon-only fallback, no larger window minimum, and no change to today's layout when there is no Rebirth item; existing controls and the `ctx` tooltip are preserved.
 - **Rebirth and a missed side-question completion**: an unstamped main-stream BTW broadcast
@@ -136,7 +131,6 @@ Items that are false or empty are omitted.
 ## 6. Unshipped approved targets
 
 - **Target T1 (not shipped).** Keep a reliably reported child task result separate from worker liveness in subagent status readouts (see [Subagents](../system/subagents.md)). Listed in [targets](../targets.md).
-- **Target T4 (not shipped).** Keep an explicit bot Agent Effort preference across verified rebirth and rename (see [Agent Effort](../system/agent-effort.md)). Listed in [targets](../targets.md).
 
 ## 7. Related components
 
@@ -145,7 +139,6 @@ Items that are false or empty are omitted.
 - [Inspector](inspector.md) — toggled by the `⑂` item.
 - [Side questions](side-questions.md) — toggled by the `/btw` button.
 - [Session controls](../system/session-controls.md) — daemon commands, stats fetch cadence, and heartbeat refresh.
-- [Agent Effort](../system/agent-effort.md) — tier defaults, provenance, and thinking sync.
 - [Subagents](../system/subagents.md) — tree counts and unopened failure state.
 - [Sending](../system/sending.md) — rebirth request delivery, guarded prompt, busy predicate, and final admission.
 - [Identity](../system/identity.md) — strict rebirth identity proof and rebirth request-state lifetime.

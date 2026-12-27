@@ -1135,18 +1135,16 @@ struct QuietInstrumentStatusLine: View {
     private var contextStats: ContextStats? { entry.isOnline ? viewModel.contextStats : nil }
 
     private var metadataItems: [StatusLineItem] {
-        let effort = viewModel.agentEffort(for: entry)
         if let status = entry.status {
             return StatusLineFormat.items(
                 status,
                 subagents: viewModel.selectedSubagentLineInfo,
                 heartbeats: viewModel.heartbeatJobs,
                 thinkingDisplay: viewModel.thinkingDisplay,
-                agentEffort: effort,
                 isOnline: entry.isOnline
             )
         }
-        var fallback: [StatusLineItem] = [.effort(effort)]
+        var fallback: [StatusLineItem] = []
         if let subagents = viewModel.selectedSubagentLineInfo {
             fallback.append(.subagents(subagents))
         }
@@ -1272,17 +1270,6 @@ struct QuietInstrumentStatusLine: View {
             } else {
                 segmentText(name)
             }
-
-        case let .effort(effort):
-            AgentEffortMenu(current: effort, onSelect: { choice in
-                Task { await viewModel.setAgentEffort(choice, for: entry) }
-            }) {
-                Text(effort.compactLabel)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.borderlessButton)
 
         case .thinking:
             let display = viewModel.thinkingDisplay

@@ -429,7 +429,7 @@ private func sideQuestionBotMentions(_ turn: SideQuestionTurn, using roster: Bot
     await vm.toggleVoiceRecording()
     await vm.awaitPendingVoiceTranscriptions()
     #expect(await sender.starts.count == 1)
-    #expect(await sender.mainMessages.first == "[agent-effort: balanced]\nFake voice question")
+    #expect(await sender.mainMessages.first == "Fake voice question")
     #expect(vm.voiceClipsByKey[key]?.count == 1)
     #expect(vm.draft(for: key) == "Keep this main draft")
 }

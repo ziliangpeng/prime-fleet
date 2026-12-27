@@ -624,13 +624,10 @@ public final class FleetViewModel {
     private var loadedSessionId: String?
     private var attachGeneration: UInt64 = 0
     private var attachTask: Task<Void, Never>?
-    @ObservationIgnored private var attachedStatus: SessionStatus?
-    @ObservationIgnored private var pendingEffortSync: (activeId: String, effort: AgentEffort)?
-    @ObservationIgnored private var automaticThinkingWrites: [String: Task<Void, Error>] = [:]
     @ObservationIgnored private var switchingModels: Set<String> = []
     private struct ModelSwitchEvidence {
         let revision = UUID()
-        var awaitingRosterConfirmation: EffortModel?
+        var awaitingRosterConfirmation: ModelIdentity?
     }
     @ObservationIgnored private var modelSwitchEvidence: [String: ModelSwitchEvidence] = [:]
     private var activeHandle: (any AttachedSessionHandle)?
@@ -1489,7 +1486,7 @@ public final class FleetViewModel {
     }
 
     private func rebirthIdleRoot(
-        for entry: SidebarEntry, ignoring token: UUID? = nil, duringOwnPreflight: Bool = false
+        for entry: SidebarEntry, ignoring token: UUID? = nil
     ) -> DaemonSessionInfo? {
         guard rebirthEnabled, !isViewingSubagentChild, visibleList.isBotList, entry.kind.isBotList,
               entry.durableSessionId == entry.sessionId, rosterFailure == nil, selectedEntry?.listID == entry.listID,
@@ -1506,8 +1503,7 @@ public final class FleetViewModel {
               !pendingSendEvidence.contains(where: { $0.identity.matches(durableID: entry.sessionId, liveID: activeID) }),
               pendingModelSwitch == nil, !switchingModels.contains(activeID),
               modelSwitchEvidence[activeID]?.awaitingRosterConfirmation == nil,
-              (duringOwnPreflight || automaticThinkingWrites[activeID] == nil), explicitSettingsWrites[activeID] == nil,
-              pendingEffortSync?.activeId != activeID,
+              explicitSettingsWrites[activeID] == nil,
               voiceTarget.map({ LocalWorkIdentity($0).mayAffect(durableID: entry.sessionId, liveID: activeID) }) != true,
               !transcribingVoiceClips.values.contains(where: { LocalWorkIdentity($0.target).mayAffect(durableID: entry.sessionId, liveID: activeID) }),
               !transcribingSideQuestions.keys.contains(where: { $0.mayAffect(durableID: entry.sessionId, liveID: activeID) }),
@@ -1589,10 +1585,9 @@ public final class FleetViewModel {
         continueOperation = operation
         let generation = attachGeneration
         let offerRevision = continueOfferID
-        let effort = agentEffort(for: entry)
-        let model = EffortModel(entry.status)
+        let model = ModelIdentity(entry.status)
         let modelRevision = modelSwitchEvidence[root.liveID]?.revision
-        let wireMessage = AgentEffortTag.prepend(effort, to: Self.continuePrompt)
+        let wireMessage = Self.continuePrompt
 
         let validate: @MainActor @Sendable () throws -> SidebarEntry = { [weak self] in
             guard let self, !Task.isCancelled, self.attachGeneration == generation,
@@ -1600,9 +1595,9 @@ public final class FleetViewModel {
                   self.continueOperation?.token == operation.token,
                   self.continueOperation?.phase == .claiming, self.continueFailure?.id == failure.id,
                   let current = self.continueTarget(root),
-                  self.continueIdle(root, failure: failure, entry: current, duringOwnPreflight: true)
+                  self.continueIdle(root, failure: failure, entry: current)
             else { throw SendPreparationError.targetChanged }
-            guard self.agentEffort(for: current) == effort, EffortModel(current.status) == model,
+            guard ModelIdentity(current.status) == model,
                   self.modelSwitchEvidence[root.liveID]?.revision == modelRevision
             else { throw SendPreparationError.settingsChanged }
             return current
@@ -1612,11 +1607,7 @@ public final class FleetViewModel {
             guard let self else { return }
             let outcome: RebirthDeliveryOutcome
             do {
-                let current = try validate()
-                if current.kind.isBotList, effort == .balanced, state.pendingBalancedSessionIDs.contains(root.durableID) {
-                    _ = try await syncConvertedBotBeforeSend(target: current, liveTarget: validate)
-                    _ = try validate()
-                }
+                _ = try validate()
                 outcome = await sender.sendContinue(activeSessionId: root.liveID, message: wireMessage) { [self] sample, dispatch in
                     guard let current = try? validate(), continueSampleIsFresh(sample, for: failure) else { return false }
                     if root.hasDifferentWorker(in: sample.rows, scope: .liveOnly) {
@@ -1627,10 +1618,9 @@ public final class FleetViewModel {
                         noteContinueConflict()
                         return false
                     }
-                    guard automaticThinkingWrites[root.liveID] == nil,
-                          EffortModel(SessionStatus(value: row)) == model else { return false }
+                    guard ModelIdentity(SessionStatus(value: row)) == model else { return false }
                     let rowID = current.listID
-                    let baseline = computePendingBaseline(for: rowID, text: Self.continuePrompt, effort: effort)
+                    let baseline = computePendingBaseline(for: rowID, text: Self.continuePrompt)
                     let dispatchedAt = now()
                     guard rootFrameCoalescer?.handoffIfDrained(dispatch) == true else { return false }
                     continueOperation?.phase = .handedOff
@@ -1648,17 +1638,17 @@ public final class FleetViewModel {
                     }
                     pendingMessagesByEntry[rowID, default: []].append(PendingMessage(id: operation.token,
                         text: Self.continuePrompt, mode: .followUp, sentAt: now(),
-                        baselineMatchingCount: baseline, agentEffort: effort))
+                        baselineMatchingCount: baseline))
                     return true
                 }
             } catch {
                 outcome = .preAdmission
             }
-            finishContinue(operation, outcome: outcome, effort: effort)
+            finishContinue(operation, outcome: outcome)
         }
     }
 
-    private func finishContinue(_ operation: ContinueOperation, outcome: RebirthDeliveryOutcome, effort: AgentEffort) {
+    private func finishContinue(_ operation: ContinueOperation, outcome: RebirthDeliveryOutcome) {
         if outcome == .preHandshake || outcome == .preAdmission || outcome == .daemonRefusal {
             continuePendingPrompts.removeValue(forKey: operation.token)
             pendingSendEvidence.removeAll { $0.token == operation.token }
@@ -1672,7 +1662,7 @@ public final class FleetViewModel {
         if let current = finishSend(operation.token, didWake: false) {
             switch outcome {
             case .accepted:
-                recordAcceptedMainSend(current, effort: effort)
+                recordAcceptedMainSend(current)
             case .preHandshake, .preAdmission, .daemonRefusal, .postDispatchUnknown:
                 removePendingMessage(id: operation.token, for: current.listID)
             }
@@ -1694,8 +1684,7 @@ public final class FleetViewModel {
         return entry
     }
 
-    private func continueIdle(_ root: ContinueRoot, failure: ContinueFailure, entry: SidebarEntry,
-                              duringOwnPreflight: Bool = false) -> Bool {
+    private func continueIdle(_ root: ContinueRoot, failure: ContinueFailure, entry: SidebarEntry) -> Bool {
         let durable = root.durableID, live = root.liveID
         func matches(_ work: LocalWorkIdentity) -> Bool { work.mayAffect(durableID: durable, liveID: live) }
         guard rosterFailure == nil, let sample = continueListSample, continueSampleIsFresh(sample, for: failure),
@@ -1704,8 +1693,7 @@ public final class FleetViewModel {
               !continuePendingPrompts.values.contains(where: { matches($0.identity) }),
               pendingModelSwitch == nil, !switchingModels.contains(live),
               modelSwitchEvidence[live]?.awaitingRosterConfirmation == nil,
-              duringOwnPreflight || automaticThinkingWrites[live] == nil,
-              explicitSettingsWrites[live] == nil, pendingEffortSync?.activeId != live,
+              explicitSettingsWrites[live] == nil,
               voiceTarget.map({ matches(LocalWorkIdentity($0)) }) != true,
               !transcribingVoiceClips.values.contains(where: { matches(LocalWorkIdentity($0.target)) }),
               !transcribingSideQuestions.keys.contains(where: matches), !continueHasSideQuestionWork(root),
@@ -2133,13 +2121,10 @@ public final class FleetViewModel {
         return current
     }
 
-    private func recordAcceptedMainSend(_ entry: SidebarEntry, effort: AgentEffort) {
+    private func recordAcceptedMainSend(_ entry: SidebarEntry) {
         var listState = state.listState(entry.kind)
         listState.recordSent(entry.key, at: now())
         state.updateList(entry.kind, with: listState)
-        if entry.kind == .sessions, effort == .interactive {
-            state.recordInteractiveDefault(for: entry)
-        }
         markEntrySeen(entry.listID)
         persistState()
         recomputeSections(entry.kind)
@@ -2152,7 +2137,7 @@ public final class FleetViewModel {
         var description: String {
             switch self {
             case .targetChanged: "The session changed before the message could be sent. Please retry."
-            case .settingsChanged: "Agent Effort or the model changed before the message could be sent. Please retry."
+            case .settingsChanged: "The model changed before the message could be sent. Please retry."
             }
         }
     }
@@ -2181,16 +2166,14 @@ public final class FleetViewModel {
                   rebirthOperations[entry.sessionId]?.phase == .requesting else { return .targetMissing }
         }
         noteContinueWork(LocalWorkIdentity(entry))
-        let effort = agentEffort(for: entry)
-        let rebirthModel = rebirth == nil ? nil : EffortModel(entry.status)
+        let rebirthModel = rebirth == nil ? nil : ModelIdentity(entry.status)
         let modelRevision = rebirth.flatMap { modelSwitchEvidence[$0.activeSessionId]?.revision }
         let settingsRevision = rebirth.flatMap { rebirthSettingsRevision[$0.activeSessionId] }
-        let wireMessage = AgentEffortTag.prepend(effort, to: messageText)
-        let tagged = AgentEffortTag.strip(from: wireMessage)
+        let wireMessage = messageText
         let sendMetadata = TurnLatencyTracer.SendMetadata.from(entry: entry)
         let trace = turnLatencyTracer.map {
             TurnLatencyTracer.Turn(tracer: $0, wasOffline: !entry.isOnline || entry.activeSessionId == nil,
-                                   wasBusy: isWorking(entry), mode: mode, agentEffort: effort,
+                                   wasBusy: isWorking(entry), mode: mode,
                                    sessionId: sendMetadata.sessionId, model: sendMetadata.model,
                                    thinkingLevel: sendMetadata.thinkingLevel)
         }
@@ -2200,14 +2183,13 @@ public final class FleetViewModel {
         if draftToRestoreOnFailure != nil {
             draftsByEntry.removeValue(forKey: id)
         }
-        let baseline = computePendingBaseline(for: id, text: tagged.text, effort: tagged.effort)
+        let baseline = computePendingBaseline(for: id, text: messageText)
         let pending = PendingMessage(
             id: rebirth?.token ?? trace?.id ?? UUID(),
-            text: tagged.text,
+            text: messageText,
             mode: mode,
             sentAt: now(),
-            baselineMatchingCount: baseline,
-            agentEffort: tagged.effort
+            baselineMatchingCount: baseline
         )
         inFlightSends[pending.id] = InFlightSend(row: id, sessionId: entry.sessionId,
                                                   identity: LocalWorkIdentity(entry), isRebirth: rebirth != nil)
@@ -2244,18 +2226,17 @@ public final class FleetViewModel {
 
             let pendingID = pending.id
             let liveTarget: @MainActor @Sendable () throws -> SidebarEntry = {
-                [self, pendingID, activeSessionId, effort] in
+                [self, pendingID, activeSessionId] in
                 guard let send = inFlightSends[pendingID], let target = currentSendTarget(send),
                       target.activeSessionId == activeSessionId else { throw SendPreparationError.targetChanged }
-                guard agentEffort(for: target) == effort else { throw SendPreparationError.settingsChanged }
                 if let rebirth {
                     guard rebirthMatches(rebirth, target),
                           rebirthOperations[rebirth.sessionId]?.token == rebirth.token,
                           rebirthOperations[rebirth.sessionId]?.phase == .requesting,
-                          rebirthIdleRoot(for: target, ignoring: pendingID, duringOwnPreflight: true) != nil else {
+                          rebirthIdleRoot(for: target, ignoring: pendingID) != nil else {
                         throw SendPreparationError.targetChanged
                     }
-                    guard EffortModel(target.status) == rebirthModel,
+                    guard ModelIdentity(target.status) == rebirthModel,
                           modelSwitchEvidence[activeSessionId]?.revision == modelRevision,
                           rebirthSettingsRevision[activeSessionId] == settingsRevision else {
                         throw SendPreparationError.settingsChanged
@@ -2263,13 +2244,7 @@ public final class FleetViewModel {
                 }
                 return target
             }
-            let target = try liveTarget()
-            var didSyncConversion = false
-            if target.kind.isBotList, effort == .balanced, let durableID = target.durableSessionId,
-               state.pendingBalancedSessionIDs.contains(durableID) {
-                didSyncConversion = try await syncConvertedBotBeforeSend(target: target, liveTarget: liveTarget)
-                _ = try liveTarget()
-            }
+            _ = try liveTarget()
 
             let willDispatch = { @MainActor in
                 self.inFlightSends[pending.id]?.dispatched = true
@@ -2293,11 +2268,10 @@ public final class FleetViewModel {
                     activeSessionId: activeSessionId, message: wireMessage, fleetFile: rosterService.fleetFile
                 ) { [self] evidence, dispatch in
                     guard !Task.isCancelled, let current = try? liveTarget(),
-                          automaticThinkingWrites[activeSessionId] == nil,
                           let verified = evidence.idleRoot(name: rebirth.name, sessionId: rebirth.sessionId,
                                                           activeSessionId: rebirth.activeSessionId),
                           verified.workerInstanceId == rebirthAttachedInstanceID,
-                          EffortModel(verified.status) == EffortModel(current.status),
+                          ModelIdentity(verified.status) == ModelIdentity(current.status),
                           rootFrameCoalescer?.handoffIfDrained(dispatch) == true else { return false }
                     // This actor turn includes the one-shot write handoff. Any
                     // change after it may race the wire, so this guard stays held.
@@ -2337,9 +2311,9 @@ public final class FleetViewModel {
 
             guard let current = finishSend(pending.id, didWake: didWake) else { return .sent }
 
-            recordAcceptedMainSend(current, effort: effort)
+            recordAcceptedMainSend(current)
 
-            if didWake || didSyncConversion {
+            if didWake {
                 Task { [weak self] in
                     await self?.refreshNow()
                 }
@@ -3631,47 +3605,7 @@ public final class FleetViewModel {
         )
     }
 
-    private func effortKey(for entry: SidebarEntry) -> String {
-        // SidebarEntry already falls back to its key when the durable id is missing.
-        entry.sessionId
-    }
-
-    public func agentEffort(for entry: SidebarEntry) -> AgentEffort {
-        state.agentEffortBySession[effortKey(for: entry)] ?? (entry.kind == .sessions ? .interactive : .balanced)
-    }
-
-    public var selectedAgentEffort: AgentEffort {
-        selectedEntry.map { agentEffort(for: $0) } ?? .balanced
-    }
-
-    public func setAgentEffort(_ effort: AgentEffort, for entry: SidebarEntry? = nil) async {
-        guard let target = entry ?? selectedEntry else { return }
-        noteContinueWork(LocalWorkIdentity(target))
-        let key = effortKey(for: target)
-        if rebirthEnabled, let activeID = target.activeSessionId {
-            rebirthSettingsRevision[activeID, default: 0] &+= 1
-        }
-        state.chooseAgentEffort(effort, for: target)
-        persistState()
-
-        pendingEffortSync = nil
-        guard target.isOnline, let activeId = target.activeSessionId, let statusController else { return }
-        beginExplicitSettingsWrite(activeId)
-        defer { endExplicitSettingsWrite(activeId) }
-        statusActionError = nil
-        if let write = automaticThinkingWrites[activeId] { _ = await write.result }
-        guard state.agentEffortBySession[key] == effort else { return }
-        let levels = await effortThinkingLevels(activeId: activeId, status: target.status, using: statusController)
-        guard state.agentEffortBySession[key] == effort else { return }
-        if levels.isEmpty, currentTarget?.activeSessionId == activeId, connectionState == .attaching {
-            pendingEffortSync = (activeId, effort)
-            return
-        }
-        guard let level = effort.mappedThinkingLevel(supportedLevels: levels) else { return }
-        await writeThinkingLevel(level, activeId: activeId, using: statusController)
-    }
-
-    private struct EffortModel: Equatable {
+    private struct ModelIdentity: Equatable {
         let id: String
         let provider: String?
 
@@ -3684,118 +3618,6 @@ public final class FleetViewModel {
             guard let id = status?.modelId else { return nil }
             self.init(id: id, provider: status?.modelProvider)
         }
-
-        func catalogEntry(in models: [AvailableModel]) -> AvailableModel? {
-            // #218: a reported provider must match exactly; a bare id must be unique.
-            let matches = models.filter { $0.id == id }
-            if let provider { return matches.first { $0.provider == provider } }
-            return matches.count == 1 ? matches[0] : nil
-        }
-    }
-
-    private func conversionAttachStatus(for target: SidebarEntry) -> SessionStatus? {
-        guard currentTarget?.sessionId == target.sessionId,
-              currentTarget?.activeSessionId == target.activeSessionId,
-              connectionState == .attached else { return nil }
-        return attachedStatus
-    }
-
-    /// The only main send that changes thinking is a proven same-session bot conversion.
-    private func syncConvertedBotBeforeSend(
-        target: SidebarEntry, liveTarget: @escaping @MainActor @Sendable () throws -> SidebarEntry
-    ) async throws -> Bool {
-        guard let durableID = target.durableSessionId, let activeId = target.activeSessionId,
-              let statusController else { return false }
-        guard !switchingModels.contains(activeId) else { throw SendPreparationError.settingsChanged }
-        let modelRevision = modelSwitchEvidence[activeId]?.revision
-        let unconfirmedModel = modelSwitchEvidence[activeId]?.awaitingRosterConfirmation
-
-        func model(for row: SidebarEntry) -> EffortModel? {
-            let roster = EffortModel(row.status)
-            let attached = EffortModel(conversionAttachStatus(for: row))
-            // A failed refresh can still expose the old roster model. Only a
-            // matching attachment can confirm the switch until a fresh list does.
-            if let unconfirmedModel { return attached == unconfirmedModel ? attached : nil }
-            guard let roster, let attached else { return roster ?? attached }
-            // If the two sources disagree, a catalog listing cannot say which is current.
-            guard roster.id == attached.id, roster.provider == nil || attached.provider == nil
-                    || roster.provider == attached.provider else { return nil }
-            return EffortModel(id: roster.id, provider: roster.provider ?? attached.provider)
-        }
-        guard var expectedModel = model(for: target) else {
-            if unconfirmedModel != nil { throw SendPreparationError.settingsChanged }
-            return false
-        }
-        func attachedLevels(for row: SidebarEntry) -> [String]? {
-            guard EffortModel(conversionAttachStatus(for: row)) == expectedModel else { return nil }
-            return reportedThinkingLevels
-        }
-        var writeProvider: String?
-        func validate(allowProviderResolution: Bool = false) throws -> SidebarEntry {
-            let row = try liveTarget()
-            guard row.durableSessionId == durableID, let observedModel = model(for: row),
-                  !switchingModels.contains(activeId), modelSwitchEvidence[activeId]?.revision == modelRevision,
-                  state.pendingBalancedSessionIDs.contains(durableID),
-                  observedModel == expectedModel || (expectedModel.provider == nil && observedModel.id == expectedModel.id
-                      && (allowProviderResolution || observedModel.provider == writeProvider)) else {
-                throw SendPreparationError.settingsChanged
-            }
-            expectedModel = observedModel
-            return row
-        }
-
-        var levels = attachedLevels(for: target)
-        let reasoning = unconfirmedModel == nil ? target.status?.modelReasoning
-            : conversionAttachStatus(for: target)?.modelReasoning
-        if levels == nil, reasoning != false {
-            let catalog = try? await statusController.availableModels(activeSessionId: activeId)
-            let current = try validate(allowProviderResolution: true)
-            levels = attachedLevels(for: current)
-            if levels == nil, let model = catalog.flatMap({ expectedModel.catalogEntry(in: $0) }) {
-                levels = ThinkingLevelMenu.levels(for: model)
-                writeProvider = model.provider
-            }
-        }
-        guard let levels, let level = AgentEffort.balanced.mappedThinkingLevel(
-            supportedLevels: ThinkingLevelMenu.supportedLevels(availableThinkingLevels: levels, modelReasoning: nil)
-        ) else { return false }
-
-        // An explicit choice removes the marker immediately, then waits for an
-        // already-issued write so the newer choice takes effect last.
-        try await writeAutomaticThinking(level, activeId: activeId, using: statusController) {
-            _ = try validate()
-        }
-        let validation = Result { _ = try validate() }
-        if state.pendingBalancedSessionIDs.remove(durableID) != nil { persistState() }
-        try validation.get()
-        return true
-    }
-
-    private func writeAutomaticThinking(_ level: ThinkingLevel, activeId: String,
-                                        using controller: SessionStatusController,
-                                        validate: @escaping @MainActor () throws -> Void) async throws {
-        guard automaticThinkingWrites[activeId] == nil else { throw SendPreparationError.settingsChanged }
-        let write = Task {
-            try validate()
-            try await controller.setThinkingLevel(activeSessionId: activeId, level: level.rawValue)
-        }
-        automaticThinkingWrites[activeId] = write
-        defer { automaticThinkingWrites.removeValue(forKey: activeId) }
-        try await write.value
-    }
-
-    private func syncEffortAfterAttach(activeId: String) async {
-        guard let pending = pendingEffortSync, pending.activeId == activeId else { return }
-        pendingEffortSync = nil
-        guard let entry = selectedEntry, entry.activeSessionId == activeId,
-              agentEffort(for: entry) == pending.effort, let statusController,
-              let reportedThinkingLevels else { return }
-        let levels = ThinkingLevelMenu.supportedLevels(
-            availableThinkingLevels: reportedThinkingLevels,
-            modelReasoning: attachedStatus?.modelReasoning
-        )
-        guard let level = pending.effort.mappedThinkingLevel(supportedLevels: levels) else { return }
-        await writeThinkingLevel(level, activeId: activeId, using: statusController)
     }
 
     private func beginExplicitSettingsWrite(_ activeID: String) {
@@ -3819,27 +3641,6 @@ public final class FleetViewModel {
         } catch {
             statusActionError = String(describing: error)
         }
-    }
-
-    private func effortThinkingLevels(
-        activeId: String, status: SessionStatus?, using controller: SessionStatusController
-    ) async -> [ThinkingLevel] {
-        let isAttached = currentTarget?.activeSessionId == activeId && connectionState == .attached
-        let modelId = status?.modelId ?? (isAttached ? attachedStatus?.modelId : nil)
-        let provider = status?.modelProvider ?? (isAttached ? attachedStatus?.modelProvider : nil)
-        let reasoning = status?.modelReasoning ?? (isAttached ? attachedStatus?.modelReasoning : nil)
-        var levels = isAttached ? reportedThinkingLevels : nil
-        if levels == nil, reasoning != false, let modelId,
-           let models = try? await controller.availableModels(activeSessionId: activeId) {
-            let identity = EffortModel(id: modelId, provider: provider)
-            levels = identity.catalogEntry(in: models).flatMap(ThinkingLevelMenu.levels(for:))
-        }
-        // The attach may have finished while the model catalog was loading.
-        if currentTarget?.activeSessionId == activeId, connectionState == .attached, let reportedThinkingLevels {
-            levels = reportedThinkingLevels
-        }
-        guard let levels else { return [] }
-        return ThinkingLevelMenu.supportedLevels(availableThinkingLevels: levels, modelReasoning: reasoning)
     }
 
     public var thinkingDisplay: ThinkingLevelDisplay {
@@ -3942,7 +3743,6 @@ public final class FleetViewModel {
             endExplicitSettingsWrite(activeId)
         }
         statusActionError = nil
-        if let write = automaticThinkingWrites[activeId] { _ = await write.result }
         guard selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId else { return }
         do {
             let switched = try await statusController.setModel(
@@ -3951,13 +3751,9 @@ public final class FleetViewModel {
                 modelId: model.id
             )
             modelSwitchEvidence[activeId] = ModelSwitchEvidence(
-                awaitingRosterConfirmation: EffortModel(id: switched.id, provider: switched.provider)
+                awaitingRosterConfirmation: ModelIdentity(id: switched.id, provider: switched.provider)
             )
             if selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId {
-                if currentTarget?.activeSessionId == activeId, connectionState == .attached {
-                    attachedStatus = SessionStatus(modelId: switched.id, modelProvider: switched.provider,
-                                                   modelReasoning: switched.reasoning)
-                }
                 if let levels = ThinkingLevelMenu.levels(for: switched) ?? ThinkingLevelMenu.levels(for: model) {
                     reportedThinkingLevels = levels
                 } else {
@@ -3994,12 +3790,9 @@ public final class FleetViewModel {
             entry.isOnline,
             let activeId = entry.activeSessionId
         else { return }
-        pendingEffortSync = nil
-        if state.pendingBalancedSessionIDs.remove(effortKey(for: entry)) != nil { persistState() }
         beginExplicitSettingsWrite(activeId)
         defer { endExplicitSettingsWrite(activeId) }
         statusActionError = nil
-        if let write = automaticThinkingWrites[activeId] { _ = await write.result }
         guard entriesByList[entry.kind]?[entry.key]?.activeSessionId == activeId else { return }
         await writeThinkingLevel(level, activeId: activeId, using: statusController)
     }
@@ -4901,52 +4694,8 @@ public final class FleetViewModel {
 
         setVisibleList(.sessions)
         select(key)
-        if let entry = entriesByList[.sessions]?[key] {
-            await initializeNewSessionEffort(entry, activeId: created.activeSessionId)
-        }
         inputFocusRequestID &+= 1
         return true
-    }
-
-    private func initializeNewSessionEffort(_ entry: SidebarEntry, activeId: String) async {
-        let effort = AgentEffort.interactive
-        guard state.recordInteractiveDefault(for: entry) else { return }
-        persistState()
-        guard let statusController else { return }
-
-        // A provisional row may have no roster status yet; the new attachment
-        // can supply both the inherited level and the model's supported levels.
-        if currentTarget?.activeSessionId == activeId, connectionState == .attaching {
-            await attachTask?.value
-        }
-        let isAttached = currentTarget?.activeSessionId == activeId && connectionState == .attached
-        guard !switchingModels.contains(activeId),
-              modelSwitchEvidence[activeId]?.awaitingRosterConfirmation == nil else { return }
-        let modelRevision = modelSwitchEvidence[activeId]?.revision
-        let status = entriesByList[.sessions]?.values.first(where: { $0.activeSessionId == activeId })?.status
-            ?? entry.status
-        guard let currentLevel = (isAttached ? attachedStatus?.thinkingLevel : nil) ?? status?.thinkingLevel else {
-            return
-        }
-        let levels = await effortThinkingLevels(activeId: activeId, status: status, using: statusController)
-        guard let target = effort.mappedThinkingLevel(supportedLevels: levels),
-              target.rawValue != currentLevel else { return }
-        do {
-            try await writeAutomaticThinking(target, activeId: activeId, using: statusController) {
-                guard let row = self.entriesByList[.sessions]?.values.first(where: { $0.activeSessionId == activeId }),
-                      self.state.agentEffortOrigins[self.effortKey(for: row)]?.isAutomatic == true,
-                      self.agentEffort(for: row) == effort, !self.switchingModels.contains(activeId),
-                      self.modelSwitchEvidence[activeId]?.revision == modelRevision,
-                      EffortModel(row.status) == EffortModel(status)
-                else { throw CancellationError() }
-            }
-            await refreshNow()
-        } catch is CancellationError {
-            // The session or its explicit tier selection changed before the write.
-        } catch {
-            // Creating the session succeeded even if restoring its thinking level failed.
-            statusActionError = String(describing: error)
-        }
     }
 
     /// Outcome of `quickCreateSession`: what happened, so a double trigger
@@ -5065,8 +4814,6 @@ public final class FleetViewModel {
                 if realKey != provisionalKey {
                     migrateSessionsRowState(from: provisional, to: confirmed)
                     stateChanged = true
-                } else if provisional.durableSessionId == nil, let durableID = confirmed.durableSessionId {
-                    stateChanged = state.confirmEffortAlias(provisional.sessionId, as: durableID) || stateChanged
                 }
                 provisionalSessions.removeValue(forKey: provisionalKey)
                 continue
@@ -5135,9 +4882,6 @@ public final class FleetViewModel {
         var listState = state.listState(.sessions)
         listState.moveRecord(from: oldKey, to: newKey)
         state.updateList(.sessions, with: listState)
-        if previous.durableSessionId == nil, let durableID = confirmed.durableSessionId {
-            state.confirmEffortAlias(previous.sessionId, as: durableID)
-        }
         if unreadByList[.sessions]?.remove(oldKey) != nil {
             unreadByList[.sessions]?.insert(newKey)
         }
@@ -5290,7 +5034,7 @@ public final class FleetViewModel {
             for (activeID, switchEvidence) in modelSwitchEvidence {
                 if let rows = liveRows[activeID] {
                     if let expected = switchEvidence.awaitingRosterConfirmation,
-                       rows.count == 1, EffortModel(rows[0].status) == expected {
+                       rows.count == 1, ModelIdentity(rows[0].status) == expected {
                         modelSwitchEvidence[activeID]?.awaitingRosterConfirmation = nil
                     }
                 } else if !switchingModels.contains(activeID) {
@@ -5420,10 +5164,8 @@ public final class FleetViewModel {
         if reconcileLiveOnlySessions(previous: previousSessions, next: nextSessions) {
             stateChanged = true
         }
-        if hasAuthoritativeRows, projectEffortConversions(
-            snapshot, previousSessions: previousSessions, previousBots: previousBots
-        ) {
-            stateChanged = true
+        if hasAuthoritativeRows {
+            retireProvisionalSessionsConvertedToBots(snapshot, previousSessions: previousSessions)
         }
         // Provisional rows of just-created sessions survive refreshes while
         // the roster lags and merge away once the real row appears (#36).
@@ -5504,18 +5246,17 @@ public final class FleetViewModel {
         }
     }
 
-    /// Recognize the same durable session across lists, never a bot name or a
-    /// replacement worker. A live alias needs explicit confirmation from the daemon.
-    private func projectEffortConversions(
-        _ snapshot: RosterSnapshot, previousSessions: [String: SidebarEntry], previousBots: [String: SidebarEntry]
-    ) -> Bool {
+    /// Retire provisional Sessions rows whose session the roster now lists as
+    /// a bot row — keyed by the durable id, or by the live id of a plain alias
+    /// row — so the provisional merge does not resurrect them in Sessions.
+    /// Identity is verified against the daemon's own live root row, never a
+    /// bot name or a replacement worker.
+    private func retireProvisionalSessionsConvertedToBots(
+        _ snapshot: RosterSnapshot, previousSessions: [String: SidebarEntry]
+    ) {
         let plainDurableIDs = Set(previousSessions.values.compactMap(\.durableSessionId))
         let liveRoots = snapshot.rawSessions.filter { $0.hasLiveWorker && $0.rlmDepth == 0 }
         let liveRows = Dictionary(grouping: liveRoots, by: \.activeSessionId)
-        let liveRowsByDurableID = Dictionary(grouping: liveRoots, by: \.sessionId)
-        let durableIDs = Set(snapshot.rawSessions.compactMap(\.sessionId))
-        let botsByDurableID = Dictionary(grouping: snapshot.bots, by: \.durableSessionId)
-        var changed = false
         for row in snapshot.sessions + snapshot.bots {
             guard let durableID = row.durableSessionId else { continue }
             if let liveID = row.activeSessionId, let matches = liveRows[liveID], matches.count == 1,
@@ -5525,29 +5266,13 @@ public final class FleetViewModel {
                 }
                 if let plainAlias, row.kind.isBotList {
                     provisionalSessions.removeValue(forKey: plainAlias.key)
-                    state.recordInteractiveDefault(for: plainAlias)
-                }
-                // A cold-start bot row can be the first durable row for a legacy alias.
-                // Keep that value unverified and leave the source alone if the move is unsafe.
-                let recoverLegacyAlias = row.kind.isBotList && liveID != durableID
-                    && previousBots[row.key] == nil && !snapshot.rebornBotNames.contains(row.key)
-                    && !snapshot.renames.contains { $0.to == row.key && previousBots[$0.from] != nil }
-                    && !durableIDs.contains(liveID) && liveRowsByDurableID[durableID]?.count == 1
-                    && botsByDurableID[durableID]?.count == 1
-                    && state.agentEffortOrigins[liveID] == nil && state.agentEffortBySession[liveID] != nil
-                    && state.agentEffortBySession[durableID] == nil
-                if plainAlias != nil || state.agentEffortOrigins[liveID]?.isAlias == true || recoverLegacyAlias {
-                    changed = state.confirmEffortAlias(liveID, as: durableID) || changed
                 }
             }
             guard row.kind.isBotList else { continue }
             if plainDurableIDs.contains(durableID) {
                 provisionalSessions.removeValue(forKey: durableID)
-                changed = state.recordInteractiveDefault(for: row) || changed
             }
-            changed = state.promoteInteractiveDefault(for: durableID) || changed
         }
-        return changed
     }
 
     /// Migrates in-memory runtime state when an active bot changes sidebar tab
@@ -6033,7 +5758,6 @@ public final class FleetViewModel {
                         reason: String(describing: error)
                     )
                 } else {
-                    self.pendingEffortSync = nil
                     self.attachRetryAttempts += 1
                     self.attachRetryFailedAt = self.now()
                     self.connectionState = .error(String(describing: error))
@@ -6099,7 +5823,6 @@ public final class FleetViewModel {
         // The thinking-level menu needs the session's supported levels
         // (issue #38); absent in older snapshots.
         reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
-        attachedStatus = result.snapshot.snapshot["state"].flatMap(SessionStatus.init(value:))
         bindContinueAttachment(result.snapshot, target: target, durableID: request.durableSessionId)
         captureRebirthAttachHint(from: result.snapshot)
         reconcilePendingSendEvidence(from: result.snapshot, target: target)
@@ -6117,7 +5840,6 @@ public final class FleetViewModel {
             await replacedHandle.detach()
         }
 
-        await syncEffortAfterAttach(activeId: target.activeSessionId)
         // The context item follows the (possibly new) attached
         // session (issue #42), including rebirths and reconnects;
         // the ⏱ item's heartbeats follow the same refresh (issue
@@ -6682,8 +6404,6 @@ public final class FleetViewModel {
         streamingRenderFlushTask = nil
         stopTracingAttachment()
         currentTarget = nil
-        pendingEffortSync = nil
-        attachedStatus = nil
         reconnectAttempts = 0
         workerReplacementScheduledGeneration = nil
         let handle = activeHandle
@@ -6801,7 +6521,6 @@ public final class FleetViewModel {
             // refresh or user retry will attach cleanly.
             if attachGeneration == generation, currentTarget == target {
                 recordAttachFailure(error, trace: trace, selection: selection)
-                pendingEffortSync = nil
                 attachRetryAttempts += 1
                 attachRetryFailedAt = now()
                 connectionState = .error(String(describing: error))
@@ -6959,13 +6678,13 @@ public final class FleetViewModel {
 
     // MARK: - Pending message reconciliation
 
-    private func computePendingBaseline(for id: SidebarEntryID, text: String, effort: AgentEffort?) -> Int {
+    private func computePendingBaseline(for id: SidebarEntryID, text: String) -> Int {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let transcriptMatches = (loadedTarget == id)
-            ? matchingUserMessageCount(for: normalized, effort: effort)
+            ? matchingUserMessageCount(for: normalized)
             : 0
         let existingPendingMatches = (pendingMessagesByEntry[id] ?? []).filter {
-            $0.agentEffort == effort && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
+            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
         }.count
         return transcriptMatches + existingPendingMatches
     }
@@ -6977,18 +6696,17 @@ public final class FleetViewModel {
         let old = list[idx]
         let normalized = old.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let transcriptMatches = (loadedTarget == entryID)
-            ? matchingUserMessageCount(for: normalized, effort: old.agentEffort)
+            ? matchingUserMessageCount(for: normalized)
             : 0
         let earlierMatches = list[..<idx].filter {
-            $0.agentEffort == old.agentEffort && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
+            $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == normalized
         }.count
         list[idx] = PendingMessage(
             id: old.id,
             text: old.text,
             mode: old.mode,
             sentAt: old.sentAt,
-            baselineMatchingCount: transcriptMatches + earlierMatches,
-            agentEffort: old.agentEffort
+            baselineMatchingCount: transcriptMatches + earlierMatches
         )
         pendingMessagesByEntry[entryID] = list
     }
@@ -7046,7 +6764,7 @@ public final class FleetViewModel {
                 return true
             }
             let normalized = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return matchingUserMessageCount(for: normalized, effort: pending.agentEffort)
+            return matchingUserMessageCount(for: normalized)
                 <= pending.baselineMatchingCount
         }
         if remaining.isEmpty {
@@ -7056,12 +6774,12 @@ public final class FleetViewModel {
         }
     }
 
-    private func matchingUserMessageCount(for normalizedText: String, effort: AgentEffort?) -> Int {
+    private func matchingUserMessageCount(for normalizedText: String) -> Int {
         conversation.items.reduce(0) { count, item in
             switch item {
             case let .startPrompt(user), let .user(user):
                 let trimmed = user.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                return user.agentEffort == effort && trimmed == normalizedText ? count + 1 : count
+                return trimmed == normalizedText ? count + 1 : count
             default:
                 return count
             }

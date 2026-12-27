@@ -13,7 +13,6 @@ Session-scoped status queries, heartbeat retrieval, model and thinking-level swi
 - Owns: data-fetching rules for session stats and heartbeats, `set_model` and `set_thinking_level` switch policies, post-switch metadata refresh and cache invalidation, and `get_commands` skill discovery.
 - Does not own: status-line rendering, formatting, tooltips, and menus → [Status line](../ui/status-line.md).
 - Does not own: slash popover interaction and filtering → [Popovers](../ui/composer/popovers.md).
-- Does not own: Agent Effort tiers and automatic thinking-level mapping → [Agent effort](agent-effort.md).
 - Does not own: roster refresh cadence → [Roster](roster.md).
 
 ## 2. Model
@@ -66,6 +65,5 @@ None.
 
 - [Status line](../ui/status-line.md) — displays model, thinking, activity, context, totals tooltip, and heartbeat popover.
 - [Popovers](../ui/composer/popovers.md) — invokes model/thinking switches via `/model` and `/thinking` and lists skills from `get_commands`.
-- [Agent effort](agent-effort.md) — maps effort tiers to `set_thinking_level` and shares catalog-invalidation rules.
 - [Roster](roster.md) — supplies base status fields and processes post-switch refreshes.
 - [Daemon client](daemon-client.md) — transports `get_session_stats`, `get_available_models`, `set_model`, `set_thinking_level`, `get_commands`, and `heartbeats_changed`.

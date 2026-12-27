@@ -16,7 +16,7 @@ The multi-line message editor below the main transcript, with send controls, **O
 - Does not own: Side Question mode and inline BTW card → [Side questions](side-questions.md).
 - Does not own: global shortcuts (`Cmd+K`, `Cmd+'`, `Esc`, Tab cycle) → [Keyboard](keyboard.md).
 - Does not own: pending bubble display and `steer` / `follow-up` tags → [Transcript](conversation/transcript.md).
-- Does not own: wire send pipeline, genuine user-message guarantee, Agent Effort wire prefix, and offline wake coordination → [Sending](../system/sending.md), [Agent Effort](../system/agent-effort.md), [Waking](../system/waking.md).
+- Does not own: wire send pipeline, genuine user-message guarantee, and offline wake coordination → [Sending](../system/sending.md), [Waking](../system/waking.md).
 
 ## 2. Model
 
@@ -43,7 +43,7 @@ The multi-line message editor below the main transcript, with send controls, **O
 |---|---|---|---|
 | Idle / editing | Selected root session is ready | Multi-line editor with row's draft, **OK**, Mic (when voice enabled), and **Send** | User sends, starts recording, enters inline BTW mode, or switches row |
 | Waking on send | User submits (or clicks **OK**) to an offline row | Shows `waking…` while the wake runs ([Waking](../system/waking.md)) | Wake finishes and send proceeds, or fails |
-| Send failed | Send or pre-dispatch update fails | Restores the original typed draft if no new draft was entered, and shows an error line on the sending row | User edits/retries or switches row |
+| Send failed | Send fails | Restores the original typed draft if no new draft was entered, and shows an error line on the sending row | User edits/retries or switches row |
 | Recording | Voice recording active | **OK** button is hidden; Mic slot becomes **Stop** ([Voice](voice.md)) | Recording stops or is cancelled |
 | Inline BTW mode | Side Question mode active in inline layout | Editor shows the side-question draft without overwriting the main draft ([Side questions](side-questions.md)) | User exits BTW mode or promotes to panel |
 

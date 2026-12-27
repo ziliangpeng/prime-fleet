@@ -235,19 +235,6 @@ public struct AppState: Equatable, Sendable {
     /// Optional voice clip history cap (issue #169), `>= 1`. Unsent drafts
     /// are exempt. `nil` means `VoiceClipStore.defaultMaxClips`.
     public var voiceClipsMaxCount: Int?
-    /// Agent Effort keyed by durable session id (sidebar key when unavailable).
-    public var agentEffortBySession: [String: AgentEffort]
-    /// Positive provenance; a legacy Interactive entry with no marker stays unchanged.
-    enum EffortOrigin: String, Codable, Sendable {
-        case interactiveDefault, interactiveDefaultAlias, explicitAlias
-
-        var isAlias: Bool { self != .interactiveDefault }
-        var isAutomatic: Bool { self != .explicitAlias }
-    }
-    var agentEffortOrigins: [String: EffortOrigin] = [:]
-    /// Same-session bot conversions awaiting a supported Balanced thinking write.
-    var pendingBalancedSessionIDs: Set<String> = []
-
     public init(
         version: Int = currentVersion,
         pinned: [String] = [],
@@ -267,8 +254,7 @@ public struct AppState: Equatable, Sendable {
         botsSessions: Set<String> = [],
         voiceInput: VoiceInputConfig? = nil,
         voiceClipsDirectory: String? = nil,
-        voiceClipsMaxCount: Int? = nil,
-        agentEffortBySession: [String: AgentEffort] = [:]
+        voiceClipsMaxCount: Int? = nil
     ) {
         self.version = version
         self.pinned = pinned
@@ -289,7 +275,6 @@ public struct AppState: Equatable, Sendable {
         self.voiceInput = voiceInput
         self.voiceClipsDirectory = voiceClipsDirectory
         self.voiceClipsMaxCount = voiceClipsMaxCount
-        self.agentEffortBySession = agentEffortBySession
     }
 }
 
@@ -312,7 +297,6 @@ extension AppState: Codable {
         case voiceInput
         case voiceClipsDirectory
         case voiceClipsMaxCount
-        case agentEffortBySession, agentEffortOrigins, pendingBalancedSessionIDs
     }
 
     /// Tolerates missing keys (the file is user-editable) but stays strict
@@ -363,9 +347,9 @@ extension AppState: Codable {
         // instead of failing the whole state.
         voiceClipsDirectory = (try? c.decodeIfPresent(String.self, forKey: .voiceClipsDirectory)) ?? nil
         voiceClipsMaxCount = (try? c.decodeIfPresent(Int.self, forKey: .voiceClipsMaxCount)) ?? nil
-        agentEffortBySession = try c.decodeIfPresent([String: AgentEffort].self, forKey: .agentEffortBySession) ?? [:]
-        agentEffortOrigins = (try? c.decodeIfPresent([String: EffortOrigin].self, forKey: .agentEffortOrigins)) ?? [:]
-        pendingBalancedSessionIDs = (try? c.decodeIfPresent(Set<String>.self, forKey: .pendingBalancedSessionIDs)) ?? []
+        // Legacy Agent Effort keys (issue #399, feature removed) are not in
+        // `CodingKeys`, so `KeyedDecodingContainer` ignores them: old
+        // `state.json` files load cleanly and the next save drops them.
     }
 
     /// Writes only the unified form (issue #11): both lists as objects, the
@@ -396,58 +380,6 @@ extension AppState: Codable {
         try c.encodeIfPresent(voiceInput, forKey: .voiceInput)
         try c.encodeIfPresent(voiceClipsDirectory, forKey: .voiceClipsDirectory)
         try c.encodeIfPresent(voiceClipsMaxCount, forKey: .voiceClipsMaxCount)
-        if !agentEffortBySession.isEmpty {
-            try c.encode(agentEffortBySession, forKey: .agentEffortBySession)
-        }
-        if !agentEffortOrigins.isEmpty {
-            try c.encode(agentEffortOrigins, forKey: .agentEffortOrigins)
-        }
-        if !pendingBalancedSessionIDs.isEmpty {
-            try c.encode(pendingBalancedSessionIDs.sorted(), forKey: .pendingBalancedSessionIDs)
-        }
-    }
-}
-
-extension AppState {
-    @discardableResult
-    mutating func recordInteractiveDefault(for entry: SidebarEntry) -> Bool {
-        guard agentEffortBySession[entry.sessionId] == nil else { return false }
-        agentEffortBySession[entry.sessionId] = .interactive
-        agentEffortOrigins[entry.sessionId] = entry.durableSessionId == nil ? .interactiveDefaultAlias : .interactiveDefault
-        return true
-    }
-
-    mutating func chooseAgentEffort(_ effort: AgentEffort, for entry: SidebarEntry) {
-        agentEffortBySession[entry.sessionId] = effort
-        agentEffortOrigins[entry.sessionId] = entry.durableSessionId == nil ? .explicitAlias : nil
-        pendingBalancedSessionIDs.remove(entry.sessionId)
-    }
-
-    @discardableResult
-    mutating func confirmEffortAlias(_ alias: String, as durableID: String) -> Bool {
-        if alias == durableID {
-            guard let origin = agentEffortOrigins[alias], origin.isAlias else { return false }
-            agentEffortOrigins[alias] = origin == .interactiveDefaultAlias ? .interactiveDefault : nil
-            return true
-        }
-        let origin = agentEffortOrigins.removeValue(forKey: alias)
-        guard let tier = agentEffortBySession.removeValue(forKey: alias) else { return origin != nil }
-        // Preserve an existing choice or a legacy tier at the durable key.
-        if agentEffortBySession[durableID] == nil
-            || (origin == .explicitAlias && agentEffortOrigins[durableID] == .interactiveDefault) {
-            agentEffortBySession[durableID] = tier
-            agentEffortOrigins[durableID] = origin == .interactiveDefaultAlias ? .interactiveDefault : nil
-        }
-        return true
-    }
-
-    mutating func promoteInteractiveDefault(for durableID: String) -> Bool {
-        guard agentEffortBySession[durableID] == .interactive,
-              agentEffortOrigins[durableID] == .interactiveDefault else { return false }
-        agentEffortOrigins.removeValue(forKey: durableID)
-        agentEffortBySession[durableID] = .balanced
-        pendingBalancedSessionIDs.insert(durableID)
-        return true
     }
 }
 

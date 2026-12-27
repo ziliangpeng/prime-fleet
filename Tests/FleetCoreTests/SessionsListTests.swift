@@ -453,7 +453,7 @@ private func makeViewModel(
     let sent = sender.recordedSends()
     #expect(sent.count == 1)
     #expect(sent[0].activeSessionId == "live-research")
-    #expect(sent[0].message == "[agent-effort: interactive]\nHello session")
+    #expect(sent[0].message == "Hello session")
     #expect(sent[0].mode == .followUp)
     #expect(sender.recordedOpenedPaths().isEmpty)
 
@@ -490,7 +490,7 @@ private func makeViewModel(
     let sent = sender.recordedSends()
     #expect(sent.count == 1)
     #expect(sent[0].activeSessionId == "woken-fake-draft-plan")
-    #expect(sent[0].message == "[agent-effort: interactive]\nWake the draft")
+    #expect(sent[0].message == "Wake the draft")
     #expect(attacher.recordedAttachedIds().last == "woken-fake-draft-plan")
     vm.stop()
 }
@@ -725,7 +725,7 @@ private func makeViewModel(
     #expect(restarted.isSelectedEntryPinned)
 }
 
-@Test @MainActor func sessionsInBotsShareAttachmentDraftSendEffortAndUnreadWithSessions() async throws {
+@Test @MainActor func sessionsInBotsShareAttachmentDraftSendAndUnreadWithSessions() async throws {
     let dir = makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let now = isoDate("2026-01-01T00:00:00Z")
@@ -758,12 +758,11 @@ private func makeViewModel(
     #expect(vm.visibleList == .bots)
     #expect(vm.connectionState == .attached)
     #expect(vm.currentDraft == "Fake prompt across tabs")
-    #expect(vm.selectedAgentEffort == .interactive)
     #expect(!vm.isUnread("session-notes"))
     #expect(vm.tabCounts(for: .sessions).attention == 0)
     await vm.sendMessage()
     #expect(sender.recordedSends().map(\.activeSessionId) == ["live-notes"])
-    #expect(sender.recordedSends().map(\.message) == ["[agent-effort: interactive]\nFake prompt across tabs"])
+    #expect(sender.recordedSends().map(\.message) == ["Fake prompt across tabs"])
     #expect(vm.state.sessionsList.lastSentAt["session-notes"] == now)
     #expect(vm.state.lastSentAt["session-notes"] == nil)
     vm.setVisibleList(.sessions)

@@ -31,13 +31,10 @@ public struct UserMessageItem: Equatable, Sendable, Identifiable {
     public let text: String
     public let timestamp: Date?
 
-    public let agentEffort: AgentEffort?
-
-    public init(id: String, text: String, timestamp: Date? = nil, agentEffort: AgentEffort? = nil) {
+    public init(id: String, text: String, timestamp: Date? = nil) {
         self.id = id
         self.text = text
         self.timestamp = timestamp
-        self.agentEffort = agentEffort
     }
 }
 
@@ -1302,9 +1299,8 @@ public struct ConversationModel: Equatable, Sendable {
             return true
         }
 
-        let tagged = AgentEffortTag.strip(from: text)
         let item = UserMessageItem(
-            id: nextId("user"), text: tagged.text, timestamp: timestamp, agentEffort: tagged.effort
+            id: nextId("user"), text: text, timestamp: timestamp
         )
         if !hasSeenStartPrompt {
             hasSeenStartPrompt = true

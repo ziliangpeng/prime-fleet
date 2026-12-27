@@ -330,7 +330,7 @@ private func makeMultiClipFixture(
     #expect(f.sender.calls.count == 1)
     #expect(f.sender.calls[0].activeSessionId == "live-alpha")
     #expect(f.sender.calls[0].mode == .steer)
-    let stripped = AgentEffortTag.strip(from: f.sender.calls[0].message).text
+    let stripped = f.sender.calls[0].message
     #expect(stripped == "First thought.\n\nSecond thought.\n\nThird thought.")
 
     // Each clip remains separately visible in UI, now marked sent both in memory and on disk.
@@ -382,7 +382,7 @@ private func makeMultiClipFixture(
     }
     await f.vm.sendUnsentVoiceClips()
 
-    let prompts = sender.calls.map { AgentEffortTag.strip(from: $0.message).text }
+    let prompts = sender.calls.map(\.message)
     #expect(prompts == ["First thought.\n\nSecond thought."])
     let reloaded = VoiceClipStore(clipsDirectory: f.store.clipsDirectory).clips(forKey: key, sessionId: alpha.sessionId)
     #expect(reloaded.map(\.id) == [remaining.id])
@@ -579,7 +579,7 @@ private func makeMultiClipFixture(
     #expect(f.vm.unsentVoiceClips(for: "bot-alpha").map(\.id) == drafts.map(\.id))
     await f.vm.sendUnsentVoiceClips()
     #expect(f.sender.calls.count == 2)  // Initial auto-send, then one batch.
-    #expect(f.sender.calls.last.map { AgentEffortTag.strip(from: $0.message).text } == "Clip 2\n\nClip 3")
+    #expect(f.sender.calls.last?.message == "Clip 2\n\nClip 3")
 
     // The accepted clips become eligible on the next save. The cap applies
     // globally, so an evicted clip must also disappear from an unselected cache.
@@ -812,7 +812,7 @@ private func makeMultiClipFixture(
     await f.vm.sendUnsentVoiceClips()
     #expect(f.sender.calls.count == 1)
     #expect(f.sender.calls[0].activeSessionId == "live-beta")
-    #expect(AgentEffortTag.strip(from: f.sender.calls[0].message).text == "Beta clip 1")
+    #expect(f.sender.calls[0].message == "Beta clip 1")
 
     // Switch back to bot-alpha: its unsent clip is still intact.
     await MainActor.run { f.vm.select("bot-alpha") }
@@ -894,7 +894,7 @@ private func makeMultiClipFixture(
 
     await f.vm.sendUnsentVoiceClips()
     #expect(f.sender.calls.count == 1)
-    #expect(AgentEffortTag.strip(from: f.sender.calls[0].message).text == "Recovered transcript")
+    #expect(f.sender.calls[0].message == "Recovered transcript")
 }
 
 @Test @MainActor func multiClipUnsentDraftsPersistAcrossReload() async {
@@ -923,7 +923,7 @@ private func makeMultiClipFixture(
 
     await f2.vm.sendUnsentVoiceClips()
     #expect(sender2.calls.count == 1)
-    #expect(AgentEffortTag.strip(from: sender2.calls[0].message).text == "Persisted clip")
+    #expect(sender2.calls[0].message == "Persisted clip")
 }
 
 @Test @MainActor func composerSubmitDoesNotSendUnsentVoiceClipsWhenNonEmptyBtwDraftIsBlocked() async {
@@ -990,7 +990,7 @@ private func makeMultiClipFixture(
     #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .sendDraft)
     await f.vm.submitComposer(for: "bot-alpha", mode: .steer)
     #expect(sender.calls.count == 1)
-    #expect(AgentEffortTag.strip(from: sender.calls[0].message).text == "Regular typed draft")
+    #expect(sender.calls[0].message == "Regular typed draft")
     #expect(f.vm.unsentVoiceClips(for: "bot-alpha").map(\.deliveryState) == [.unsent])
 
     // Clearing the draft re-enables the empty-draft unsent-clips fallback.
@@ -998,7 +998,7 @@ private func makeMultiClipFixture(
     #expect(f.vm.composerSubmitAction(for: "bot-alpha") == .sendUnsentVoiceClips)
     await f.vm.submitComposer(for: "bot-alpha", mode: .steer)
     #expect(sender.calls.count == 2)
-    #expect(AgentEffortTag.strip(from: sender.calls[1].message).text == "Keep me unsent")
+    #expect(sender.calls[1].message == "Keep me unsent")
     #expect(f.vm.unsentVoiceClips(for: "bot-alpha").isEmpty)
 }
 
@@ -1056,7 +1056,7 @@ private func makeMultiClipFixture(
 
     #expect(sender.calls.count == 1)
     #expect(sender.calls[0].activeSessionId == liveID)
-    #expect(AgentEffortTag.strip(from: sender.calls[0].message).text == "Provisional batch clip")
+    #expect(sender.calls[0].message == "Provisional batch clip")
     #expect(!f.vm.isSendingUnsentVoiceClips(for: durableID))
     #expect(f.vm.unsentVoiceClips(for: durableID).isEmpty)
 
@@ -1110,7 +1110,7 @@ private func makeMultiClipFixture(
     #expect(f2.vm.unsentVoiceClips(for: "bot-alpha").map(\.transcript) == ["First clip", "Second clip"])
     await f2.vm.sendUnsentVoiceClips()
     #expect(sender2.calls.count == 1)
-    #expect(AgentEffortTag.strip(from: sender2.calls[0].message).text == "First clip\n\nSecond clip")
+    #expect(sender2.calls[0].message == "First clip\n\nSecond clip")
 }
 
 @Test @MainActor func rebirthDuringOfflineMultiClipBatchWakePreservesUnsentClipsWithoutErrorLeak() async throws {
@@ -1257,7 +1257,7 @@ private func makeMultiClipFixture(
 
     await f.vm.sendUnsentVoiceClips(for: "bot-alpha")
     #expect(f.sender.calls.count == 1)
-    #expect(AgentEffortTag.strip(from: f.sender.calls[0].message).text == "Clip one\n\nClip two")
+    #expect(f.sender.calls[0].message == "Clip one\n\nClip two")
 }
 
 @Test @MainActor func subagentChildViewBlocksMultiClipSendAndComposerSubmit() async {
@@ -1407,7 +1407,7 @@ private func makeMultiClipFixture(
         await reopened.vm.sendUnsentVoiceClips()
         #expect(reopened.vm.draft(for: entry.key) == "Keep this draft")
     }
-    #expect(reopened.sender.calls.map { AgentEffortTag.strip(from: $0.message).text } == ["Second clip"])
+    #expect(reopened.sender.calls.map(\.message) == ["Second clip"])
     #expect(other.transcript == "Second clip")
     #expect(reopened.store.clips(forKey: entry.key).map(\.deliveryState) == [.discarded, .sent])
 
@@ -1464,7 +1464,7 @@ private func makeMultiClipFixture(
     sendGate.release()
     await sendTask.value
     #expect(f.store.clips(forKey: entry.key).map(\.deliveryState) == [.sent, .discarded])
-    #expect(f.sender.calls.map { AgentEffortTag.strip(from: $0.message).text } == ["Ready clip"])
+    #expect(f.sender.calls.map(\.message) == ["Ready clip"])
 
     f.vm.restoreDiscardedVoiceClip(failed.id)
     let restored = try #require(f.vm.unsentVoiceClips(for: entry.key).first)
