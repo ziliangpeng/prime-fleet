@@ -191,6 +191,78 @@ private func clipItem(
     #expect(!recovered.canRetryTranscription)
 }
 
+@Test func storeMarksIndexedClipsSentAndSkipsMissingIDs() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(baseDirectory: dir)
+    let key = "bot-alpha"
+    let wav = makeWavData(samples: [1_000])
+    let timestamp = isoDate("2026-02-01T10:00:00Z")
+    let accepted = try store.save(
+        wavData: wav, targetKey: key, timestamp: timestamp, deliveryState: .unsent)
+    let acceptedToo = try store.save(
+        wavData: wav, targetKey: key, timestamp: timestamp.addingTimeInterval(1),
+        deliveryState: .unsent)
+    let draft = try store.save(
+        wavData: wav, targetKey: key, timestamp: timestamp.addingTimeInterval(2),
+        deliveryState: .unsent)
+    #expect(store.updateUnsentTranscript(
+        clipID: accepted.id, transcript: "Hello from a fake bot.", duration: 1.4))
+    #expect(store.updateTranscriptionError(clipID: accepted.id, error: "Delivery failed"))
+
+    // A batch mixing one ID missing from the index with two still indexed:
+    // both indexed clips flip to sent, the missing one is skipped rather
+    // than recreated.
+    #expect(store.markClipsSent(clipIDs: ["missing", accepted.id, acceptedToo.id]))
+
+    let reloaded = VoiceClipStore(baseDirectory: dir).clips(forKey: key)
+    #expect(reloaded.map(\.id) == [accepted.id, acceptedToo.id, draft.id])
+    #expect(reloaded.map(\.deliveryState) == [.sent, .sent, .unsent])
+
+    let sent = try #require(reloaded.first)
+    #expect(sent.transcriptionError == nil)
+    #expect(sent.transcript == "Hello from a fake bot.")
+    #expect(sent.transcriptionDuration == 1.4)
+    #expect(!sent.isUnsent)
+    #expect(!sent.canRetryTranscription)
+
+    // The unrelated draft stays unsent with its file intact.
+    let untouched = try #require(reloaded.last)
+    #expect(untouched.deliveryState == .unsent)
+    #expect(untouched.isUnsent)
+    #expect(untouched.transcript == nil)
+    #expect(try Data(contentsOf: draft.audioURL) == wav)
+}
+
+@Test func storeSkipsTheWriteWhenNoAcceptedClipRemainsIndexed() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(baseDirectory: dir)
+    _ = try store.save(
+        wavData: makeWavData(samples: [1_000]), targetKey: "bot-alpha",
+        timestamp: isoDate("2026-02-01T10:00:00Z"), deliveryState: .unsent)
+    let indexURL = store.clipsDirectory.appendingPathComponent("index.json")
+    // A rewrite would remove this valid trailing whitespace.
+    var before = try Data(contentsOf: indexURL)
+    before.append(0x0a)
+    try before.write(to: indexURL, options: .atomic)
+
+    #expect(store.markClipsSent(clipIDs: ["fake-missing-clip"]))
+    #expect(try Data(contentsOf: indexURL) == before)
+}
+
+@Test func storeMarkClipsSentFailsOnAnUndecodableIndexWithoutTouchingIt() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = VoiceClipStore(clipsDirectory: dir)
+    let indexURL = dir.appendingPathComponent("index.json")
+    let corrupt = Data("definitely not json".utf8)
+    try corrupt.write(to: indexURL)
+
+    #expect(!store.markClipsSent(clipIDs: ["fake-clip"]))
+    #expect(try Data(contentsOf: indexURL) == corrupt)
+}
+
 @Test func storeLoadsLegacyVoiceClipIndexWithoutTranscriptionError() throws {
     let dir = makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }

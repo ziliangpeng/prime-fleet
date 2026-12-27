@@ -346,6 +346,96 @@ private func makeMultiClipFixture(
     #expect(reloaded.allSatisfy { $0.deliveryState == .sent })
 }
 
+@Test @MainActor func acceptedVoiceBatchWithMissingClipPersistsRemainingClipWithoutResend() async throws {
+    let sender = GatedVoiceSender()
+    let clock = makeTestClock()
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [.success("First thought."), .success("Second thought.")]
+    let f = await makeMultiClipFixture(clock: clock, transcriber: transcriber, sender: sender)
+    defer {
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+    let key = "bot-alpha"
+    let alpha = try #require(f.vm.selectedEntry)
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: alpha)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    let remaining = try #require(f.vm.readyUnsentVoiceClips(for: key).first)
+    let indexURL = f.store.clipsDirectory.appendingPathComponent("index.json")
+    let indexWithoutSecondClip = try Data(contentsOf: indexURL)
+
+    clock.advance(1)
+    f.vm.startVoiceRecording(for: alpha)
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    try #require(f.vm.readyUnsentVoiceClips(for: key).count == 2)
+
+    // Remove only the second index entry after the batch is assembled but before acceptance.
+    sender.beforeSend = {
+        do {
+            try indexWithoutSecondClip.write(to: indexURL, options: .atomic)
+        } catch {
+            Issue.record("Could not replace the test index: \(error)")
+        }
+    }
+    await f.vm.sendUnsentVoiceClips()
+
+    let prompts = sender.calls.map { AgentEffortTag.strip(from: $0.message).text }
+    #expect(prompts == ["First thought.\n\nSecond thought."])
+    let reloaded = VoiceClipStore(clipsDirectory: f.store.clipsDirectory).clips(forKey: key, sessionId: alpha.sessionId)
+    #expect(reloaded.map(\.id) == [remaining.id])
+    #expect(reloaded.map(\.deliveryState) == [.sent])
+    #expect(f.vm.voiceInputError == nil)
+
+    f.vm.select("bot-beta")
+    f.vm.select(key)
+    #expect(f.vm.unsentVoiceClips(for: key).isEmpty)
+    #expect(f.vm.voiceInputError == nil)
+    await f.vm.sendUnsentVoiceClips()
+    #expect(sender.calls.count == 1)
+}
+
+@Test @MainActor func acceptedVoiceBatchWithMissingIndexRetriesOnlyPersistenceWhenIndexReturns() async throws {
+    let sender = GatedVoiceSender()
+    let f = await makeMultiClipFixture(sender: sender)
+    defer {
+        f.vm.stop()
+        try? FileManager.default.removeItem(at: f.dir)
+    }
+    let key = "bot-alpha"
+    f.vm.setMultiClipVoiceMode(true)
+    f.vm.startVoiceRecording(for: try #require(f.vm.selectedEntry))
+    await f.vm.stopAndSendVoiceRecording()
+    await f.vm.awaitPendingVoiceTranscriptions()
+    try #require(f.vm.canSendUnsentVoiceClips(for: key))
+
+    let indexURL = f.store.clipsDirectory.appendingPathComponent("index.json")
+    let backupURL = f.dir.appendingPathComponent("test-index-backup.json")
+    sender.beforeSend = {
+        do {
+            try FileManager.default.moveItem(at: indexURL, to: backupURL)
+        } catch {
+            Issue.record("Could not move the test index: \(error)")
+        }
+    }
+    await f.vm.sendUnsentVoiceClips()
+    #expect(sender.calls.count == 1)
+    #expect(f.vm.voiceInputError == VoiceInputError.acceptedBatchNotSaved.errorDescription)
+    #expect(f.vm.unsentVoiceClips(for: key).isEmpty)
+
+    try FileManager.default.moveItem(at: backupURL, to: indexURL)
+    try #require(f.store.clips(forKey: key).map(\.deliveryState) == [.unsent])
+    f.vm.select("bot-beta")
+    f.vm.select(key)
+    #expect(f.store.clips(forKey: key).map(\.deliveryState) == [.sent])
+    #expect(f.vm.voiceInputError == nil)
+    #expect(f.vm.unsentVoiceClips(for: key).isEmpty)
+    await f.vm.sendUnsentVoiceClips()
+    #expect(sender.calls.count == 1)
+}
+
 @Test @MainActor func acceptedVoiceBatchWithFailedIndexWriteCannotResendAfterReload() async throws {
     let f = await makeMultiClipFixture()
     let files = FileManager.default

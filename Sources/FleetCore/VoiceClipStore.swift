@@ -427,19 +427,21 @@ public struct VoiceClipStore: Sendable {
         }
     }
 
-    /// Marks the given clips as accepted by the daemon in one atomic index write.
+    /// Marks the still-indexed accepted clips as sent in one atomic index write.
+    /// Missing IDs need no update. Only an index load or save failure returns false.
     @discardableResult
     public func markClipsSent(clipIDs: Set<String>) -> Bool {
         guard !clipIDs.isEmpty else { return true }
-        guard var index = try? loadIndex(), clipIDs.isSubset(of: Set(index.clips.map(\.id))) else {
-            return false
-        }
-        for i in index.clips.indices where clipIDs.contains(index.clips[i].id) {
-            index.clips[i].deliveryState = .sent
-            index.clips[i].transcriptionError = nil
-        }
         do {
-            try saveIndex(index)
+            // A missing index is not proof that individual accepted IDs are gone.
+            var index = try loadIndex(allowMissing: false)
+            var foundClip = false
+            for i in index.clips.indices where clipIDs.contains(index.clips[i].id) {
+                index.clips[i].deliveryState = .sent
+                index.clips[i].transcriptionError = nil
+                foundClip = true
+            }
+            if foundClip { try saveIndex(index) }
             return true
         } catch {
             return false
@@ -474,11 +476,11 @@ public struct VoiceClipStore: Sendable {
 
     // MARK: - Index file
 
-    private func loadIndex() throws -> IndexFile {
+    private func loadIndex(allowMissing: Bool = true) throws -> IndexFile {
         let data: Data
         do {
             data = try Data(contentsOf: indexURL)
-        } catch CocoaError.fileReadNoSuchFile {
+        } catch CocoaError.fileReadNoSuchFile where allowMissing {
             return IndexFile()
         }
         let decoder = JSONDecoder()
