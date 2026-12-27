@@ -724,6 +724,11 @@ public struct ConversationModel: Equatable, Sendable {
         var isRunning: Bool
         var timestamp: Date?
         var duration: TimeInterval?
+        /// The tool's own execution start from its `tool_execution_start`
+        /// event, distinct from `timestamp` (the display timestamp, which
+        /// stays the assistant message start for rows created from the
+        /// message stream). Snapshot-origin rows never take one.
+        var executionStartedAt: Date?
 
         init(
             id: String,
@@ -736,6 +741,7 @@ public struct ConversationModel: Equatable, Sendable {
             isRunning: Bool,
             timestamp: Date?,
             duration: TimeInterval?,
+            executionStartedAt: Date? = nil,
             maxDetailLength: Int,
             snapshotToolName: String? = nil
         ) {
@@ -754,6 +760,7 @@ public struct ConversationModel: Equatable, Sendable {
             self.isRunning = isRunning
             self.timestamp = timestamp
             self.duration = duration
+            self.executionStartedAt = executionStartedAt
         }
 
         func toEntry(maxDetailLength: Int) -> ActivityEntry {
@@ -918,7 +925,7 @@ public struct ConversationModel: Equatable, Sendable {
             }
             if role == "toolResult" {
                 finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
-                applyToolResultMessage(message)
+                applyToolResultMessage(message, frameTimestamp: frameTimestamp)
                 pendingNonAssistantEnds[role, default: 0] += 1
                 return true
             }
@@ -970,7 +977,7 @@ public struct ConversationModel: Equatable, Sendable {
                 if consumeNonAssistantEnd(role: role) {
                     return false
                 }
-                applyToolResultMessage(message)
+                applyToolResultMessage(message, frameTimestamp: frameTimestamp)
                 return true
             }
             if Self.isKnownNonAssistantRole(role) {
@@ -1004,11 +1011,15 @@ public struct ConversationModel: Equatable, Sendable {
             let toolName = event["toolName"]?.stringValue ?? "tool"
             let args = event["args"]
             let timestamp = parseTimestamp(event["timestamp"])
+            // The tool's own execution start: the event's `timestamp`, else
+            // the frame's `meta.emittedAt`, else arrival at the model.
+            let start = timestamp ?? frameTimestamp ?? clock()
             applyToolExecutionStart(
                 toolCallId: callId,
                 toolName: toolName,
                 args: args,
-                timestamp: timestamp
+                timestamp: timestamp,
+                start: start
             )
             isWorking = true
             return true
@@ -1029,7 +1040,8 @@ public struct ConversationModel: Equatable, Sendable {
                 toolName: toolName,
                 output: output,
                 isError: isError,
-                timestamp: timestamp
+                timestamp: timestamp,
+                end: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp)
             )
             return true
 
@@ -1580,7 +1592,8 @@ public struct ConversationModel: Equatable, Sendable {
         toolCallId: String,
         toolName: String,
         args: JSONValue?,
-        timestamp: Date?
+        timestamp: Date?,
+        start: Date?
     ) {
         let resolvedName = toolName.isEmpty ? "tool" : toolName
         let inputText = formatToolArguments(args)
@@ -1598,6 +1611,10 @@ public struct ConversationModel: Equatable, Sendable {
                 record.inputText = bounded.text
                 record.inputTextCapped = bounded.capped
                 record.title = oneLineTitle(prefix: resolvedName, body: preview)
+            }
+            // Snapshot-origin rows never take a live execution start.
+            if record.snapshotToolName == nil {
+                record.executionStartedAt = start
             }
             if record.timestamp == nil {
                 record.timestamp = timestamp
@@ -1620,6 +1637,7 @@ public struct ConversationModel: Equatable, Sendable {
                     isRunning: true,
                     timestamp: timestamp,
                     duration: nil,
+                    executionStartedAt: start,
                     maxDetailLength: maxActivityDetailLength
                 )
             )
@@ -1652,6 +1670,7 @@ public struct ConversationModel: Equatable, Sendable {
         output: String,
         isError: Bool,
         timestamp: Date?,
+        end: Date? = nil,
         measuredHistoryDuration: TimeInterval? = nil,
         isFromSnapshot: Bool = false
     ) {
@@ -1670,7 +1689,16 @@ public struct ConversationModel: Equatable, Sendable {
                 if record.duration == nil, snapshotToolName == toolName {
                     record.duration = measuredHistoryDuration
                 }
-            } else if let start = record.timestamp, let end = timestamp, end >= start {
+            } else if record.duration == nil,
+                let start = record.executionStartedAt,
+                let end,
+                end > start
+            {
+                // Fill-if-nil: the first end wins, and later duplicate ends
+                // or results do not extend a recorded duration. The
+                // assistant message start (`record.timestamp`) is never a
+                // tool start; a live row without its own execution start
+                // stays untimed. Non-positive differences are ignored.
                 record.duration = end.timeIntervalSince(start)
             }
             committedRecords[index] = .activity(record)
@@ -1713,7 +1741,11 @@ public struct ConversationModel: Equatable, Sendable {
         return Double(milliseconds) / 1_000
     }
 
-    private mutating func applyToolResultMessage(_ message: JSONValue, isFromSnapshot: Bool = false) {
+    private mutating func applyToolResultMessage(
+        _ message: JSONValue,
+        frameTimestamp: Date? = nil,
+        isFromSnapshot: Bool = false
+    ) {
         let callId = message["toolCallId"]?.stringValue ?? ""
         let toolName = message["toolName"]?.stringValue ?? ""
         let output = extractContentText(message["content"])
@@ -1725,6 +1757,7 @@ public struct ConversationModel: Equatable, Sendable {
             output: output,
             isError: isError,
             timestamp: timestamp,
+            end: timestamp ?? frameTimestamp,
             measuredHistoryDuration: Self.measuredHistoryToolDuration(message),
             isFromSnapshot: isFromSnapshot
         )
