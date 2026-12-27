@@ -1832,3 +1832,205 @@ private func sessionEventFrame(_ type: String, activeSessionId: String) -> Daemo
     #expect(vm.contextStats == nil)
     vm.stop()
 }
+
+
+// MARK: - Landing guards across a worker swap (#459)
+
+/// Parks context-stats and model queries on continuations the test resumes,
+/// so a payload can be made to land after the roster swapped the row's live
+/// worker id. Resumes pop the parked entry, so no continuation is resumed
+/// twice; every wait is the bounded `waitUntil`, so a lost request fails the
+/// test instead of hanging the runner.
+private final class GatedStatsController: SessionStatusController, @unchecked Sendable {
+    enum Kind: Equatable {
+        case stats
+        case models
+    }
+
+    enum Reply {
+        case stats(CheckedContinuation<ContextStats?, Error>)
+        case models(CheckedContinuation<[AvailableModel], Error>)
+    }
+
+    struct Pending {
+        let id: Int
+        let sessionID: String
+        let kind: Kind
+        let reply: Reply
+    }
+
+    private let lock = NSLock()
+    private var parked: [Pending] = []
+    private var nextID = 0
+
+    var parkedRequests: [Pending] {
+        lock.withLock { parked }
+    }
+
+    /// Removes exactly this entry (superseded fetches for the same session
+    /// stay parked for the cleanup pass, so no continuation is dropped
+    /// unresumed).
+    private func remove(_ pending: Pending) {
+        lock.withLock {
+            parked.removeAll { $0.id == pending.id }
+        }
+    }
+
+    func resumeStats(_ pending: Pending, stats: ContextStats?) {
+        guard case let .stats(reply) = pending.reply else { return }
+        remove(pending)
+        reply.resume(returning: stats)
+    }
+
+    func resumeModels(_ pending: Pending, models: [AvailableModel]) {
+        guard case let .models(reply) = pending.reply else { return }
+        remove(pending)
+        reply.resume(returning: models)
+    }
+
+    func resumeRemainingAsFailures() {
+        lock.lock()
+        let all = parked
+        parked = []
+        lock.unlock()
+        for pending in all {
+            switch pending.reply {
+            case let .stats(reply): reply.resume(throwing: DaemonClient.ClientError.daemonRefusal("get_session_stats", "test cleanup"))
+            case let .models(reply): reply.resume(throwing: DaemonClient.ClientError.daemonRefusal("get_available_models", "test cleanup"))
+            }
+        }
+    }
+
+    func contextStats(activeSessionId: String) async throws -> ContextStats? {
+        try await withCheckedThrowingContinuation { reply in
+            lock.withLock {
+                nextID += 1
+                parked.append(Pending(id: nextID, sessionID: activeSessionId, kind: .stats, reply: .stats(reply)))
+            }
+        }
+    }
+
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
+        try await withCheckedThrowingContinuation { reply in
+            lock.withLock {
+                nextID += 1
+                parked.append(Pending(id: nextID, sessionID: activeSessionId, kind: .models, reply: .models(reply)))
+            }
+        }
+    }
+
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] { [] }
+    func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
+        AvailableModel(provider: provider, id: modelId)
+    }
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {}
+    func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
+}
+
+/// Serves the first worker's attach normally; the replacement worker's
+/// attach parks on a continuation the test fails at cleanup, so the roster
+/// swap cannot race ahead with its own post-attach stats refetch (which
+/// would discard the stale payload by generation, not by the live-id check
+/// this test pins).
+private final class SwapGatedAttacher: SessionAttacher, @unchecked Sendable {
+    private let lock = NSLock()
+    private var parked: CheckedContinuation<AttachResult, Error>?
+
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        if activeSessionId == "live-alpha-2" {
+            try await withCheckedThrowingContinuation { reply in
+                lock.withLock { parked = reply }
+            }
+        }
+        return AttachResult(
+            snapshot: snapshotWithThinkingLevels(sessionId: activeSessionId, levels: nil),
+            handle: FakeAttachedHandle(onEvent: onEvent)
+        )
+    }
+
+    func failParkedAttach() {
+        lock.lock()
+        let reply = parked
+        parked = nil
+        lock.unlock()
+        reply?.resume(throwing: DaemonClient.ClientError.daemonRefusal("attach", "test cleanup"))
+    }
+}
+
+private func swapRow(activeSessionId: String) -> DaemonSessionInfo {
+    DaemonSessionInfo(
+        activeSessionId: activeSessionId,
+        sessionId: "fake-session-alpha",
+        activity: "idle",
+        hasLiveWorker: true,
+        status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+    )
+}
+
+@Test @MainActor func statsAndModelPayloadsLandingAfterAWorkerSwapAreDiscarded() async throws {
+    let dir = makeTempDir("pf-vm-landing")
+    let lister = CountingLister(sessions: [swapRow(activeSessionId: "live-alpha-1")])
+    let status = GatedStatsController()
+    let attacher = SwapGatedAttacher()
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: attacher,
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    // The model catalog has no automatic fetch: opening the model menu is
+    // what triggers it (QuietInstrumentComposer), so the test calls the same
+    // entry point.
+    Task { await vm.loadAvailableModels() }
+
+    // The first worker's fetches park (issue #42's context fetch and the
+    // model catalog fetch). The LAST parked ones matter: the row's
+    // later refreshes re-fetch on the newest generation, and a payload from
+    // an older generation is already discarded by the generation check — the
+    // live-id check this test pins is the one that fires when the stale
+    // fetch rides the newest generation.
+    guard await waitUntil({ status.parkedRequests.contains { $0.kind == .stats && $0.sessionID == "live-alpha-1" }
+        && status.parkedRequests.contains { $0.kind == .models && $0.sessionID == "live-alpha-1" } }) else {
+        Issue.record("expected fetches for the first worker")
+        status.resumeRemainingAsFailures()
+        vm.stop()
+        return
+    }
+    // Settle: the first attach's own post-snapshot fetches park last for
+    // live-alpha-1; take those.
+    try await Task.sleep(nanoseconds: 250_000_000)
+    let staleStats = status.parkedRequests.last { $0.kind == .stats && $0.sessionID == "live-alpha-1" }
+    let staleModels = status.parkedRequests.last { $0.kind == .models && $0.sessionID == "live-alpha-1" }
+
+    // The roster swaps the row's live worker id (same durable session).
+    lister.setSessions([swapRow(activeSessionId: "live-alpha-2")])
+    await vm.refreshNow()
+    _ = await waitUntil { vm.selectedEntry?.activeSessionId == "live-alpha-2" }
+
+    // The stale payloads land only now — with the row's live id changed,
+    // both are discarded (#459), not written into the swapped row.
+    if let staleStats {
+        status.resumeStats(staleStats, stats: ContextStats(contextTokens: 111_111, contextWindow: 300_000))
+    }
+    if let staleModels {
+        status.resumeModels(staleModels, models: [AvailableModel(provider: "demo-provider", id: "demo-stale-model")])
+    }
+    try await Task.sleep(nanoseconds: 300_000_000)
+    #expect(vm.contextStats?.contextTokens != 111_111)
+    #expect(vm.availableModels.contains { $0.id == "demo-stale-model" } == false)
+
+    // Cleanup: fail whatever is still parked — the gated replacement attach
+    // and any fetches it started — and stop.
+    status.resumeRemainingAsFailures()
+    attacher.failParkedAttach()
+    vm.stop()
+}
+

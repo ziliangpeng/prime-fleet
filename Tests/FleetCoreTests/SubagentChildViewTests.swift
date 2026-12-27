@@ -2131,3 +2131,56 @@ private final class GatedHeartbeatController: SessionStatusController, @unchecke
     #expect(vm.childHeartbeatJobs.isEmpty)
     vm.stop()
 }
+
+
+// MARK: - Shared flush task survives child teardown (#460)
+
+private func streamingDeltaEvent(_ text: String) -> JSONValue {
+    .object([
+        "type": .string("message_update"),
+        "message": .object([
+            "role": .string("assistant"),
+            "content": .array([.object(["type": .string("text"), "text": .string(text)])]),
+        ]),
+    ])
+}
+
+@Test @MainActor func childTeardownKeepsTheRootStreamingFlushAlive() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+
+    // The root streams while the child is viewed: the first delta renders
+    // right away, the second lands inside the render interval and is left
+    // to the shared flush task (issue #71).
+    guard let rootHandle = attacher.latestHandle(for: "root-1") else {
+        Issue.record("expected an attached root handle")
+        vm.stop()
+        return
+    }
+    rootHandle.push(sessionEventFrame(sessionId: "root-1", sequence: 2, event: streamingDeltaEvent("root delta one")))
+    #expect(await waitUntil { vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta one") } else { return false } } })
+    // The second delta rides the render throttle when it lands inside the
+    // interval — under parallel suite load it can also miss it and render
+    // at once, so the test must not depend on which happens.
+    rootHandle.push(sessionEventFrame(sessionId: "root-1", sequence: 3, event: streamingDeltaEvent("root delta two")))
+
+    // Leaving the child view tears the child attachment down — the shared
+    // flush task keeps owning itself (no cancel, #460), so the root's
+    // newest partial lands either way.
+    vm.selectSubagentNode(nil)
+    #expect(await waitUntil { vm.childConnectionState == .none })
+    #expect(await waitUntil { vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta two") } else { return false } } })
+    #expect(await waitUntil { vm.conversation.isStreamingRebuildPending == false })
+    vm.stop()
+}

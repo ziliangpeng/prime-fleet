@@ -3813,12 +3813,12 @@ public final class FleetViewModel {
         defer { isFetchingModels = false }
         do {
             let models = try await statusController.availableModels(activeSessionId: activeId)
-            if selectedEntry?.listID == entry.listID {
+            if selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId {
                 availableModels = models
                 modelsError = nil
             }
         } catch {
-            if selectedEntry?.listID == entry.listID {
+            if selectedEntry?.listID == entry.listID, selectedEntry?.activeSessionId == activeId {
                 modelsError = String(describing: error)
             }
         }
@@ -4355,13 +4355,13 @@ public final class FleetViewModel {
         do {
             let stats = try await statusController.contextStats(activeSessionId: activeSessionId)
             guard contextStatsGeneration == generation, selectedEntry?.listID == listID,
-                  !rebirthEnabled || (selectedEntry?.sessionId == sessionId
-                      && selectedEntry?.activeSessionId == activeSessionId) else { return }
+                  selectedEntry?.sessionId == sessionId
+                      && selectedEntry?.activeSessionId == activeSessionId else { return }
             contextStats = stats
         } catch {
             guard contextStatsGeneration == generation, selectedEntry?.listID == listID,
-                  !rebirthEnabled || (selectedEntry?.sessionId == sessionId
-                      && selectedEntry?.activeSessionId == activeSessionId) else { return }
+                  selectedEntry?.sessionId == sessionId
+                      && selectedEntry?.activeSessionId == activeSessionId else { return }
             contextStats = nil
         }
     }
@@ -4668,8 +4668,10 @@ public final class FleetViewModel {
         childAttachTask?.cancel()
         childAttachTask = nil
         childContextStatsRefreshTask?.cancel()
-        streamingRenderFlushTask?.cancel()
-        streamingRenderFlushTask = nil
+        // The shared flush task is deliberately NOT cancelled here (#460):
+        // it also re-projects the ROOT's pending streaming partial, and its
+        // body self-clears on schedule — a reset child conversation has no
+        // pending rebuild left to flush, and a kept one is flushed as usual.
         childReconnectAttempts = 0
         let handle = childActiveHandle
         childActiveHandle = nil
