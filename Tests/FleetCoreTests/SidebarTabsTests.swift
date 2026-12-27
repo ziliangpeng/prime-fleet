@@ -2121,6 +2121,229 @@ private func writeVoiceEnabledState(
     #expect(!attacher.attachedIDs.contains("w-stale-old"))
 }
 
+private final class PathGatedWakeSender: SessionSender, @unchecked Sendable {
+    private let lock = NSLock()
+    private var opens: [String] = []
+    private var sends: [String: [String]] = [:]
+    private var openWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private let gates: [String: (stream: AsyncStream<String>, continuation: AsyncStream<String>.Continuation)]
+
+    init(paths: [String]) {
+        gates = Dictionary(uniqueKeysWithValues: paths.map { ($0, AsyncStream<String>.makeStream()) })
+    }
+
+    var openedPaths: [String] { lock.withLock { opens } }
+    var sentMessages: [String: [String]] { lock.withLock { sends } }
+
+    func release(_ path: String, as liveID: String) {
+        gates[path]?.continuation.yield(liveID)
+        gates[path]?.continuation.finish()
+    }
+
+    func finish() {
+        for gate in gates.values { gate.continuation.finish() }
+        let waiters = lock.withLock {
+            let waiters = openWaiters
+            openWaiters = [:]
+            return waiters
+        }
+        for continuations in waiters.values {
+            for continuation in continuations { continuation.resume(returning: ()) }
+        }
+    }
+
+    /// Deterministic completion signal for "an `openSavedSession` call for
+    /// this path has started" — no wall-clock deadline (a polling window
+    /// once failed this test on a slow hosted runner).
+    func waitForOpen(_ path: String) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let alreadyOpened = lock.withLock {
+                if opens.contains(path) { return true }
+                openWaiters[path, default: []].append(continuation)
+                return false
+            }
+            if alreadyOpened { continuation.resume(returning: ()) }
+        }
+    }
+
+    func send(activeSessionId: String, message: String, mode: SendMode) async throws {
+        lock.withLock { sends[activeSessionId, default: []].append(message) }
+    }
+
+    func openSavedSession(sessionPath: String) async throws -> String {
+        var waitersToResume: [CheckedContinuation<Void, Never>] = []
+        let firstOpen = lock.withLock {
+            let firstOpen = !opens.contains(sessionPath)
+            opens.append(sessionPath)
+            waitersToResume = openWaiters.removeValue(forKey: sessionPath) ?? []
+            return firstOpen
+        }
+        for continuation in waitersToResume { continuation.resume(returning: ()) }
+        guard firstOpen, let gate = gates[sessionPath] else { throw CancellationError() }
+        var iterator = gate.stream.makeAsyncIterator()
+        guard let liveID = await iterator.next() else { throw CancellationError() }
+        return liveID
+    }
+}
+
+private enum WakeCollisionOrder: CaseIterable {
+    case oldThenNew, newThenOld, sendThenNew
+}
+
+@Test(arguments: WakeCollisionOrder.allCases) @MainActor
+private func wakeCollisionKeepsTheWakeOfTheRowsCurrentSession(order: WakeCollisionOrder) async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleet = writeFleetJSON(dir, botsJSON: #"{"name":"bot-x","sessionId":"s-old","status":"active"}"#)
+    let sender = PathGatedWakeSender(paths: ["s-old", "s-new"])
+    let attacher = StreamingAttacher()
+    let time = isoDate("2026-01-01T00:00:00Z")
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleet, lister: StaticSessionLister(sessions: [])),
+        attacher: attacher, sender: sender, sessionPath: { $0 }, now: { time },
+        sleep: { _ in throw CancellationError() }
+    )
+    defer { vm.stop(); sender.finish() }
+    await vm.refreshNow()
+    vm.select("bot-x")
+    let oldWake: Task<Void, Never>
+    if order == .sendThenNew {
+        vm.setDraft("Fake send to the old session", for: "bot-x")
+        oldWake = Task { await vm.sendMessage(for: "bot-x") }
+    } else {
+        oldWake = Task { await vm.wake("bot-x") }
+    }
+    await sender.waitForOpen("s-old")
+
+    _ = writeFleetJSON(dir, botsJSON: #"{"name":"bot-x","sessionId":"s-new","status":"active","labels":["long-running"]}"#)
+    await vm.refreshNow()
+    vm.setVisibleList(.longRunning)
+    let newWake = Task { await vm.wake("bot-x") }
+    await sender.waitForOpen("s-new")
+    #expect(sender.openedPaths == ["s-old", "s-new"])
+
+    _ = writeFleetJSON(dir, botsJSON: #"{"name":"bot-x","sessionId":"s-new","status":"active"}"#)
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    vm.select("bot-x")
+    try #require(vm.selectedEntry?.sessionId == "s-new")
+
+    if order == .newThenOld {
+        sender.release("s-new", as: "w-new")
+        await newWake.value
+        #expect(!vm.isWaking("bot-x"))
+        #expect(vm.selectedEntry?.activeSessionId == "w-new")
+        sender.release("s-old", as: "w-old")
+        await oldWake.value
+    } else {
+        sender.release("s-old", as: "w-old")
+        await oldWake.value
+        #expect(vm.isWaking("bot-x"))
+        #expect(vm.selectedEntry?.isOnline == false)
+        await vm.wake("bot-x")
+        #expect(sender.openedPaths == ["s-old", "s-new"])
+        sender.release("s-new", as: "w-new")
+        await newWake.value
+        #expect(!vm.isWaking("bot-x"))
+        #expect(vm.selectedEntry?.activeSessionId == "w-new")
+    }
+
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.isOnline == true)
+    #expect(vm.selectedEntry?.activeSessionId == "w-new")
+    #expect(vm.wakeError(for: "bot-x") == nil)
+    #expect(!attacher.attachedIDs.contains("w-old"))
+}
+
+@Test @MainActor func aStaleTrackedWakeDoesNotHoldWakingPastASendForTheCurrentSession() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleet = writeFleetJSON(dir, botsJSON: #"{"name":"bot-x","sessionId":"s-old","status":"active","labels":["long-running"]}"#)
+    let sender = PathGatedWakeSender(paths: ["s-old", "s-new"])
+    let attacher = StreamingAttacher()
+    let time = isoDate("2026-01-01T00:00:00Z")
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleet, lister: StaticSessionLister(sessions: [])),
+        attacher: attacher, sender: sender, sessionPath: { $0 }, now: { time },
+        sleep: { _ in throw CancellationError() }
+    )
+    defer { vm.stop(); sender.finish() }
+    await vm.refreshNow()
+    vm.setVisibleList(.longRunning)
+    try #require(vm.selectedEntry?.sessionId == "s-old")
+    let oldWake = Task { await vm.wake("bot-x") }
+    await sender.waitForOpen("s-old")
+
+    // A rebirth that also changes tabs leaves the old session's wake behind.
+    _ = writeFleetJSON(dir, botsJSON: #"{"name":"bot-x","sessionId":"s-new","status":"active"}"#)
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    try #require(vm.selectedEntry?.sessionId == "s-new")
+    let firstSend = Task { await vm.sendQuickReply("First fake message", for: "bot-x") }
+    await sender.waitForOpen("s-new")
+    #expect(sender.openedPaths == ["s-old", "s-new"])
+
+    // A label-only edit moves the current send onto the row with the stale wake.
+    _ = writeFleetJSON(dir, botsJSON: #"{"name":"bot-x","sessionId":"s-new","status":"active","labels":["long-running"]}"#)
+    await vm.refreshNow()
+    vm.setVisibleList(.longRunning)
+    try #require(vm.selectedEntry?.sessionId == "s-new")
+    try #require(vm.isSending("bot-x") && vm.isWaking("bot-x"))
+
+    sender.release("s-new", as: "w-new")
+    await firstSend.value
+    #expect(!vm.isWaking("bot-x"))
+    #expect(sender.sentMessages == ["w-new": ["First fake message"]])
+    await vm.sendQuickReply("Second fake message", for: "bot-x")
+    #expect(sender.sentMessages == ["w-new": ["First fake message", "Second fake message"]])
+
+    sender.release("s-old", as: "w-old")
+    await oldWake.value
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.isOnline == true)
+    #expect(vm.selectedEntry?.activeSessionId == "w-new")
+    #expect(vm.wakeError(for: "bot-x") == nil)
+    #expect(!attacher.attachedIDs.contains("w-old"))
+}
+
+@Test @MainActor func aReusedOldNameDoesNotTakeTheRenamedRowsWake() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fleet = writeFleetJSON(dir, botsJSON: #"""
+        {"name":"bot-gamma","sessionId":"s-gamma","status":"active","previousNames":["bot-beta"]},
+        {"name":"bot-beta","sessionId":"s-beta","status":"active"}
+    """#)
+    let sender = PathGatedWakeSender(paths: ["s-gamma", "s-beta"])
+    let time = isoDate("2026-01-01T00:00:00Z")
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleet, lister: StaticSessionLister(sessions: [])),
+        attacher: NoopAttacher(), sender: sender, sessionPath: { $0 }, now: { time },
+        sleep: { _ in throw CancellationError() }
+    )
+    defer { vm.stop(); sender.finish() }
+    await vm.refreshNow()
+    vm.select("bot-gamma")
+    let renamedWake = Task { await vm.wake("bot-gamma") }
+    await sender.waitForOpen("s-gamma")
+    let reusedWake = Task { await vm.wake("bot-beta") }
+    await sender.waitForOpen("s-beta")
+    #expect(sender.openedPaths == ["s-gamma", "s-beta"])
+    await vm.refreshNow()
+
+    sender.release("s-beta", as: "w-beta")
+    await reusedWake.value
+    #expect(vm.isWaking("bot-gamma"))
+
+    sender.release("s-gamma", as: "w-gamma")
+    await renamedWake.value
+    #expect(!vm.isWaking("bot-gamma"))
+    #expect(vm.selectedEntry?.isOnline == true)
+    #expect(vm.selectedEntry?.activeSessionId == "w-gamma")
+}
+
 @Test @MainActor func voiceRecordingTranscriptionAndOfflineWakeMigrateAcrossTabsAndIsolateRebirth() async throws {
     let dir = makeTempDir("pf-bslc-voice-move")
     defer { try? FileManager.default.removeItem(at: dir) }

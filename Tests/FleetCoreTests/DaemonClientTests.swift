@@ -270,6 +270,108 @@ func daemonClientRecordsSnapshotTerminalBeforeAttachResponse(
     #expect(server.commands().isEmpty)
 }
 
+private final class ReaderDisconnectProbe: @unchecked Sendable {
+    struct Read {
+        let fd: Int32
+        let before: ino_t?
+        let after: ino_t?
+        let result: Int
+    }
+
+    private struct State {
+        weak var client: DaemonClient?
+        var read: Read?
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func arm(_ client: DaemonClient) {
+        state.withLock { $0.client = client }
+    }
+
+    func read(fd: Int32, buffer: UnsafeMutableRawPointer, count: Int) -> Int {
+        let client = state.withLock { state in
+            defer { state.client = nil }
+            return state.client
+        }
+        guard let client else { return Darwin.read(fd, buffer, count) }
+        let before = socketInode(fd)
+        client.disconnect()
+        let after = socketInode(fd)
+        let result = Darwin.read(fd, buffer, count)
+        state.withLock { $0.read = Read(fd: fd, before: before, after: after, result: result) }
+        return result
+    }
+
+    var observation: Read? { state.withLock { $0.read } }
+}
+
+private func socketInode(_ fd: Int32) -> ino_t? {
+    var status = stat()
+    guard fstat(fd, &status) == 0 else { return nil }
+    return status.st_ino
+}
+
+@Test func readerKeepsItsSocketWhenDisconnectRunsBeforeTheRead() async throws {
+    let server = try FakeDaemonServer()
+    defer { server.stop() }
+    let probe = ReaderDisconnectProbe()
+    let client = DaemonClient(
+        socketPath: server.socketPath, clientId: "test-client", metrics: nil,
+        socketWrite: Darwin.write, socketRead: probe.read
+    )
+    try client.connect(timeout: 5)
+    defer { client.disconnect() }
+
+    // The hook runs after poll, immediately before the reader would use the fd.
+    probe.arm(client)
+    do {
+        _ = try await client.listSessions(timeout: 5)
+        Issue.record("expected connectionClosed error")
+    } catch DaemonClient.ClientError.connectionClosed {}
+
+    let deadline = ContinuousClock.now + .seconds(5)
+    while probe.observation == nil && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    let read = try #require(probe.observation)
+    let inode = try #require(read.before)
+    #expect(read.after == inode)
+    #expect(read.result == 0)
+
+    let closeDeadline = ContinuousClock.now + .seconds(5)
+    while socketInode(read.fd) == inode && ContinuousClock.now < closeDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(socketInode(read.fd) != inode)
+}
+
+private final class WrongProtocolDaemon: FakeSocketDaemon, @unchecked Sendable {
+    override func helloLine() -> String {
+        #"{"type":"daemon_hello","protocol":{"name":"fake.daemon","version":9}}"# + "\n"
+    }
+}
+
+@Test func failedHandshakeClosesTheReaderDescriptor() throws {
+    let server = try WrongProtocolDaemon(pathPrefix: "pf-wrong-proto")
+    defer { server.stop() }
+    let descriptor = OSAllocatedUnfairLock(initialState: Optional<(fd: Int32, inode: ino_t)>.none)
+    let client = DaemonClient(
+        socketPath: server.socketPath, clientId: "test-client", metrics: nil,
+        socketWrite: Darwin.write, socketRead: { fd, buffer, count in
+            if let inode = socketInode(fd) { descriptor.withLock { $0 = (fd, inode) } }
+            return Darwin.read(fd, buffer, count)
+        }
+    )
+    do {
+        try client.connect(timeout: 5)
+        Issue.record("expected unknownProtocol error")
+    } catch let DaemonClient.ClientError.unknownProtocol(name) {
+        #expect(name == "fake.daemon")
+    }
+    let read = try #require(descriptor.withLock { $0 })
+    #expect(socketInode(read.fd) != read.inode)
+}
+
 @Test func clientRefusesASecondConnectAfterDisconnect() async throws {
     // One connect per instance: reconnecting a disconnected client could
     // leave two reader threads on one socket stealing frames from each other.

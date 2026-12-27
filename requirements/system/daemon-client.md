@@ -89,6 +89,7 @@ and polite detach.
   wake reuses an attach that already runs or finished for the returned live ID.
 - On reconnect the loaded transcript stays visible until the fresh snapshot arrives, and the new
   snapshot's header decides the working state.
+- An empty full snapshot clears the view on every root reconnect, whatever caused the reconnect.
 
 ### Child reconnect
 
@@ -114,12 +115,19 @@ current viewed attach target and cleared on its teardown or change.
 | Current generation, sequence at or below the model's watermark for that generation | Ignore |
 | Current generation, sequence above its watermark or no comparable sequence | Use; a sequence gap is normal |
 | Generation of an earlier attachment retained for this live ID | Ignore outright (no watermark move, no side effects) |
-| Unknown generation relative to a committed generation | Do not use; start one immediate fresh full attach with no cursor |
+| Unknown generation relative to a committed generation | Do not use; start one fresh full attach with no cursor, at once unless it repeats (below) |
 
 - An unknown cursor generation means the worker was replaced, not that connectivity failed. Detach
   the current handle once, reset reconnect counters, and keep the transcript visible until the
   authoritative full snapshot arrives. Its generation and working state take over, and an empty
   full snapshot clears the view. Failure enters the normal reconnect backoff path.
+- The first replacement attach for a live ID starts at once. Each further one is scheduled no earlier
+  than the reconnect backoff delay after the previous scheduled start: the base delay, doubling up to
+  the 30 s cap. One needed 30 s or more after the previous scheduled start counts as the first again.
+  The schedule does not include the time the old connection takes to detach, so a slow detach can
+  shorten one actual gap by up to that time. The old connection is detached before the wait, its late
+  drop does not shorten the wait, and the transcript stays visible. The root and the viewed child
+  count separately. Selecting another row or node attaches at once.
 - Management frames (`session_closed`, `daemon_closing`, `heartbeats_changed`,
   `side_question_event`, `session_binding`, `session_replaced`/`resynced`/`attached`/`detached`)
   keep their own rules. Callbacks from a superseded child subscription cannot change the viewed
@@ -149,6 +157,14 @@ current viewed attach target and cleared on its teardown or change.
   any viewed child before process exit.
 - If attach fails after connecting, await a bounded, best-effort `detach` before closing the socket,
   in case the daemon registered the attachment.
+- A polite detach outside app quit waits at most 1 s for the daemon's reply, counted from the end of
+  the write. The write itself has no limit: if the daemon stops reading and the socket buffer is
+  full, the write, and a worker-replacement attach that follows it, wait until the daemon reads or the
+  connection closes. Selecting another row or node attaches without this wait, and app quit keeps its
+  own bound.
+- The reader and each write use their own duplicate of the connection's socket descriptor. Disconnect
+  shuts the socket down and closes only the connection's own descriptor, so a late read or write ends
+  on this socket and never reaches another connection.
 
 ## 6. Unshipped approved targets
 
