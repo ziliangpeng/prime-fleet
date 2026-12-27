@@ -34,7 +34,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 | Bot pin, saved manual order, and selected row | Fleet roster name | Persist across rebirth; follow a verified rename. |
 | Plain-session pin, saved manual order, selections, Bots membership, and archive | Durable root session ID | Persist for the same session. |
 | Main composer draft | Sidebar row | In memory only while the app runs; a row-keyed draft is not a guarantee of session-scoped delivery. |
-| Pending send and wake completion | Original session identity | Rekey only when the roster confirms the same session; never complete against a replacement. |
+| Pending send and wake completion | Original session identity | Rekey only when the roster confirms the same session; never complete against a replacement. An in-flight standalone wake clears its waking state under the new row key after a bot rename or provisional rekey. |
 | Voice clips and transcription | Original durable session ID | Persist clips and follow proven provisional rekeys; no automatic move to a reborn session. |
 | Continue evidence, claim and action status | Verified root attachment (durable, live, worker, cursor and local attachment identity) | In memory only for that attachment. Never transferred to a successor. |
 | Side thread and draft | Sidebar row plus session identity | Run-time only; no cross-rebirth reuse. |

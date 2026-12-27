@@ -5074,6 +5074,11 @@ public final class FleetViewModel {
             inFlightSends[token]?.identity = LocalWorkIdentity(confirmed)
         }
         wakeCoordinator.rekey(from: old, to: new)
+        if let wakeTask = activeWakeTasks.removeValue(forKey: old),
+            activeWakeTasks[new] == nil
+        {
+            activeWakeTasks[new] = wakeTask
+        }
     }
 
     // MARK: - Roster application
@@ -5269,6 +5274,11 @@ public final class FleetViewModel {
                         inFlightSends[token]?.row = new
                     }
                     wakeCoordinator.rekey(from: old, to: new)
+                    if let wakeTask = activeWakeTasks.removeValue(forKey: old),
+                        activeWakeTasks[new] == nil
+                    {
+                        activeWakeTasks[new] = wakeTask
+                    }
                 }
             }
         }

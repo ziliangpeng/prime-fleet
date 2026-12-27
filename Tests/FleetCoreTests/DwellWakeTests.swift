@@ -831,6 +831,204 @@ private enum ProjectedSessionTabSwitch: CaseIterable {
     #expect(vm.connectionState == .attached)
 }
 
+// MARK: - Roster rekeys during a wake
+
+@MainActor
+private struct WakeRekeyFixture {
+    let dir = makeTempDir("pf-wake-rekey")
+    let lister: CountingLister
+    let time = TickSleepClock()
+    let openGate = GateSleep()
+    let recorder = FakeVoiceRecorder()
+    let sender: FakeSender
+    let vm: FleetViewModel
+
+    init(sessions: [DaemonSessionInfo], list: SidebarListKind = .bots) throws {
+        lister = CountingLister(sessions: sessions)
+        sender = FakeSender(openGate: openGate)
+        let fleetFile = writeFleetJSON(dir, botsJSON: list == .bots ? #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"}
+            """# : "")
+        let store = StateStore(url: dir.appendingPathComponent("state.json"))
+        try store.save(AppState(
+            selected: "bot-alpha",
+            sidebarList: list,
+            voiceInput: VoiceInputConfig(endpointURL: "https://api.example.com/v1/audio/transcriptions", model: "whisper-1")
+        ))
+        let time = self.time
+        vm = FleetViewModel(
+            store: store,
+            rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+            attacher: FakeAttacher(snapshots: ["woken-session-1": fakeSnapshot(sessionId: "woken-session-1")]),
+            sender: sender,
+            voiceRecorder: recorder,
+            voiceTranscriber: FakeVoiceTranscriber(),
+            sessionPath: { [dir] in AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path },
+            now: { time.now() },
+            sleep: { try await time.sleep(seconds: $0) }
+        )
+    }
+
+    func renameBot() async {
+        _ = writeFleetJSON(dir, botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-gamma", "previousNames": ["bot-beta"], "sessionId": "fake-session-beta", "status": "active"}
+            """#)
+        await vm.refreshNow()
+    }
+
+    func stop() {
+        openGate.openGate()
+        vm.cancelVoiceRecording()
+        vm.select(nil)
+        vm.stop()
+        try? FileManager.default.removeItem(at: dir)
+    }
+}
+
+private enum RenameWakeTrigger: CaseIterable {
+    case dwell, retry, mic
+}
+
+@Test(arguments: RenameWakeTrigger.allCases)
+@MainActor private func botRenameClearsInFlightWakeUnderNewKey(_ trigger: RenameWakeTrigger) async throws {
+    let fixture = try WakeRekeyFixture(sessions: [])
+    defer { fixture.stop() }
+    let vm = fixture.vm
+    let old = "bot-beta"
+    let new = "bot-gamma"
+    let path = AgentPaths.transcriptURL(sessionId: "fake-session-beta", agentDirectory: fixture.dir).path
+    await vm.refreshNow()
+    vm.select(old)
+    vm.currentDraft = "Hello after the rename."
+
+    var retry: Task<Void, Never>?
+    var expectedOpens = [path]
+    switch trigger {
+    case .dwell:
+        try #require(vm.isDwellingWake(old))
+        fixture.time.releaseOneTick()
+    case .retry:
+        fixture.sender.setOpenError(DaemonClient.ClientError.daemonRefusal("create", "fake wake failure"))
+        await vm.wake(old)
+        try #require(vm.wakeError(for: old) != nil)
+        fixture.sender.setOpenError(nil)
+        expectedOpens.append(path)
+        retry = Task { await vm.wake(old) }
+    case .mic:
+        await vm.toggleVoiceRecording()
+        try #require(fixture.recorder.startCount == 1)
+    }
+    try #require(await waitUntil { fixture.sender.recordedOpens() == expectedOpens })
+    try #require(vm.isWaking(old))
+
+    await fixture.renameBot()
+    #expect(vm.selectedKey == new)
+    #expect(!vm.isWaking(old))
+    #expect(vm.isWaking(new))
+    #expect(!vm.canSendCurrentDraft)
+    #expect(!vm.canSendQuickReply(for: new))
+    if trigger == .mic { vm.cancelVoiceRecording() }
+
+    fixture.openGate.openGate()
+    await retry?.value
+    #expect(await waitUntil { !vm.isWaking(new) })
+    #expect(!vm.isWaking(old))
+    #expect(vm.wakeError(for: new) == nil)
+    #expect(vm.canSendCurrentDraft)
+    #expect(vm.canSendQuickReply(for: new))
+    #expect(vm.canToggleVoiceRecording)
+
+    // The renamed row can start a fresh dwell while the daemon list still lags.
+    vm.select("bot-alpha")
+    #expect(vm.select(key: new, in: .bots))
+    #expect(vm.selectedKey == new)
+    #expect(vm.isDwellingWake(new))
+
+    fixture.lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "woken-session-1", sessionId: "fake-session-beta", hasLiveWorker: true),
+    ])
+    await vm.refreshNow()
+    #expect(await waitUntil { vm.connectionState == .attached })
+    #expect(vm.conversation.activeSessionId == "woken-session-1")
+    #expect(fixture.sender.recordedOpens() == expectedOpens)
+    #expect(fixture.sender.recordedSends().isEmpty)
+}
+
+@Test(arguments: [false, true])
+@MainActor private func botRenameWithoutInFlightWakeDoesNotStartOne(pendingDwell: Bool) async throws {
+    let fixture = try WakeRekeyFixture(sessions: [])
+    defer { fixture.stop() }
+    let vm = fixture.vm
+    let old = "bot-beta"
+    let new = "bot-gamma"
+    await vm.refreshNow()
+    if pendingDwell {
+        vm.select(old)
+        try #require(await waitUntil { fixture.time.suspendedTickCount() == 1 })
+    }
+    try #require(vm.isDwellingWake(old) == pendingDwell)
+
+    await fixture.renameBot()
+
+    #expect(!vm.isWaking(old))
+    #expect(!vm.isWaking(new))
+    #expect(!vm.isDwellingWake(old))
+    #expect(!vm.isDwellingWake(new))
+    #expect(await waitUntil { fixture.time.suspendedTickCount() == 0 })
+    #expect(fixture.sender.recordedOpens().isEmpty)
+    #expect(vm.canSendQuickReply(for: new))
+}
+
+@Test @MainActor func sessionsDurableRekeyClearsInFlightWakeUnderNewKey() async throws {
+    let old = "woken-session-1"
+    let new = "fake-session-notes"
+    let path = "/tmp/fake-sessions/fake-session-notes.jsonl"
+    let fixture = try WakeRekeyFixture(
+        sessions: [DaemonSessionInfo(activeSessionId: old, sessionFile: path)],
+        list: .sessions
+    )
+    defer { fixture.stop() }
+    let vm = fixture.vm
+    await vm.refreshNow()
+    try #require(vm.selectedKey == old)
+    try #require(vm.selectedEntry?.isOnline == false)
+    vm.currentDraft = "Hello after durable confirmation."
+
+    let wake = Task { await vm.wake(old) }
+    try #require(await waitUntil { fixture.sender.recordedOpens() == [path] })
+    try #require(vm.isWaking(old))
+
+    // List sees the live worker before the open reply, then confirms its durable ID.
+    fixture.lister.setSessions([
+        DaemonSessionInfo(activeSessionId: old, hasLiveWorker: true, sessionFile: path),
+    ])
+    await vm.refreshNow()
+    try #require(vm.selectedEntry?.activeSessionId == old)
+    try #require(vm.selectedEntry?.durableSessionId == nil)
+    try #require(vm.isWaking(old))
+    fixture.lister.setSessions([
+        DaemonSessionInfo(activeSessionId: old, sessionId: new, hasLiveWorker: true, sessionFile: path),
+    ])
+    await vm.refreshNow()
+    #expect(vm.selectedKey == new)
+    #expect(!vm.isWaking(old))
+    #expect(vm.isWaking(new))
+    #expect(!vm.canSendCurrentDraft)
+
+    fixture.openGate.openGate()
+    await wake.value
+    #expect(!vm.isWaking(new))
+    #expect(vm.wakeError(for: new) == nil)
+    #expect(vm.canSendCurrentDraft)
+    #expect(vm.canSendQuickReply(for: new))
+    #expect(vm.select(key: new, in: .sessions))
+    #expect(await waitUntil { vm.connectionState == .attached })
+    #expect(vm.conversation.activeSessionId == old)
+    #expect(fixture.sender.recordedOpens() == [path])
+}
+
 // MARK: - Failure, Retry, reselect
 
 @Test @MainActor func aFailedDwellWakeShowsItsErrorAndRetryWakesAtOnce() async throws {
