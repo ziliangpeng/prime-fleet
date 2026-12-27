@@ -2129,6 +2129,13 @@ private actor RebirthLatch {
         for waiter in waiters { waiter.resume() }
         waiters.removeAll()
     }
+
+    /// Close the latch so the next wait actually waits (#331): a dance
+    /// reuses `holdNextAttach`, and a latch left open by an earlier dance
+    /// would let the held side run straight through.
+    func reset() {
+        opened = false
+    }
 }
 
 private actor HeldRebirthSender: RebirthSessionSender {
@@ -2288,7 +2295,15 @@ private actor RebirthAttacher: SessionAttacher {
     let heldAttachArrived = RebirthLatch()
     let releaseHeldAttach = RebirthLatch()
 
-    func holdNextAttach() { holdsNextAttach = true }
+    func holdNextAttach() async {
+        holdsNextAttach = true
+        // Each hold dance needs fresh latches (#331): the previous dance
+        // left them open, and a sticky-open `releaseHeldAttach` would not
+        // hold the next attach — it would race the cursor setup and could
+        // commit a stale snapshot cursor.
+        await heldAttachArrived.reset()
+        await releaseHeldAttach.reset()
+    }
     private var preloadedWireSnapshot: AttachResult?
     private let initiallyBusy: Bool
     private let reconnectReplay: Bool
