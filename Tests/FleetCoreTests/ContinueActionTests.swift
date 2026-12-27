@@ -395,6 +395,74 @@ import Testing
         #expect(rig.vm.selectedContinueAction == nil)
     }
 
+    @Test func unknownContinueDeliveryRecoversAfterANewFailureAndFullIdleCycle() async throws {
+        let daemon = try RebirthWireFixture(daemonRows: [ContinueRig.root], promptReply: .disconnect)
+        defer { daemon.stop() }
+        let rig = try ContinueRig(sender: ContinueSwitchableSender(wire: daemon.sender))
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.failRun()
+        await rig.vm.refreshNow()
+        let original = try rig.availableAction()
+        let request = try #require(rig.vm.activateContinue(original))
+        await request.value
+        #expect(daemon.commandTypes == ["list", "prompt"])
+        #expect(rig.vm.sendingEntries.isEmpty)
+        let unknown = try #require(rig.vm.selectedContinueAction)
+        #expect(unknown.status == .deliveryUnknown)
+        #expect(!unknown.canActivate)
+        #expect(rig.vm.activateContinue(original) == nil)
+        await rig.vm.refreshNow()
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == unknown)
+        #expect(daemon.commandTypes == ["list", "prompt"])
+
+        try await rig.failRun(status: 502)
+        let queuedRow = RosterWork.queued.row
+        await rig.lister.setRows([queuedRow, ContinueRig.beta])
+        await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == nil)
+        let held = await rig.lister.holdNextRead()
+        defer { Task { await held.release.open() } }
+        let lateRead = Task { await rig.vm.refreshNow() }
+        await held.entered.wait()
+        await rig.lister.setRows([ContinueRig.root, ContinueRig.beta])
+        let idle = await rig.vm.refreshNow()
+        #expect(rig.vm.selectedContinueAction == nil)
+        rig.vm.applyRosterSnapshot(idle)
+        #expect(rig.vm.selectedContinueAction == nil)
+        await held.release.open()
+        let late = await lateRead.value
+        #expect(late.continueSample?.rows.first == queuedRow)
+        let lateStartedAt = try #require(late.continueSample?.startedAt)
+        let idleStartedAt = try #require(idle.continueSample?.startedAt)
+        #expect(lateStartedAt < idleStartedAt)
+
+        // Both idle requests start before either arrives, even though the
+        // newer request is delivered second. Only the first can count.
+        let first = await rig.lister.holdNextRead()
+        defer { Task { await first.release.open() } }
+        let firstRead = Task { await rig.vm.refreshNow() }
+        await first.entered.wait()
+        let overlap = await rig.lister.holdNextRead()
+        defer { Task { await overlap.release.open() } }
+        let overlappingRead = Task { await rig.vm.refreshNow() }
+        await overlap.entered.wait()
+        await first.release.open()
+        _ = await firstRead.value
+        #expect(rig.vm.selectedContinueAction == nil)
+        await overlap.release.open()
+        _ = await overlappingRead.value
+        #expect(rig.vm.selectedContinueAction == nil)
+
+        await rig.vm.refreshNow()
+        let recovered = try rig.availableAction()
+        #expect(recovered.canActivate)
+        #expect(recovered.id != original.id)
+        #expect(rig.attach.rootAttachmentCount == 1)
+        #expect(daemon.commandTypes == ["list", "prompt"])
+    }
+
     @Test(arguments: [true, false])
     func unresolvedContinueBlocksRebirthAfterTheRPCSettles(acknowledged: Bool) async throws {
         let daemon = try RebirthWireFixture(daemonRows: [ContinueRig.root], promptReply: acknowledged ? .ok : .disconnect)
@@ -564,18 +632,181 @@ import Testing
             rig.vm.retryAttach()
             try await waitForChange { rig.vm.connectionState != .attaching }
             try #require(rig.vm.connectionState == .attached)
+            try await settleFailure(in: rig)
+            await rig.vm.refreshNow()
             #expect(rig.vm.selectedRebirthItem == nil)
+            #expect(rig.vm.selectedContinueAction == nil)
 
             let match = continueHistoryMessage(wireText, at: ContinueRig.now.addingTimeInterval(1))
             rig.attach.configureRootSnapshot(messages: [mismatched, stale, match])
             rig.vm.retryAttach()
-            try await waitForChange { rig.vm.connectionState != .attaching }
+            try await rig.waitForRoot(wireLiveID)
             #expect(rig.attach.rootAttachmentCount == 3)
+            try await settleFailure(in: rig)
+            #expect(try rig.availableAction().canActivate)
         }
         try #require(rig.vm.connectionState == .attached)
         #expect(rig.vm.selectedRebirthItem == .available(name: wireBotName))
         #expect(rig.vm.stageRebirth() != nil)
         #expect(daemon.commandTypes == ["list", "prompt"])
+    }
+
+    enum OrdinaryHistory: CaseIterable, Sendable { case fresh, empty, older, mixedContent }
+
+    @Test(arguments: OrdinaryHistory.allCases)
+    func reattachSnapshotReleasesSettledOrdinaryDelivery(_ history: OrdinaryHistory) async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.waitForRoot(wireLiveID)
+        let text = try await rig.acknowledgeOrdinary()
+        #expect(await rig.sender.ordinaryWrites == [.init(liveID: wireLiveID, message: text, mode: .steer)])
+        #expect(rig.vm.sendingEntries.isEmpty)
+
+        let fresh = continueHistoryMessage(text, at: ContinueRig.now.addingTimeInterval(1))
+        let messages: [JSONValue]
+        switch history {
+        case .fresh: messages = [fresh]
+        case .empty: messages = []
+        case .older: messages = [continueHistoryMessage(text, at: ContinueRig.now.addingTimeInterval(-1))]
+        case .mixedContent:
+            var mixed = try #require(fresh.objectValue)
+            mixed["content"] = .array([
+                .object(["type": .string("text"), "text": .string(text)]),
+                .object(["type": .string("image"), "mimeType": .string("image/png"), "data": .string("AA==")]),
+            ])
+            messages = [.object(mixed)]
+        }
+        try await switchAwayAndBack(in: rig, messages: messages)
+        #expect(rig.attach.rootAttachmentCount == 2)
+        #expect(rig.vm.selectedContinueAction == nil)
+        try await settleFailure(in: rig)
+        if history != .fresh {
+            await rig.vm.refreshNow() // A second idle read cannot age out an ordinary send.
+            #expect(rig.vm.selectedContinueAction == nil)
+            try await settleFailure(in: rig, userEcho: text, echoOffset: 2)
+        }
+        #expect(try rig.availableAction().canActivate)
+        #expect(await rig.sender.ordinaryWrites.count == 1)
+        #expect(await rig.sender.continueWrites.isEmpty)
+    }
+
+    @Test func reattachSnapshotReleasesSettledContinueDelivery() async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.waitForRoot(wireLiveID)
+        let text = try await acknowledgeContinue(in: rig)
+        let echo = continueHistoryMessage(text, at: ContinueRig.now.addingTimeInterval(1))
+        try await switchAwayAndBack(in: rig, messages: [echo])
+        #expect(rig.vm.selectedContinueAction == nil)
+        try await settleFailure(in: rig)
+        #expect(try rig.availableAction().canActivate)
+        #expect(await rig.sender.continueWrites.count == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func identicalContinuePromptsNeedDistinctSnapshotAndLiveWitnesses(secondWitnessIsLive: Bool) async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.waitForRoot(wireLiveID)
+        let text = try await acknowledgeContinue(in: rig)
+        try #require(await rig.acknowledgeOrdinary(text: text) == text)
+        #expect(await rig.sender.ordinaryWrites.count == 1)
+        #expect(rig.vm.sendingEntries.isEmpty)
+
+        let first = continueHistoryMessage(text, at: ContinueRig.now.addingTimeInterval(1))
+        try await switchAwayAndBack(in: rig, messages: [first, first])
+        try await settleFailure(in: rig)
+        #expect(rig.vm.selectedContinueAction == nil)
+        rig.vm.retryAttach() // The same snapshot must not spend its witness again.
+        try await rig.waitForRoot(wireLiveID)
+        try await settleFailure(in: rig)
+        #expect(rig.vm.selectedContinueAction == nil)
+        try await settleFailure(in: rig, userEcho: text, echoOffset: 1)
+        #expect(rig.vm.selectedContinueAction == nil)
+
+        if secondWitnessIsLive {
+            try await settleFailure(in: rig, userEcho: text, echoOffset: 2)
+        } else {
+            let second = continueHistoryMessage(text, at: ContinueRig.now.addingTimeInterval(2))
+            rig.attach.configureRootSnapshot(messages: [first, second])
+            rig.vm.retryAttach()
+            try await rig.waitForRoot(wireLiveID)
+            try await settleFailure(in: rig)
+        }
+        #expect(try rig.availableAction().canActivate)
+        #expect(await rig.sender.continueWrites.count == 1)
+        #expect(await rig.sender.ordinaryWrites.count == 1)
+    }
+
+    @Test func reattachSnapshotDoesNotReuseALiveWitness() async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.waitForRoot(wireLiveID)
+        let unrelated = try await rig.acknowledgeOrdinary() // Keep the store's witness ledger alive.
+        let text = try await rig.acknowledgeOrdinary(text: "Fixture repeated prompt")
+        try await settleFailure(in: rig, userEcho: text, echoOffset: 1)
+        try #require(await rig.acknowledgeOrdinary(text: text) == text)
+        #expect(rig.vm.sendingEntries.isEmpty)
+        let first = continueHistoryMessage(text, at: ContinueRig.now.addingTimeInterval(1))
+        let other = continueHistoryMessage(unrelated, at: ContinueRig.now.addingTimeInterval(1))
+        try await switchAwayAndBack(in: rig, messages: [first, other])
+        try await settleFailure(in: rig)
+        #expect(rig.vm.selectedContinueAction == nil)
+        try await settleFailure(in: rig, userEcho: text, echoOffset: 2)
+        #expect(try rig.availableAction().canActivate)
+        #expect(await rig.sender.ordinaryWrites.count == 3)
+        #expect(await rig.sender.continueWrites.isEmpty)
+    }
+
+    @Test func snapshotDoesNotReleaseContinueWhileItsSendRPCIsOpen() async throws {
+        let rig = try ContinueRig()
+        defer { rig.close() }
+        await rig.refreshAndAttach()
+        try await rig.waitForRoot(wireLiveID)
+        let text = "Fixture in-flight prompt"
+        let submit = Task { await rig.vm.sendQuickReply(text) }
+        await rig.sender.ordinaryEntered.wait()
+        defer { Task { await rig.sender.releaseOrdinary.open() } }
+        let echo = continueHistoryMessage(text, at: ContinueRig.now.addingTimeInterval(1))
+        try await switchAwayAndBack(in: rig, messages: [echo])
+        #expect(!rig.vm.sendingEntries.isEmpty)
+        await rig.sender.releaseOrdinary.open()
+        await submit.value
+        #expect(rig.vm.sendingEntries.isEmpty)
+        try await settleFailure(in: rig)
+        #expect(rig.vm.selectedContinueAction == nil) // ACK does not rescan history.
+        rig.vm.retryAttach()
+        try await rig.waitForRoot(wireLiveID)
+        try await settleFailure(in: rig)
+        #expect(try rig.availableAction().canActivate)
+        #expect(await rig.sender.ordinaryWrites.count == 1)
+        #expect(await rig.sender.continueWrites.isEmpty)
+    }
+
+    private func acknowledgeContinue(in rig: ContinueRig) async throws -> String {
+        try await settleFailure(in: rig)
+        let request = try #require(rig.vm.activateContinue(try rig.availableAction()))
+        await rig.sender.releaseList.open()
+        await request.value
+        let writes = await rig.sender.continueWrites
+        try #require(writes.count == 1)
+        let write = try #require(writes.first)
+        #expect(write.liveID == wireLiveID)
+        #expect(write.mode == .followUp)
+        #expect(rig.vm.sendingEntries.isEmpty)
+        return write.message
+    }
+
+    private func switchAwayAndBack(in rig: ContinueRig, messages: [JSONValue]) async throws {
+        rig.vm.select(ContinueRig.betaID)
+        try await rig.waitForRoot(ContinueRig.betaLiveID)
+        rig.attach.configureRootSnapshot(messages: messages)
+        rig.vm.select(wireDurableID)
+        try await rig.waitForRoot(wireLiveID)
     }
 
     private func continueHistoryMessage(_ text: String, at date: Date) -> JSONValue {
@@ -1300,8 +1531,8 @@ final class ContinueRig {
         try await awaitContinueState { vm.conversation.lastEventSequence == expected }
     }
 
-    func acknowledgeOrdinary() async throws -> String {
-        let submit = Task { await vm.sendQuickReply("Fixture ordinary prompt") }
+    func acknowledgeOrdinary(text: String = "Fixture ordinary prompt") async throws -> String {
+        let submit = Task { await vm.sendQuickReply(text) }
         await sender.ordinaryEntered.wait()
         await sender.releaseOrdinary.open()
         await submit.value
