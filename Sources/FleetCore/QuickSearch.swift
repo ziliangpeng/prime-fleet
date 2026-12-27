@@ -230,6 +230,7 @@ public enum QuickSearchFocusLogic {
         priorTraceControl: ActivityTraceControlID?,
         hasRestorableFirstResponder: Bool,
         hasComposer: Bool,
+        hasComposerEditor: Bool = true,
         hasSidebar: Bool,
         hasSubagentTree: Bool,
         hasQuickReply: Bool,
@@ -247,7 +248,10 @@ public enum QuickSearchFocusLogic {
         if let target = priorAppFocus {
             let available: Bool
             switch target {
-            case .composer: available = hasComposer
+            // The recording strip replaces the composer editor while a
+            // recording runs (issue #429): only a mounted editor restores;
+            // the mic / Stop slot below stays mounted and keeps restoring.
+            case .composer: available = hasComposer && hasComposerEditor
             case .sidebar: available = hasSidebar
             case .subagentTree: available = hasSubagentTree
             case .voiceButton: available = hasComposer
@@ -272,15 +276,16 @@ public enum QuickSearchFocusLogic {
     public static func confirmTarget(
         priorAppFocus: AppFocusTarget?,
         hasComposer: Bool,
+        hasComposerEditor: Bool = true,
         hasSidebar: Bool
     ) -> AppFocusTarget? {
-        if priorAppFocus == .composer && hasComposer {
+        if priorAppFocus == .composer && hasComposer && hasComposerEditor {
             return .composer
         }
         if hasSidebar {
             return .sidebar
         }
-        if hasComposer {
+        if hasComposer && hasComposerEditor {
             return .composer
         }
         return nil

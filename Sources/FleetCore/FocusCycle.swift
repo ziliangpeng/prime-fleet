@@ -21,6 +21,7 @@ public enum AppFocusTarget: Hashable, Sendable {
 public enum AppFocusCycle {
     private static func stops(
         hasComposer: Bool,
+        hasComposerEditor: Bool,
         hasSidebar: Bool,
         hasSubagentTree: Bool,
         hasActivityTrace: Bool,
@@ -31,7 +32,13 @@ public enum AppFocusCycle {
     ) -> [AppFocusTarget] {
         var result: [AppFocusTarget] = []
         if hasComposer {
-            result.append(.composer)
+            // The recording strip replaces the composer editor while a
+            // recording runs (issue #429): the composer stop is skipped
+            // then, but the mic / Stop slot and the rest of the composer
+            // family keep their stops.
+            if hasComposerEditor {
+                result.append(.composer)
+            }
             result.append(.voiceButton)
             if hasQuickReply {
                 result.append(.quickReplyButton)
@@ -57,6 +64,7 @@ public enum AppFocusCycle {
     public static func next(
         from current: AppFocusTarget?,
         hasComposer: Bool,
+        hasComposerEditor: Bool = true,
         hasSidebar: Bool = true,
         hasSubagentTree: Bool = false,
         hasActivityTrace: Bool = false,
@@ -67,6 +75,7 @@ public enum AppFocusCycle {
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
+            hasComposerEditor: hasComposerEditor,
             hasSidebar: hasSidebar,
             hasSubagentTree: hasSubagentTree,
             hasActivityTrace: hasActivityTrace,
@@ -85,6 +94,7 @@ public enum AppFocusCycle {
     public static func previous(
         from current: AppFocusTarget?,
         hasComposer: Bool,
+        hasComposerEditor: Bool = true,
         hasSidebar: Bool = true,
         hasSubagentTree: Bool = false,
         hasActivityTrace: Bool = false,
@@ -95,6 +105,7 @@ public enum AppFocusCycle {
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
+            hasComposerEditor: hasComposerEditor,
             hasSidebar: hasSidebar,
             hasSubagentTree: hasSubagentTree,
             hasActivityTrace: hasActivityTrace,

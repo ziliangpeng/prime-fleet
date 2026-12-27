@@ -326,6 +326,32 @@ func escapeWhileIdleOnlyHandlesLeavingTheVoiceButton(current: AppFocusTarget?) {
     ) == nil)
 }
 
+// MARK: - Composer stop while recording (issue #429)
+
+// The recording strip replaces the composer editor while a recording runs:
+// the composer stop is absent from the cycle, the mic / Stop slot keeps its
+// stop, and the first Tab / Shift+Tab is never swallowed on the gone editor.
+
+@Test func composerStopIsSkippedWhileRecordingButTheVoiceButtonKeepsItsStop() {
+    #expect(AppFocusCycle.next(from: .sidebar, hasComposer: true, hasComposerEditor: false) == .voiceButton)
+    #expect(AppFocusCycle.previous(from: .voiceButton, hasComposer: true, hasComposerEditor: false) == .sidebar)
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: true, hasComposerEditor: false) == .sidebar)
+    #expect(AppFocusCycle.previous(from: .sidebar, hasComposer: true, hasComposerEditor: false) == .voiceButton)
+    // A stale composer stop (focus held there when the recording started)
+    // re-enters at the first / last available stop instead of swallowing.
+    #expect(AppFocusCycle.next(from: .composer, hasComposer: true, hasComposerEditor: false) == .voiceButton)
+    #expect(AppFocusCycle.previous(from: .composer, hasComposer: true, hasComposerEditor: false) == .sidebar)
+    // With the sidebar hidden, the Stop slot is the only composer-family stop.
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: true, hasComposerEditor: false, hasSidebar: false) == .voiceButton)
+    #expect(AppFocusCycle.previous(from: .sidebar, hasComposer: true, hasComposerEditor: false, hasSidebar: false) == .voiceButton)
+}
+
+@Test func composerStopReturnsWhenTheEditorIsMounted() {
+    #expect(AppFocusCycle.next(from: .sidebar, hasComposer: true, hasComposerEditor: true) == .composer)
+    #expect(AppFocusCycle.previous(from: .voiceButton, hasComposer: true, hasComposerEditor: true) == .composer)
+    #expect(AppFocusCycle.next(from: .voiceButton, hasComposer: false, hasComposerEditor: false) == .sidebar)
+}
+
 // MARK: - Unsent-clips Show-all disclosure stop in Tab cycle (issue #311)
 
 @Test func disclosureSitsBetweenQuickReplyAndClipActions() {

@@ -101,6 +101,7 @@ final class FocusCycleKeyMonitor {
         setAppFocus: (AppFocusTarget?) -> Void,
         focusState: WindowFocusState,
         hasComposer: () -> Bool,
+        hasComposerEditor: () -> Bool = { true },
         hasSidebar: () -> Bool,
         hasSubagentTree: () -> Bool,
         hasQuickReply: () -> Bool,
@@ -210,6 +211,10 @@ final class FocusCycleKeyMonitor {
             }
             guard case let .custom(tab) = action else { return false }
             let composer = hasComposer()
+            // The recording strip replaces the composer editor while a
+            // recording runs (issue #429): only a mounted editor is a
+            // stop; the mic / Stop slot keeps its stop.
+            let composerEditor = composer && hasComposerEditor()
             let sidebar = hasSidebar()
             let subagentTree = hasSubagentTree()
             let activityTrace = !focusState.activityTraceControls.isEmpty
@@ -237,6 +242,7 @@ final class FocusCycleKeyMonitor {
                 ? AppFocusCycle.next(
                     from: current,
                     hasComposer: composer,
+                    hasComposerEditor: composerEditor,
                     hasSidebar: sidebar,
                     hasSubagentTree: subagentTree,
                     hasActivityTrace: activityTrace,
@@ -248,6 +254,7 @@ final class FocusCycleKeyMonitor {
                 : AppFocusCycle.previous(
                     from: current,
                     hasComposer: composer,
+                    hasComposerEditor: composerEditor,
                     hasSidebar: sidebar,
                     hasSubagentTree: subagentTree,
                     hasActivityTrace: activityTrace,
@@ -301,15 +308,24 @@ final class FocusCycleKeyMonitor {
                 return cancelVoiceRecordingIfActive()
             case .leaveVoiceButton, .leaveVoiceClipAction:
                 if exitSideQuestionIfActive() { return true }
-                moveFocus(
-                    to: hasSidebar() ? .sidebar : .composer,
-                    in: window, focusState: focusState, setAppFocus: setAppFocus
-                )
+                // The composer editor is unmounted while a recording runs
+                // (#436): leaving the voice surface must not land on the
+                // absent editor — the sidebar, or a cleared focus when
+                // neither is present.
+                if hasSidebar() {
+                    moveFocus(to: .sidebar, in: window, focusState: focusState, setAppFocus: setAppFocus)
+                } else if hasComposer() && hasComposerEditor() {
+                    moveFocus(to: .composer, in: window, focusState: focusState, setAppFocus: setAppFocus)
+                } else {
+                    focusState.clearVoiceButtonFocus()
+                    window.makeFirstResponder(nil)
+                    setAppFocus(nil)
+                }
                 return true
             case .leaveActivityTrace:
                 if exitSideQuestionIfActive() { return true }
                 focusState.clearActivityTraceFocus()
-                if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() ? .composer : nil) {
+                if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() && hasComposerEditor() ? .composer : nil) {
                     moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
                 } else {
                     focusState.clearVoiceButtonFocus()
@@ -320,7 +336,7 @@ final class FocusCycleKeyMonitor {
             case .leaveBotLink:
                 if exitSideQuestionIfActive() { return true }
                 focusState.clearBotLinkFocus()
-                if let target: AppFocusTarget = hasComposer() ? .composer : (hasSidebar() ? .sidebar : nil) {
+                if let target: AppFocusTarget = hasComposer() && hasComposerEditor() ? .composer : (hasSidebar() ? .sidebar : nil) {
                     moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
                 } else {
                     focusState.clearVoiceButtonFocus()
@@ -330,7 +346,7 @@ final class FocusCycleKeyMonitor {
                 return true
             case .leaveSubagentTree:
                 if exitSideQuestionIfActive() { return true }
-                if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() ? .composer : nil) {
+                if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() && hasComposerEditor() ? .composer : nil) {
                     moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
                 } else {
                     focusState.clearVoiceButtonFocus()
@@ -451,6 +467,7 @@ final class FocusCycleKeyMonitor {
         setAppFocus: @escaping (AppFocusTarget?) -> Void,
         focusState: WindowFocusState,
         hasComposer: @escaping () -> Bool,
+        hasComposerEditor: @escaping () -> Bool = { true },
         hasSidebar: @escaping () -> Bool,
         hasSubagentTree: @escaping () -> Bool = { false },
         hasQuickReply: @escaping () -> Bool = { false },
@@ -484,6 +501,7 @@ final class FocusCycleKeyMonitor {
                     setAppFocus: setAppFocus,
                     focusState: focusState,
                     hasComposer: hasComposer,
+                    hasComposerEditor: hasComposerEditor,
                     hasSidebar: hasSidebar,
                     hasSubagentTree: hasSubagentTree,
                     hasQuickReply: hasQuickReply,
