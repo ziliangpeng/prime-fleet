@@ -4434,10 +4434,18 @@ public final class FleetViewModel {
         let parentID: String?
     }
 
+    private enum ChildAttachMode {
+        case initial
+        case resumeReconnect
+        case workerReplacement
+    }
+
     private var childTarget: ChildAttachTarget?
     private var childAttachGeneration: UInt64 = 0
     private var childAttachTask: Task<Void, Never>?
     private var childActiveHandle: (any AttachedSessionHandle)?
+    @ObservationIgnored private var childGenerationRing: [String] = []
+    @ObservationIgnored private var childGenerationRingLiveID: String?
     private var childContextStatsGeneration: UInt64 = 0
     /// Debounced child context-stats fetch (issue #61), like the root's.
     private var childContextStatsRefreshTask: Task<Void, Never>?
@@ -4498,19 +4506,19 @@ public final class FleetViewModel {
         }
         teardownChildAttachment(resetConversation: childTarget?.nodeID != target.nodeID)
         childTarget = target
-        beginChildAttach(target: target, isReconnect: false)
+        beginChildAttach(target: target, mode: .initial)
     }
 
-    private func beginChildAttach(target: ChildAttachTarget, isReconnect: Bool) {
+    private func beginChildAttach(target: ChildAttachTarget, mode: ChildAttachMode) {
         childAttachGeneration += 1
         let generation = childAttachGeneration
         childAttachTask?.cancel()
 
-        if !isReconnect {
+        if mode == .initial {
             childConnectionState = .attaching
         }
 
-        let cursor = isReconnect ? childConversation.resumeCursor : nil
+        let cursor = mode == .resumeReconnect ? childConversation.resumeCursor : nil
         let attacher = self.attacher
 
         // Issue #71: frames hop to the main actor through the coalescer, not
@@ -4537,21 +4545,28 @@ public final class FleetViewModel {
                     }
                 )
 
-                guard let self, self.childAttachGeneration == generation, !Task.isCancelled else {
+                guard let self, self.childAttachGeneration == generation,
+                      self.childTarget == target, !Task.isCancelled else {
                     await result.handle.detach()
                     return
                 }
 
                 self.childActiveHandle = result.handle
-                // A resume reconnect that replays no messages keeps what the
-                // previous attachment already rendered (mirrors the root path).
-                let keepExistingOnReplay = isReconnect
-                    && result.snapshot.activeSessionId == self.childConversation.activeSessionId
+                // A compatible empty replay keeps the transcript and the last
+                // applied cursor; queued replay frames may still advance it.
+                let snapshotGeneration = result.snapshot.lastEventGeneration
+                let keepExistingOnReplay = cursor != nil
+                    && result.snapshot.activeSessionId == target.activeSessionId
+                    && self.childConversation.activeSessionId == target.activeSessionId
                     && result.snapshot.messages.isEmpty
                     && !self.childConversation.items.isEmpty
+                    && (snapshotGeneration == nil || snapshotGeneration == ""
+                        || snapshotGeneration == cursor?.generation)
                 if !keepExistingOnReplay {
                     self.childConversation.load(snapshot: result.snapshot)
                 }
+                Self.commitGenerationRing(&self.childGenerationRing, owner: &self.childGenerationRingLiveID,
+                                          liveID: target.activeSessionId, snapshot: result.snapshot)
                 self.childConnectionState = .attached
                 self.childReconnectAttempts = 0
                 self.childAttachRetryAttempts = 0
@@ -4559,19 +4574,19 @@ public final class FleetViewModel {
                 result.handle.startDeliveringEvents()
                 await self.loadChildContextStats(for: target)
             } catch {
-                guard let self, self.childAttachGeneration == generation, !Task.isCancelled else {
-                    return
-                }
-                if isReconnect {
-                    self.scheduleChildReconnect(
-                        generation: generation,
-                        target: target,
-                        reason: String(describing: error)
-                    )
-                } else {
+                guard let self, self.childAttachGeneration == generation,
+                      self.childTarget == target, !Task.isCancelled else { return }
+                if mode == .initial {
                     self.childConnectionState = .error(String(describing: error))
                     self.childAttachRetryFailedAt = self.now()
                     self.childAttachRetryAttempts += 1
+                } else {
+                    self.scheduleChildReconnect(
+                        generation: generation,
+                        target: target,
+                        mode: mode,
+                        reason: String(describing: error)
+                    )
                 }
             }
         }
@@ -4606,6 +4621,22 @@ public final class FleetViewModel {
             return
         }
 
+        if frame.type == "session_event" {
+            switch Self.admitSessionEvent(
+                frame: frame,
+                activeSessionId: target.activeSessionId,
+                generationRing: childGenerationRing,
+                watermarkGeneration: childConversation.lastEventGeneration,
+                watermarkSequence: childConversation.lastEventSequence
+            ) {
+            case .use: break
+            case .ignore: return
+            case .unknownGeneration:
+                scheduleChildWorkerReplacementReconnect(generation: generation, target: target)
+                return
+            }
+        }
+
         _ = childConversation.apply(frame)
         if childConversation.isStreamingRebuildPending {
             scheduleStreamingRenderFlush()
@@ -4634,10 +4665,14 @@ public final class FleetViewModel {
     private func handleChildDisconnect(generation: UInt64, target: ChildAttachTarget) {
         guard childAttachGeneration == generation, childTarget == target else { return }
         childActiveHandle = nil
-        scheduleChildReconnect(generation: generation, target: target, reason: "Reconnecting to daemon…")
+        scheduleChildReconnect(
+            generation: generation, target: target, mode: .resumeReconnect, reason: "Reconnecting to daemon…"
+        )
     }
 
-    private func scheduleChildReconnect(generation: UInt64, target: ChildAttachTarget, reason: String) {
+    private func scheduleChildReconnect(
+        generation: UInt64, target: ChildAttachTarget, mode: ChildAttachMode, reason: String
+    ) {
         guard childAttachGeneration == generation, childTarget == target else { return }
         childConnectionState = .reconnecting(reason)
         // Same exponential backoff as the root attachment (issue #61).
@@ -4650,7 +4685,28 @@ public final class FleetViewModel {
             }
             guard let self, self.childAttachGeneration == generation, !Task.isCancelled else { return }
             guard self.childTarget == target else { return }
-            self.beginChildAttach(target: target, isReconnect: true)
+            self.beginChildAttach(target: target, mode: mode)
+        }
+    }
+
+    private func scheduleChildWorkerReplacementReconnect(generation: UInt64, target: ChildAttachTarget) {
+        guard childAttachGeneration == generation, childTarget == target else { return }
+        // Invalidate callbacks from the old socket, even during detach.
+        childAttachGeneration += 1
+        let replacementGeneration = childAttachGeneration
+        let handle = childActiveHandle
+        childActiveHandle = nil
+        childConnectionState = .reconnecting("Reconnecting to daemon…")
+        childReconnectAttempts = 0
+        childAttachTask?.cancel()
+        childContextStatsRefreshTask?.cancel()
+        childContextStatsGeneration &+= 1
+        childAttachTask = Task { @MainActor [weak self] in
+            // This task owns the detach even if its replacement is cancelled.
+            if let handle { await handle.detach() }
+            guard let self, self.childAttachGeneration == replacementGeneration,
+                  self.childTarget == target, !Task.isCancelled else { return }
+            self.beginChildAttach(target: target, mode: .workerReplacement)
         }
     }
 
@@ -4681,6 +4737,8 @@ public final class FleetViewModel {
             )
         }
         childTarget = nil
+        childGenerationRing = []
+        childGenerationRingLiveID = nil
         if let handle {
             if let detachTimeout {
                 handle.detachBlocking(timeout: detachTimeout)
@@ -6007,8 +6065,7 @@ public final class FleetViewModel {
         attachTask = Task { @MainActor [weak self] in
             do {
                 // The root never sends a resume cursor: every root attach
-                // requests a fresh full snapshot (#331). A viewed child keeps
-                // sending its cursor.
+                // requests a fresh full snapshot (#331).
                 let result = try await attacher.attach(
                     activeSessionId: target.activeSessionId,
                     resumeCursor: nil,
@@ -6285,9 +6342,9 @@ public final class FleetViewModel {
         // this live id are ignored; an unknown generation means the worker
         // was replaced (one immediate fresh full attach).
         if frame.type == "session_event" {
-            switch Self.admitRootEvent(
+            switch Self.admitSessionEvent(
                 frame: frame,
-                target: target,
+                activeSessionId: target.activeSessionId,
                 generationRing: rootGenerationRing,
                 watermarkGeneration: conversation.lastEventGeneration,
                 watermarkSequence: conversation.lastEventSequence
@@ -6419,25 +6476,23 @@ public final class FleetViewModel {
         eventType == "turn_end" || eventType == "agent_end" || eventType.hasPrefix("compaction")
     }
 
-    private enum RootEventAdmission {
+    private enum SessionEventAdmission {
         case use
         case ignore
         case unknownGeneration
     }
 
-    /// Decision-4 admission table for root `session_event` frames (#331).
-    /// Runs before child notices, Continue evidence, rebirth evidence, echo
-    /// consumption and projection. A frame without a generation, or a ring
-    /// without a committed generation (no generation on the snapshot),
-    /// displays as today: nothing is called proven. A sequence gap is normal.
-    private static func admitRootEvent(
+    /// Admission for root and child `session_event` frames, before any frame
+    /// side effects. Without a frame generation or a snapshot-committed ring,
+    /// fall back to the model's sequence checks. A sequence gap is normal.
+    private static func admitSessionEvent(
         frame: DaemonEventFrame,
-        target: AttachTarget,
+        activeSessionId: String,
         generationRing: [String],
         watermarkGeneration: String?,
         watermarkSequence: UInt64?
-    ) -> RootEventAdmission {
-        guard frame.activeSessionId == target.activeSessionId else { return .ignore }
+    ) -> SessionEventAdmission {
+        guard frame.activeSessionId == activeSessionId else { return .ignore }
         guard let frameGeneration = frame.eventGeneration else { return .use }
         guard let current = generationRing.last else { return .use }
         if frameGeneration == current {

@@ -197,9 +197,9 @@ After the snapshot, every session activity arrives as:
   info in the response). A cursor does not promise that only later events
   arrive — the daemon can redeliver or coalesce frames, so a client admits
   frames by cursor instead of trusting the cursor to filter. A client can
-  also attach without a cursor to request a fresh full snapshot; Prime
-  Fleet's root reconnect does exactly that, while its viewed child sends
-  its last cursor.
+  also attach without a cursor to request a fresh full snapshot. See
+  [Daemon client](../requirements/system/daemon-client.md#event-admission) for
+  Prime Fleet's reconnect and event admission rules.
 - A session the daemon stops sends `session_closed` with a `reason`.
 - `daemon_closing` announces the supervisor going down (e.g. for an update):
   keep the UI mounted and reconnect.

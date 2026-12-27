@@ -69,7 +69,9 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
     private let onEvent: @Sendable (DaemonEventFrame) -> Void
     private let onDisconnect: @Sendable () -> Void
     private var started = false
-    private(set) var detached = false
+    private var detached = false
+    private var detachCount = 0
+    private var detachGate: AsyncStream<Void>?
 
     init(onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
          onDisconnect: @escaping @Sendable () -> Void = {}) {
@@ -81,8 +83,21 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
         lock.withLock { started = true }
     }
 
+    func holdDetach() -> AsyncStream<Void>.Continuation {
+        let (stream, release) = AsyncStream<Void>.makeStream()
+        lock.withLock { detachGate = stream }
+        return release
+    }
+
     func detach() async {
-        lock.withLock { detached = true }
+        let gate = lock.withLock {
+            detached = true
+            detachCount += 1
+            return detachGate
+        }
+        if let gate {
+            for await _ in gate {}
+        }
     }
 
     /// Records the synchronous quit-path detach (#170) instead of running the
@@ -92,6 +107,7 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
     func detachBlocking(timeout: TimeInterval) {
         lock.withLock {
             detached = true
+            detachCount += 1
             blockingDetachCount += 1
         }
     }
@@ -100,18 +116,29 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
         lock.withLock { detached }
     }
 
-    func triggerDisconnect() {
-        let canSend = lock.withLock { started && !detached }
-        if canSend { onDisconnect() }
+    func detaches() -> Int {
+        lock.withLock { detachCount }
+    }
+
+    func hasStartedDelivering() -> Bool {
+        lock.withLock { started }
+    }
+
+    private func isDelivering() -> Bool {
+        lock.withLock { started && !detached }
+    }
+
+    // A callback may already be in flight when detach takes the handle.
+    func triggerDisconnect(evenIfDetached: Bool = false) {
+        if evenIfDetached || isDelivering() { onDisconnect() }
     }
 
     func blockingDetaches() -> Int {
         lock.withLock { blockingDetachCount }
     }
 
-    func push(_ frame: DaemonEventFrame) {
-        let ready = lock.withLock { started && !detached }
-        if ready { onEvent(frame) }
+    func push(_ frame: DaemonEventFrame, evenIfDetached: Bool = false) {
+        if evenIfDetached || isDelivering() { onEvent(frame) }
     }
 }
 
@@ -119,11 +146,12 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
     private let lock = NSLock()
     private var snapshots: [String: DaemonSnapshot]
     private var failure: Error?
+    private var nextFailure: Error?
     private var handles: [String: FakeChildHandle] = [:]
     private var attachedIds: [String] = []
     private var cursors: [ResumeCursor?] = []
     private var holdsNextAttach = false
-    private var heldReleases: [CheckedContinuation<Void, Never>] = []
+    private var heldAttachRelease: (@Sendable () -> Void)?
 
     init(snapshots: [String: DaemonSnapshot] = [:]) {
         self.snapshots = snapshots
@@ -135,6 +163,11 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
 
     func setFailure(_ failure: Error?) {
         lock.withLock { self.failure = failure }
+    }
+
+    /// The one-shot failure runs before any held attach result.
+    func failNextAttach(_ error: Error) {
+        lock.withLock { nextFailure = error }
     }
 
     func latestHandle(for activeSessionId: String) -> FakeChildHandle? {
@@ -155,14 +188,18 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
         lock.withLock { holdsNextAttach = true }
     }
 
+    func hasHeldAttach() -> Bool {
+        lock.withLock { heldAttachRelease != nil }
+    }
+
     func releaseHeldAttach() {
-        let held: [CheckedContinuation<Void, Never>] = lock.withLock {
+        let release = lock.withLock {
             holdsNextAttach = false
-            let continuations = heldReleases
-            heldReleases = []
-            return continuations
+            let release = heldAttachRelease
+            heldAttachRelease = nil
+            return release
         }
-        held.forEach { $0.resume() }
+        release?()
     }
 
     func attach(
@@ -171,16 +208,24 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
-        let (snapshot, failure, hold): (DaemonSnapshot?, Error?, Bool) = lock.withLock {
-            attachedIds.append(activeSessionId)
-            cursors.append(resumeCursor)
-            return (snapshots[activeSessionId], self.failure, holdsNextAttach)
-        }
-        if hold {
-            lock.withLock { holdsNextAttach = false }
-            await withCheckedContinuation { continuation in
-                lock.withLock { heldReleases.append(continuation) }
+        let (snapshot, failure): (DaemonSnapshot?, Error?) = await withCheckedContinuation { continuation in
+            let release: (() -> Void)? = lock.withLock {
+                attachedIds.append(activeSessionId)
+                cursors.append(resumeCursor)
+                if let nextFailure {
+                    self.nextFailure = nil
+                    return { continuation.resume(returning: (nil, nextFailure)) }
+                }
+                let snapshot = snapshots[activeSessionId]
+                let failure = self.failure
+                guard holdsNextAttach else {
+                    return { continuation.resume(returning: (snapshot, failure)) }
+                }
+                holdsNextAttach = false
+                heldAttachRelease = { continuation.resume(returning: (snapshot, failure)) }
+                return nil
             }
+            release?()
         }
         if let failure { throw failure }
         guard let snapshot else {
@@ -323,7 +368,13 @@ private func defaultRows() -> [DaemonSessionInfo] {
     ]
 }
 
-private func fakeSnapshot(sessionId: String, messages: [JSONValue] = [], working: Bool = false) -> DaemonSnapshot {
+private func fakeSnapshot(
+    sessionId: String,
+    messages: [JSONValue] = [],
+    working: Bool = false,
+    generation: String? = "g1",
+    sequence: UInt64? = 1
+) -> DaemonSnapshot {
     DaemonSnapshot(
         activeSessionId: sessionId,
         sessionFile: "/tmp/pf-child/\(sessionId).jsonl",
@@ -334,8 +385,8 @@ private func fakeSnapshot(sessionId: String, messages: [JSONValue] = [], working
             ]),
         ]),
         messages: messages,
-        lastEventSequence: 1,
-        lastEventGeneration: "g1",
+        lastEventSequence: sequence,
+        lastEventGeneration: generation,
         chunkCount: 1
     )
 }
@@ -370,24 +421,32 @@ private func terminalNoticeMessage(childId: String, preview: String) -> JSONValu
 }
 
 private func sessionEventFrame(
-    sessionId: String,
+    sessionId: String?,
     sequence: Int,
+    generation: String? = "g1",
     event: JSONValue
 ) -> DaemonEventFrame {
-    DaemonEventFrame(
-        type: "session_event",
-        value: .object([
-            "activeSessionId": .string(sessionId),
-            "event": event,
-            "meta": .object([
-                "sequence": .int(Int64(sequence)),
-                "cursor": .object([
-                    "generation": .string("g1"),
-                    "sequence": .int(Int64(sequence)),
-                ]),
-            ]),
+    var meta: [String: JSONValue] = ["sequence": .int(Int64(sequence))]
+    if let generation {
+        meta["cursor"] = .object([
+            "generation": .string(generation),
+            "sequence": .int(Int64(sequence)),
         ])
-    )
+    }
+    var value: [String: JSONValue] = ["event": event, "meta": .object(meta)]
+    if let sessionId { value["activeSessionId"] = .string(sessionId) }
+    return DaemonEventFrame(type: "session_event", value: .object(value))
+}
+
+private func childMessageEnd(_ text: String) -> JSONValue {
+    .object(["type": .string("message_end"), "message": assistantMessage(text)])
+}
+
+private func childAssistantTexts(_ model: ConversationModel) -> [String] {
+    model.items.compactMap { item in
+        if case let .assistant(message) = item { return message.text }
+        return nil
+    }
 }
 
 @MainActor
@@ -1495,6 +1554,132 @@ private enum ChildReloadPath: CaseIterable {
 
 // MARK: - Child reconnect keeps its cursor (#331)
 
+@Test @MainActor func childWorkerReplacementRejectsOldFramesAndResumesFromNewSnapshot() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Fake old snapshot.")], working: true),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, reconnectDelay: 0)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    let rootHandle = try #require(attacher.latestHandle(for: "root-1"))
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let oldHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    let oldItems = vm.childConversation.items
+    let oldCursor = ResumeCursor(activeSessionId: "sub-1", generation: "g1", sequence: 1)
+    try #require(childAssistantTexts(vm.childConversation) == ["Fake old snapshot."])
+    try #require(vm.childConversation.resumeCursor == oldCursor)
+    try #require(vm.childConversation.isWorking)
+
+    attacher.setSnapshot(fakeSnapshot(
+        sessionId: "sub-1", messages: [assistantMessage("Fake new snapshot.")], generation: "g2", sequence: 8
+    ), for: "sub-1")
+    let releaseDetach = oldHandle.holdDetach()
+    attacher.holdNextAttach()
+    defer {
+        releaseDetach.finish()
+        attacher.releaseHeldAttach()
+    }
+    let unknown = sessionEventFrame(
+        sessionId: "sub-1", sequence: 1, generation: "g2", event: childMessageEnd("Fake foreign worker marker.")
+    )
+    oldHandle.push(unknown)
+    oldHandle.push(unknown)
+    oldHandle.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 90, event: childMessageEnd("Fake queued old frame.")
+    ))
+    try #require(await waitUntil {
+        oldHandle.detaches() > 0 || childAssistantTexts(vm.childConversation).contains("Fake foreign worker marker.")
+    })
+    #expect(!childAssistantTexts(vm.childConversation).contains("Fake foreign worker marker."))
+    try #require(oldHandle.detaches() == 1, "An unknown generation must start exactly one full reconnect.")
+    #expect(vm.childConnectionState == .reconnecting("Reconnecting to daemon…"))
+    #expect(vm.childConversation.items == oldItems)
+    #expect(vm.childConversation.resumeCursor == oldCursor)
+    #expect(vm.childConversation.isWorking)
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1"])
+
+    oldHandle.push(DaemonEventFrame(type: "session_closed", value: .object([
+        "activeSessionId": .string("sub-1"),
+    ])), evenIfDetached: true)
+    oldHandle.triggerDisconnect(evenIfDetached: true)
+    releaseDetach.finish()
+    try #require(await waitUntil { attacher.hasHeldAttach() })
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1", "sub-1"])
+    #expect(attacher.recordedCursors() == [nil, nil, nil])
+    #expect(vm.selectedKey == "bot-alpha")
+    #expect(vm.selectedSubagentNodeID == "sub-1")
+    #expect(!rootHandle.isDetached())
+    #expect(vm.childConnectionState == .reconnecting("Reconnecting to daemon…"))
+    #expect(vm.childConversation.items == oldItems)
+    #expect(vm.childConversation.resumeCursor == oldCursor)
+    #expect(vm.childConversation.isWorking)
+
+    attacher.releaseHeldAttach()
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let newHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    try #require(newHandle !== oldHandle)
+    #expect(childAssistantTexts(vm.childConversation) == ["Fake new snapshot."])
+    #expect(vm.childConversation.resumeCursor == ResumeCursor(activeSessionId: "sub-1", generation: "g2", sequence: 8))
+    #expect(!vm.childConversation.isWorking)
+
+    // Negative inputs are followed by a non-collapsible event on the same
+    // handle. It advances the cursor without masking a stale agent_start.
+    newHandle.push(sessionEventFrame(sessionId: "sub-1", sequence: 100, event: childMessageEnd("Fake stale reply.")))
+    newHandle.push(sessionEventFrame(sessionId: "sub-1", sequence: 101, event: .object([
+        "type": .string("tool_execution_start"), "toolCallId": .string("fake-tool-1"), "toolName": .string("fake_tool"),
+    ])))
+    newHandle.push(sessionEventFrame(sessionId: "sub-1", sequence: 102, event: .object([
+        "type": .string("agent_start"),
+    ])))
+    newHandle.push(sessionEventFrame(
+        sessionId: "fake-other-id", sequence: 103, generation: "g3", event: childMessageEnd("Fake other session.")
+    ))
+    newHandle.push(sessionEventFrame(
+        sessionId: nil, sequence: 104, generation: "g3", event: childMessageEnd("Fake missing session.")
+    ))
+    newHandle.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 8, generation: "g2", event: childMessageEnd("Fake duplicate watermark.")
+    ))
+    newHandle.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 11, generation: "g2", event: childMessageEnd("Fake new live reply.")
+    ))
+    let newCursor = ResumeCursor(activeSessionId: "sub-1", generation: "g2", sequence: 11)
+    try #require(await waitUntil { vm.childConversation.resumeCursor == newCursor })
+    #expect(childAssistantTexts(vm.childConversation) == ["Fake new snapshot.", "Fake new live reply."])
+    #expect(vm.childConversation.items.count == 2)
+    #expect(!vm.childConversation.isWorking)
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1", "sub-1"])
+
+    let newItems = vm.childConversation.items
+    attacher.setSnapshot(fakeSnapshot(sessionId: "sub-1", generation: "g2", sequence: 14), for: "sub-1")
+    newHandle.triggerDisconnect()
+    try #require(await waitUntil {
+        attacher.recordedAttachedIds().count == 4 && vm.childConnectionState == .attached
+    })
+    #expect(attacher.recordedCursors() == [nil, nil, nil, newCursor])
+    #expect(vm.childConversation.items == newItems)
+    #expect(vm.childConversation.resumeCursor == newCursor)
+
+    let resumedHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    resumedHandle.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 12, generation: "g2", event: childMessageEnd("Fake resumed reply.")
+    ))
+    try #require(await waitUntil { vm.childConversation.resumeCursor?.sequence == 12 })
+    #expect(childAssistantTexts(vm.childConversation) == ["Fake new snapshot.", "Fake new live reply.", "Fake resumed reply."])
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1", "sub-1", "sub-1"])
+    #expect(oldHandle.detaches() == 1)
+    #expect(!rootHandle.isDetached())
+    #expect(vm.connectionState == .attached)
+    #expect(vm.selectedKey == "bot-alpha")
+    #expect(vm.selectedSubagentNodeID == "sub-1")
+}
+
 @Test @MainActor func droppedChildReconnectsWithItsCursorAndAppliesTheNextEventOnce() async throws {
     let dir = makeTempDir()
     let lister = FakeChildLister(sessions: defaultRows())
@@ -1502,7 +1687,7 @@ private enum ChildReloadPath: CaseIterable {
         "root-1": fakeSnapshot(sessionId: "root-1"),
         "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Child hello.")]),
     ])
-    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, reconnectDelay: 0)
     defer { vm.stop() }
     await vm.refreshNow()
     vm.select("bot-alpha")
@@ -1572,6 +1757,204 @@ private enum ChildReloadPath: CaseIterable {
     }
     #expect(applied)
     #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
+}
+
+@Test(arguments: [false, true]) @MainActor
+func childWorkerReplacementInstallsAnEmptyFullSnapshot(failFirstAttach: Bool) async throws {
+    let dir = makeTempDir()
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Fake pending reply.")], working: true),
+    ])
+    let vm = makeViewModel(dir: dir, lister: FakeChildLister(sessions: defaultRows()), attacher: attacher, reconnectDelay: 0)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let oldHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    let oldItems = vm.childConversation.items
+    let oldCursor = vm.childConversation.resumeCursor
+    try #require(!oldItems.isEmpty && oldCursor != nil && vm.childConversation.isWorking)
+
+    attacher.setSnapshot(fakeSnapshot(sessionId: "sub-1", generation: "g2", sequence: 4), for: "sub-1")
+    if failFirstAttach {
+        attacher.failNextAttach(DaemonClient.ClientError.daemonRefusal("attach", "fake one-shot failure"))
+    }
+    attacher.holdNextAttach()
+    defer { attacher.releaseHeldAttach() }
+    let foreign = sessionEventFrame(
+        sessionId: "sub-1", sequence: 1, generation: "g2", event: childMessageEnd("Fake foreign reply.")
+    )
+    oldHandle.push(foreign)
+    oldHandle.push(foreign)
+    try #require(await waitUntil { attacher.hasHeldAttach() })
+    let expectedRequests = ["root-1"] + Array(repeating: "sub-1", count: failFirstAttach ? 3 : 2)
+    #expect(attacher.recordedAttachedIds() == expectedRequests)
+    #expect(attacher.recordedCursors().allSatisfy { $0 == nil })
+    #expect(oldHandle.detaches() == 1)
+    #expect(vm.childConversation.items == oldItems)
+    #expect(vm.childConversation.resumeCursor == oldCursor)
+    #expect(vm.childConversation.isWorking)
+    if case .reconnecting = vm.childConnectionState {} else {
+        Issue.record("The old transcript should stay in the reconnecting state until the full result arrives.")
+    }
+
+    attacher.releaseHeldAttach()
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    #expect(vm.childConversation.items.isEmpty)
+    #expect(vm.childConversation.resumeCursor == ResumeCursor(activeSessionId: "sub-1", generation: "g2", sequence: 4))
+    #expect(!vm.childConversation.isWorking)
+    #expect(attacher.recordedAttachedIds() == expectedRequests)
+}
+
+@Test @MainActor func childGenerationlessReplayClearsAdmissionHistoryAndPreservesLegacyFrames() async throws {
+    let dir = makeTempDir()
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Fake child snapshot.")]),
+    ])
+    let vm = makeViewModel(dir: dir, lister: FakeChildLister(sessions: defaultRows()), attacher: attacher, reconnectDelay: 0)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let oldHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    oldHandle.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 6, generation: nil, event: childMessageEnd("Fake legacy frame.")
+    ))
+    let sentCursor = ResumeCursor(activeSessionId: "sub-1", generation: "g1", sequence: 6)
+    try #require(await waitUntil { vm.childConversation.resumeCursor == sentCursor })
+    #expect(childAssistantTexts(vm.childConversation) == ["Fake child snapshot.", "Fake legacy frame."])
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1"])
+
+    let oldItems = vm.childConversation.items
+    attacher.setSnapshot(fakeSnapshot(sessionId: "sub-1", generation: nil, sequence: 9), for: "sub-1")
+    oldHandle.push(DaemonEventFrame(type: "daemon_closing", value: .object([:])))
+    try #require(await waitUntil {
+        attacher.recordedAttachedIds().count == 3 && vm.childConnectionState == .attached
+    })
+    #expect(attacher.recordedCursors() == [nil, nil, sentCursor])
+    #expect(vm.childConversation.items == oldItems)
+    #expect(vm.childConversation.resumeCursor == sentCursor)
+
+    let resumedHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    resumedHandle.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 1, generation: "g2", event: childMessageEnd("Fake tagged frame.")
+    ))
+    try #require(await waitUntil {
+        childAssistantTexts(vm.childConversation).last == "Fake tagged frame."
+    })
+    #expect(vm.childConversation.resumeCursor == ResumeCursor(activeSessionId: "sub-1", generation: "g2", sequence: 1))
+    #expect(childAssistantTexts(vm.childConversation) == ["Fake child snapshot.", "Fake legacy frame.", "Fake tagged frame."])
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1", "sub-1"])
+}
+
+@Test(arguments: ["g1", nil] as [String?]) @MainActor
+func childResumeWithDifferentKnownSnapshotGenerationLoadsTheSnapshot(previousGeneration: String?) async throws {
+    let dir = makeTempDir()
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(
+            sessionId: "sub-1", messages: [assistantMessage("Fake old snapshot.")], working: true,
+            generation: previousGeneration, sequence: 6
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: FakeChildLister(sessions: defaultRows()), attacher: attacher, reconnectDelay: 0)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let oldHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    let sentCursor = try #require(vm.childConversation.resumeCursor)
+    #expect(sentCursor.generation == previousGeneration)
+    try #require(!vm.childConversation.items.isEmpty && vm.childConversation.isWorking)
+
+    attacher.setSnapshot(fakeSnapshot(sessionId: "sub-1", generation: "g2", sequence: 2), for: "sub-1")
+    oldHandle.triggerDisconnect()
+    try #require(await waitUntil {
+        attacher.recordedAttachedIds().count == 3 && vm.childConnectionState == .attached
+    })
+    #expect(attacher.recordedCursors() == [nil, nil, sentCursor])
+    #expect(vm.childConversation.items.isEmpty)
+    #expect(!vm.childConversation.isWorking)
+    #expect(vm.childConversation.resumeCursor == ResumeCursor(activeSessionId: "sub-1", generation: "g2", sequence: 2))
+}
+
+@Test @MainActor func childWorkerReplacementDropsLateResultAndScopesHistoryToViewedTarget() async throws {
+    let dir = makeTempDir()
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+        "sub-1-1": fakeSnapshot(
+            sessionId: "sub-1-1", messages: [assistantMessage("Fake grandchild snapshot.")], generation: "g3"
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: FakeChildLister(sessions: defaultRows()), attacher: attacher, reconnectDelay: 0)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let oldHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    attacher.setSnapshot(fakeSnapshot(
+        sessionId: "sub-1", messages: [assistantMessage("Fake child replacement snapshot.")], generation: "g2"
+    ), for: "sub-1")
+    attacher.holdNextAttach()
+    defer { attacher.releaseHeldAttach() }
+    oldHandle.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 1, generation: "g2", event: childMessageEnd("Fake child replacement frame.")
+    ))
+    try #require(await waitUntil { attacher.hasHeldAttach() })
+    #expect(oldHandle.detaches() == 1)
+
+    vm.selectSubagentNode("sub-1-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let grandchildItems = vm.childConversation.items
+    let grandchildCursor = ResumeCursor(activeSessionId: "sub-1-1", generation: "g3", sequence: 1)
+    #expect(vm.childConversation.resumeCursor == grandchildCursor)
+    attacher.releaseHeldAttach()
+    try #require(await waitUntil {
+        guard let resultHandle = attacher.latestHandle(for: "sub-1"), resultHandle !== oldHandle else { return false }
+        return resultHandle.detaches() > 0
+    })
+    let staleHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    #expect(!staleHandle.hasStartedDelivering())
+    #expect(vm.selectedSubagentNodeID == "sub-1-1")
+    #expect(vm.childConnectionState == .attached)
+    #expect(vm.childConversation.items == grandchildItems)
+    #expect(vm.childConversation.resumeCursor == grandchildCursor)
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1", "sub-1", "sub-1-1"])
+
+    let grandchildHandle = try #require(attacher.latestHandle(for: "sub-1-1"))
+    attacher.setSnapshot(fakeSnapshot(sessionId: "sub-1-1", generation: "g4"), for: "sub-1-1")
+    // g1 was committed only by the first child's attachment. For the
+    // grandchild it is unknown, not a known older generation.
+    grandchildHandle.push(sessionEventFrame(
+        sessionId: "sub-1-1", sequence: 5, event: childMessageEnd("Fake grandchild replacement frame.")
+    ))
+    try #require(await waitUntil { vm.childConversation.lastEventGeneration == "g4" })
+    #expect(grandchildHandle.detaches() == 1)
+
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConversation.lastEventGeneration == "g2" })
+    let viewedAgain = try #require(attacher.latestHandle(for: "sub-1"))
+    attacher.setSnapshot(fakeSnapshot(sessionId: "sub-1", generation: "g5"), for: "sub-1")
+    viewedAgain.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 6, event: childMessageEnd("Fake old generation on a fresh view.")
+    ))
+    try #require(await waitUntil { vm.childConversation.lastEventGeneration == "g5" })
+    #expect(vm.selectedSubagentNodeID == "sub-1")
+    #expect(vm.childConversation.items.isEmpty)
+    #expect(staleHandle.detaches() == 1)
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1", "sub-1", "sub-1-1", "sub-1-1", "sub-1", "sub-1"])
+    #expect(attacher.recordedCursors().allSatisfy { $0 == nil })
 }
 
 @Test @MainActor func childContextStatsFollowTheViewedChild() async throws {
@@ -1824,8 +2207,9 @@ private enum ChildReloadPath: CaseIterable {
 
     // .attaching: no-op while an attach is stuck in flight.
     attacher.holdNextAttach()
+    defer { attacher.releaseHeldAttach() }
     vm.selectSubagentNode("sub-1")
-    try #require(await waitUntil { vm.childConnectionState == .attaching })
+    try #require(await waitUntil { attacher.hasHeldAttach() && vm.childConnectionState == .attaching })
     count = childAttachCount()
     vm.retryChildAttach()
     #expect(childAttachCount() == count)
