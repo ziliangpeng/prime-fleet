@@ -5,7 +5,7 @@ import Testing
 
 enum HeldFrame: Sendable { case hello, list }
 
-@MainActor @Suite struct RebirthTransportTests {
+@MainActor @Suite(.timeLimit(.minutes(1))) struct RebirthTransportTests {
     @Test(arguments: [HeldFrame.hello, .list])
     func doesNotDispatchAfterEligibilityChangesInFlight(_ frame: HeldFrame) async throws {
         let daemon = try RebirthWireFixture(holdHello: frame == .hello, holdList: frame == .list)
@@ -273,7 +273,17 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
     }
 
     var sender: DaemonSessionSender {
-        DaemonSessionSender(socketPath: socketPath, handshakeTimeout: 2, requestTimeout: 2)
+        // A held frame may wait as long as the test. Short client deadlines
+        // can expire before the test actor gets to release the wire response.
+        DaemonSessionSender(socketPath: socketPath, handshakeTimeout: 60, requestTimeout: 60)
+    }
+
+    override func stop() {
+        // Unblock any held frame if the test exits before releasing it.
+        helloRelease.signal()
+        listRelease.signal()
+        promptRelease.signal()
+        super.stop()
     }
 
     var commands: [JSONValue] { lock.withLock { received } }
@@ -281,7 +291,7 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
 
     override func helloLine() -> String {
         helloEntered.signal()
-        if holdHello { _ = helloRelease.wait(timeout: .now() + 2) }
+        if holdHello { helloRelease.wait() }
         return greeting ?? super.helloLine()
     }
 
@@ -300,7 +310,7 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
             response["data"] = attachData
         case "list":
             listEntered.signal()
-            if holdList { _ = listRelease.wait(timeout: .now() + 2) }
+            if holdList { listRelease.wait() }
             response["data"] = .object(["sessions": .array(daemonRows)])
             switch listReply {
             case .ok: break
@@ -329,7 +339,7 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
             let selector = command["activeSessionId"]?.stringValue ?? ""
             switch promptReply {
             case .ok: break
-            case .hold: _ = promptRelease.wait(timeout: .now() + 2)
+            case .hold: promptRelease.wait()
             case .noSession:
                 response["success"] = .bool(false)
                 response["error"] = .string("no such session")
