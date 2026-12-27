@@ -11,7 +11,10 @@ struct QuietInstrumentInspectorView: View {
 
     private var viewModel: FleetViewModel { context.viewModel }
 
-    /// Parent ids whose quiet fold is expanded.
+    /// Fold keys of expanded quiet folds (issue #452): each key is the
+    /// parent's durable session id (its live id when the row reports no
+    /// durable id), so a row-key flip on unload cannot collapse an open
+    /// fold.
     @State private var expandedFolds: Set<String> = []
     /// Narrows the quiet rows above the layout's threshold (issue #50).
     @State private var filter = ""
@@ -32,10 +35,23 @@ struct QuietInstrumentInspectorView: View {
         guard let tree else { return [] }
         return SubagentTreeLayout.rows(
             tree: tree,
-            expandedFolds: expandedFolds,
+            expandedFolds: expandedFoldRowKeys(tree: tree),
             selectedNodeID: viewModel.selectedSubagentNodeID,
             filter: SubagentTreeLayout.activeFilter(filter, in: tree)
         )
+    }
+
+    /// The tree's node ids whose fold key sits in `expandedFolds` (issue
+    /// #452): the layout matches fold rows by node id, so every node is
+    /// resolved through the durable-id map — a parent that unloads keeps
+    /// matching the durable key stored on toggle.
+    private func expandedFoldRowKeys(tree: SubagentNode) -> Set<String> {
+        var keys = Set<String>()
+        for node in [tree] + tree.descendants
+        where expandedFolds.contains(viewModel.durableSubagentID(forRowID: node.id)) {
+            keys.insert(node.id)
+        }
+        return keys
     }
 
     private var resolvedCursorRowID: String? {
@@ -315,10 +331,13 @@ struct QuietInstrumentInspectorView: View {
     }
 
     private func toggleFold(_ parentID: String) {
-        if expandedFolds.contains(parentID) {
-            expandedFolds.remove(parentID)
+        // Key the fold by the durable id (issue #452): the row key flips
+        // live→durable on unload, and the durable key stays stable.
+        let key = viewModel.durableSubagentID(forRowID: parentID)
+        if expandedFolds.contains(key) {
+            expandedFolds.remove(key)
         } else {
-            expandedFolds.insert(parentID)
+            expandedFolds.insert(key)
         }
     }
 }

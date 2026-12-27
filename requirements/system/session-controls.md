@@ -24,7 +24,7 @@ Data sources feeding session controls and the status line:
 | Model, thinking level, activity detail, subagents, registered cron, queued / steering / follow-up counts | Daemon `list` row | Roster refresh ([Roster](roster.md)) and post-switch refresh | Fields are optional for older daemons |
 | Context size (`contextUsage.tokens`) and session totals | Read-only session-scoped `get_session_stats` | On select/attach, and after `turn_end`, `agent_end`, or compaction of the attached session (no other polling) | Missing context field hides the context item |
 | Available models and `contextWindow` | Daemon `get_available_models` | Catalog fetch; invalidated on successful app model switch | `contextWindow` is optional |
-| Active heartbeats (including agent-owned jobs not flagged by the roster) | Daemon heartbeat query | On select/attach, on `heartbeats_changed` (whether or not the popover is open), and when the popover opens | Empty list hides the item |
+| Active heartbeats (including agent-owned jobs not flagged by the roster) | Daemon heartbeat query | On select/attach, on `heartbeats_changed` (whether or not the popover is open; the viewed subagent child's ⏱ readout follows the same trigger, [Subagents](subagents.md)), and when the popover opens | Empty list hides the item |
 | Session skills (`/skill:<name>`) | Daemon `get_commands` | Slash-command catalog fetch | Unsupported or failed query leaves skills out |
 
 ## 3. States and transitions

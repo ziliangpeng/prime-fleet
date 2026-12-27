@@ -4241,6 +4241,15 @@ public final class FleetViewModel {
     /// Resolves a row key (live or durable) to the stable durable session
     /// id, identity when unknown (issue #323).
     private func durableParentID(forRowID rowID: String) -> String {
+        durableSubagentID(forRowID: rowID)
+    }
+
+    /// Resolves a subagent tree node's id (the row's live or durable key)
+    /// to the stable durable session id, identity when unknown (issue
+    /// #452): the tree panel's quiet-fold state keys parents by this, so
+    /// the live→durable row-key flip on unload cannot collapse an open
+    /// fold.
+    public func durableSubagentID(forRowID rowID: String) -> String {
         durableSessionIDByRowID[rowID] ?? rowID
     }
 
@@ -4608,6 +4617,18 @@ public final class FleetViewModel {
         target: ChildAttachTarget
     ) {
         guard childAttachGeneration == generation, childTarget == target else { return }
+
+        // A bare `heartbeats_changed` broadcast on the child's own
+        // attachment: refresh the viewed child's ⏱ readout (issue #464).
+        // This is the only path when the root is offline (its attachment is
+        // torn down, so the root-side handler never sees the frame); with
+        // both attachments up it can refetch after the root-side handler —
+        // both fetches land through the same generation guard in
+        // `loadChildHeartbeats`, so the readout stays correct.
+        if frame.type == "heartbeats_changed" {
+            Task { await loadChildHeartbeats() }
+            return
+        }
 
         if frame.type == "daemon_closing" {
             handleChildDisconnect(generation: generation, target: target)
@@ -6307,6 +6328,24 @@ public final class FleetViewModel {
         if frame.type == "heartbeats_changed" {
             if isHeartbeatPopoverOpen || selectedEntry?.isOnline == true {
                 Task { await loadHeartbeats() }
+            }
+            // While a child detail view is open, the same broadcast also
+            // refreshes the viewed child's ⏱ readout (issue #464). The
+            // daemon sends the frame bare (no session id); when it does name
+            // one, refetch only if it resolves to the viewed child — and the
+            // landing guard in `loadChildHeartbeats` makes even a needless
+            // refetch harmless.
+            if let child = viewedSubagentChild {
+                let namesViewedChild: Bool
+                if let frameID = frame.activeSessionId, !frameID.isEmpty {
+                    namesViewedChild = durableSubagentID(forRowID: frameID)
+                        == durableSubagentID(forRowID: child.id)
+                } else {
+                    namesViewedChild = true
+                }
+                if namesViewedChild {
+                    Task { await loadChildHeartbeats() }
+                }
             }
             return
         }

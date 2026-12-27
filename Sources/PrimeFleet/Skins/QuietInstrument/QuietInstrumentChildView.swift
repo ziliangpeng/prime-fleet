@@ -179,7 +179,15 @@ struct QuietInstrumentChildPaneView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let task = node.taskText, !task.isEmpty {
-                    QuietTaskCard(text: task)
+                    // The summary page shows the full task card (issue
+                    // #457); the loaded-child transcript keeps the
+                    // collapsed default. The card's disclosure state is
+                    // keyed per child: without the id, SwiftUI keeps the
+                    // card's @State across a switch between two unloaded
+                    // children, so collapsing one would carry into the
+                    // next (issue #457).
+                    QuietTaskCard(text: task, initiallyExpanded: true)
+                        .id(node.id)
                 }
 
                 if let preview = viewModel.subagentAnswerPreview(for: node) {
@@ -495,9 +503,19 @@ private struct QuietChildFooterBar: View {
 /// the head of the transcript aligned with the gutter column.
 struct QuietTaskCard: View {
     let text: String
+    /// Whether the card starts expanded (issue #457): true on the
+    /// unloaded-child summary page, whose requirement shows the full task
+    /// card; the transcript card keeps the collapsed default.
+    var initiallyExpanded: Bool = false
 
-    @State private var isExpanded = false
+    @State private var isExpanded: Bool
     @State private var isHovered = false
+
+    init(text: String, initiallyExpanded: Bool = false) {
+        self.text = text
+        self.initiallyExpanded = initiallyExpanded
+        _isExpanded = State(initialValue: initiallyExpanded)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
