@@ -41,7 +41,10 @@ struct QuietInstrumentChildPaneView: View {
     @ViewBuilder
     private func body(node: SubagentNode) -> some View {
         if node.workerLoaded {
-            switch viewModel.childConnectionState {
+            switch ChildConnectionPresentation.presenting(
+                state: viewModel.childConnectionState,
+                itemsEmpty: viewModel.childConversation.items.isEmpty
+            ) {
             case .attaching:
                 VStack(spacing: 10) {
                     QuietSpinner(size: 14)
@@ -51,7 +54,7 @@ struct QuietInstrumentChildPaneView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            case let .error(reason):
+            case let .errorEmpty(reason):
                 VStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 22))
@@ -63,30 +66,107 @@ struct QuietInstrumentChildPaneView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(QuietInstrumentPalette.ink3)
                         .multilineTextAlignment(.center)
+                    Button("Retry") { viewModel.retryChildAttach() }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(QuietInstrumentPalette.accent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(20)
 
-            default:
-                QuietInstrumentTranscriptView(
-                    entryName: node.name,
-                    sessionId: node.id,
-                    items: viewModel.childConversation.items,
-                    itemsRevision: viewModel.childConversation.itemsRevision,
-                    pendingMessages: [],
-                    isWorking: viewModel.childConversation.isWorking,
-                    isWaking: false,
-                    voiceClipPlayer: voiceClipPlayer,
-                    spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
-                    onOpenSpawnLine: viewModel.openSpawnLine,
-                    leadingCardText: node.taskText,
-                    focusState: context.focusState,
-                    rebirthDialog: context.rebirthDialog
-                )
+            case .transcript, .reconnectingBanner, .errorBanner:
+                // One arm keeps a single identity for the transcript across
+                // attached ↔ reconnecting ↔ error-with-items transitions
+                // (the banner is a sibling above it, like the root's
+                // statusBanner): separate arms would rebuild the view and
+                // lose its window, follow and disclosure state (#344).
+                VStack(spacing: 0) {
+                    childStatusBanner()
+                    childTranscript(node: node)
+                }
             }
         } else {
             summaryBody(node: node)
         }
+    }
+
+    /// The live read-only transcript of the viewed loaded child (issue #51).
+    private func childTranscript(node: SubagentNode) -> some View {
+        QuietInstrumentTranscriptView(
+            entryName: node.name,
+            sessionId: node.id,
+            items: viewModel.childConversation.items,
+            itemsRevision: viewModel.childConversation.itemsRevision,
+            pendingMessages: [],
+            isWorking: viewModel.childConversation.isWorking,
+            isWaking: false,
+            voiceClipPlayer: voiceClipPlayer,
+            spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
+            onOpenSpawnLine: viewModel.openSpawnLine,
+            leadingCardText: node.taskText,
+            focusState: context.focusState,
+            rebirthDialog: context.rebirthDialog
+        )
+    }
+
+    /// The connection banner above the kept transcript, if any (#344):
+    /// the reconnecting strip, or the attach-failure strip with Retry.
+    /// No banner while attached — EmptyView keeps the transcript's place.
+    @ViewBuilder
+    private func childStatusBanner() -> some View {
+        switch ChildConnectionPresentation.presenting(
+            state: viewModel.childConnectionState,
+            itemsEmpty: viewModel.childConversation.items.isEmpty
+        ) {
+        case let .reconnectingBanner(reason):
+            childReconnectingBanner(reason)
+        case let .errorBanner(reason):
+            childErrorBanner(reason)
+        default:
+            EmptyView()
+        }
+    }
+
+    /// The slim amber reconnecting banner above the kept transcript (#344),
+    /// the same form as the root conversation's status banner.
+    @ViewBuilder
+    private func childReconnectingBanner(_ reason: String) -> some View {
+        HStack(spacing: 8) {
+            QuietSpinner()
+            Text(reason)
+                .font(.system(size: 12))
+                .foregroundStyle(QuietInstrumentPalette.ink2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 6)
+        .background(QuietInstrumentPalette.amberSoft)
+        QuietHairline()
+    }
+
+    /// The slim amber attach-failure banner with a Retry button above the
+    /// kept transcript (#344), the same form as the root's error banner.
+    @ViewBuilder
+    private func childErrorBanner(_ reason: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(QuietInstrumentPalette.amber)
+            Text(reason)
+                .font(.system(size: 12))
+                .foregroundStyle(QuietInstrumentPalette.ink2)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Button("Retry") {
+                viewModel.retryChildAttach()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundStyle(QuietInstrumentPalette.accent)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 6)
+        .background(QuietInstrumentPalette.amberSoft)
+        QuietHairline()
     }
 
     // MARK: - Unloaded / finished child: summary page (fm-031)

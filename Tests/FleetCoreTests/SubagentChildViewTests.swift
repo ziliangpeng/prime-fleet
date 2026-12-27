@@ -118,9 +118,12 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
 private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
     private let lock = NSLock()
     private var snapshots: [String: DaemonSnapshot]
+    private var failure: Error?
     private var handles: [String: FakeChildHandle] = [:]
     private var attachedIds: [String] = []
     private var cursors: [ResumeCursor?] = []
+    private var holdsNextAttach = false
+    private var heldReleases: [CheckedContinuation<Void, Never>] = []
 
     init(snapshots: [String: DaemonSnapshot] = [:]) {
         self.snapshots = snapshots
@@ -128,6 +131,10 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
 
     func setSnapshot(_ snapshot: DaemonSnapshot, for activeSessionId: String) {
         lock.withLock { snapshots[activeSessionId] = snapshot }
+    }
+
+    func setFailure(_ failure: Error?) {
+        lock.withLock { self.failure = failure }
     }
 
     func latestHandle(for activeSessionId: String) -> FakeChildHandle? {
@@ -142,17 +149,40 @@ private final class FakeChildAttacher: SessionAttacher, @unchecked Sendable {
         lock.withLock { cursors }
     }
 
+    /// Hold the next attach's result until `releaseHeldAttach()` (#344: the
+    /// attaching-state negative control needs an attach stuck in flight).
+    func holdNextAttach() {
+        lock.withLock { holdsNextAttach = true }
+    }
+
+    func releaseHeldAttach() {
+        let held: [CheckedContinuation<Void, Never>] = lock.withLock {
+            holdsNextAttach = false
+            let continuations = heldReleases
+            heldReleases = []
+            return continuations
+        }
+        held.forEach { $0.resume() }
+    }
+
     func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
-        let snapshot: DaemonSnapshot? = lock.withLock {
+        let (snapshot, failure, hold): (DaemonSnapshot?, Error?, Bool) = lock.withLock {
             attachedIds.append(activeSessionId)
             cursors.append(resumeCursor)
-            return snapshots[activeSessionId]
+            return (snapshots[activeSessionId], self.failure, holdsNextAttach)
         }
+        if hold {
+            lock.withLock { holdsNextAttach = false }
+            await withCheckedContinuation { continuation in
+                lock.withLock { heldReleases.append(continuation) }
+            }
+        }
+        if let failure { throw failure }
         guard let snapshot else {
             throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
         }
@@ -351,7 +381,9 @@ private func makeViewModel(
     lister: FakeChildLister,
     attacher: FakeChildAttacher,
     sender: FakeChildSender = FakeChildSender(),
-    statusController: (any SessionStatusController)? = nil
+    statusController: (any SessionStatusController)? = nil,
+    reconnectDelay: TimeInterval = 1.0,
+    now: @escaping @Sendable () -> Date = { Date() }
 ) -> FleetViewModel {
     FleetViewModel(
         store: StateStore(url: dir.appendingPathComponent("state.json")),
@@ -367,8 +399,25 @@ private func makeViewModel(
         attacher: attacher,
         sender: sender,
         creator: DaemonSessionCreator(socketPath: "/tmp/pf-child-no-daemon.sock"),
-        statusController: statusController
+        statusController: statusController,
+        reconnectDelay: reconnectDelay,
+        now: now
     )
+}
+
+/// A mutable clock for the error-state backoff tests (#344), mirroring the
+/// root's #331 suite: `now` is injected into the view model, ticks advance it.
+private final class MutableClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var date = Date(timeIntervalSince1970: 1_700_000_000)
+
+    func advance(_ seconds: TimeInterval) {
+        lock.withLock { date = date.addingTimeInterval(seconds) }
+    }
+
+    var now: Date {
+        lock.withLock { date }
+    }
 }
 
 // MARK: - Attach on select / detach on leave
@@ -1475,4 +1524,345 @@ private func offlineParentRow() -> DaemonSessionInfo {
     #expect(!child.workerLoaded)
     #expect(vm.subagentAnswerPreview(for: child)?.contains("Final answer from the fake worker.") == true)
     vm.stop()
+}
+
+// MARK: - Connection status and Retry after a failed attach (#344)
+
+@Test @MainActor func childConnectionPresentationMapsStatesToForms() {
+    // Attached / idle states show the transcript alone, empty or not.
+    #expect(ChildConnectionPresentation.presenting(state: .none, itemsEmpty: true) == .transcript)
+    #expect(ChildConnectionPresentation.presenting(state: .none, itemsEmpty: false) == .transcript)
+    #expect(ChildConnectionPresentation.presenting(state: .offline, itemsEmpty: true) == .transcript)
+    #expect(ChildConnectionPresentation.presenting(state: .attached, itemsEmpty: false) == .transcript)
+    // Attaching shows the centered spinner regardless of items.
+    #expect(ChildConnectionPresentation.presenting(state: .attaching, itemsEmpty: true) == .attaching)
+    #expect(ChildConnectionPresentation.presenting(state: .attaching, itemsEmpty: false) == .attaching)
+    // Reconnecting always shows the banner over the kept transcript.
+    #expect(
+        ChildConnectionPresentation.presenting(state: .reconnecting("Reconnecting to daemon…"), itemsEmpty: true)
+            == .reconnectingBanner("Reconnecting to daemon…"))
+    #expect(
+        ChildConnectionPresentation.presenting(state: .reconnecting("Reconnecting to daemon…"), itemsEmpty: false)
+            == .reconnectingBanner("Reconnecting to daemon…"))
+    // A failed attach picks the standalone error state only when the
+    // transcript is empty (the normal case); items keep the banner form.
+    #expect(
+        ChildConnectionPresentation.presenting(state: .error("boom"), itemsEmpty: true)
+            == .errorEmpty("boom"))
+    #expect(
+        ChildConnectionPresentation.presenting(state: .error("boom"), itemsEmpty: false)
+            == .errorBanner("boom"))
+}
+
+@Test @MainActor func failedFirstChildAttachShowsTheErrorStateAndRetryAttachesAgain() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    // No snapshot for sub-1: its first attach fails (#344's normal case —
+    // nothing loaded yet).
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil {
+        if case .error = vm.childConnectionState { return true }
+        return false
+    })
+    // The failure surfaces with its reason, and the empty transcript maps
+    // to the standalone error form (Retry enabled).
+    guard case let .error(reason) = vm.childConnectionState else {
+        Issue.record("expected .error after the failed first attach")
+        return
+    }
+    #expect(!reason.isEmpty)
+    #expect(vm.childConversation.items.isEmpty)
+    #expect(
+        ChildConnectionPresentation.presenting(
+            state: vm.childConnectionState,
+            itemsEmpty: vm.childConversation.items.isEmpty
+        ) == .errorEmpty(reason)
+    )
+    let failedAt = attacher.recordedAttachedIds().filter { $0 == "sub-1" }.count
+    #expect(failedAt == 1)
+
+    // The Retry action re-attaches: attaching first, then attached with the
+    // transcript rendered — and the root attachment is undisturbed.
+    attacher.setSnapshot(
+        fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Child hello.")]),
+        for: "sub-1"
+    )
+    vm.retryChildAttach()
+    #expect(vm.childConnectionState == .attaching)
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    #expect(attacher.recordedAttachedIds().filter { $0 == "sub-1" }.count == failedAt + 1)
+    #expect(await waitUntil { !vm.childConversation.items.isEmpty })
+    #expect(vm.connectionState == .attached)
+    #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
+}
+
+@Test @MainActor func droppedChildShowsTheReconnectingBannerAndKeepsItsItems() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Child hello.")]),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    try #require(await waitUntil { !vm.childConversation.items.isEmpty })
+    let itemsBeforeDrop = vm.childConversation.items
+
+    // A live-stream drop reconnects (#61): the reconnecting banner form
+    // shows above the kept transcript (#344).
+    let handle = try #require(attacher.latestHandle(for: "sub-1"))
+    handle.triggerDisconnect()
+    try #require(await waitUntil {
+        if case .reconnecting = vm.childConnectionState { return true }
+        return false
+    })
+    guard case let .reconnecting(reason) = vm.childConnectionState else {
+        Issue.record("expected .reconnecting after the drop")
+        return
+    }
+    #expect(!reason.isEmpty)
+    #expect(
+        ChildConnectionPresentation.presenting(
+            state: vm.childConnectionState,
+            itemsEmpty: vm.childConversation.items.isEmpty
+        ) == .reconnectingBanner(reason)
+    )
+    #expect(vm.childConversation.items == itemsBeforeDrop)
+
+    // The scheduled reconnect brings the child back.
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+}
+
+@Test @MainActor func retryChildAttachIsANoOpOutsideTheErrorState() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Child hello.")]),
+    ])
+    // A long reconnect delay keeps the reconnecting state stable: no
+    // scheduled re-attach fires mid-test.
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, reconnectDelay: 3600)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+
+    func childAttachCount() -> Int {
+        attacher.recordedAttachedIds().filter { $0 == "sub-1" }.count
+    }
+
+    // .attached: no-op — no new attach, the state stays.
+    var count = childAttachCount()
+    vm.retryChildAttach()
+    #expect(vm.childConnectionState == .attached)
+    #expect(childAttachCount() == count)
+
+    // .reconnecting: no-op while the reconnect is pending.
+    let handle = try #require(attacher.latestHandle(for: "sub-1"))
+    handle.triggerDisconnect()
+    try #require(await waitUntil {
+        if case .reconnecting = vm.childConnectionState { return true }
+        return false
+    })
+    count = childAttachCount()
+    vm.retryChildAttach()
+    #expect(childAttachCount() == count)
+
+    // .none (unloaded child, the summary page path): no attach at all.
+    vm.selectSubagentNode("sub-2")
+    try #require(await waitUntil { vm.childConnectionState == .none })
+    let totalBefore = attacher.recordedAttachedIds().count
+    vm.retryChildAttach()
+    #expect(attacher.recordedAttachedIds().count == totalBefore)
+
+    // .attaching: no-op while an attach is stuck in flight.
+    attacher.holdNextAttach()
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attaching })
+    count = childAttachCount()
+    vm.retryChildAttach()
+    #expect(childAttachCount() == count)
+    attacher.releaseHeldAttach()
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+
+    // Throughout, the root attachment is undisturbed.
+    #expect(vm.connectionState == .attached)
+    #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
+}
+
+@Test @MainActor func childAttachErrorBacksOffAcrossRosterTicksButManualRetryIsImmediate() async throws {
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let clock = MutableClock()
+    struct AttachFailed: Error {}
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Child hello.")]),
+    ])
+    // Base 10 s: one failure backs off 20 s and the backoff caps at 30 s
+    // (ReconnectBackoff.maxDelay), so a 25 s tick discriminates a reset
+    // counter (20 s window, retries) from an accumulated one (capped 30 s
+    // window, still blocked).
+    let vm = makeViewModel(
+        dir: dir,
+        lister: lister,
+        attacher: attacher,
+        reconnectDelay: 10,
+        now: { clock.now }
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+
+    func childAttachCount() -> Int {
+        attacher.recordedAttachedIds().filter { $0 == "sub-1" }.count
+    }
+
+    // The child's first attach fails: the child lands in .error.
+    attacher.setFailure(AttachFailed())
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil {
+        if case .error = vm.childConnectionState { return true }
+        return false
+    })
+    var count = childAttachCount()
+    #expect(count == 1)
+
+    // A roster tick inside the backoff window (20 s for one failure) does
+    // not retry: no new attach and no synchronous .attaching transition.
+    clock.advance(5)
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.rosterFailure == nil })
+    #expect(childAttachCount() == count)
+    guard case .error = vm.childConnectionState else {
+        Issue.record("expected the failed child attach to stay in .error")
+        return
+    }
+
+    // A manual Retry attaches at once and succeeds; the counter resets.
+    attacher.setFailure(nil)
+    vm.retryChildAttach()
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    count = childAttachCount()
+    #expect(count == 2)
+
+    // Failing again (re-entering the child view) and waiting 25 s: with the
+    // counter reset the window is 20 s, so the roster tick DOES retry — an
+    // accumulated counter (40 s) would still block it.
+    attacher.setFailure(AttachFailed())
+    vm.selectSubagentNode(nil)
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil {
+        if case .error = vm.childConnectionState { return true }
+        return false
+    })
+    count = childAttachCount()
+    #expect(count == 3)
+    clock.advance(25)
+    attacher.setFailure(nil)
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    #expect(childAttachCount() == count + 1)
+
+    // The root attachment is undisturbed throughout.
+    #expect(vm.connectionState == .attached)
+    #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
+}
+
+@Test @MainActor func consecutiveFailingChildAttachRetriesGrowTheBackoffWindow() async throws {
+    // Pins the counter semantics across consecutive roster retries (#344):
+    // the failure counter survives the same-target teardown that precedes
+    // every retry, so two consecutive failures grow the window to the
+    // ReconnectBackoff cap (30 s). A teardown reset would keep it at 20 s
+    // and this test fails.
+    let dir = makeTempDir()
+    let lister = FakeChildLister(sessions: defaultRows())
+    let clock = MutableClock()
+    struct AttachFailed: Error {}
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage("Child hello.")]),
+    ])
+    let vm = makeViewModel(
+        dir: dir,
+        lister: lister,
+        attacher: attacher,
+        reconnectDelay: 10,
+        now: { clock.now }
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+
+    func childAttachCount() -> Int {
+        attacher.recordedAttachedIds().filter { $0 == "sub-1" }.count
+    }
+
+    // Failure 1: the child's first attach fails while staying selected (no
+    // target change anywhere in this test).
+    attacher.setFailure(AttachFailed())
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil {
+        if case .error = vm.childConnectionState { return true }
+        return false
+    })
+    #expect(childAttachCount() == 1)
+
+    // Past the one-failure window (20 s) the roster tick retries and fails
+    // again: two consecutive failures, window grown to the cap (30 s).
+    clock.advance(25)
+    await vm.refreshNow()
+    try #require(await waitUntil { childAttachCount() == 2 })
+    try #require(await waitUntil {
+        if case .error = vm.childConnectionState { return true }
+        return false
+    })
+
+    // 25 s after the second failure: an accumulated counter (capped 30 s
+    // window) still blocks the roster tick; a reset counter (20 s window)
+    // would not. Blocked means no new attach AND no .attaching transition.
+    clock.advance(25)
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.rosterFailure == nil })
+    #expect(childAttachCount() == 2)
+    guard case .error = vm.childConnectionState else {
+        Issue.record("expected the failed child attach to stay in .error")
+        return
+    }
+
+    // Past the grown window (capped 30 s) the roster tick retries again.
+    clock.advance(20)
+    await vm.refreshNow()
+    try #require(await waitUntil { childAttachCount() == 3 })
+    try #require(await waitUntil {
+        if case .error = vm.childConnectionState { return true }
+        return false
+    })
+
+    // A manual Retry still attaches at once, and the root is undisturbed.
+    attacher.setFailure(nil)
+    vm.retryChildAttach()
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    #expect(childAttachCount() == 4)
+    #expect(vm.connectionState == .attached)
+    #expect(attacher.latestHandle(for: "root-1")?.isDetached() == false)
 }
