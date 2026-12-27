@@ -134,8 +134,9 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
     /// The subagent task prompt: the roster row's `firstMessage` (issue #51;
     /// the spawn task as the daemon reports it). `nil` on rows without one.
     public let taskText: String?
-    /// The child id within its parent (`rlmChildId`); keys the answer
-    /// previews captured from the parent's child-terminal notices (issue #51).
+    /// The child id within its parent (`rlmChildId`); unique per parent,
+    /// never a daemon-wide key. Answer previews are keyed by the parent's
+    /// durable session id plus this child id (issue #323).
     public let rlmChildId: String?
     /// A final-answer preview straight from the roster row, when a daemon
     /// reports one (`answerPreview` / `lastAssistantTextPreview`). The
