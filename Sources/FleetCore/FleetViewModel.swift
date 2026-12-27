@@ -4618,6 +4618,18 @@ public final class FleetViewModel {
     ) {
         guard childAttachGeneration == generation, childTarget == target else { return }
 
+        // A bare `heartbeats_changed` broadcast on the child's own
+        // attachment: refresh the viewed child's ⏱ readout (issue #464).
+        // This is the only path when the root is offline (its attachment is
+        // torn down, so the root-side handler never sees the frame); with
+        // both attachments up it can refetch after the root-side handler —
+        // both fetches land through the same generation guard in
+        // `loadChildHeartbeats`, so the readout stays correct.
+        if frame.type == "heartbeats_changed" {
+            Task { await loadChildHeartbeats() }
+            return
+        }
+
         if frame.type == "daemon_closing" {
             handleChildDisconnect(generation: generation, target: target)
             return

@@ -181,8 +181,13 @@ struct QuietInstrumentChildPaneView: View {
                 if let task = node.taskText, !task.isEmpty {
                     // The summary page shows the full task card (issue
                     // #457); the loaded-child transcript keeps the
-                    // collapsed default.
+                    // collapsed default. The card's disclosure state is
+                    // keyed per child: without the id, SwiftUI keeps the
+                    // card's @State across a switch between two unloaded
+                    // children, so collapsing one would carry into the
+                    // next (issue #457).
                     QuietTaskCard(text: task, initiallyExpanded: true)
+                        .id(node.id)
                 }
 
                 if let preview = viewModel.subagentAnswerPreview(for: node) {

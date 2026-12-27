@@ -2656,6 +2656,52 @@ private final class GatedHeartbeatController: SessionStatusController, @unchecke
     status.resumeAll([])
 }
 
+@Test @MainActor func heartbeatsChangedOnTheChildAttachmentRefreshesTheReadoutWithAnOfflineRoot() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // The root is offline (no root attachment): the child view alone stays
+    // live, so the child's own attachment is the only place a
+    // `heartbeats_changed` broadcast can arrive (issue #464).
+    let rows = [
+        rootRow(online: false),
+        childRow(
+            id: "sub-1",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: true,
+            firstMessage: "Fake task for sub-1."
+        ),
+    ]
+    let lister = FakeChildLister(sessions: rows)
+    let attacher = FakeChildAttacher(snapshots: [
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let status = GatedHeartbeatController()
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher, statusController: status)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .offline })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    try #require(await waitUntil { status.parkedRequests.contains { $0.sessionID == "sub-1" } })
+    status.resume(sessionID: "sub-1", jobs: [HeartbeatJob(label: "old", scheduleExpression: "*/5 * * * *")])
+    try #require(await waitUntil { vm.childHeartbeatJobs.map(\.label) == ["old"] })
+    let childHandle = try #require(attacher.latestHandle(for: "sub-1"))
+
+    // A bare heartbeats_changed broadcast on the child's handle refetches
+    // the viewed child's readout even though the root is offline.
+    childHandle.push(DaemonEventFrame(
+        type: "heartbeats_changed",
+        value: .object(["type": .string("heartbeats_changed")])
+    ))
+    try #require(await waitUntil { status.parkedRequests.contains { $0.sessionID == "sub-1" } })
+    status.resume(sessionID: "sub-1", jobs: [HeartbeatJob(label: "fresh", scheduleExpression: "*/5 * * * *")])
+    try #require(await waitUntil { vm.childHeartbeatJobs.map(\.label) == ["fresh"] })
+
+    status.resumeAll([])
+}
+
 // MARK: - Shared flush task survives child teardown (#460)
 
 private func streamingDeltaEvent(_ text: String) -> JSONValue {
