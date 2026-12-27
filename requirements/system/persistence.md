@@ -80,7 +80,7 @@ Omit `longRunning` and `cron` when all their fields are at their defaults. An un
 `UserDefaults` domain (see [Platform](platform.md)). Production reads it once at launch; it is not
 part of `state.json`. A missing or incorrectly typed value is empty. Empty names are ignored, and
 repeated names use their first position. The app does not write or migrate the preference, including
-after a roster rename. [Sidebar](../ui/sidebar.md) owns which rows are displayed.
+after a roster rename. It is used only while there is no [staff roster](staff-roster.md). [Sidebar](../ui/sidebar.md) owns which rows are displayed.
 
 ## 3. States and transitions
 

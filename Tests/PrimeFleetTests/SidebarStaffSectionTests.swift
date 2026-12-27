@@ -122,17 +122,43 @@ private struct NoopAttacher: SessionAttacher {
         _ = try uniqueText("plain session", in: texts)
     }
 
+    @Test func reportsAreIndentedBelowTheirManagerAndNameIt() async throws {
+        let vm = try await makeViewModel(fixedBotNames: [], staffJSON: #"""
+            {"name": "bot-alpha", "reportsTo": "bot-beta"}, {"name": "bot-beta", "title": "Coordinator", "reportsTo": null}
+        """#)
+        defer { vm.stop() }
+        let app = NSApplication.shared
+        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let priorEnhancedUI = app.accessibilityAttributeValue(enhancedUI) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhancedUI)
+        defer { app.accessibilitySetValue(priorEnhancedUI, forAttribute: enhancedUI) }
+
+        let host = try renderSidebar(vm)
+        let names = accessibilityNodes(in: host).compactMap { node -> (label: String, frame: CGRect)? in
+            guard let label = accessibilityObject(node, "accessibilityLabel") as? String else { return nil }
+            return (label, accessibilityFrame(node))
+        }
+        let manager = try #require(names.first { $0.label == "bot-beta, Coordinator, 1 direct report" })
+        let report = try #require(names.first { $0.label == "bot-alpha, Reports to bot-beta" })
+        #expect(report.frame.maxY < manager.frame.minY)
+        #expect(report.frame.minX - manager.frame.minX == QuietSidebarRow.indent(depth: 1))
+    }
+
     // MARK: - Fixtures
 
     /// A Bots-tab view model with two fixed bots, one pinned bot, one session
     /// opted into Bots, and one ordinary session row.
-    private func makeViewModel(fixedBotNames: [String]) async throws -> FleetViewModel {
+    private func makeViewModel(fixedBotNames: [String], staffJSON: String? = nil) async throws -> FleetViewModel {
         let dir = makeTempDir("pf-staff-section")
         let fleetFile = writeFleetJSON(dir, botsJSON: #"""
             {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
             {"name": "bot-beta", "sessionId": "s-beta", "status": "active"},
             {"name": "bot-pinned", "sessionId": "s-pinned", "status": "active"}
         """#)
+        if let staffJSON {
+            try Data("{\"version\": 1, \"staff\": [\(staffJSON)]}".utf8)
+                .write(to: dir.appendingPathComponent("fleet/staff.json"))
+        }
         let time = isoDate("2026-01-01T00:00:00Z")
         let lister = StaticSessionLister(sessions: [
             DaemonSessionInfo(activeSessionId: "w-alpha", sessionId: "s-alpha", hasLiveWorker: true, lastActivityAt: time),
@@ -152,7 +178,7 @@ private struct NoopAttacher: SessionAttacher {
             fixedBotNames: fixedBotNames
         )
         #expect(await vm.refreshNow().failure == nil)
-        #expect(vm.fixedEntries.count == fixedBotNames.count)
+        if staffJSON == nil { #expect(vm.fixedEntries.count == fixedBotNames.count) }
         return vm
     }
 

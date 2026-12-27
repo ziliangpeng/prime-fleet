@@ -43,9 +43,9 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
         SidebarEntry(kind: .bots, key: ""),
     ]
     let state = SidebarListState(pinned: ["bot-beta", "bot-pinned"])
-    let sections = orderSidebar(entries, state: state, fixedBotNames: [
+    let sections = orderSidebar(entries, state: state, staff: StaffRoster(flat: [
         "", "bot-beta", "bot-alpha", "bot-beta", "bot-missing", "BOT-GAMMA", "bot-display", "session-fake",
-    ])
+    ]))
     #expect(names(sections.fixed) == ["bot-beta", "bot-alpha"])
     #expect(names(sections.pinned) == ["bot-pinned"])
     #expect(names(sections.recent) == ["", "bot-gamma", "session-fake"])
@@ -55,7 +55,7 @@ private func bot(_ key: String, _ lastActivityAt: Date?) -> SidebarEntry {
     #expect(baseline.fixed.isEmpty)
     #expect(names(baseline.pinned) == ["bot-beta", "bot-pinned"])
     #expect(names(baseline.recent) == ["bot-alpha", "", "bot-gamma", "session-fake"])
-    #expect(orderSidebar(entries, state: state, fixedBotNames: ["bot-missing"]) == baseline)
+    #expect(orderSidebar(entries, state: state, staff: StaffRoster(flat: ["bot-missing"])) == baseline)
 }
 
 @Test func fixedBotNamesRequireAStringArray() throws {

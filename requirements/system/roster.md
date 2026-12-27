@@ -32,7 +32,7 @@ Projected row fields:
 
 | Field | Source | Notes |
 |---|---|---|
-| Membership | `fleet.json` + daemon list | Active `fleet.json` bots (`status == "active"`) split by explicit label IDs: Cron (`cron`, takes precedence over `long-running`), Long Running (`long-running` without `cron`), Bots (neither). Sessions = non-archived root sessions (`rlmDepth` 0) excluding all active `fleet.json` entries. Subagents are never shown. |
+| Membership | `fleet.json` + daemon list | Active `fleet.json` bots (`status == "active"`) split by explicit label IDs: Cron (`cron`, takes precedence over `long-running`), Long Running (`long-running` without `cron`), Bots (neither). Staff always stay in Bots whatever their labels ([staff-roster.md](staff-roster.md)). Sessions = non-archived root sessions (`rlmDepth` 0) excluding all active `fleet.json` entries. Subagents are never shown. |
 | Online | Daemon list `workerState` | Online when the daemon reports a live worker (`workerState` present). |
 | Working | Daemon list + subagent tree | True while the root or any subagent is running. |
 | Last activity (offline bot) | Daemon list → file `stat` | Use `lastActivityAt` first, then `modified` if `lastActivityAt` is missing or invalid; only if neither is usable, `stat` the session file for `mtime`. Never read session-file contents. |
@@ -59,14 +59,15 @@ Unread state (shipped):
 ### Classification
 
 Active entries of `~/.prime/agent/fleet/fleet.json` (`status == "active"`) are partitioned into three
-disjoint bot groups using explicit `labels` IDs only (the app never adds or modifies labels):
+disjoint bot groups. Bots in the [staff roster](staff-roster.md) are always in Bots. The others use
+explicit `labels` IDs only (the app never adds or modifies labels):
 
 - **Cron (`C`):** active bots whose `labels` array includes `"cron"`. When a bot carries both
   `"cron"` and `"long-running"`, Cron takes precedence so the bot appears only in Cron with no
   duplicates.
 - **Long Running (`L`):** active bots whose `labels` array includes `"long-running"` and does not
   include `"cron"`.
-- **Bots (`B`):** active bots with neither `"cron"` nor `"long-running"`. This roster group excludes
+- **Bots (`B`):** staff, and active bots with neither `"cron"` nor `"long-running"`. This roster group excludes
   ordinary sessions and retired bots.
 - **Sessions (`S`, shipped):** root sessions (`rlmDepth` 0) from the daemon session
   list excluding all active `fleet.json` entries (across Bots, Long Running, and Cron) and archived

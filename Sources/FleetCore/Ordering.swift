@@ -6,12 +6,15 @@ import Foundation
 
 /// The native sidebar sections, in display order.
 public struct SidebarSections: Equatable, Sendable {
-    public let fixed: [SidebarEntry]
+    public let staff: [StaffTreeRow]
     public let pinned: [SidebarEntry]
     public let recent: [SidebarEntry]
 
-    public init(fixed: [SidebarEntry] = [], pinned: [SidebarEntry], recent: [SidebarEntry]) {
-        self.fixed = fixed
+    /// The Staff rows' entries, top to bottom.
+    public var fixed: [SidebarEntry] { staff.map(\.entry) }
+
+    public init(staff: [StaffTreeRow] = [], pinned: [SidebarEntry], recent: [SidebarEntry]) {
+        self.staff = staff
         self.pinned = pinned
         self.recent = recent
     }
@@ -481,22 +484,18 @@ func pinnedKeysReplacingVisibleOrder(_ keys: [String], with visible: [String]) -
 public func orderSidebar(
     _ entries: [SidebarEntry],
     state: SidebarListState,
-    fixedBotNames: [String] = []
+    staff: StaffRoster = .empty
 ) -> SidebarSections {
     let byKey = sidebarEntriesByKey(entries)
-    var fixedKeys: Set<String> = []
-    let fixed = fixedBotNames.compactMap { name -> SidebarEntry? in
-        guard !name.isEmpty, let entry = byKey[name], entry.kind == .bots,
-              fixedKeys.insert(name).inserted else { return nil }
-        return entry
-    }
+    let staffRows = staffTreeRows(staff, entriesByKey: byKey)
+    let fixedKeys = Set(staffRows.map(\.entry.key))
     let pinned = state.pinned.filter { !fixedKeys.contains($0) }.compactMap { byKey[$0] }
     let pinnedKeys = Set(state.pinned)
     let recent = entries
         .filter { !pinnedKeys.contains($0.key) && !fixedKeys.contains($0.key) }
         .sorted(by: hasNewerActivity)
     return SidebarSections(
-        fixed: fixed,
+        staff: staffRows,
         pinned: state.pinnedOrderLocked ? pinned : pinned.sorted(by: hasNewerActivity),
         recent: recent
     )

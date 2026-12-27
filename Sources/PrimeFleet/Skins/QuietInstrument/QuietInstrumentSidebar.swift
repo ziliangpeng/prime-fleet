@@ -129,11 +129,11 @@ struct QuietInstrumentSidebarView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         TimelineView(.periodic(from: .now, by: 30)) { timeline in
                             VStack(alignment: .leading, spacing: 0) {
-                                if !viewModel.fixedEntries.isEmpty {
+                                if !viewModel.staffRows.isEmpty {
                                     sectionHeader("Staff")
                                 }
-                                ForEach(viewModel.fixedEntries, id: \.listID) { entry in
-                                    row(entry, now: timeline.date)
+                                ForEach(viewModel.staffRows, id: \.entry.listID) { staff in
+                                    row(staff.entry, now: timeline.date, staff: staff)
                                 }
 
                                 if !viewModel.pinnedEntries.isEmpty {
@@ -232,7 +232,7 @@ struct QuietInstrumentSidebarView: View {
     /// working spinner or the relative time, the hover-revealed retire
     /// / archive action, and the Cmd+1…9 badge while Command is held.
     /// Pinned rows drag to reorder inside the Pinned wash (issue #159).
-    private func row(_ entry: SidebarEntry, now: Date) -> some View {
+    private func row(_ entry: SidebarEntry, now: Date, staff: StaffTreeRow? = nil) -> some View {
         let isPinned = viewModel.isPinned(entry.key)
         return QuietSidebarRow(
             entry: entry,
@@ -255,7 +255,9 @@ struct QuietInstrumentSidebarView: View {
                 } else {
                     Task { await viewModel.archiveSession(entry.key) }
                 }
-            }
+            },
+            staffDepth: staff?.depth ?? 0,
+            staffDetails: staff?.details ?? []
         )
         .modifier(QuietInstrumentPinnedDragModifier(
             entryID: entry.listID,
@@ -356,6 +358,18 @@ struct QuietInstrumentSidebarView: View {
                 systemImage: "exclamationmark.triangle.fill",
                 tint: QuietInstrumentPalette.amber,
                 text: rosterFailureTitle(failure),
+                actionTitle: "Retry",
+                action: { Task { await viewModel.refreshNow() } }
+            )
+            .help(failure.description)
+        }
+
+        if let failure = viewModel.staffFailure {
+            QuietHairline()
+            bannerRow(
+                systemImage: "exclamationmark.triangle.fill",
+                tint: QuietInstrumentPalette.amber,
+                text: "staff.json unreadable",
                 actionTitle: "Retry",
                 action: { Task { await viewModel.refreshNow() } }
             )
@@ -728,6 +742,17 @@ struct QuietSidebarRow: View {
     let onPinToggle: (() -> Void)?
     let botsVisibilityAction: (title: String, run: () -> Void)?
     let onRetireOrArchive: () -> Void
+    var staffDepth = 0
+    var staffDetails: [String] = []
+
+    private static let dotWidth: CGFloat = 7
+    private static let itemSpacing: CGFloat = 8
+    private static let maxIndentDepth = 3
+
+    /// One level puts a report's dot under the first letter of its manager's name.
+    static func indent(depth: Int) -> CGFloat {
+        CGFloat(min(depth, maxIndentDepth)) * (dotWidth + itemSpacing)
+    }
 
     @State private var isHovered = false
 
@@ -744,7 +769,7 @@ struct QuietSidebarRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Self.itemSpacing) {
             statusDot
 
             Text(entry.displayName)
@@ -758,7 +783,7 @@ struct QuietSidebarRow: View {
                 )
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .sidebarBotLabels(for: entry, cornerRadius: 5, selectionStyle: isSelectedRow ? .monochrome : .normal)
+                .sidebarBotLabels(for: entry, cornerRadius: 5, selectionStyle: isSelectedRow ? .monochrome : .normal, details: staffDetails)
                 .modifier(BotsBadgeNameAccessibility(showsBadge: showsBotsBadge, name: entry.displayName))
 
             if showsBotsBadge {
@@ -838,6 +863,7 @@ struct QuietSidebarRow: View {
             }
         }
         .padding(.horizontal, 8)
+        .padding(.leading, Self.indent(depth: staffDepth))
         .frame(height: 30)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
@@ -884,7 +910,7 @@ struct QuietSidebarRow: View {
         if entry.isOnline {
             Circle()
                 .fill(QuietInstrumentPalette.green)
-                .frame(width: 7, height: 7)
+                .frame(width: Self.dotWidth, height: Self.dotWidth)
                 .background(
                     Circle()
                         .stroke(QuietInstrumentPalette.green.opacity(0.22), lineWidth: 2.5)
@@ -894,7 +920,7 @@ struct QuietSidebarRow: View {
         } else {
             Circle()
                 .stroke(QuietInstrumentPalette.ink4, lineWidth: 1.25)
-                .frame(width: 7, height: 7)
+                .frame(width: Self.dotWidth, height: Self.dotWidth)
                 .help("offline")
         }
     }
