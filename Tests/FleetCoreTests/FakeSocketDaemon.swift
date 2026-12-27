@@ -29,9 +29,8 @@ class FakeSocketDaemon: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
     private var acceptDone = false
-    /// Signals that the serve thread has exited, so it can no longer call
-    /// `accept()`; `stop()` closes the listening socket only after this (#37).
-    private let serveExited = DispatchSemaphore(value: 0)
+    /// Tracks the serve thread until it has stopped accepting and reading.
+    private let serveLifetime = DispatchGroup()
 
     init(pathPrefix: String) throws {
         // Full UUID (still far below the sockaddr_un sun_path limit of 104
@@ -59,8 +58,9 @@ class FakeSocketDaemon: @unchecked Sendable {
         }
         self.listenFD = fd
 
-        let thread = Thread { [weak self] in
-            defer { self?.serveExited.signal() }
+        serveLifetime.enter()
+        let thread = Thread { [weak self, serveLifetime] in
+            defer { serveLifetime.leave() }
             self?.serve()
         }
         thread.name = "\(pathPrefix)-serve"
@@ -86,10 +86,15 @@ class FakeSocketDaemon: @unchecked Sendable {
         if !lock.withLock({ acceptDone }) {
             wakeServeThread()
         }
-        if lock.withLock({ acceptDone }) || serveExited.wait(timeout: .now() + 2) == .success {
+        if lock.withLock({ acceptDone }) || waitForServeExit(timeout: 2) {
             close(listenFD)
         }
         unlink(socketPath)
+    }
+
+    /// Wait until the server has finished dispatching all received lines.
+    func waitForServeExit(timeout: TimeInterval) -> Bool {
+        serveLifetime.wait(timeout: .now() + timeout) == .success
     }
 
     /// The `daemon_hello` JSONL line sent to the first connecting client.
