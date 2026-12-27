@@ -99,7 +99,7 @@ One check runs before every other use of a `session_event` frame for the attache
 | Other or missing live ID | Ignore |
 | Snapshot generation, sequence above the watermark | Use once |
 | Sequence at or below the watermark | Ignore |
-| Generation of an earlier attachment of this live ID (last 4 kept, reset on each committed attach) | Ignore outright (no watermark move, no side effects) |
+| Generation of an earlier attachment of this live ID (the last 4 committed generations are kept; a snapshot without a generation, or leaving the row, clears them) | Ignore outright (no watermark move, no side effects) |
 | Unknown generation | Do not use; start one immediate fresh full attach through the reconnect path |
 
 - An unknown cursor generation means the worker was replaced: it is treated like a drop, not a
