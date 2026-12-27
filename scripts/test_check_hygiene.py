@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Tests for check_hygiene.py.
 
-Everything here is synthetic: a throwaway Git repository in a temp directory, an isolated
-temp HOME (used for every subprocess, so no operator-local extra pattern file, global Git
-config or hooks are ever loaded), and a fake token built at runtime so this file's own
-source does not match the baseline patterns.
+Everything here is synthetic: a throwaway Git repository in a temp directory and a fake
+token built at runtime (so this file's own source does not match the baseline patterns).
+Every subprocess - fixture Git commands and the scanner alike - runs with a minimal
+environment: PATH, an isolated temp HOME and XDG_CONFIG_HOME, and GIT_CONFIG_NOSYSTEM=1,
+with nothing else inherited, so ambient GIT_* variables, global or system Git config, XDG
+exclusions and the operator-local extra pattern file can never alter what the tests see.
 """
 import os
 import subprocess
@@ -22,7 +24,13 @@ FAKE_TOKEN = "ghp_" + "Zz0123456789abcdefgh"
 
 
 def make_env(home):
-    return dict(os.environ, HOME=str(home))
+    """Minimal shared env for fixture Git and the scanner: only PATH is inherited."""
+    return {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
 
 
 def run_script(script, repo, home):
@@ -70,6 +78,54 @@ class HygieneScanTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("scratch note.md:1:", result.stdout)
         self.assertNotIn("ignored note.md", result.stdout)
+
+    def test_ambient_git_state_cannot_alter_results(self):
+        """Hostile ambient env: an unrelated alternate index and an XDG exclusion naming
+        the finding files. Neither may leak into fixture Git or the scanner."""
+        # A separately created alternate index (explicit env, not ambient inheritance).
+        decoy_repo = self.root / "decoy-repo"
+        decoy_repo.mkdir()
+        decoy_index = self.root / "decoy-index"
+        git(decoy_repo, self.home, "init", "-q")
+        (decoy_repo / "decoy.md").write_text("decoy\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(decoy_repo),
+                       env=dict(make_env(self.home), GIT_INDEX_FILE=str(decoy_index)),
+                       check=True, capture_output=True)
+        before = decoy_index.read_bytes()
+
+        xdg = self.root / "xdg"
+        (xdg / "git").mkdir(parents=True)
+        (xdg / "git" / "ignore").write_text(
+            "notes with space.md\nscratch note.md\n", encoding="utf-8")
+
+        hostile = {"GIT_INDEX_FILE": str(decoy_index), "XDG_CONFIG_HOME": str(xdg)}
+        saved = {k: os.environ.get(k) for k in hostile}
+        try:
+            os.environ.update(hostile)
+            # Rebuild a full fixture while the ambient env is hostile.
+            repo = self.root / "hostile-repo"
+            repo.mkdir()
+            home = self.root / "hostile-home"
+            home.mkdir()
+            git(repo, home, "init", "-q")
+            (repo / "notes with space.md").write_text(
+                f"key = {FAKE_TOKEN}\n", encoding="utf-8")
+            git(repo, home, "add", "-A")
+            (repo / "scratch note.md").write_text(
+                f"token {FAKE_TOKEN}\n", encoding="utf-8")
+            result = run_script(SCRIPT, repo, home)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("notes with space.md:1:", result.stdout)
+        self.assertIn("scratch note.md:1:", result.stdout)
+        self.assertEqual(decoy_index.read_bytes(), before,
+                         "fixture Git wrote to the ambient alternate index")
 
 
 if __name__ == "__main__":
