@@ -463,7 +463,8 @@ struct MainWindowView: View {
             hasSubagentTree: hasSubagentTree,
             hasQuickReply: hasQuickReply,
             availableTraceControls: focusState.activityTraceControls,
-            availableVoiceClipActions: focusState.voiceClipActions.filter(canActivateVoiceClipAction)
+            availableVoiceClipActions: focusState.voiceClipActions.filter(canActivateVoiceClipAction),
+            hasVoiceClipDisclosure: focusState.isVoiceClipDisclosureAvailable
         )
         switch resolution {
         case .activityTrace(let control):
@@ -479,10 +480,13 @@ struct MainWindowView: View {
             } else if target == .quickReplyButton || target == .sidebar || target == .subagentTree {
                 window?.makeFirstResponder(nil)
             }
-            if case .voiceClipAction = target {
+            switch target {
+            case .voiceClipAction, .voiceClipDisclosure:
+                // The live focus state owns these stops: drop the AppKit
+                // editor so activation never falls through to Send.
                 window?.makeFirstResponder(nil)
                 appFocus = nil
-            } else {
+            default:
                 appFocus = target
             }
             focusState.appFocus = target

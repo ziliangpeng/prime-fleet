@@ -11,7 +11,7 @@ The composer's multi-clip toggle, Mic / Stop control, recording strip, unsent-cl
 ## 1. Purpose and boundaries
 
 - Owns: small composer multi-clip toggle (`Multi`), Mic vs Stop composer slot swap, focused button `Space`/`Return` activation, recording strip destination indicator (`Main`, `Multi-clip (unsent)`, or `BTW`), unsent-clips send bar above the composer, and voice clip bubble anatomy (Play/Pause, 24-bar waveform, duration/playback/transcription formats, `Transcribing…`, `transcribed …` caption, `Unsent` / `Not sent` badges, inline transcript for unsent or discarded multi-clip clips, `Retry`, and `Undo`).
-- Does not own: `Cmd+S`, File menu shortcut binding, `Esc` cancel-and-discard shortcut, and Tab order for clip actions → [Keyboard](keyboard.md).
+- Does not own: `Cmd+S`, File menu shortcut binding, `Esc` cancel-and-discard shortcut, and Tab order for clip actions and the Show-all disclosure → [Keyboard](keyboard.md).
 - Does not own: audio capture format, peak normalization, `voiceInput` config, clip store, `VoiceClipDeliveryState` persistence, multi-clip transcript joining, duplicate-send guard, session scoping, legacy cutoff, BTW temporary audio, retention, and credentials → [Voice system](../system/voice.md).
 - Does not own: when the main composer's submit action falls back to unsent clips → [Composer](composer.md#4-interactions-and-contracts).
 - Does not own: immediate offline wake on recording start and delivery waiting for wake → [Waking](../system/waking.md), [Voice system](../system/voice.md).
@@ -82,6 +82,7 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
 | Activate `Discard` at the trailing edge of a clip's unsent row, separate from Play and Retry | The clip can be discarded ([Voice system](../system/voice.md#transcription-delivery)) | Discards this clip without a confirmation dialog; the control is disabled when the clip cannot be discarded |
 | Activate `Undo` next to the `Not sent` badge | Discarded clip's bubble in the main conversation | Restores the clip to the unsent-clips bar without activating Send |
 | `Space`, `Return`, or keypad `Enter` on a focused clip action in the custom cycle | Enabled `Discard` or `Undo` has [keyboard focus](keyboard.md#tab-focus-cycle) | Activates only that action, never Send |
+| `Space`, `Return`, or keypad `Enter` on the focused **Show all N / Show less** disclosure | The disclosure has [keyboard focus](keyboard.md#tab-focus-cycle) and more than three unsent clips | Expands or collapses the bar list with the same reset rules as the click |
 | Click **Show all N** / **Show less** | More than three unsent clips | Expands or collapses the bar list without changing the eligible batch. This view-local state resets when the list, selected row, or session changes, when the bar is hidden, or when the batch drops to at most three clips |
 | Click Play/Pause | Voice clip row or bubble visible | Plays or pauses on the shared player; both surfaces reflect the same state |
 | Click waveform bar | Voice clip bubble visible | Seeks and plays within the 24-bar waveform |

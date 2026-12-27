@@ -325,3 +325,148 @@ func escapeWhileIdleOnlyHandlesLeavingTheVoiceButton(current: AppFocusTarget?) {
         hasActiveComposerPopover: false, voiceInputState: .idle, current: .quickReplyButton
     ) == nil)
 }
+
+// MARK: - Unsent-clips Show-all disclosure stop in Tab cycle (issue #311)
+
+@Test func disclosureSitsBetweenQuickReplyAndClipActions() {
+    let first = VoiceClipAction.discard("fake-first-clip")
+    #expect(AppFocusCycle.next(
+        from: .quickReplyButton, hasComposer: true, hasQuickReply: true,
+        hasVoiceClipDisclosure: true, voiceClipActions: [first]
+    ) == .voiceClipDisclosure)
+    #expect(AppFocusCycle.next(
+        from: .voiceClipDisclosure, hasComposer: true, hasQuickReply: true,
+        hasVoiceClipDisclosure: true, voiceClipActions: [first]
+    ) == .voiceClipAction(first))
+    #expect(AppFocusCycle.previous(
+        from: .voiceClipAction(first), hasComposer: true, hasQuickReply: true,
+        hasVoiceClipDisclosure: true, voiceClipActions: [first]
+    ) == .voiceClipDisclosure)
+    #expect(AppFocusCycle.previous(
+        from: .voiceClipDisclosure, hasComposer: true, hasQuickReply: true,
+        hasVoiceClipDisclosure: true, voiceClipActions: [first]
+    ) == .quickReplyButton)
+}
+
+@Test func disclosureStopIsSkippedWhenUnavailable() {
+    let first = VoiceClipAction.discard("fake-first-clip")
+    #expect(AppFocusCycle.next(
+        from: .quickReplyButton, hasComposer: true, hasQuickReply: true,
+        hasVoiceClipDisclosure: false, voiceClipActions: [first]
+    ) == .voiceClipAction(first))
+    #expect(AppFocusCycle.previous(
+        from: .voiceClipAction(first), hasComposer: true, hasQuickReply: true,
+        hasVoiceClipDisclosure: false, voiceClipActions: [first]
+    ) == .quickReplyButton)
+    // A stale focused disclosure (the batch dropped to the collapsed limit)
+    // re-enters at the composer forward and the sidebar backward.
+    #expect(AppFocusCycle.next(
+        from: .voiceClipDisclosure, hasComposer: true, hasQuickReply: true,
+        hasVoiceClipDisclosure: false, voiceClipActions: [first]
+    ) == .composer)
+    #expect(AppFocusCycle.previous(
+        from: .voiceClipDisclosure, hasComposer: true, hasQuickReply: true,
+        hasVoiceClipDisclosure: false, voiceClipActions: [first]
+    ) == .sidebar)
+}
+
+@Test func disclosureNeedsAComposer() {
+    #expect(AppFocusCycle.next(
+        from: .sidebar, hasComposer: false, hasVoiceClipDisclosure: true
+    ) == .sidebar)
+    #expect(AppFocusCycle.next(
+        from: .voiceClipDisclosure, hasComposer: false, hasVoiceClipDisclosure: true
+    ) == .sidebar)
+    #expect(AppFocusCycle.previous(
+        from: .voiceClipDisclosure, hasComposer: false, hasVoiceClipDisclosure: true
+    ) == .sidebar)
+}
+
+@Test func disclosureKeepsTheCycleInverseAmongAllStops() {
+    let first = VoiceClipAction.discard("fake-first-clip")
+    let stops: [AppFocusTarget] = [
+        .composer, .voiceButton, .quickReplyButton, .voiceClipDisclosure,
+        .voiceClipAction(first), .activityTrace, .subagentTree, .sidebar
+    ]
+    for stop in stops {
+        #expect(
+            AppFocusCycle.previous(
+                from: AppFocusCycle.next(
+                    from: stop, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                    hasActivityTrace: true, hasQuickReply: true,
+                    hasVoiceClipDisclosure: true, voiceClipActions: [first]
+                ),
+                hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                hasActivityTrace: true, hasQuickReply: true,
+                hasVoiceClipDisclosure: true, voiceClipActions: [first]
+            ) == stop
+        )
+        #expect(
+            AppFocusCycle.next(
+                from: AppFocusCycle.previous(
+                    from: stop, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                    hasActivityTrace: true, hasQuickReply: true,
+                    hasVoiceClipDisclosure: true, voiceClipActions: [first]
+                ),
+                hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                hasActivityTrace: true, hasQuickReply: true,
+                hasVoiceClipDisclosure: true, voiceClipActions: [first]
+            ) == stop
+        )
+    }
+}
+
+@Test func escapeLeavesDisclosureLikeAClipActionAndCancelsWhileRecording() {
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, hasActiveComposerPopover: false,
+        voiceInputState: .idle, current: .voiceClipDisclosure
+    ) == .leaveVoiceClipAction)
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, hasActiveComposerPopover: false,
+        voiceInputState: .recording(targetKey: "bot-alpha", startedAt: Date()),
+        current: .voiceClipDisclosure
+    ) == .cancelRecording)
+}
+
+@Test func quickSearchDismissRestoresFocusedDisclosureWhenAvailable() {
+    let base = QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .voiceClipDisclosure,
+        wasVoiceButtonFocused: false,
+        priorTraceControl: nil,
+        hasRestorableFirstResponder: false,
+        hasComposer: true,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: true,
+        availableTraceControls: [],
+        hasVoiceClipDisclosure: true
+    )
+    #expect(base == .appFocus(.voiceClipDisclosure))
+
+    // Unavailable (batch at or below the collapsed limit) or composer gone:
+    // no stale stop is restored; focus falls through to the clear fallback.
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .voiceClipDisclosure,
+        wasVoiceButtonFocused: false,
+        priorTraceControl: nil,
+        hasRestorableFirstResponder: false,
+        hasComposer: true,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: true,
+        availableTraceControls: [],
+        hasVoiceClipDisclosure: false
+    ) == .clear)
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .voiceClipDisclosure,
+        wasVoiceButtonFocused: false,
+        priorTraceControl: nil,
+        hasRestorableFirstResponder: false,
+        hasComposer: false,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: true,
+        availableTraceControls: [],
+        hasVoiceClipDisclosure: true
+    ) == .clear)
+}

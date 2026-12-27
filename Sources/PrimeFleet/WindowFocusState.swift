@@ -62,6 +62,57 @@ final class WindowFocusState {
         if focusedVoiceClipAction != nil { appFocus = nil }
     }
 
+    /// Owner of the unsent-clips bar's Show-all disclosure registration
+    /// (issue #311): a per-mount UUID, so an outgoing bar's `.onDisappear`
+    /// never wipes an incoming bar's registration (the activity-trace
+    /// `unregisterActivityTrace(ownerID:)` pattern).
+    private(set) var voiceClipDisclosureOwner: UUID? = nil
+
+    /// Whether the mounted bar's Show-all disclosure is a Tab-cycle stop:
+    /// the bar shows more than three unsent clips.
+    private(set) var isVoiceClipDisclosureAvailable = false
+
+    /// Expands or collapses the bar list on Space / Return when the
+    /// disclosure owns keyboard focus (issue #311).
+    private(set) var activateVoiceClipDisclosure: (() -> Void)? = nil
+
+    /// Whether the unsent-clips Show-all disclosure owns keyboard focus in
+    /// the Tab cycle (issue #311).
+    var isVoiceClipDisclosureFocused: Bool {
+        appFocus == .voiceClipDisclosure
+    }
+
+    /// Atomically clears disclosure focus and any `.voiceClipDisclosure`
+    /// `appFocus` ownership in one operation.
+    func clearVoiceClipDisclosureFocus() {
+        if isVoiceClipDisclosureFocused { appFocus = nil }
+    }
+
+    /// Registers the mounted bar's disclosure: whether the Show-all button
+    /// is a Tab-cycle stop (more than three unsent clips) and the closure
+    /// that toggles the bar list on Space / Return. Re-registering the same
+    /// owner just refreshes availability and the activation closure.
+    func registerVoiceClipDisclosure(
+        owner: UUID,
+        available: Bool,
+        activate: @escaping () -> Void
+    ) {
+        voiceClipDisclosureOwner = owner
+        isVoiceClipDisclosureAvailable = available
+        activateVoiceClipDisclosure = activate
+    }
+
+    /// Unregisters the bar only if it is still the registered owner, so an
+    /// outgoing bar's `.onDisappear` never wipes an incoming bar's
+    /// registration.
+    func unregisterVoiceClipDisclosure(owner: UUID) {
+        guard voiceClipDisclosureOwner == owner else { return }
+        voiceClipDisclosureOwner = nil
+        isVoiceClipDisclosureAvailable = false
+        activateVoiceClipDisclosure = nil
+        clearVoiceClipDisclosureFocus()
+    }
+
     /// Ordered list of visible, keyboard-focusable activity trace controls in
     /// the active transcript, kept live by `QuietInstrumentTranscriptView`
     /// (issue #242).
