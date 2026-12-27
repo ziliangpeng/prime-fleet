@@ -411,6 +411,51 @@ import Testing
     #expect(MarkdownParser.parse(lazy) == [.paragraph("Paragraph\nlooks like code")])
 }
 
+@Test func tabIndentedCodeBlockKeepsContentByteExact() {
+    // Issue #471: the code indent is 4 columns, but the line was stripped
+    // with dropFirst(4) — 4 characters — so a tab-indented line lost up to
+    // 3 leading content characters.
+    #expect(
+        MarkdownParser.parse("\tserver.port=8080")
+            == [.codeBlock(language: nil, code: "server.port=8080")]
+    )
+    // A line of at most four characters used to vanish entirely.
+    #expect(
+        MarkdownParser.parse("\tab") == [.codeBlock(language: nil, code: "ab")]
+    )
+    // Only the first tab forms the indent; the rest stays as content
+    // (matches the 8-space case keeping 4 spaces of content).
+    #expect(
+        MarkdownParser.parse("\t\tfoo") == [.codeBlock(language: nil, code: "\tfoo")]
+    )
+    // A tab crossing the 4-column boundary is consumed whole.
+    #expect(
+        MarkdownParser.parse("  \tmixed") == [.codeBlock(language: nil, code: "mixed")]
+    )
+    // Space-indented lines keep their current behavior.
+    #expect(
+        MarkdownParser.parse("    four spaces")
+            == [.codeBlock(language: nil, code: "four spaces")]
+    )
+    #expect(
+        MarkdownParser.parse("        eight") == [.codeBlock(language: nil, code: "    eight")]
+    )
+    // A blank line inside the block keeps joining lines as before.
+    #expect(
+        MarkdownParser.parse("\tline1\n\n\tline2")
+            == [.codeBlock(language: nil, code: "line1\n\nline2")]
+    )
+    // Fenced blocks take their own branch and keep tab lines untouched.
+    #expect(
+        MarkdownParser.parse("```\n\tx = 1\n  y = 2\n```")
+            == [.codeBlock(language: nil, code: "\tx = 1\n  y = 2")]
+    )
+    // Indented code still cannot interrupt a paragraph: detection stays
+    // column-based and unchanged.
+    let lazyTab = "Paragraph\n\tlooks like code"
+    #expect(MarkdownParser.parse(lazyTab) == [.paragraph("Paragraph\nlooks like code")])
+}
+
 @Test func inlineAttributedStringRendersBoldItalicCodeAndLinks() {
     let rendered = MarkdownParser.inlineAttributedString(
         "Use **bold**, *italic*, `code`, and [docs](https://example.com)."

@@ -239,7 +239,7 @@ public enum MarkdownParser {
                         break
                     }
                     guard leadingIndent(next) >= 4 else { break }
-                    codeLines.append(String(next.dropFirst(4)))
+                    codeLines.append(codeBlockContent(next))
                     j += 1
                 }
                 if !codeLines.isEmpty {
@@ -502,6 +502,26 @@ public enum MarkdownParser {
             if ch == " " { count += 1 } else if ch == "\t" { count += 4 } else { break }
         }
         return count
+    }
+
+    /// Content of an indented-code-block line: the remainder after the
+    /// leading whitespace that forms the 4-column code indent is consumed.
+    /// A space is one column, a tab four; a tab is consumed as one
+    /// character, so tab-indented lines keep every content character.
+    /// Mixed space/tab indentation whose tab crosses the 4-column boundary
+    /// consumes that tab whole (deterministic; no content character is
+    /// ever dropped).
+    private static func codeBlockContent(_ line: String) -> String {
+        var columns = 0
+        var index = line.startIndex
+        while index < line.endIndex {
+            let ch = line[index]
+            guard ch == " " || ch == "\t" else { break }
+            columns += ch == " " ? 1 : 4
+            index = line.index(after: index)
+            if columns >= 4 { break }
+        }
+        return String(line[index...])
     }
 
     private static func isListContinuation(_ line: String) -> Bool {
