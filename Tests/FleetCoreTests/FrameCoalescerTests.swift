@@ -91,34 +91,47 @@ private func waitUntilDelivered(
     #expect(coalescer.framesDelivered == total)
 }
 
-@Test @MainActor func guardedHandoffRequiresEveryBufferedFrameAndDisconnectToBeApplied() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor
+func guardedHandoffRequiresEveryBufferedFrameToBeApplied() async throws {
     let recorder = FrameRecorder()
-    let firstApplied = AsyncStream<Void>.makeStream()
-    defer { firstApplied.continuation.finish() }
+    let applied = AsyncStream<Void>.makeStream()
+    defer { applied.continuation.finish() }
     let coalescer = DaemonFrameCoalescer { frame in
         let id = frame.value["n"]?.intValue.map(Int.init) ?? -1
         recorder.append([id])
-        if id == 1 {
-            // Spend the budget in this one deterministic callback, before the
-            // next drain is scheduled. The remainder must still veto handoff.
-            Thread.sleep(forTimeInterval: DaemonFrameCoalescer.flushTimeBudget * 2)
-            firstApplied.continuation.yield(())
-        }
+        if id == 2 { applied.continuation.yield(()) }
     }
+    coalescer.flushBudget = 0 // One frame per round, without sleeping.
     coalescer.enqueue(numberedFrame(1))
     coalescer.enqueue(numberedFrame(2))
     #expect(!coalescer.handoffIfDrained { true })
-    var events = firstApplied.stream.makeAsyncIterator()
-    // Simulate the receipt of a closure callback before its MainActor task.
-    let disconnect = DaemonFrameCoalescer { _ in }
-    #expect(disconnect.handoffIfDrained { true })
-    disconnect.noteDisconnect()
-    #expect(!disconnect.handoffIfDrained { true })
-    _ = await events.next()
-    let delivered = await waitUntilDelivered(recorder, coalescer: coalescer, count: 2)
-    #expect(delivered)
-    #expect(coalescer.flushRounds >= 2)
+
+    // The test and delivery share the main actor: resuming means the second
+    // frame was applied and its synchronous flush has returned.
+    var completions = applied.stream.makeAsyncIterator()
+    try #require(await completions.next() != nil)
+    #expect(recorder.delivered == [1, 2])
+    #expect(coalescer.flushRounds == 2)
     #expect(coalescer.handoffIfDrained { true })
+}
+
+@Test @MainActor func coalescerDrainsFramesBeforeEOFAndNeverReopensHandoff() async throws {
+    let recorder = FrameRecorder()
+    let coalescer = DaemonFrameCoalescer { frame in
+        recorder.append([frame.value["n"]?.intValue.map(Int.init) ?? -1])
+    }
+    coalescer.flushBudget = 0 // One frame per round, without sleeping.
+    #expect(coalescer.handoffIfDrained { true })
+    coalescer.enqueue(numberedFrame(1))
+    coalescer.enqueue(numberedFrame(2))
+    coalescer.noteDisconnect { recorder.append([3]) }
+    coalescer.noteDisconnect { recorder.append([4]) }
+    coalescer.enqueue(numberedFrame(5))
+    #expect(!coalescer.handoffIfDrained { true })
+    try await waitForAttachmentFixture { recorder.delivered.contains(3) }
+    #expect(recorder.delivered == [1, 2, 3])
+    #expect(coalescer.flushRounds == 2)
+    #expect(!coalescer.handoffIfDrained { true })
 }
 
 @Test @MainActor func coalescerDeliversSingleFrameImmediately() async throws {
