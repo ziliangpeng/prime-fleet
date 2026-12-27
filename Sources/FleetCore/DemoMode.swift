@@ -2316,7 +2316,8 @@ public final class DemoEnvironment: @unchecked Sendable {
         foregroundInterval: TimeInterval = RosterRefresher.foregroundInterval,
         backgroundInterval: TimeInterval = RosterRefresher.backgroundInterval,
         reconnectDelay: TimeInterval = 1.0,
-        onCorruptState: @escaping @Sendable (StateStore.CorruptStateRecovery) -> Void = { _ in }
+        onCorruptState: @escaping @Sendable (StateStore.CorruptStateRecovery) -> Void = { _ in },
+        onCorruptIndex: @escaping @Sendable (VoiceClipStore.CorruptIndexRecovery) -> Void = { _ in }
     ) -> FleetViewModel {
         let fleetFile = FleetFile(agentDirectory: agentDirectory)
         let fixtureSocket = includeRebirthFixture ? server.socketPath : nil
@@ -2345,6 +2346,7 @@ public final class DemoEnvironment: @unchecked Sendable {
             rosterService: rosterService,
             attacher: attacher,
             sender: sender,
+            onCorruptIndex: onCorruptIndex,
             creator: creator,
             statusController: statusController,
             fleetStore: FleetStore(url: fleetFile.url),

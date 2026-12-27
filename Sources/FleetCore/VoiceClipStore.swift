@@ -5,6 +5,14 @@
 /// bars, and a pruning cap bounds retained history without removing unsent
 /// drafts. The base directory is injectable so tests use a temp directory and
 /// never touch real application support.
+///
+/// An `index.json` that fails to decode (issue #340) is backed up byte-exact
+/// beside itself before a fresh index replaces it, so old clips stay
+/// recoverable while new recordings still save. Reads then continue on a
+/// fresh index; the accepted-batch persistence (`markClipsSent`) keeps
+/// failing on an unreadable index so accepted clips stay sent in memory for
+/// the rest of the running app.
+import CryptoKit
 import Foundation
 
 /// Pure 16-bit PCM WAV analysis (issue #127): the duration and normalized
@@ -181,6 +189,16 @@ public enum VoiceClipDurationFormat {
 /// purpose: every call reads or writes `voice-clips/index.json` outright,
 /// so the store has no shared mutable state and is trivially `Sendable`.
 public struct VoiceClipStore: Sendable {
+    /// The outcome of backing up an unreadable `index.json` (issue #340,
+    /// mirroring `StateStore.CorruptStateRecovery` from #348): a successful
+    /// backup of the exact corrupt bytes, or a failure that blocks further
+    /// index writes. Reported on every load while the corrupt file is in
+    /// place; the caller owns presentation and deduplication.
+    public enum CorruptIndexRecovery: Equatable, Sendable {
+        case backedUp(URL)
+        case backupFailed(URL)
+    }
+
     /// The directory holding `state.json` (issue #127), when the store was
     /// built from a base directory; `nil` for a store handed the clips
     /// directory outright (issue #169).
@@ -192,6 +210,10 @@ public struct VoiceClipStore: Sendable {
     /// The history cap across all rows, applied when saving a recording.
     /// Unsent drafts and in-progress recordings are never evicted.
     public let maxClips: Int
+    /// Reports corrupt-index backups (issue #340); default no-op, so
+    /// existing callers keep working unchanged until the view model wires
+    /// its own reporting in.
+    private let onCorruptIndex: @Sendable (CorruptIndexRecovery) -> Void
 
     /// Default retention cap (issue #127).
     public static let defaultMaxClips = 200
@@ -200,12 +222,14 @@ public struct VoiceClipStore: Sendable {
 
     public init(
         baseDirectory: URL? = nil,
-        maxClips: Int = VoiceClipStore.defaultMaxClips
+        maxClips: Int = VoiceClipStore.defaultMaxClips,
+        onCorruptIndex: @escaping @Sendable (CorruptIndexRecovery) -> Void = { _ in }
     ) {
         let base = baseDirectory ?? VoiceClipStore.defaultBaseDirectory()
         self.baseDirectory = base
         self.clipsDirectory = base.appendingPathComponent("voice-clips", isDirectory: true)
         self.maxClips = max(1, maxClips)
+        self.onCorruptIndex = onCorruptIndex
     }
 
     /// Builds the store around an explicit clips directory (issue #169),
@@ -213,11 +237,13 @@ public struct VoiceClipStore: Sendable {
     /// `resolveClipsDirectory(configuredPath:fallbackBaseDirectory:)`.
     public init(
         clipsDirectory: URL,
-        maxClips: Int = VoiceClipStore.defaultMaxClips
+        maxClips: Int = VoiceClipStore.defaultMaxClips,
+        onCorruptIndex: @escaping @Sendable (CorruptIndexRecovery) -> Void = { _ in }
     ) {
         self.baseDirectory = nil
         self.clipsDirectory = clipsDirectory
         self.maxClips = max(1, maxClips)
+        self.onCorruptIndex = onCorruptIndex
     }
 
     /// The directory holding `state.json` (issue #127): the clip store
@@ -433,8 +459,12 @@ public struct VoiceClipStore: Sendable {
     public func markClipsSent(clipIDs: Set<String>) -> Bool {
         guard !clipIDs.isEmpty else { return true }
         do {
-            // A missing index is not proof that individual accepted IDs are gone.
-            var index = try loadIndex(allowMissing: false)
+            // Neither a missing nor a corrupt index is proof that individual
+            // accepted IDs are gone: the update fails (issue #360), the
+            // accepted IDs stay sent in memory for the rest of the running
+            // app. A corrupt index is still backed up first, so
+            // the recovery copy exists before any later save replaces it.
+            var index = try loadIndex(allowFresh: false)
             var foundClip = false
             for i in index.clips.indices where clipIDs.contains(index.clips[i].id) {
                 index.clips[i].deliveryState = .sent
@@ -476,16 +506,54 @@ public struct VoiceClipStore: Sendable {
 
     // MARK: - Index file
 
-    private func loadIndex(allowMissing: Bool = true) throws -> IndexFile {
+    /// Loads the index (issue #340). `allowFresh` covers both a missing file
+    /// and an undecodable one: with it, the store continues on a fresh empty
+    /// index (old clips hidden until a repaired `index.json` is in place);
+    /// without it, both cases throw. A decode failure is first backed up
+    /// byte-exact beside the index, so the corrupt file is never replaced by
+    /// a later save before its recovery copy exists. Other read errors
+    /// (permissions and the like) propagate untouched, with no backup and no
+    /// callback. A failed backup also throws: proceeding past an unbacked
+    /// corrupt file could let a save overwrite it.
+    private func loadIndex(allowFresh: Bool = true) throws -> IndexFile {
         let data: Data
         do {
             data = try Data(contentsOf: indexURL)
-        } catch CocoaError.fileReadNoSuchFile where allowMissing {
+        } catch CocoaError.fileReadNoSuchFile where allowFresh {
             return IndexFile()
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(IndexFile.self, from: data)
+        do {
+            return try decoder.decode(IndexFile.self, from: data)
+        } catch {
+            try backUpCorruptIndex(data)
+            if allowFresh { return IndexFile() }
+            throw error
+        }
+    }
+
+    /// Backs up the exact bytes of an undecodable index (issue #340) to
+    /// `index.json.corrupt-<sha256>` beside it, mirroring the corrupt-state
+    /// backup of #348: repeated loads of the same bytes reuse the backup, a
+    /// later, different corrupt file gets its own name, and an earlier
+    /// recovery copy is never replaced.
+    private func backUpCorruptIndex(_ data: Data) throws {
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let backup = indexURL.appendingPathExtension("corrupt-\(digest)")
+        do {
+            if FileManager.default.fileExists(atPath: backup.path) {
+                guard try Data(contentsOf: backup) == data else {
+                    throw CocoaError(.fileWriteFileExists)
+                }
+            } else {
+                try data.write(to: backup, options: .atomic)
+            }
+        } catch {
+            onCorruptIndex(.backupFailed(indexURL))
+            throw error
+        }
+        onCorruptIndex(.backedUp(backup))
     }
 
     private func saveIndex(_ index: IndexFile) throws {

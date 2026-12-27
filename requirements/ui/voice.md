@@ -95,6 +95,7 @@ Voice clip bubble — unsent multi-clip draft (right-aligned in transcript):
 - **Toggling `Multi` off does not strand or auto-send unsent clips**: existing unsent clips remain visible and sendable via the unsent-clips bar or the [composer's submit action](composer.md#4-interactions-and-contracts) until explicitly sent or discarded.
 - **Destination decided at Stop**: toggling `Cmd+B` or `Multi` before or during recording never interrupts capture; the destination active at Stop determines whether a main clip bubble is shown or the transcript routes to BTW, and the `Multi` state at Stop decides unsent draft vs auto-send for a main clip.
 - **Sent status not saved**: if the selected session has clips the daemon accepted but the local index could not mark as sent, show an inline composer warning. The warning tells the user to check the conversation before sending again if those clips reappear as unsent after restart ([Voice system](../system/voice.md#4-interactions-and-contracts)).
+- **Clip not saved**: when a recording cannot be saved into the clip store, no clip bubble appears. The inline composer error says the clip could not be saved, why, and where the recording was kept ([Voice system](../system/voice.md#4-interactions-and-contracts)).
 - **Gating, isolation, and error scoping**: history-load clip gating, BTW temporary-audio/draft isolation, duplicate-send guards, and row/session-scoped inline error eligibility are owned by [Voice system](../system/voice.md).
 
 ## 6. Unshipped approved targets

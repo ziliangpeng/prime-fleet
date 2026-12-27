@@ -26,9 +26,11 @@ import Testing
     @Test @MainActor func livePresentationStateBlocksBeforeAnAppKitSheetAttaches() {
         let newSession = NewSessionFlow()
         let recoveryAlert = StateRecoveryAlert()
+        let voiceAlert = VoiceIndexRecoveryAlert()
         let gate = MainWindowShortcutGate(
             viewModel: nil, newSessionFlow: newSession,
-            rebirthDialog: RebirthDialog(), stateRecoveryAlert: recoveryAlert
+            rebirthDialog: RebirthDialog(), stateRecoveryAlert: recoveryAlert,
+            voiceIndexRecoveryAlert: voiceAlert
         )
 
         #expect(!gate.isAppDialogBlocking)
@@ -41,6 +43,13 @@ import Testing
         recoveryAlert.report(.backedUp(fakeSource))
         #expect(gate.isAppDialogBlocking)
         recoveryAlert.dismiss()
+        #expect(!gate.isAppDialogBlocking)
+
+        let fakeClips = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-clips", isDirectory: true)
+        voiceAlert.report(.backedUp(fakeClips.appendingPathComponent("index.json.corrupt-fake")))
+        #expect(gate.isAppDialogBlocking)
+        voiceAlert.dismiss()
         #expect(!gate.isAppDialogBlocking)
     }
 
@@ -56,7 +65,8 @@ import Testing
         let dialog = RebirthDialog()
         let gate = MainWindowShortcutGate(
             viewModel: viewModel, newSessionFlow: NewSessionFlow(),
-            rebirthDialog: dialog, stateRecoveryAlert: StateRecoveryAlert()
+            rebirthDialog: dialog, stateRecoveryAlert: StateRecoveryAlert(),
+            voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert()
         )
         #expect(!gate.isAppDialogBlocking)
 
@@ -127,7 +137,8 @@ import Testing
         let newSession = NewSessionFlow()
         let quickSearch = QuickSearchFlow()
         let gate = MainWindowShortcutGate(viewModel: viewModel, newSessionFlow: newSession,
-                                          rebirthDialog: RebirthDialog(), stateRecoveryAlert: StateRecoveryAlert())
+                                          rebirthDialog: RebirthDialog(), stateRecoveryAlert: StateRecoveryAlert(),
+                                          voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert())
         var quickCreates = 0
         let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: quickSearch) { _ in quickCreates += 1 }
 

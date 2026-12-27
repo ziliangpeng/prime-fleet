@@ -20,6 +20,32 @@ final class StateRecoveryAlert {
     }
 }
 
+/// Presents corrupt voice-clip index recoveries (issue #340). Unlike the
+/// state alert, reports are deduplicated by value: the store may report the
+/// same backup on every load while a corrupt `index.json` sits in place, so
+/// each distinct outcome is shown once — a later `.backupFailed` or a
+/// different backup path still presents, and a seen value never returns
+/// after dismissal.
+@MainActor
+@Observable
+final class VoiceIndexRecoveryAlert {
+    private(set) var recovery: VoiceClipStore.CorruptIndexRecovery?
+    /// The outcomes already presented. The store reports the same value on
+    /// every load while corruption persists, and distinct outcomes are rare,
+    /// so a value-equality list is enough.
+    private var seen: [VoiceClipStore.CorruptIndexRecovery] = []
+
+    func report(_ recovery: VoiceClipStore.CorruptIndexRecovery) {
+        guard !seen.contains(recovery) else { return }
+        seen.append(recovery)
+        self.recovery = recovery
+    }
+
+    func dismiss() {
+        recovery = nil
+    }
+}
+
 /// Owns the app-wide `FleetViewModel`, optional `--fixtures` demo server, and
 /// foreground/background notification hooks.
 @MainActor
@@ -29,10 +55,12 @@ final class AppRuntime {
     let quickSearchFlow = QuickSearchFlow()
     let rebirthDialog = RebirthDialog()
     let stateRecoveryAlert = StateRecoveryAlert()
+    let voiceIndexRecoveryAlert = VoiceIndexRecoveryAlert()
     var shortcutGate: MainWindowShortcutGate {
         MainWindowShortcutGate(
             viewModel: viewModel, newSessionFlow: newSessionFlow,
-            rebirthDialog: rebirthDialog, stateRecoveryAlert: stateRecoveryAlert
+            rebirthDialog: rebirthDialog, stateRecoveryAlert: stateRecoveryAlert,
+            voiceIndexRecoveryAlert: voiceIndexRecoveryAlert
         )
     }
     var menuActions: MainWindowMenuActions {
@@ -63,21 +91,29 @@ final class AppRuntime {
 
     static func makeStartupViewModel(
         for input: StartupInput,
-        stateRecoveryAlert: StateRecoveryAlert
+        stateRecoveryAlert: StateRecoveryAlert,
+        voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert
     ) -> FleetViewModel {
         let reportCorruption: @Sendable (StateStore.CorruptStateRecovery) -> Void = { recovery in
             Task { @MainActor in stateRecoveryAlert.report(recovery) }
         }
+        let reportCorruptIndex: @Sendable (VoiceClipStore.CorruptIndexRecovery) -> Void = { recovery in
+            Task { @MainActor in voiceIndexRecoveryAlert.report(recovery) }
+        }
         switch input {
         case .demo(let demo):
-            return demo.makeViewModel(onCorruptState: reportCorruption)
+            return demo.makeViewModel(
+                onCorruptState: reportCorruption,
+                onCorruptIndex: reportCorruptIndex
+            )
         case let .production(stateURL, agentDirectory, cliPath, userDefaults):
             return FleetViewModel.makeProduction(
                 agentDirectory: agentDirectory,
                 stateStore: StateStore(url: stateURL, onCorruptState: reportCorruption),
                 cliPath: cliPath,
                 isDemoMode: false,
-                userDefaults: userDefaults
+                userDefaults: userDefaults,
+                onCorruptIndex: reportCorruptIndex
             )
         }
     }
@@ -97,7 +133,11 @@ final class AppRuntime {
                     includeRebirthFixture: true
                 )
                 self.demoEnvironment = demo
-                self.viewModel = Self.makeStartupViewModel(for: .demo(demo), stateRecoveryAlert: stateRecoveryAlert)
+                self.viewModel = Self.makeStartupViewModel(
+                    for: .demo(demo),
+                    stateRecoveryAlert: stateRecoveryAlert,
+                    voiceIndexRecoveryAlert: voiceIndexRecoveryAlert
+                )
                 self.startupError = nil
             } catch {
                 // Never fall back to the real daemon when demo mode fails to start.
@@ -114,7 +154,8 @@ final class AppRuntime {
                     cliPath: DaemonDiscovery.cliPath,
                     userDefaults: .standard
                 ),
-                stateRecoveryAlert: stateRecoveryAlert
+                stateRecoveryAlert: stateRecoveryAlert,
+                voiceIndexRecoveryAlert: voiceIndexRecoveryAlert
             )
             self.startupError = nil
         }
@@ -254,6 +295,32 @@ struct PrimeFleetApp: App {
                         Text("A copy of the original file was saved at \(backup.path).")
                     case .backupFailed(let source):
                         Text("The original file at \(source.path) could not be backed up. Prime Fleet won’t replace it until a backup succeeds.")
+                    }
+                }
+                .alert(
+                    "Voice Clip Index Could Not Be Read",
+                    isPresented: Binding(
+                        get: { runtime.voiceIndexRecoveryAlert.recovery != nil },
+                        set: { if !$0 { runtime.voiceIndexRecoveryAlert.dismiss() } }
+                    ),
+                    presenting: runtime.voiceIndexRecoveryAlert.recovery
+                ) { _ in
+                    Button("OK", role: .cancel) {}
+                } message: { recovery in
+                    switch recovery {
+                    case .backedUp(let backup):
+                        Text(
+                            "A copy of the original file was kept at \(backup.path). "
+                                + "Saved clips are hidden until the index is repaired; "
+                                + "new recordings still save. Repair steps are in the "
+                                + "README’s deployment notes."
+                        )
+                    case .backupFailed(let source):
+                        Text(
+                            "The file at \(source.path) could not be backed up. "
+                                + "New recordings cannot be saved until it is repaired, removed, "
+                                + "or a backup succeeds. The original file was left untouched."
+                        )
                     }
                 }
                 .onAppear {
