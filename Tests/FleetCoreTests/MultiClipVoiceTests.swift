@@ -822,6 +822,39 @@ private func makeMultiClipFixture(
     #expect(stored.count == 2)
 }
 
+@Test(arguments: [false, true]) @MainActor
+func stoppingBTWRecordingAfterChangingRowsKeepsOriginalSideThread(multi: Bool) async {
+    let transcriber = QueuedVoiceTranscriber()
+    transcriber.results = [.success("A question for the original side thread.")]
+    let fixture = await makeMultiClipFixture(transcriber: transcriber)
+    defer {
+        fixture.sender.finishSideQuestions()
+        fixture.vm.stop()
+        try? FileManager.default.removeItem(at: fixture.dir)
+    }
+
+    fixture.vm.select("bot-alpha")
+    guard let alpha = fixture.vm.selectedEntry else {
+        Issue.record("Missing first test row")
+        return
+    }
+    fixture.vm.setMultiClipVoiceMode(multi)
+    fixture.vm.toggleSideQuestionMode()
+    fixture.vm.startVoiceRecording(for: alpha)
+    fixture.vm.select("bot-beta")
+    #expect(fixture.vm.selectedEntry?.key == "bot-beta")
+    #expect(fixture.vm.isRecordingSideQuestion)
+
+    fixture.vm.beginStopVoiceRecording()
+    await fixture.vm.awaitPendingVoiceTranscriptions()
+    #expect(fixture.sender.calls.isEmpty)
+    #expect(fixture.sender.sideQuestionStarts == ["A question for the original side thread."])
+    #expect(fixture.vm.sideQuestions.turns.isEmpty)
+    #expect(fixture.store.clips(forKey: "bot-alpha", sessionId: "session-alpha").isEmpty)
+    fixture.vm.select("bot-alpha")
+    #expect(fixture.vm.sideQuestions.turns.map(\.question) == ["A question for the original side thread."])
+}
+
 @Test @MainActor func multiClipSendBlockedWhileTranscribing() async {
     let gate = AsyncGate()
     let transcriber = QueuedVoiceTranscriber()

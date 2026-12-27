@@ -347,7 +347,7 @@ public final class FleetViewModel {
 
     public var isRecordingSideQuestion: Bool {
         if case .recording = voiceInputState {
-            return selectedEntry?.sessionId == voiceTarget?.sessionId && isSideQuestionModeActive
+            return isSideQuestionModeActive
         }
         return false
     }
@@ -602,7 +602,6 @@ public final class FleetViewModel {
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
     private let reconnectDelay: TimeInterval
-    private let sleep: @Sendable (TimeInterval) async throws -> Void
     @ObservationIgnored private var rootReplacementPacing = ReplacementAttachPacing()
     @ObservationIgnored private var childReplacementPacing = ReplacementAttachPacing()
     private let activityFlag = ActiveFlag(isActive: true)
@@ -809,7 +808,6 @@ public final class FleetViewModel {
         self.rosterService = rosterService
         self.attacher = attacher
         self.transcriptCache = isDemoMode ? nil : transcriptCache
-        self.sleep = sleep
         self.sender = sender
         self.turnLatencyTracer = turnLatencyTracer
         self.rpcMetrics = isDemoMode ? nil : rpcMetrics
@@ -3574,9 +3572,9 @@ public final class FleetViewModel {
         }
         voiceAudioURL = audioURL
 
-        // The destination shown when the recording ends is the destination
-        // of that recording, even if mode or selection changes during STT.
-        if selectedEntry?.sessionId == target.sessionId && isSideQuestionModeActive {
+        // Stop fixes the route from the active mode, but the thread belongs to
+        // the recording's original row, not the current selection.
+        if isSideQuestionModeActive {
             transcribingSideQuestions[LocalWorkIdentity(target), default: 0] += 1
             voiceTarget = nil
             voiceAudioURL = nil
@@ -7539,7 +7537,6 @@ public final class FleetViewModel {
         guard attachGeneration == generation, currentTarget == target,
             workerReplacementScheduledGeneration != generation else { return }
         rootAttachment = nil
-        activeHandle = nil
         provenSendCommit = nil
         refuseGuarded(.attachmentDisconnected) { $0.token.currentAttachment?.attachGeneration == generation }
         stopTracingAttachment()
@@ -7723,7 +7720,6 @@ public final class FleetViewModel {
     private func attachmentChanged() {
         provenSendCommit = nil
         refuseGuarded(.newerAttach) { $0.token.currentAttachment != nil }
-        rootFrameCoalescer = nil
         resetContinueAttachment()
         guard rebirthEnabled else { return }
         invalidateUndispatchedRebirths()

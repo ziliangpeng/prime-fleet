@@ -56,14 +56,18 @@ struct MainWindowMenuActions {
         return false
     }
 
-    func perform(_ command: Command) {
+    @discardableResult
+    func perform(_ command: Command) -> Task<Void, Never>? {
         perform(command) { shortcutGate.state }
     }
 
-    func perform(_ command: Command, state: @MainActor () -> MainWindowShortcutState) {
+    @discardableResult
+    func perform(
+        _ command: Command, state: @escaping @MainActor () -> MainWindowShortcutState
+    ) -> Task<Void, Never>? {
         // An enabled NSMenu item can dispatch its key equivalent even when
         // the event is for an attached sheet. Check again at action time.
-        guard state().allowsShortcuts else { return }
+        guard state().allowsShortcuts else { return nil }
 
         // The quick-search overlay owns the keyboard while presented, so menu
         // key equivalents and menu clicks must not run behind it. The
@@ -92,13 +96,14 @@ struct MainWindowMenuActions {
         case let .selectSidebarSlot(position): viewModel?.select(atSidebarIndex: position - 1)
         case .quoteSelection:
             if let viewModel { quoteSelection(viewModel) }
-case .toggleVoice:
-            // Captured synchronously (issue #319): the press-time facts are
-            // fixed in this same turn, so no Task and no async gap — the
-            // action-time guard above already checked shortcuts and the
-            // quick-search overlay, and nothing can open in between.
-            viewModel?.beginToggleVoiceRecording()
+        case .toggleVoice:
+            return Task {
+                // A modal or the quick-search overlay can open before this
+                // task starts.
+                guard state().allowsShortcuts, !quickSearchFlow.isPresented else { return }
+                await viewModel?.toggleVoiceRecording()
+            }
         }
-        }
+        return nil
     }
 }
