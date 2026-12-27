@@ -608,7 +608,7 @@ public struct FullSnapshotProof: Equatable, Sendable {
         let summary = snapshot["summary"] ?? .null
         guard summary["rlmDepth"] == .int(0),
             absent(summary["runtimeKind"]) || summary["runtimeKind"] == .string("top-level"),
-            ["rlmChildId", "parentActiveSessionId", "parentSessionId"].allSatisfy { absent(summary[$0]) },
+            ["rlmChildId", "parentActiveSessionId", "parentSessionId"].allSatisfy({ absent(summary[$0]) }),
             summary["workerState"] == .string("ready"),
             let workerID = summary["workerInstanceId"]?.stringValue, !workerID.isEmpty
         else { return false }
