@@ -195,6 +195,9 @@ private final class FakeSender: SessionSender, @unchecked Sendable {
     private let lock = NSLock()
     private var opens: [String] = []
     private var sends: [String] = []
+    private var sendTargets: [String] = []
+    private var sideQuestions: [String] = []
+    private var sideQuestionTargets: [String] = []
     private var openError: Error?
     private let openGate: GateSleep?
 
@@ -214,8 +217,35 @@ private final class FakeSender: SessionSender, @unchecked Sendable {
         lock.withLock { sends }
     }
 
+    func recordedSendTargets() -> [String] {
+        lock.withLock { sendTargets }
+    }
+
+    func recordedSideQuestions() -> [String] {
+        lock.withLock { sideQuestions }
+    }
+
+    func recordedSideQuestionTargets() -> [String] {
+        lock.withLock { sideQuestionTargets }
+    }
+
     func send(activeSessionId: String, message: String, mode: SendMode) async throws {
-        lock.withLock { sends.append(message) }
+        lock.withLock {
+            sends.append(message)
+            sendTargets.append(activeSessionId)
+        }
+    }
+
+    func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
+                           previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
+        lock.withLock {
+            sideQuestions.append(question)
+            sideQuestionTargets.append(activeSessionId)
+        }
+        return AsyncThrowingStream { continuation in
+            continuation.yield(.init(id: sideQuestionId, question: question, answer: "Fake answer.", status: .complete))
+            continuation.finish()
+        }
     }
 
     func openSavedSession(sessionPath: String) async throws -> String {
@@ -840,6 +870,8 @@ private struct WakeRekeyFixture {
     let time = TickSleepClock()
     let openGate = GateSleep()
     let recorder = FakeVoiceRecorder()
+    let transcriber = FakeVoiceTranscriber()
+    let attacher = FakeAttacher(snapshots: ["woken-session-1": fakeSnapshot(sessionId: "woken-session-1")])
     let sender: FakeSender
     let vm: FleetViewModel
 
@@ -860,10 +892,10 @@ private struct WakeRekeyFixture {
         vm = FleetViewModel(
             store: store,
             rosterService: RosterService(fleetFile: fleetFile, lister: lister),
-            attacher: FakeAttacher(snapshots: ["woken-session-1": fakeSnapshot(sessionId: "woken-session-1")]),
+            attacher: attacher,
             sender: sender,
             voiceRecorder: recorder,
-            voiceTranscriber: FakeVoiceTranscriber(),
+            voiceTranscriber: transcriber,
             sessionPath: { [dir] in AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path },
             now: { time.now() },
             sleep: { try await time.sleep(seconds: $0) }
@@ -954,6 +986,95 @@ private enum RenameWakeTrigger: CaseIterable {
     #expect(vm.conversation.activeSessionId == "woken-session-1")
     #expect(fixture.sender.recordedOpens() == expectedOpens)
     #expect(fixture.sender.recordedSends().isEmpty)
+}
+
+@Test(arguments: [false, true])
+@MainActor private func voiceTranscriptionFollowsBotRenameWhileWakeOpens(sideQuestion: Bool) async throws {
+    let fixture = try WakeRekeyFixture(sessions: [])
+    let stt = GateSleep()
+    defer {
+        stt.openGate()
+        fixture.stop()
+    }
+    let vm = fixture.vm
+    let old = "bot-beta"
+    let new = "bot-gamma"
+    let sessionID = "fake-session-beta"
+    let liveID = "woken-session-1"
+    let text = "Hello from a fake bot."
+    let path = AgentPaths.transcriptURL(sessionId: sessionID, agentDirectory: fixture.dir).path
+    fixture.transcriber.result = .success(text)
+    var sttReleased = false
+    fixture.transcriber.onCall = {
+        try? await stt.sleep(seconds: 0)
+        sttReleased = true
+    }
+    await vm.refreshNow()
+    vm.select(old)
+    try #require(vm.selectedEntry?.isOnline == false)
+    if sideQuestion { vm.toggleSideQuestionMode() }
+    await vm.toggleVoiceRecording()
+    try #require(await waitUntil { fixture.sender.recordedOpens() == [path] })
+    await vm.toggleVoiceRecording()
+    try #require(await waitUntil { fixture.transcriber.calls.count == 1 })
+    let recordedAudio = try #require(fixture.recorder.recordedFiles.last)
+
+    await fixture.renameBot()
+    try #require(vm.selectedKey == new)
+    try #require(vm.isWaking(new) && !vm.isWaking(old))
+    if !sideQuestion { try #require(vm.voiceClipsByKey[new]?.first?.isTranscribing == true) }
+    stt.openGate()
+    try #require(await waitUntil { sttReleased })
+
+    // The original open is still held. A stale lookup completes early
+    // instead of waiting, either failing the clip or deleting the BTW WAV.
+    let endedEarly = await waitUntil(timeout: 0.15) {
+        if sideQuestion { return !FileManager.default.fileExists(atPath: recordedAudio.path) }
+        return vm.voiceClipsByKey[new]?.first?.isTranscribing == false
+    }
+    #expect(!endedEarly)
+    #expect(fixture.sender.recordedOpens() == [path])
+    #expect(fixture.attacher.recordedAttachedIds().isEmpty)
+    #expect(fixture.sender.recordedSends().isEmpty)
+    #expect(fixture.sender.recordedSideQuestions().isEmpty)
+
+    // The daemon list can report the worker before the pending open reply.
+    // The roster attaches it under the new name; the clip still waits.
+    fixture.lister.setSessions([
+        DaemonSessionInfo(activeSessionId: liveID, sessionId: sessionID, hasLiveWorker: true),
+    ])
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached })
+    #expect(vm.isWaking(new))
+    #expect(fixture.sender.recordedSends().isEmpty)
+    #expect(fixture.sender.recordedSideQuestions().isEmpty)
+    fixture.openGate.openGate()
+    await vm.awaitPendingVoiceTranscriptions()
+
+    #expect(vm.selectedKey == new)
+    #expect(!vm.isWaking(new))
+    #expect(fixture.sender.recordedOpens() == [path])
+    #expect(fixture.attacher.recordedAttachedIds() == [liveID])
+    #expect(vm.voiceInputError == nil)
+    if sideQuestion {
+        #expect(fixture.sender.recordedSends().isEmpty)
+        #expect(fixture.sender.recordedSideQuestions() == [text])
+        #expect(fixture.sender.recordedSideQuestionTargets() == [liveID])
+        #expect(await waitUntil { vm.sideQuestions.turns.last?.status == .complete })
+        #expect(vm.sideQuestions.turns.map(\.question) == [text])
+        #expect(!FileManager.default.fileExists(atPath: recordedAudio.path))
+        #expect(vm.voiceClipsByKey[new]?.isEmpty == true)
+    } else {
+        #expect(fixture.sender.recordedSideQuestions().isEmpty)
+        #expect(fixture.sender.recordedSends() == [text])
+        #expect(fixture.sender.recordedSendTargets() == [liveID])
+        #expect(vm.state.listState(.bots).lastSentAt[new] != nil)
+        #expect(vm.state.listState(.bots).lastSentAt[old] == nil)
+        let clip = try #require(vm.voiceClipStore.clips(forKey: new, sessionId: sessionID).first)
+        #expect(clip.deliveryState == .sent)
+        #expect(clip.transcriptionError == nil)
+        #expect(FileManager.default.fileExists(atPath: clip.audioURL.path))
+    }
 }
 
 @Test(arguments: [false, true])
