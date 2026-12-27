@@ -17,12 +17,10 @@ struct MainWindowShortcutGate {
     let viewModel: FleetViewModel?
     let newSessionFlow: NewSessionFlow
     let rebirthDialog: RebirthDialog
-    let stateRecoveryAlert: StateRecoveryAlert
-    let voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert
+    let recoveryAlerts: RecoveryAlerts
 
     var isAppDialogBlocking: Bool {
-        rebirthDialog.blocksMainWindow || newSessionFlow.isPresented || stateRecoveryAlert.recovery != nil
-            || voiceIndexRecoveryAlert.recovery != nil
+        rebirthDialog.blocksMainWindow || newSessionFlow.isPresented || recoveryAlerts.isBlocking
             || viewModel?.pendingRetireBot != nil || viewModel?.pendingModelSwitch != nil
     }
 

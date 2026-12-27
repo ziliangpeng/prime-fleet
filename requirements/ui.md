@@ -30,6 +30,9 @@ UI components. Component-specific layout, states, and keys live in the `ui/` pag
   registry or per-skin behaviour is required. The shell presents the
   [state recovery alert](system/persistence.md#3-states-and-transitions) and the
   [voice clip index recovery alert](system/voice.md#5-edge-cases-and-invariants).
+  The shell shows one recovery alert at a time, in report order, and waits for any open sheet
+  to close first. Each notice stays queued until it is dismissed, and main-window shortcuts stay
+  blocked until none remain.
 
 ## Component map
 
