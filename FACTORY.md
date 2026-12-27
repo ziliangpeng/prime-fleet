@@ -207,7 +207,7 @@ Keep one rule in one home and link rather than restating it. Split mixed rules i
 principle and the project value. Turn repeated operational lessons into small proposals for the
 file that owns the rule; do not create a second rules file.
 
-**HARD: Every edit to `AGENTS.md`, `FACTORY.md` or `CLAUDE.md` needs the repository owner's explicit
+**HARD: Every edit to `AGENTS.md` or `FACTORY.md` needs the repository owner's explicit
 approval before it merges.** Propose the exact text as a PR diff and leave it unmerged until the owner
 approves that text. Until then, the rules on `main` apply. If the text changes after approval, ask
 again. Never edit these files directly on `main`.
