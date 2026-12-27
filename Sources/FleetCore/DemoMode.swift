@@ -147,6 +147,11 @@ public final class DemoDaemonServer: @unchecked Sendable {
     }
     private var runs: [String: DemoSideRun] = [:]
     private var sideQuestionWrites: [String: [(status: String, answer: String)]] = [:]
+    // Test latch (#523): runs whose frames are parked at start time instead
+    // of armed as timers, plus the parked frames. Only mutated on
+    // sideQuestionQueue, like every other run state above.
+    private var heldFrameRuns: Set<String> = []
+    private var heldFrames: [(runId: String, token: UUID, answer: String, status: String)] = []
     private var attachCursors: [ResumeCursor?] = []
     private var sends: [RecordedSend] = []
     private var creates: [String] = []
@@ -349,6 +354,42 @@ public final class DemoDaemonServer: @unchecked Sendable {
 
     func connectedClientFDs() -> Set<Int32> {
         sideQuestionQueue.sync { Set(connections.values) }
+    }
+
+    /// Test latch (#523): park `runId`'s side-question frames at start time
+    /// instead of arming the fixed 0.4/0.8/1.6 s write timers. Arm before the
+    /// run starts; a held run then has no timers, and the test fires or
+    /// releases frames on demand. Hosted scheduling starvation could
+    /// otherwise let a scheduled frame win the race against a test's request.
+    func holdSideQuestionFrames(runId: String) {
+        sideQuestionQueue.sync { _ = heldFrameRuns.insert(runId) }
+    }
+
+    /// Fire the earliest held frame of `runId` now, synchronously on the
+    /// write queue. Returns the frame the test asked to fire, or nil when
+    /// none is held. The return value does not prove a write happened: the
+    /// run, terminal and connection guards may still suppress it.
+    @discardableResult
+    func fireHeldSideQuestionFrame(runId: String) -> (status: String, answer: String)? {
+        sideQuestionQueue.sync {
+            guard let index = heldFrames.firstIndex(where: { $0.runId == runId }) else { return nil }
+            let frame = heldFrames.remove(at: index)
+            writeSideQuestionEvent(runId: frame.runId, token: frame.token, answer: frame.answer, status: frame.status)
+            return (frame.status, frame.answer)
+        }
+    }
+
+    /// Fire every held frame of `runId` now. The normal run, terminal and
+    /// connection guards decide which writes actually happen, so a test can
+    /// prove that no held frame survives an abort or a disconnect.
+    func releaseHeldSideQuestionFrames(runId: String) {
+        sideQuestionQueue.sync {
+            let frames = heldFrames.filter { $0.runId == runId }
+            heldFrames.removeAll { $0.runId == runId }
+            for frame in frames {
+                writeSideQuestionEvent(runId: frame.runId, token: frame.token, answer: frame.answer, status: frame.status)
+            }
+        }
     }
 
     public func recordedAttachCursors() -> [ResumeCursor?] {
@@ -1323,10 +1364,19 @@ public final class DemoDaemonServer: @unchecked Sendable {
             (0.8, "running", "Ask @bot-alpha about the fake table.\n\nThen ping"),
             (1.6, "complete", finalAnswer),
         ]
-        let start = DispatchTime.now()
-        for (delay, status, answer) in frames {
-            sideQuestionQueue.asyncAfter(deadline: start + delay) { [weak self] in
-                self?.writeSideQuestionEvent(runId: runId, token: token, answer: answer, status: status)
+        if heldFrameRuns.contains(runId) {
+            // Held runs park every frame at start time (#523): no timer can
+            // fire while a test drives the run, so a request never races the
+            // fixed schedule under scheduling starvation.
+            for (_, status, answer) in frames {
+                heldFrames.append((runId, token, answer, status))
+            }
+        } else {
+            let start = DispatchTime.now()
+            for (delay, status, answer) in frames {
+                sideQuestionQueue.asyncAfter(deadline: start + delay) { [weak self] in
+                    self?.writeSideQuestionEvent(runId: runId, token: token, answer: answer, status: status)
+                }
             }
         }
     }
