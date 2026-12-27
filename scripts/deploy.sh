@@ -16,11 +16,12 @@
 # running. Typed composer drafts are memory-only and lost on every swap; deploy
 # says so and requires --yes or an interactive y/N first. Data backups never
 # abort the deploy: a failed copy or a failed clip-index lookup is a warning.
-# Once the polite quit succeeds, an exit trap guards the rest of the run: any
-# failure — a failed swap or relaunch, or an rm/mv that set -e turns into an
-# abort — restores the previous bundle when the install path is empty and
-# restarts the app when it was running before the quit (a stopped app is worse
-# than an old app), without masking the original error.
+# Before asking the app to quit, arm an exit trap for command failures and
+# INT, TERM, or HUP. During the swap it restores the previous bundle when the
+# install path is empty or contains a failed install. It restarts the app if
+# it was running before the quit, without masking the original error.
+# Bash cannot catch an inherited ignored SIGINT; run in the foreground for
+# Ctrl-C recovery (not as a background job of a non-job-control shell).
 #
 # Backups (each deploy replaces the previous deploy's backups):
 #   ~/Applications/PrimeFleet.app            -> ~/Applications/PrimeFleet.app.bak
@@ -56,6 +57,9 @@ STATE="${PRIME_FLEET_STATE:-$HOME/Library/Application Support/PrimeFleet/state.j
 OPEN_CMD="${PRIMEFLEET_DEPLOY_OPEN:-open}"
 QUIT_CMD="${PRIMEFLEET_DEPLOY_QUIT:-}"
 APP_WAS_RUNNING=0
+BUNDLE_CHANGE_STARTED=0
+# Set while copying the new bundle or discarding a failed installation.
+INSTALL_DISCARD_ON_ABORT=0
 
 INSTALLED="$DEST/PrimeFleet.app"
 BAK="$DEST/PrimeFleet.app.bak"
@@ -66,6 +70,8 @@ ROLLBACK_STAGING_LIVE=0
 EXE="$INSTALLED/Contents/MacOS/PrimeFleet"
 QUIT_TIMEOUT=30
 LAUNCH_TIMEOUT=20
+LAUNCH_SETTLE_POLLS=4
+LAUNCH_SETTLE_INTERVAL=0.25
 
 MODE=deploy
 ASSUME_YES=0
@@ -107,20 +113,18 @@ escape_regex() {
     printf '%s' "$1" | sed -e 's/[][\.*^$(){}|+?]/\\&/g'
 }
 
-# PIDs whose command line contains the exact executable path as a whole word
-# (the running app itself, or a test stand-in). Anything merely mentioning the
-# path (an editor, a tail) is filtered out by the whole-word check.
+# Match the executable at the start of the command line (after /bin/bash for
+# a script stand-in). Match the full path literally, including spaces, with a
+# boundary after it. Editors and other commands with the path as an argument
+# are not the app.
 app_pids() {
-    local exe="$1" pid cmdline token
+    local exe="$1" pid cmdline
     local -a matched=()
     for pid in $(pgrep -f "$(escape_regex "$exe")" 2>/dev/null || true); do
-        cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-        for token in $cmdline; do
-            if [[ "$token" == "$exe" ]]; then
-                matched+=("$pid")
-                break
-            fi
-        done
+        cmdline="$(ps -p "$pid" -ww -o command= 2>/dev/null || true)"
+        case "$cmdline" in
+            "$exe"|"$exe "*|"/bin/bash $exe"|"/bin/bash $exe "*) matched+=("$pid") ;;
+        esac
     done
     if (( ${#matched[@]} )); then
         printf '%s\n' "${matched[@]}"
@@ -173,27 +177,33 @@ PY
 }
 
 check_recording() {
-    local pids pid hit
+    local pids pid files hit failed=0
     pids="$(app_pids "$EXE")"
     if [[ -z "$pids" ]]; then
         echo "PrimeFleet is not running; recording check skipped."
     else
         for pid in $pids; do
-            hit="$(lsof -p "$pid" -Fn 2>/dev/null | grep -E '^n.*primefleet-voice-.*\.wav$' || true)"
+            if ! files="$(lsof -p "$pid" -Fn 2>/dev/null)"; then
+                echo "Warning: recording check failed (lsof for PrimeFleet pid $pid); a recording may be active." >&2
+                failed=1
+            fi
+            hit="$(printf '%s\n' "$files" | grep -E '^n.*primefleet-voice-.*\.wav$' || true)"
             if [[ -n "$hit" ]]; then
                 echo "Refusing to deploy: active voice recording (open file in the running app, pid $pid):" >&2
                 echo "$hit" >&2
                 die "stop the recording and run deploy again"
             fi
         done
-        echo "No active voice recording in the running app."
+        if (( ! failed )); then
+            echo "No active voice recording in the running app."
+        fi
     fi
     # Secondary signal only: a leftover in-progress capture from a crashed app
     # must never block a deploy on its own.
     local marker
     for marker in "${TMPDIR:-/tmp}"/primefleet-voice-float-*.wav; do
         [[ -e "$marker" ]] || continue
-        echo "Note: leftover $marker in \$TMPDIR with no open file in the app; continuing."
+        echo "Note: leftover $marker in \$TMPDIR is not proof of an active recording; continuing."
     done
 }
 
@@ -318,25 +328,32 @@ verify_installed_bundle() {
     return 0
 }
 
-# A stopped app is worse than an old app. Once the polite quit succeeds the
-# machine is mid-change for the rest of the run, so ONE exit trap — armed
-# right after the quit (deploy and rollback flows), cleared on the success
-# path — recovers every nonzero exit, including the rm/mv failures that set -e
-# would otherwise turn into aborts with the app left stopped. It restores the
-# previous bundle when the install path is empty (from the rollback staging
-# dir while that flow is live, else from $BAK), restarts the app when it was
-# running before the quit and no process is at the executable path now,
-# reports what it did, and never masks the original error or the exit code.
-# The automatic rollback after a failed launch restores and relaunches by
-# itself; the trap composes with it (no double restore: the install path is
-# nonempty by then; no double relaunch: a process is already at the path) and
-# may retry a relaunch that path already failed — intentional, for a stopped
-# app is worse than an old app.
+# Armed before the polite quit and cleared on success, the EXIT trap handles
+# command failures (including rm/mv errors under set -e) and interruptions from
+# INT, TERM, or HUP. It removes a failed install and restores an empty install
+# path, but leaves an intact, verified bundle alone. The trap can retry the
+# automatic rollback's relaunch if the previous app did not start. Recovery
+# keeps the original error and exit code.
 abort_trap() {
     local status=$? source
     (( status != 0 )) || exit 0
+    set +e
+    trap '' PIPE
+    # Flush any buffered text from the closed terminal or pipe. Use /bin/echo
+    # below because failed Bash 3.2 builtin writes can leak buffered text into
+    # command substitutions such as the app_pids check.
+    echo >/dev/null
     trap - EXIT
-    if [[ ! -e "$INSTALLED" ]]; then
+    # Ignore repeat signals in the recovery moves and removals, including in
+    # their child processes when the terminal signals the whole group.
+    trap '' INT TERM HUP
+    if [[ "$INSTALL_DISCARD_ON_ABORT" == 1 && -e "$INSTALLED" ]]; then
+        if ! rm -rf "$INSTALLED"; then
+            /bin/echo "Warning: could not remove the failed installation at $INSTALLED; it was not restarted." >&2
+            exit "$status"
+        fi
+    fi
+    if [[ "$BUNDLE_CHANGE_STARTED" == 1 && ! -e "$INSTALLED" ]]; then
         source=""
         if [[ "$ROLLBACK_STAGING_LIVE" == 1 && -e "$STAGING" ]]; then
             source="$STAGING"
@@ -345,74 +362,83 @@ abort_trap() {
         fi
         if [[ -n "$source" ]]; then
             if mv "$source" "$INSTALLED" 2>/dev/null; then
-                echo "Abort recovery: restored the bundle from $source to $INSTALLED." >&2
+                /bin/echo "Abort recovery: previous bundle restored from $source to $INSTALLED." >&2
             else
-                echo "Warning: could not restore the bundle to $INSTALLED; it is still at $source." >&2
+                /bin/echo "Warning: could not restore the bundle to $INSTALLED; it is still at $source." >&2
             fi
         else
-            echo "Warning: $INSTALLED is missing and there is no bundle to restore it from." >&2
+            /bin/echo "Warning: $INSTALLED is missing and there is no bundle to restore it from." >&2
         fi
     fi
-    if [[ "$APP_WAS_RUNNING" == 1 && -z "$(app_pids "$EXE")" ]]; then
-        if "$OPEN_CMD" "$INSTALLED" >/dev/null 2>&1; then
-            echo "Restarted the app from the installed bundle: $INSTALLED" >&2
+    # Do not pass ignored signal dispositions on to the restarted app.
+    trap ':' INT TERM HUP PIPE
+    if [[ "$APP_WAS_RUNNING" == 1 && -e "$INSTALLED" && -z "$(app_pids "$EXE")" ]]; then
+        if relaunch_and_verify ""; then
+            /bin/echo "Restarted the app from the installed bundle: $INSTALLED" >&2
         else
-            echo "Warning: could not restart the app from $INSTALLED; start it manually." >&2
+            /bin/echo "Warning: could not restart the app from $INSTALLED or it did not stay running; start it manually." >&2
         fi
     fi
     exit "$status"
 }
 arm_abort_trap() {
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
     trap abort_trap EXIT
 }
 disarm_abort_trap() {
-    trap - EXIT
-}
-
-# The abort trap (armed after the polite quit) restarts the app once this
-# restore finishes; the messages compose into one recovery story.
-swap_move_back() {
-    echo "Deploy failed: $1; restoring the previous bundle." >&2
-    rm -rf "$INSTALLED"
-    if [[ -e "$BAK" ]]; then
-        if mv "$BAK" "$INSTALLED"; then
-            die "previous bundle restored at $INSTALLED"
-        fi
-        die "could not move the previous bundle back; it is still at $BAK, and the failed copy was removed from $INSTALLED"
-    fi
-    die "no previous bundle to restore; the failed copy was removed from $INSTALLED"
+    trap - EXIT INT TERM HUP
 }
 
 swap_bundles() {
     rm -rf "$BAK"
+    # The prior backup is not a recovery source for this swap.
+    BUNDLE_CHANGE_STARTED=1
     if [[ -e "$INSTALLED" ]]; then
         mv "$INSTALLED" "$BAK"
         echo "Moved the previous bundle aside: $BAK"
     fi
+    INSTALL_DISCARD_ON_ABORT=1
     if ! cp -R "$NEW_APP" "$INSTALLED"; then
-        swap_move_back "copying the new bundle failed"
+        die "copying the new bundle failed"
     fi
     if ! verify_installed_bundle; then
-        swap_move_back "the copied bundle failed verification"
+        die "the copied bundle failed verification"
     fi
+    INSTALL_DISCARD_ON_ABORT=0
     echo "Swapped: $INSTALLED"
 }
 
-# Relaunch and confirm the app is running (and, when given a stamp, that the
-# installed bundle carries it).
-relaunch_and_verify() {
-    local expected_commit="$1" waited commit
-    if ! "$OPEN_CMD" "$INSTALLED" >/dev/null 2>&1; then
-        return 1
-    fi
-    waited=0
-    while [[ -z "$(app_pids "$EXE")" ]]; do
+# Give the app time to start, then require at least one observed PID to remain
+# at the executable path through the settle window.
+wait_for_running_app() {
+    local waited=0 sample pids current survivors pid
+    while pids="$(app_pids "$EXE")"; [[ -z "$pids" ]]; do
         if (( waited >= LAUNCH_TIMEOUT )); then
             return 1
         fi
         sleep 1
         waited=$((waited + 1))
     done
+    for (( sample=0; sample<LAUNCH_SETTLE_POLLS; sample++ )); do
+        sleep "$LAUNCH_SETTLE_INTERVAL"
+        current="$(app_pids "$EXE")"
+        survivors=""
+        for pid in $pids; do
+            if [[ $'\n'"$current"$'\n' == *$'\n'"$pid"$'\n'* ]]; then
+                survivors+="$pid "
+            fi
+        done
+        [[ -n "$survivors" ]] || return 1
+        pids="$survivors"
+    done
+}
+
+relaunch_and_verify() {
+    local expected_commit="$1" commit
+    "$OPEN_CMD" "$INSTALLED" >/dev/null 2>&1 || return 1
+    wait_for_running_app || return 1
     if [[ -n "$expected_commit" ]]; then
         commit="$(plist_value PrimeFleetBuildCommit "$INSTALLED/Contents/Info.plist")"
         [[ "$commit" == "$expected_commit" ]] || return 1
@@ -424,11 +450,12 @@ relaunch_and_verify() {
 # failed relaunch restores and relaunches the previous bundle by itself.
 auto_rollback_after_failed_launch() {
     echo "Relaunch verification failed; rolling back automatically." >&2
+    INSTALL_DISCARD_ON_ABORT=1
+    rm -rf "$INSTALLED"
+    INSTALL_DISCARD_ON_ABORT=0
     if [[ ! -e "$BAK" ]]; then
-        rm -rf "$INSTALLED"
         die "no previous bundle to roll back to; the failed bundle was removed from $INSTALLED"
     fi
-    rm -rf "$INSTALLED"
     mv "$BAK" "$INSTALLED"
     if relaunch_and_verify ""; then
         die "rolled back to the previous bundle and relaunched it: $INSTALLED. Run scripts/deploy.sh --rollback if anything else is left over."
@@ -458,8 +485,9 @@ do_deploy() {
     check_recording
     compare_designated_requirements
     confirm_draft_loss
-    polite_quit
+    check_recording
     arm_abort_trap
+    polite_quit
     backup_data_files
     swap_bundles
     if ! relaunch_and_verify "$STAMP_COMMIT"; then
@@ -524,12 +552,14 @@ do_rollback() {
 
     check_recording
     confirm_draft_loss
-    polite_quit
+    check_recording
     arm_abort_trap
-    ROLLBACK_STAGING_LIVE=1
+    polite_quit
 
+    BUNDLE_CHANGE_STARTED=1
     rm -rf "$STAGING"
     if [[ -e "$INSTALLED" ]]; then
+        ROLLBACK_STAGING_LIVE=1
         mv "$INSTALLED" "$STAGING"
     fi
     if ! mv "$BAK" "$INSTALLED"; then

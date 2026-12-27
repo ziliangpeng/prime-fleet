@@ -62,14 +62,21 @@ the deploy continues with the default directory.
 
 ## 3. States and transitions
 
-Deploy runs these phases in order; every abort before the polite quit leaves the machine unchanged
-and the app running. An exit trap armed right after the polite quit and cleared on the success path
-covers every later failure — a failed swap, post-copy verification, or relaunch, a failed
-data-backup lookup, or any intermediate move or removal that fails: the previous bundle is restored
-when the install path is empty (from the rollback staging directory while the rollback flow is
-live, else from `PrimeFleet.app.bak`), and the app is restarted when it was running before the quit
-and no process is at the executable path. The recovery reports what it did, keeps the original
-error visible, and preserves the nonzero exit code:
+Deploy runs these phases in order. Every abort before the polite quit leaves the machine unchanged
+and the app running. The recovery trap is armed before the polite quit and cleared on success. It
+handles command failures that abort the script and interruptions by INT, TERM, or HUP. Bash cannot
+catch INT if it inherited an ignored INT disposition; run in the foreground for Ctrl-C recovery.
+
+Once bundle changes start, the trap removes an unverified copy or a failed bundle left behind
+during automatic rollback, then restores the previous bundle when the install path is empty.
+While a deploy is removing the prior backup, that backup is not a source for recovery. The trap
+leaves an intact, verified bundle in place unless automatic rollback has begun discarding it.
+
+If the app was running before the quit and is no longer running, the trap attempts to restart it,
+even if the terminal or output pipe closed. An interruption after the quit request but before the
+app exits can leave the app stopped: the trap sees it still running and does not restart it. The
+bundle is unchanged in this case. Recovery reports what it did when output is available and
+preserves the original error and nonzero exit code.
 
 | Phase | Aborts when |
 |---|---|
@@ -78,14 +85,25 @@ error visible, and preserves the nonzero exit code:
 | Recording check | The running app holds an open `primefleet-voice-*.wav` file |
 | Designated-requirement comparison | The signing identity changed (see below for the both-ad-hoc exception); the comparison only reads the two bundles |
 | Confirmation | No `--yes` and no interactive terminal, or the user declines |
+| Recording recheck | Same as the first check; catches a recording started during confirmation |
 | Polite quit | The app does not exit within 30 s (the app is left running) |
 | Data backups | Never aborts: a missing state file or clip index is skipped with a note, a failed copy or clip-index lookup is a warning and the deploy continues |
 | Swap | The copy fails or the copied bundle fails verification → the previous bundle is moved back, the app is restarted when it was running, and the deploy exits nonzero |
-| Relaunch and verify | The app is not running or the installed stamp differs → automatic rollback: the previous bundle returns and is relaunched |
+| Relaunch and verify | The app does not start or stay running, or the installed stamp differs → automatic rollback: the previous bundle returns and is relaunched |
 
-Rollback runs: recording check → confirmation → polite quit → move the current bundle to a staging
-name → move `PrimeFleet.app.bak` into place (on failure the staged bundle returns and the app is
-restarted when it was running) → relaunch and verify the backup's stamp. A missing backup exits
+Process detection matches the installed executable path, including paths with spaces. If `lsof`
+fails, the script names the failed recording check in a warning and continues unless it found an
+open recording file.
+
+After `open` succeeds, both relaunch verification and abort recovery check that a process at the
+installed executable path stays up through a short settle period. Abort recovery warns instead
+of reporting a restart if the process does not stay up.
+
+Rollback uses the same recording checks around confirmation and quits politely. It moves the
+current bundle to a staging name, moves `PrimeFleet.app.bak` into place, then relaunches and verifies
+the backup's stamp. If the backup move fails, the staged bundle is moved back; if that move fails,
+the recovery trap retries from the active staging directory. When there is no active staged
+bundle, the trap restores an empty install path from `PrimeFleet.app.bak`. A missing backup exits
 nonzero before anything changes.
 
 ## 4. Interactions and contracts
@@ -96,7 +114,8 @@ nonzero before anything changes.
   recorder processes: find the app's PID(s) by exact executable path, then list its open files and
   abort when one matches `primefleet-voice-` + `.wav` (the in-progress capture and the post-stop
   normalized temp file while it is still open).
-- When the app is not running, the check is skipped.
+- When the app is not running, the check is skipped. See [states and transitions](#3-states-and-transitions)
+  for the recheck and `lsof` failure handling.
 - `primefleet-voice-float-*.wav` files in `$TMPDIR` are a logged secondary signal only, never an
   abort condition by themselves: a stale temp file from a crashed app must not block every deploy.
 
@@ -129,9 +148,10 @@ unchanged and the app still running:
   designated requirement unchanged, and the installed stamp equal to the built stamp). On any
   failure the partial copy is removed, the backup moves back, and the restored app is restarted
   when it was running before the quit.
-- After the swap the app is relaunched and must be running within 20 s with the built stamp. On
-  failure the previous bundle is restored and relaunched automatically: the daily swap runs
-  unattended, and a stopped app is worse than an old app.
+- After the swap the app is relaunched. Its process must appear within about 20 s and then stay up
+  as described in [states and transitions](#3-states-and-transitions). The installed stamp must
+  match the built stamp. On failure, the previous bundle is restored and relaunched automatically:
+  the daily swap runs unattended, and a stopped app is worse than an old app.
 
 ### Status
 

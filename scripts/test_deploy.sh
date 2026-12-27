@@ -94,8 +94,8 @@ plutil_retry() { # plutil args...
 # up per-test (kill_installed) and by the harness trap. plutil and codesign
 # can fail transiently under heavy load, so both are retried, and the
 # fixture verifies its own stamp before any test can act on it.
-make_fake_app() { # dir commit [secs] [dirty]
-    local dir="$1" commit="$2" secs="${3:-300}" dirty="${4:-}"
+make_fake_app() { # dir commit [secs] [dirty] [single-process]
+    local dir="$1" commit="$2" secs="${3:-300}" dirty="${4:-}" mode="${5:-}"
     mkdir -p "$dir/Contents/MacOS" "$dir/Contents/Resources"
     cat > "$dir/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -106,7 +106,11 @@ make_fake_app() { # dir commit [secs] [dirty]
 <key>CFBundleName</key><string>PrimeFleetDeployTest</string>
 </dict></plist>
 EOF
-    printf '#!/bin/bash\nsleep %s\n' "$secs" > "$dir/Contents/MacOS/PrimeFleet"
+    if [[ "$mode" == single-process ]]; then
+        printf '#!/bin/bash\nexec -a "$0" /bin/sleep %s\n' "$secs" > "$dir/Contents/MacOS/PrimeFleet"
+    else
+        printf '#!/bin/bash\nsleep %s\n' "$secs" > "$dir/Contents/MacOS/PrimeFleet"
+    fi
     chmod +x "$dir/Contents/MacOS/PrimeFleet"
     plutil_retry -insert PrimeFleetBuildCommit -string "$commit" "$dir/Contents/Info.plist"
     if [[ -n "$dirty" ]]; then
@@ -213,10 +217,18 @@ D_TMP="$SANDBOX/tmp"
 D_OPEN="$SANDBOX/fake-open"
 D_QUIT="$SANDBOX/fake-quit"
 D_PATH_PREPEND=""
+D_RECORD_AT_PROMPT=""
+D_CLOSE_PTY=0
 OUT=""
 RC=0
 run_deploy() { # args...
     mkdir -p "$D_TMP"
+    local -a runner=(bash "$DEPLOY")
+    if [[ -n "$D_RECORD_AT_PROMPT" ]]; then
+        runner=(python3 "$SANDBOX/record-at-prompt.py" "$D_RECORD_AT_PROMPT" "${runner[@]}")
+    elif [[ "$D_CLOSE_PTY" == 1 ]]; then
+        runner=(python3 "$SANDBOX/close-copy-pty.py" "${runner[@]}")
+    fi
     set +e
     OUT="$(env \
         PRIMEFLEET_DEPLOY_SKIP_BUILD=1 \
@@ -228,7 +240,7 @@ run_deploy() { # args...
         PRIMEFLEET_DEPLOY_QUIT="$D_QUIT" \
         TMPDIR="$D_TMP" \
         PATH="${D_PATH_PREPEND:+$D_PATH_PREPEND:}$PATH" \
-        bash "$DEPLOY" "$@" < /dev/null 2>&1)"
+        "${runner[@]}" "$@" < /dev/null 2>&1)"
     RC=$?
     set -e
 }
@@ -566,6 +578,59 @@ fi
 kill "$DUMMY" 2>/dev/null || true
 kill_installed
 
+# 5e: exact process matching works when the installed executable path has
+# a space. The stale-file heuristic cannot cause this refusal (not in TMPDIR).
+D_DEST="$SANDBOX/g5e/test apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A" 300 "" single-process
+D_APP="$SANDBOX/g5e/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C" 300 "" single-process
+D_STATE="$SANDBOX/g5e/state/state.json"
+D_TMP="$SANDBOX/g5e/tmp"
+VOICE="$SANDBOX/g5e/primefleet-voice-space.wav"
+touch "$VOICE"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" 3<"$VOICE" &
+DUMMY=$!
+sleep 0.5
+run_deploy --yes
+assert_eq "space in install path: active recording aborts" 1 "$RC"
+assert_contains "space in install path: names voice file" "$OUT" "$VOICE"
+assert_eq "space in install path: old bundle unchanged" "$A" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+kill "$DUMMY" 2>/dev/null || true
+
+# A command that merely has the executable path as an argument is not the
+# app, even if it has a recording open. Confirm with the same spaced path.
+tail -f "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" 3<"$VOICE" >/dev/null &
+DUMMY=$!
+sleep 0.5
+run_deploy --yes
+assert_eq "path as argument: deploy continues" 0 "$RC"
+assert_contains "path as argument: recording check skipped" "$OUT" "recording check skipped"
+assert_absent "path as argument: app not asked to quit" "$(quit_log)" "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 5f: a failed lsof is visible and does not masquerade as a completed check.
+mkdir -p "$SANDBOX/nolsof"
+printf '#!/bin/bash\nexit 1\n' > "$SANDBOX/nolsof/lsof"
+chmod +x "$SANDBOX/nolsof/lsof"
+D_DEST="$SANDBOX/g5f/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A" 300 "" single-process
+D_APP="$SANDBOX/g5f/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C" 300 "" single-process
+D_STATE="$SANDBOX/g5f/state/state.json"
+D_TMP="$SANDBOX/g5f/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+D_PATH_PREPEND="$SANDBOX/nolsof"
+run_deploy --yes
+D_PATH_PREPEND=""
+assert_eq "failed lsof: deploy continues" 0 "$RC"
+assert_contains "failed lsof: warns about recording check" "$OUT" "Warning: recording check failed (lsof"
+assert_absent "failed lsof: does not claim recording check passed" "$OUT" "No active voice recording"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
 # --- group 6: draft confirmation -------------------------------------------------
 
 echo "group 6: draft confirmation"
@@ -580,6 +645,89 @@ assert_contains "no --yes, no TTY: draft warning shown" "$OUT" "drafts are memor
 assert_contains "no --yes, no TTY: aborts" "$OUT" "aborting before any change"
 assert_missing "no --yes, no TTY: nothing installed" "$D_DEST/PrimeFleet.app"
 assert_missing "no --yes, no TTY: no backup" "$D_DEST/PrimeFleet.app.bak"
+
+# Exercise the real interactive confirmation using a pseudo-terminal. The
+# same stand-in is idle for the first check, then opens the voice file while
+# deploy waits for a reply. Its acknowledgement makes the race deterministic.
+cat > "$SANDBOX/record-at-prompt.py" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+
+voice_file, *command = sys.argv[1:]
+exe = os.path.join(os.environ["PRIMEFLEET_DEPLOY_DEST"], "PrimeFleet.app/Contents/MacOS/PrimeFleet")
+
+
+def read_through(pipe, token):
+    output = b""
+    deadline = time.monotonic() + 30
+    while token not in output:
+        if not select.select([pipe], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise RuntimeError(f"timed out waiting for {token!r} after {output!r}")
+        chunk = os.read(pipe.fileno(), 4096)
+        if not chunk:
+            raise RuntimeError(f"process exited before {token!r}: {output!r}")
+        output += chunk
+    return output
+
+
+with subprocess.Popen([exe, voice_file], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as recorder:
+    master, slave = pty.openpty()
+    try:
+        read_through(recorder.stdout, b"idle\n")
+        with subprocess.Popen(command, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as deploy:
+            try:
+                before = read_through(deploy.stdout, b"Continue with the swap? [y/N]")
+                recorder.stdin.write(b"record\n")
+                recorder.stdin.flush()
+                read_through(recorder.stdout, b"recording\n")
+                os.write(master, b"y\n")
+                after, _ = deploy.communicate(timeout=30)
+                sys.stdout.buffer.write(before + after)
+                status = deploy.returncode
+            finally:
+                if deploy.poll() is None:
+                    deploy.terminate()
+    finally:
+        os.close(master)
+        os.close(slave)
+        recorder.stdin.close()
+sys.exit(status)
+PY
+D_DEST="$SANDBOX/g6b/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A"
+cat > "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" <<'SH'
+#!/bin/bash
+printf 'idle\n'
+read -r trigger || exit 0
+exec 3<"$1"
+printf 'recording\n'
+read -r trigger
+SH
+codesign --force --sign - "$D_DEST/PrimeFleet.app" >/dev/null 2>&1
+make_fake_app "$D_DEST/PrimeFleet.app.bak" "$C"
+D_APP="$SANDBOX/g6b/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g6b/state/state.json"
+D_TMP="$SANDBOX/g6b/tmp"
+D_RECORD_AT_PROMPT="$SANDBOX/g6b/primefleet-voice-prompt.wav"
+touch "$D_RECORD_AT_PROMPT"
+for flow in deploy rollback; do
+    flow_args=()
+    if [[ "$flow" == rollback ]]; then flow_args=(--rollback); fi
+    run_deploy ${flow_args[@]+"${flow_args[@]}"}
+    assert_eq "$flow recording at prompt: fails" 1 "$RC"
+    assert_contains "$flow recording at prompt: initial check passed" "$OUT" "No active voice recording"
+    assert_contains "$flow recording at prompt: detects new recording" "$OUT" "active voice recording (open file"
+    assert_contains "$flow recording at prompt: names the open file" "$OUT" "primefleet-voice-prompt.wav"
+    assert_absent "$flow recording at prompt: app not asked to quit" "$(quit_log)" "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+    assert_eq "$flow recording at prompt: installed bundle untouched" "$A" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+    assert_eq "$flow recording at prompt: backup untouched" "$C" "$(installed_commit "$D_DEST/PrimeFleet.app.bak")"
+done
+D_RECORD_AT_PROMPT=""
 
 # --- group 7: rollback -----------------------------------------------------------
 
@@ -821,10 +969,8 @@ kill_installed
 # 8h: the same read-only install directory against --rollback: the move to
 # the staging name fails after the quit (review case c); exit 1, the current
 # bundle and the backup both stay in place, and the abort trap restarts the
-# current bundle. The trap's restore-from-staging branch needs the staged
-# move to succeed and both later moves to fail — same directory, same
-# permissions, so no hermetic setup reaches it; this case covers the staging
-# flow's abort recovery instead.
+# current bundle. Scenario 8k covers the trap's restore-from-staging branch
+# with an mv stand-in that lets the initial staging move succeed.
 D_DEST="$SANDBOX/g8h/apps"; mkdir -p "$D_DEST"
 make_fake_app "$D_DEST/PrimeFleet.app" "$C"
 make_fake_app "$D_DEST/PrimeFleet.app.bak" "$A"
@@ -902,6 +1048,344 @@ assert_contains "no install, immutable backup: trap restore warning" "$OUT" \
     "Warning: could not restore the bundle to $D_DEST/PrimeFleet.app; it is still at $D_DEST/PrimeFleet.app.bak"
 assert_missing "no install, immutable backup: nothing installed" "$D_DEST/PrimeFleet.app"
 assert_exists "no install, immutable backup: backup still there" "$D_DEST/PrimeFleet.app.bak"
+
+# 8k: the staging move succeeds, the move of .bak into the install path
+# fails, and the first attempt to move the staged bundle back also fails.
+# Only the trap's retry can put that staged bundle back in place.
+mkdir -p "$SANDBOX/fail-rollback-mv"
+cat > "$SANDBOX/fail-rollback-mv/mv" <<'SH'
+#!/bin/bash
+case "$1" in
+    *.app.bak) exit 1 ;;
+    *.app.rollback-staging)
+        marker="$(dirname "$0")/failed-once"
+        if [[ ! -e "$marker" ]]; then
+            touch "$marker"
+            exit 1
+        fi ;;
+esac
+exec /bin/mv "$@"
+SH
+chmod +x "$SANDBOX/fail-rollback-mv/mv"
+D_DEST="$SANDBOX/g8k/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$C" 300 "" single-process
+make_fake_app "$D_DEST/PrimeFleet.app.bak" "$A" 300 "" single-process
+D_STATE="$SANDBOX/g8k/state/state.json"
+D_TMP="$SANDBOX/g8k/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+D_PATH_PREPEND="$SANDBOX/fail-rollback-mv"
+run_deploy --rollback --yes
+D_PATH_PREPEND=""
+assert_eq "rollback with failed move-back: fails" 1 "$RC"
+assert_contains "rollback with failed move-back: trap restored staging" "$OUT" \
+    "Abort recovery: previous bundle restored from $D_DEST/PrimeFleet.app.rollback-staging"
+assert_eq "rollback with failed move-back: installed stamp" "$C" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_eq "rollback with failed move-back: original backup stays" "$A" "$(installed_commit "$D_DEST/PrimeFleet.app.bak")"
+assert_missing "rollback with failed move-back: no staging left" "$D_DEST/PrimeFleet.app.rollback-staging"
+proc_at "rollback with failed move-back: previous app restarted" "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8l: interrupt the parent deploy shell from a cp stand-in, after writing a
+# partial bundle at the final install path. Return success from cp so only
+# the signal handler (not the ordinary copy-failure path) can yield 143.
+mkdir -p "$SANDBOX/interrupt-copy"
+cat > "$SANDBOX/interrupt-copy/cp" <<'SH'
+#!/bin/bash
+if [[ "$1" == -R && "$3" == "$PRIMEFLEET_DEPLOY_DEST/PrimeFleet.app" ]]; then
+    mkdir -p "$3"
+    touch "$3/partial-copy"
+    kill -TERM "$PPID"
+    exit 0
+fi
+exec /bin/cp "$@"
+SH
+chmod +x "$SANDBOX/interrupt-copy/cp"
+D_DEST="$SANDBOX/g8l/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A" 300 "" single-process
+D_APP="$SANDBOX/g8l/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C" 300 "" single-process
+D_STATE="$SANDBOX/g8l/state/state.json"
+D_TMP="$SANDBOX/g8l/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+D_PATH_PREPEND="$SANDBOX/interrupt-copy"
+run_deploy --yes
+D_PATH_PREPEND=""
+assert_eq "interrupted copy: preserves TERM exit status" 143 "$RC"
+assert_contains "interrupted copy: trap restored backup" "$OUT" \
+    "Abort recovery: previous bundle restored from $D_DEST/PrimeFleet.app.bak"
+assert_eq "interrupted copy: restored stamp" "$A" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_missing "interrupted copy: partial bundle removed" "$D_DEST/PrimeFleet.app/partial-copy"
+assert_missing "interrupted copy: backup consumed" "$D_DEST/PrimeFleet.app.bak"
+proc_at "interrupted copy: old app restarted" "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8m/n: the first open succeeds and starts the real fixture executable. The
+# ps stand-in lets deploy see its command line before ending that process, so
+# these cases test the settle check rather than the launch timeout. Later
+# open calls use the normal stand-in, including the automatic rollback.
+mkdir -p "$SANDBOX/exit-after-sighting"
+cat > "$SANDBOX/exit-after-sighting/open" <<'SH'
+#!/bin/bash
+here="$(dirname "$0")"
+if [[ -e "$here/started" ]]; then
+    exec "$here/../fake-open" "$@"
+fi
+"$1/Contents/MacOS/PrimeFleet" &
+echo "$!" > "$here/started"
+SH
+cat > "$SANDBOX/exit-after-sighting/ps" <<'SH'
+#!/bin/bash
+here="$(dirname "$0")"
+cmdline="$(/bin/ps "$@")" || exit $?
+if [[ "$1" == -p && -f "$here/started" && ! -e "$here/exited" ]]; then
+    read -r launched < "$here/started"
+    exe="$PRIMEFLEET_DEPLOY_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+    if [[ "$2" == "$launched" && "$cmdline" == "$exe "* ]]; then
+        kill -KILL "$launched"
+        touch "$here/exited"
+    fi
+fi
+printf '%s\n' "$cmdline"
+SH
+chmod +x "$SANDBOX/exit-after-sighting/"{open,ps}
+for scenario in abort deploy; do
+    D_DEST="$SANDBOX/g8-crash-$scenario/apps"; mkdir -p "$D_DEST"
+    make_fake_app "$D_DEST/PrimeFleet.app" "$A" 300 "" single-process
+    D_APP="$SANDBOX/g8-crash-$scenario/new/PrimeFleet.app"
+    make_fake_app "$D_APP" "$C" 300 "" single-process
+    D_STATE="$SANDBOX/g8-crash-$scenario/state/state.json"
+    D_TMP="$SANDBOX/g8-crash-$scenario/tmp"
+    if [[ "$scenario" == abort ]]; then
+        printf 'tampered' >> "$D_APP/Contents/MacOS/PrimeFleet"
+    fi
+    "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+    DUMMY=$!
+    sleep 0.5
+    rm -f "$SANDBOX/exit-after-sighting/"{started,exited}
+    D_PATH_PREPEND="$SANDBOX/exit-after-sighting"
+    D_OPEN="$D_PATH_PREPEND/open"
+    run_deploy --yes
+    D_OPEN="$SANDBOX/fake-open"
+    D_PATH_PREPEND=""
+    assert_exists "$scenario crash: tested a process that was visible" "$SANDBOX/exit-after-sighting/exited"
+    assert_eq "$scenario crash: exits nonzero" 1 "$RC"
+    assert_eq "$scenario crash: previous bundle installed" "$A" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+    if [[ "$scenario" == abort ]]; then
+        assert_contains "abort crash: warns restart did not stay up" "$OUT" "did not stay running; start it manually"
+        assert_absent "abort crash: does not claim restart" "$OUT" "Restarted the app"
+    else
+        assert_contains "deploy crash: triggers auto-rollback" "$OUT" "rolling back automatically"
+        assert_contains "deploy crash: confirms old app relaunched" "$OUT" "rolled back to the previous bundle and relaunched"
+        proc_at "deploy crash: old app running again" "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+    fi
+    kill "$DUMMY" 2>/dev/null || true
+    kill_installed
+done
+
+# 8o: after open fails, interrupt auto-rollback while it is removing the
+# failed bundle. Leave its executable in place so an incorrect trap can
+# launch it. Send a second TERM to the deploy and its cleanup rm to model
+# a repeated group signal; only the old stamped bundle may be relaunched.
+mkdir -p "$SANDBOX/interrupt-discard"
+cat > "$SANDBOX/interrupt-discard/rm" <<'SH'
+#!/bin/bash
+here="$(dirname "$0")"
+if [[ "$1" == -rf && "$2" == "$PRIMEFLEET_DEPLOY_DEST/PrimeFleet.app" ]]; then
+    if [[ ! -e "$here/interrupted" ]]; then
+        /bin/rm -f "$2/Contents/Info.plist"
+        touch "$here/interrupted"
+        kill -TERM "$PPID"
+        exit 0
+    fi
+    touch "$here/repeat-signal"
+    kill -TERM "$PPID" "$$"
+fi
+exec /bin/rm "$@"
+SH
+cat > "$SANDBOX/interrupt-discard/open" <<'SH'
+#!/bin/bash
+here="$(dirname "$0")"
+if [[ ! -e "$here/opened-once" ]]; then
+    touch "$here/opened-once"
+    exit 1
+fi
+/usr/bin/plutil -extract PrimeFleetBuildCommit raw -o - "$1/Contents/Info.plist" > "$here/restarted-stamp"
+exec "$here/../fake-open" "$@"
+SH
+chmod +x "$SANDBOX/interrupt-discard/"{rm,open}
+D_DEST="$SANDBOX/g8o/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A" 300 "" single-process
+D_APP="$SANDBOX/g8o/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C" 300 "" single-process
+D_STATE="$SANDBOX/g8o/state/state.json"
+D_TMP="$SANDBOX/g8o/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+D_PATH_PREPEND="$SANDBOX/interrupt-discard"
+D_OPEN="$D_PATH_PREPEND/open"
+run_deploy --yes
+D_OPEN="$SANDBOX/fake-open"
+D_PATH_PREPEND=""
+assert_eq "interrupted automatic rollback: preserves TERM exit status" 143 "$RC"
+assert_exists "interrupted automatic rollback: hit interrupted removal" "$SANDBOX/interrupt-discard/interrupted"
+assert_exists "interrupted automatic rollback: signaled the recovery removal" "$SANDBOX/interrupt-discard/repeat-signal"
+assert_eq "interrupted automatic rollback: restores old bundle" "$A" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_eq "interrupted automatic rollback: open only restarts the old build" "$A" \
+    "$(cat "$SANDBOX/interrupt-discard/restarted-stamp" 2>/dev/null || true)"
+assert_missing "interrupted automatic rollback: backup consumed" "$D_DEST/PrimeFleet.app.bak"
+proc_at "interrupted automatic rollback: old app running again" "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8p: quit has stopped the app and then the deploy is interrupted. Recovery
+# was already armed, so it restarts the untouched installed app.
+cat > "$SANDBOX/quit-then-interrupt" <<'SH'
+#!/bin/bash
+"$(dirname "$0")/fake-quit" "$@"
+kill -TERM "$PPID"
+SH
+chmod +x "$SANDBOX/quit-then-interrupt"
+D_DEST="$SANDBOX/g8p/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A" 300 "" single-process
+D_APP="$SANDBOX/g8p/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C" 300 "" single-process
+D_STATE="$SANDBOX/g8p/state/state.json"
+D_TMP="$SANDBOX/g8p/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+D_QUIT="$SANDBOX/quit-then-interrupt"
+run_deploy --yes
+D_QUIT="$SANDBOX/fake-quit"
+assert_eq "interrupted quit: preserves TERM exit status" 143 "$RC"
+assert_eq "interrupted quit: installed stamp unchanged" "$A" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_missing "interrupted quit: did not move installed bundle aside" "$D_DEST/PrimeFleet.app.bak"
+assert_contains "interrupted quit: restarted old app" "$OUT" "Restarted the app"
+proc_at "interrupted quit: old app running again" "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8q: a fresh install with a stale backup must never restore that backup
+# while old-backup cleanup is interrupted or fails after partial deletion.
+mkdir -p "$SANDBOX/partial-backup-rm"
+cat > "$SANDBOX/partial-backup-rm/rm" <<'SH'
+#!/bin/bash
+if [[ "$1" == -rf && "$2" == "$PRIMEFLEET_DEPLOY_DEST/PrimeFleet.app.bak" ]]; then
+    /bin/rm -f "$2/Contents/Info.plist"
+    case "${PRIMEFLEET_DEPLOY_DEST%/apps}" in
+        */signal) kill -TERM "$PPID" ;;
+        */error) exit 1 ;;
+    esac
+    exit 0
+fi
+exec /bin/rm "$@"
+SH
+chmod +x "$SANDBOX/partial-backup-rm/rm"
+for mode in signal error; do
+    D_DEST="$SANDBOX/g8q/$mode/apps"; mkdir -p "$D_DEST"
+    make_fake_app "$D_DEST/PrimeFleet.app.bak" "$A" 300 "" single-process
+    D_APP="$SANDBOX/g8q/$mode/new/PrimeFleet.app"
+    make_fake_app "$D_APP" "$C" 300 "" single-process
+    D_STATE="$SANDBOX/g8q/$mode/state/state.json"
+    D_TMP="$SANDBOX/g8q/$mode/tmp"
+    expected_rc=1
+    if [[ "$mode" == signal ]]; then expected_rc=143; fi
+    D_PATH_PREPEND="$SANDBOX/partial-backup-rm"
+    run_deploy --yes
+    D_PATH_PREPEND=""
+    assert_eq "stale backup cleanup ($mode): preserves abort status" "$expected_rc" "$RC"
+    assert_exists "stale backup cleanup ($mode): partial backup stays at backup path" \
+        "$D_DEST/PrimeFleet.app.bak/Contents/MacOS/PrimeFleet"
+    assert_missing "stale backup cleanup ($mode): simulated partial deletion" \
+        "$D_DEST/PrimeFleet.app.bak/Contents/Info.plist"
+    assert_missing "stale backup cleanup ($mode): no install created" "$D_DEST/PrimeFleet.app"
+    assert_absent "stale backup cleanup ($mode): app not opened" "$(open_log)" "$D_DEST/PrimeFleet.app"
+done
+
+# 8r: use a real controlling terminal and close its master during the copy.
+# This delivers HUP and makes the deploy's own output unavailable. The open
+# stand-in is detached from terminal I/O and ignores HUP like a GUI launch.
+mkdir -p "$SANDBOX/close-copy-pty"
+cat > "$SANDBOX/close-copy-pty/cp" <<'SH'
+#!/bin/bash
+if [[ "$1" == -R && "$3" == "$PRIMEFLEET_DEPLOY_DEST/PrimeFleet.app" ]]; then
+    mkdir -p "$3"
+    touch "$3/partial-copy"
+    printf 'Partial copy in place\n'
+    exec /bin/sleep 10
+fi
+exec /bin/cp "$@"
+SH
+cat > "$SANDBOX/close-copy-pty/open" <<'SH'
+#!/bin/bash
+trap '' HUP
+exec "$(dirname "$0")/../fake-open" "$@" </dev/null >/dev/null 2>&1
+SH
+chmod +x "$SANDBOX/close-copy-pty/"{cp,open}
+cat > "$SANDBOX/close-copy-pty.py" <<'PY'
+import os
+import pty
+import select
+import signal
+import sys
+import time
+
+command = sys.argv[1:]
+pid, master = pty.fork()
+if pid == 0:
+    os.execvp(command[0], command)
+
+output = b""
+try:
+    deadline = time.monotonic() + 30
+    while b"Partial copy in place" not in output:
+        if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise RuntimeError(f"timed out waiting for the interrupted copy: {output!r}")
+        chunk = os.read(master, 4096)
+        if not chunk:
+            raise RuntimeError(f"deploy exited before the interrupted copy: {output!r}")
+        output += chunk
+finally:
+    os.close(master)
+
+signal.alarm(30)
+_, status = os.waitpid(pid, 0)
+signal.alarm(0)
+sys.stdout.buffer.write(output)
+rc = os.waitstatus_to_exitcode(status)
+sys.exit(rc if rc >= 0 else 128 - rc)
+PY
+D_DEST="$SANDBOX/g8r/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A" 300 "" single-process
+D_APP="$SANDBOX/g8r/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C" 300 "" single-process
+D_STATE="$SANDBOX/g8r/state/state.json"
+D_TMP="$SANDBOX/g8r/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+D_PATH_PREPEND="$SANDBOX/close-copy-pty"
+D_OPEN="$D_PATH_PREPEND/open"
+D_CLOSE_PTY=1
+run_deploy --yes
+D_CLOSE_PTY=0
+D_OPEN="$SANDBOX/fake-open"
+D_PATH_PREPEND=""
+assert_contains "closed PTY: copy reached partial install" "$OUT" "Partial copy in place"
+assert_eq "closed PTY: preserves HUP exit status" 129 "$RC"
+assert_eq "closed PTY: restored old stamp" "$A" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_missing "closed PTY: removed partial bundle" "$D_DEST/PrimeFleet.app/partial-copy"
+assert_contains "closed PTY: reopened installed app" "$(open_log)" "$D_DEST/PrimeFleet.app"
+proc_at "closed PTY: old app running again" "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
 
 # --- summary ---------------------------------------------------------------------
 
