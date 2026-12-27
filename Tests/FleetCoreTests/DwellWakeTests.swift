@@ -31,7 +31,10 @@ private func writeFleetJSON(_ dir: URL, botsJSON: String) -> FleetFile {
 }
 
 private func waitUntil(
-    timeout: TimeInterval = 5,
+    // Stall guard, not a timing budget (#500): the twin of SessionsListTests'
+    // helper — hosted scheduling starvation expires short dwell-attach waits
+    // (dwell sighting #3 on run of #496). 55 s absorbs that tier.
+    timeout: TimeInterval = 55,
     _ condition: @MainActor () -> Bool
 ) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)

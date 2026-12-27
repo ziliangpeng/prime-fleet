@@ -12,7 +12,7 @@ import Testing
         let idle = RebirthRig.root
         rig.vm.setVisibleList(tab)
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(kind: tab, root: RebirthRig.edit(idle, "activity", .string("working"))))
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         #expect(rig.vm.selectedRebirthItem == nil)
 
         // No new attach or live agent_end is needed once a fresh list proves idle.
@@ -31,9 +31,9 @@ import Testing
             #expect(rig.vm.selectedRebirthItem == nil, "\(key)")
         }
         rig.vm.applyRosterSnapshot(snapshot)
-        await rig.push("agent_start")
+        try await rig.push("agent_start")
         #expect(rig.vm.selectedRebirthItem == nil) // attached work + an idle roster
-        await rig.push("agent_end")
+        try await rig.push("agent_end")
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
         rig.vm.applyRosterSnapshot(.init(bots: snapshot.bots, renames: [], fetchedAt: .now, failure: .fleetFileUnreadable("fixture")))
         #expect(rig.vm.stageRebirth() == nil)
@@ -184,7 +184,7 @@ import Testing
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         let cancelled = try #require(rig.vm.stageRebirth())
         rig.vm.cancelRebirth(cancelled)
         #expect(rig.vm.confirmRebirth(cancelled) == nil)
@@ -201,12 +201,12 @@ import Testing
         case .reconnect:
             rig.vm.retryAttach()
         case .localWork:
-            await rig.push("compaction_start")
+            try await rig.push("compaction_start")
         case .attachedIdentityChange:
-            await rig.push("session_info_changed")
+            try await rig.push("session_info_changed")
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         case .serviceTier:
-            await rig.push("service_tier_changed", details: ["serviceTier": .string("priority")])
+            try await rig.push("service_tier_changed", details: ["serviceTier": .string("priority")])
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         case .finalListInstance:
             final = RebirthRig.evidence(root: RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2")))
@@ -230,7 +230,7 @@ import Testing
         defer { rig.close() }
         let alreadyStartedIdleList = RebirthRig.snapshot()
         rig.vm.applyRosterSnapshot(alreadyStartedIdleList)
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         let transcript = rig.vm.conversation.items
         #expect(!transcript.isEmpty)
         #expect(!rig.vm.conversation.isWorking)
@@ -242,7 +242,7 @@ import Testing
         await rig.attacher.replayArrived.wait()
         #expect(rig.vm.stageRebirth() == nil)
         await rig.attacher.releaseReplay.open()
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         // The reconnect installs a fresh full snapshot (#331): the identical
         // transcript keeps the published revision, and the new header's
         // queued/compacting work gates rebirth even though the streaming bit
@@ -268,7 +268,7 @@ import Testing
         // Attach 1 commits generation g1 at sequence 10.
         await rig.attacher.setSnapshotCursor(generation: "g1", sequence: 10)
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 10 }
 
         // Explicit sequences drive the admission table; the applied cursor is
@@ -280,12 +280,12 @@ import Testing
                                     cursorGeneration: generation, sequence: sequence)
         }
         func barrier(_ sequence: UInt64) async throws {
-            _ = await push("g2", sequence, "fixture_event_barrier")
+            _ = try await push("g2", sequence, "fixture_event_barrier")
             try await waitForRebirthState { rig.vm.conversation.lastEventSequence == sequence }
         }
 
         // The current generation above the watermark is used: g1:11 moves it.
-        _ = await push("g1", 11, "agent_start")
+        _ = try await push("g1", 11, "agent_start")
         try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 11 }
 
         // Reconnect: hold the second attach, commit generation g2 at 20.
@@ -294,30 +294,30 @@ import Testing
         await rig.attacher.heldAttachArrived.wait()
         await rig.attacher.setSnapshotCursor(generation: "g2", sequence: 20)
         await rig.attacher.releaseHeldAttach.open()
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 20 }
 
         // A late g1 frame (sequence above the old watermark) is ignored
         // outright: no projection, no watermark move.
-        _ = await push("g1", 12, "agent_start")
+        _ = try await push("g1", 12, "agent_start")
         try await barrier(21)
         #expect(rig.vm.conversation.lastEventSequence == 21)
 
         // An old-socket callback at the committed watermark is ignored.
-        _ = await push("g2", 20, "agent_start")
+        _ = try await push("g2", 20, "agent_start")
         try await barrier(22)
         #expect(rig.vm.conversation.lastEventSequence == 22)
 
         // A foreign generation must not move the watermark even above it.
-        _ = await push("g1", 30, "agent_start")
+        _ = try await push("g1", 30, "agent_start")
         try await barrier(23)
         #expect(rig.vm.conversation.lastEventSequence == 23) // not 30
 
         // The current generation above the watermark is used once; a
         // duplicate at the new watermark is ignored.
-        _ = await push("g2", 24, "agent_start")
+        _ = try await push("g2", 24, "agent_start")
         try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 24 }
-        _ = await push("g2", 24, "agent_start")
+        _ = try await push("g2", 24, "agent_start")
         try await barrier(25)
         #expect(rig.vm.conversation.lastEventSequence == 25)
 
@@ -326,7 +326,7 @@ import Testing
         // attach starts through the reconnect path.
         let attachesBefore = await rig.attacher.attachCount
         await rig.attacher.holdNextAttach()
-        _ = await push("g3", 40, "agent_start")
+        _ = try await push("g3", 40, "agent_start")
         try await waitForRebirthState {
             if case .reconnecting = rig.vm.connectionState { return true }
             return false
@@ -335,10 +335,10 @@ import Testing
         #expect(rig.vm.conversation.lastEventSequence == 25) // g3:40 was not used
         await rig.attacher.setSnapshotCursor(generation: "g3", sequence: 50)
         await rig.attacher.releaseHeldAttach.open()
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 50 }
         #expect(await rig.attacher.attachCount == attachesBefore + 1) // one fresh attach
-        _ = await push("g3", 51, "agent_start")
+        _ = try await push("g3", 51, "agent_start")
         try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 51 }
     }
 
@@ -350,7 +350,7 @@ import Testing
         // last four committed generations (g2–g5) and evicts g1.
         await rig.attacher.setSnapshotCursor(generation: "g1", sequence: 10)
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         try await waitForRebirthState { rig.vm.conversation.lastEventGeneration == "g1" }
         // Plain reconnects commit one generation each (the cursor is set
         // before the drop, so the fresh attach always carries it).
@@ -359,7 +359,7 @@ import Testing
             sequence += 10
             await rig.attacher.setSnapshotCursor(generation: generation, sequence: sequence)
             await rig.attacher.disconnect()
-            await rig.waitForAttachment()
+            try await rig.waitForAttachment()
             try await waitForRebirthState { rig.vm.conversation.lastEventGeneration == generation }
         }
 
@@ -373,7 +373,7 @@ import Testing
         #expect(await rig.attacher.attachCount == attachesBefore + 1)
         await rig.attacher.setSnapshotCursor(generation: "g6", sequence: 100)
         await rig.attacher.releaseHeldAttach.open()
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         try await waitForRebirthState { rig.vm.conversation.lastEventGeneration == "g6" }
     }
 
@@ -442,12 +442,12 @@ import Testing
         defer { rig.close() }
         let olderIdleList = RebirthRig.snapshot()
         rig.vm.applyRosterSnapshot(olderIdleList)
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         let confirmation = try #require(rig.vm.stageRebirth())
         let request = try #require(rig.vm.confirmRebirth(confirmation))
         await readArrived.wait() // The connected sender already read and decoded the idle final list.
         #expect(daemon.commandTypes == ["list"])
-        await rig.push("rlm_child_update", details: ["child": .object([
+        try await rig.push("rlm_child_update", details: ["child": .object([
             "id": .string("fake-child"), "sessionName": .string("Fixture child"), "status": .string("running"),
         ])])
         #expect(!rig.vm.conversation.isWorking) // Child work is independent of the root's turn.
@@ -554,12 +554,12 @@ import Testing
         #expect(daemon.commandTypes == ["list"])
         // Notice was admitted queue_visible=false and picked up without actions.active.
         let message = notice.message
-        await rig.push("agent_start")
-        await rig.push("message_start", details: ["message": message])
-        await rig.push("message_end", details: ["message": message])
-        await rig.push("turn_end", details: ["error": .string("Fixture transient failure")])
-        await rig.push("agent_end")
-        await rig.push("auto_retry_start", details: ["attempt": .int(1), "maxAttempts": .int(2),
+        try await rig.push("agent_start")
+        try await rig.push("message_start", details: ["message": message])
+        try await rig.push("message_end", details: ["message": message])
+        try await rig.push("turn_end", details: ["error": .string("Fixture transient failure")])
+        try await rig.push("agent_end")
+        try await rig.push("auto_retry_start", details: ["attempt": .int(1), "maxAttempts": .int(2),
             "delayMs": .int(1_000), "errorMessage": .string("Fixture transient failure")])
         #expect(!rig.vm.conversation.isWorking)
         await releaseRead.open()
@@ -585,19 +585,19 @@ import Testing
         defer { rig.close() }
         let olderIdleList = RebirthRig.snapshot()
         rig.vm.applyRosterSnapshot(olderIdleList)
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         let confirmation = try #require(rig.vm.stageRebirth())
         let request = try #require(rig.vm.confirmRebirth(confirmation))
         await readArrived.wait()
         #expect(daemon.commandTypes == ["list"])
-        await rig.push(frame.type, details: frame.details)
+        try await rig.push(frame.type, details: frame.details)
         #expect(!rig.vm.conversation.isWorking)
         rig.vm.applyRosterSnapshot(olderIdleList)
         await releaseRead.open()
         await request.value
         #expect(daemon.commandTypes == ["list"])
         #expect(rig.vm.stageRebirth() == nil)
-        if frame.type == "compaction_summary_delta" { await rig.push("compaction_end") }
+        if frame.type == "compaction_summary_delta" { try await rig.push("compaction_end") }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
     }
@@ -647,7 +647,7 @@ import Testing
         defer { rig.close() }
         await rig.sender.configureSideAbortFailure(abortFails)
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         await rig.vm.submitSideQuestion("Fixture side question")
         #expect(rig.vm.sideQuestions.isRunning)
         #expect(rig.vm.stageRebirth() == nil)
@@ -681,12 +681,12 @@ import Testing
         let rig = try RebirthRig(wireSender: sender)
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         let confirmation = try #require(rig.vm.stageRebirth())
         let request = try #require(rig.vm.confirmRebirth(confirmation))
         await readArrived.wait()
         await rig.attacher.pushBinding(previousID: "live-alpha", successorID: "next-fixture-worker")
-        await rig.push("fixture_event_barrier")
+        try await rig.push("fixture_event_barrier")
         await releaseRead.open()
         await request.value
         #expect(daemon.commandTypes == ["list"])
@@ -706,20 +706,20 @@ import Testing
         let rig = try RebirthRig(wireSender: sender)
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         let confirmation = try #require(rig.vm.stageRebirth())
         let request = try #require(rig.vm.confirmRebirth(confirmation))
         await readArrived.wait()
-        await rig.pushSideQuestion(.running, runID: "external-run")
+        try await rig.pushSideQuestion(.running, runID: "external-run")
         // A terminal event for another run or another worker is not proof.
-        await rig.pushSideQuestion(.complete, runID: "unrelated-run")
-        await rig.pushSideQuestion(.complete, runID: "external-run", activeID: "different-worker")
+        try await rig.pushSideQuestion(.complete, runID: "unrelated-run")
+        try await rig.pushSideQuestion(.complete, runID: "external-run", activeID: "different-worker")
         await releaseRead.open()
         await request.value
         #expect(daemon.commandTypes == ["list"])
         #expect(rig.vm.sideQuestions.turns.isEmpty)
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: "external-run")
+        try await rig.pushSideQuestion(.complete, runID: "external-run")
         #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
     }
 
@@ -728,7 +728,7 @@ import Testing
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         await rig.vm.submitSideQuestion("Fixture side question")
         let runID = try #require(rig.vm.sideQuestions.activeRunId)
         if clearFirst {
@@ -744,7 +744,7 @@ import Testing
         }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot()) // Idle main list does not prove BTW stopped.
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.cancelled, runID: runID)
+        try await rig.pushSideQuestion(.cancelled, runID: runID)
         #expect(rig.vm.stageRebirth() != nil)
     }
 
@@ -754,7 +754,7 @@ import Testing
         let rig = try RebirthRig(killer: killer, lister: ArchiveRebirthLister(root: RebirthRig.root))
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         let target = try #require(rig.vm.selectedEntry)
         let confirmation = try #require(rig.vm.stageRebirth())
         let request = try #require(rig.vm.confirmRebirth(confirmation))
@@ -836,7 +836,7 @@ import Testing
             await rig.sender.releaseNormalSend.open()
             await ordinarySend?.value
             if let wire = await rig.sender.lastNormalWireMessage {
-                await rig.push("message_end", details: ["message": .object([
+                try await rig.push("message_end", details: ["message": .object([
                     "role": .string("user"), "content": .string(wire),
                     "timestamp": .double(Date.now.timeIntervalSince1970 * 1_000),
                 ])])
@@ -844,12 +844,12 @@ import Testing
             }
         case .acknowledgedSend:
             let wire = try #require(await rig.sender.lastNormalWireMessage)
-            await rig.push("message_end", details: ["message": .object([
+            try await rig.push("message_end", details: ["message": .object([
                 "role": .string("user"), "content": .string("Unrelated fixture echo"),
             ])])
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
             #expect(rig.vm.stageRebirth() == nil)
-            await rig.push("message_end", details: ["message": .object([
+            try await rig.push("message_end", details: ["message": .object([
                 "role": .string("user"), "content": .string(wire),
                 "timestamp": .double(Date.now.timeIntervalSince1970 * 1_000),
             ])])
@@ -886,7 +886,7 @@ import Testing
         rig.vm.applyRosterSnapshot(begunBeforeAck)
         #expect(rig.vm.stageRebirth() == nil)
         if witness == .customEcho {
-            await rig.push("message_end", details: ["message": .object([
+            try await rig.push("message_end", details: ["message": .object([
                 "role": .string("custom"), "customType": .string("session_slash_command"),
                 "content": .string(text), "display": .bool(true),
                 "timestamp": .double(Date.now.timeIntervalSince1970 * 1_000),
@@ -896,7 +896,7 @@ import Testing
             ])])
         } else {
             if witness == .expandedSkill {
-                await rig.push("message_end", details: ["message": .object([
+                try await rig.push("message_end", details: ["message": .object([
                     "role": .string("user"), "content": .array([.object([
                         "type": .string("text"), "text": .string("<skill name=\"fixture\">Fixture skill context</skill>"),
                     ])]),
@@ -912,11 +912,11 @@ import Testing
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         try await waitUntil { rig.vm.connectionState == .attached }
-        await rig.push("auto_retry_start", details: ["attempt": .int(1), "maxAttempts": .int(2),
+        try await rig.push("auto_retry_start", details: ["attempt": .int(1), "maxAttempts": .int(2),
             "delayMs": .int(1_000), "errorMessage": .string("Fixture retry")])
-        await rig.push("agent_end")
+        try await rig.push("agent_end")
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.push("auto_retry_end", details: ["success": .bool(false), "attempt": .int(1)])
+        try await rig.push("auto_retry_end", details: ["success": .bool(false), "attempt": .int(1)])
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -926,7 +926,7 @@ import Testing
         let older = RebirthRig.snapshot()
         rig.vm.applyRosterSnapshot(older)
         try await waitUntil { rig.vm.connectionState == .attached }
-        await rig.push("turn_start")
+        try await rig.push("turn_start")
         rig.vm.applyRosterSnapshot(older)
         #expect(rig.vm.stageRebirth() == nil)
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
@@ -941,7 +941,7 @@ import Testing
         let older = RebirthRig.snapshot()
         rig.vm.applyRosterSnapshot(older)
         try await waitUntil { rig.vm.connectionState == .attached }
-        await rig.pushSideQuestion(.running, runID: "external-fixture-run")
+        try await rig.pushSideQuestion(.running, runID: "external-fixture-run")
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.stageRebirth() == nil) // Same connected worker: list lacks BTW status.
         rig.vm.setVisibleList(.sessions)
@@ -956,7 +956,7 @@ import Testing
         try await waitUntil { rig.vm.connectionState == .attached }
         if !workerRestarted {
             #expect(rig.vm.stageRebirth() == nil)
-            await rig.pushSideQuestion(.complete, runID: "external-fixture-run")
+            try await rig.pushSideQuestion(.complete, runID: "external-fixture-run")
         }
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
@@ -969,7 +969,7 @@ import Testing
         try await waitUntil { rig.vm.connectionState == .attached }
         await rig.vm.submitSideQuestion("Fixture first question")
         let runID = try #require(rig.vm.sideQuestions.activeRunId)
-        await rig.pushSideQuestion(.complete, runID: runID)
+        try await rig.pushSideQuestion(.complete, runID: runID)
         await rig.sender.emitSideQuestion(.complete, answer: "Fixture completed answer")
         try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .complete }
         #expect(rig.vm.sideQuestions.turns.last?.answer == "Fixture completed answer")
@@ -1069,7 +1069,7 @@ import Testing
         // The main subscriber sees terminal first. The fixture releases a
         // dedicated stream with older progress buffered ahead of its failure.
         await rig.sender.bufferProgressBeforeSideStartResponse()
-        await rig.pushSideQuestion(.complete, runID: runID)
+        try await rig.pushSideQuestion(.complete, runID: runID)
         #expect(rig.vm.stageRebirth() == nil) // Local start RPC still held.
         await rig.sender.releaseSideStart.open()
         await submit.value
@@ -1094,14 +1094,14 @@ import Testing
             rig.vm.setVisibleList(.sessions)
         }
         try await waitUntil { rig.vm.connectionState == .attached }
-        await rig.pushSideQuestion(.running, runID: "fixture-name-change")
+        try await rig.pushSideQuestion(.running, runID: "fixture-name-change")
         await rig.attacher.setInstanceID("fake-instance-1")
         await rig.attacher.setSnapshotName("bot-alpha")
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         if renaming { rig.vm.retryAttach() } else { rig.vm.setVisibleList(.bots) }
         try await waitUntil { rig.vm.connectionState == .attached }
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: "fixture-name-change")
+        try await rig.pushSideQuestion(.complete, runID: "fixture-name-change")
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -1113,7 +1113,7 @@ import Testing
         try await waitUntil { rig.vm.connectionState == .attached }
         await rig.vm.submitSideQuestion("Fixture local question during rename")
         let runID = try #require(rig.vm.sideQuestions.activeRunId)
-        await rig.pushSideQuestion(.running, runID: runID)
+        try await rig.pushSideQuestion(.running, runID: runID)
         rig.vm.setVisibleList(.sessions) // Miss the main subscriber terminal.
         await rig.sender.emitSideQuestion(.complete)
         await rig.attacher.setSnapshotName("bot-alpha")
@@ -1134,13 +1134,13 @@ import Testing
         // process, even though the original subscriber attached to A.
         await rig.attacher.setSnapshotName("bot-alpha")
         await rig.attacher.setInstanceID("fake-instance-2")
-        await rig.pushSideQuestion(.running, runID: "fixture-successor-run")
+        try await rig.pushSideQuestion(.running, runID: "fixture-successor-run")
         let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
         rig.vm.retryAttach()
         try await waitUntil { rig.vm.connectionState == .attached }
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: "fixture-successor-run")
+        try await rig.pushSideQuestion(.complete, runID: "fixture-successor-run")
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -1182,19 +1182,19 @@ import Testing
         rig.vm.applyRosterSnapshot(roster)
         rig.vm.select("bot-alpha")
         try await waitUntil { rig.vm.connectionState == .attached }
-        await rig.pushSideQuestion(.running, runID: "same-fixture-run")
+        try await rig.pushSideQuestion(.running, runID: "same-fixture-run")
         rig.vm.select("bot-beta")
         try await waitUntil { rig.vm.connectionState == .attached }
-        await rig.pushSideQuestion(.running, runID: "same-fixture-run")
+        try await rig.pushSideQuestion(.running, runID: "same-fixture-run")
         rig.vm.select("bot-alpha")
         try await waitUntil { rig.vm.connectionState == .attached }
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: "same-fixture-run")
+        try await rig.pushSideQuestion(.complete, runID: "same-fixture-run")
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
         rig.vm.select("bot-beta")
         try await waitUntil { rig.vm.connectionState == .attached }
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: "same-fixture-run")
+        try await rig.pushSideQuestion(.complete, runID: "same-fixture-run")
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-beta"))
     }
 
@@ -1287,7 +1287,7 @@ import Testing
         } else {
             runID = "fixture-successor-external-btw"
         }
-        await rig.pushSideQuestion(.running, runID: runID)
+        try await rig.pushSideQuestion(.running, runID: runID)
         await releaseHeldList.open()
         await pendingList.value
         #expect(rig.vm.connectionState == .attached)
@@ -1295,7 +1295,7 @@ import Testing
         let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: runID)
+        try await rig.pushSideQuestion(.complete, runID: runID)
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -1307,7 +1307,7 @@ import Testing
         await rig.vm.submitSideQuestion("Fixture question delivered on both sockets")
         let runID = try #require(rig.vm.sideQuestions.activeRunId)
         await rig.sender.emitSideQuestion(.running, answer: "Fixture progress")
-        await rig.pushSideQuestion(.running, runID: runID)
+        try await rig.pushSideQuestion(.running, runID: runID)
         try await waitUntil { rig.vm.sideQuestions.turns.last?.answer == "Fixture progress" }
         await rig.attacher.setInstanceID("fake-instance-2")
         let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
@@ -1336,7 +1336,7 @@ import Testing
             await rig.sender.dropSideQuestionStream()
             try await waitUntil { rig.vm.sideQuestions.turns.last?.status == .error }
         } else {
-            await rig.pushSideQuestion(.running, runID: "old-fixture-run")
+            try await rig.pushSideQuestion(.running, runID: "old-fixture-run")
         }
         #expect(rig.vm.stageRebirth() == nil)
         await rig.attacher.setInstanceID("fake-instance-2")
@@ -1354,7 +1354,7 @@ import Testing
         #expect(rig.vm.selectedEntry?.sessionId == "fixture-alpha")
         if !local {
             #expect(rig.vm.stageRebirth() == nil) // The broadcast was not instance-stamped.
-            await rig.pushSideQuestion(.complete, runID: "old-fixture-run")
+            try await rig.pushSideQuestion(.complete, runID: "old-fixture-run")
         }
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
@@ -1414,7 +1414,7 @@ import Testing
         let wire = try #require(await rig.sender.lastNormalWireMessage)
         let echo = userPromptFixture(wire, timestamp: try await nextWireMillisecond())
         if echoBeforeAck {
-            await rig.push("message_end", details: ["message": echo])
+            try await rig.push("message_end", details: ["message": echo])
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
             #expect(rig.vm.stageRebirth() == nil) // The local RPC is still open.
         }
@@ -1423,7 +1423,7 @@ import Testing
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
         if !echoBeforeAck {
             #expect(rig.vm.stageRebirth() == nil)
-            await rig.push("message_end", details: ["message": echo])
+            try await rig.push("message_end", details: ["message": echo])
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
         }
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
@@ -1442,7 +1442,7 @@ import Testing
         let wire = try #require(await rig.sender.lastNormalWireMessage)
         let stamp = try await nextWireMillisecond()
         let oldEcho = userPromptFixture(wire, timestamp: stamp)
-        await rig.push("message_end", details: ["message": oldEcho], cursorGeneration: "fixture-predecessor")
+        try await rig.push("message_end", details: ["message": oldEcho], cursorGeneration: "fixture-predecessor")
         await rig.attacher.setInstanceID("fake-instance-2")
         await rig.attacher.setSnapshotMessages([oldEcho])
         let successor = RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2"))
@@ -1453,7 +1453,7 @@ import Testing
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
         #expect(rig.vm.stageRebirth() == nil) // The old persisted echo was already spent.
         let newEcho = userPromptFixture(wire, timestamp: try await nextWireMillisecond(after: stamp))
-        await rig.push("message_end", details: ["message": newEcho], cursorGeneration: "fixture-successor")
+        try await rig.push("message_end", details: ["message": newEcho], cursorGeneration: "fixture-successor")
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
@@ -1463,8 +1463,8 @@ import Testing
         defer { rig.close() }
         let older = RebirthRig.snapshot()
         rig.vm.applyRosterSnapshot(older)
-        await rig.waitForAttachment()
-        await rig.push("compaction_start")
+        try await rig.waitForAttachment()
+        try await rig.push("compaction_start")
         rig.vm.applyRosterSnapshot(older)
         #expect(rig.vm.stageRebirth() == nil)
         let compacting = RebirthRig.edit(RebirthRig.root, "isCompacting", .bool(true))
@@ -1494,7 +1494,7 @@ import Testing
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
         #expect(rig.vm.stageRebirth() == nil)
         let wire = try #require(await rig.sender.lastNormalWireMessage)
-        await rig.push("message_end", details: ["message": userPromptFixture(wire, timestamp: try await nextWireMillisecond())])
+        try await rig.push("message_end", details: ["message": userPromptFixture(wire, timestamp: try await nextWireMillisecond())])
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: successor))
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
@@ -1531,7 +1531,7 @@ import Testing
         let stamp = try await nextWireMillisecond()
         let echo1 = userPromptFixture(wire, timestamp: stamp)
         if firstEchoWasLive {
-            await rig.push("message_end", details: ["message": echo1])
+            try await rig.push("message_end", details: ["message": echo1])
             rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
             #expect(rig.vm.stageRebirth() == nil)
         }
@@ -1542,11 +1542,11 @@ import Testing
             try await waitUntil { rig.vm.connectionState == .attached }
             #expect(rig.vm.stageRebirth() == nil)
         }
-        await rig.push("message_end", details: ["message": echo1])
+        try await rig.push("message_end", details: ["message": echo1])
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.stageRebirth() == nil) // Live repeat cannot reuse the history witness.
         let echo2 = userPromptFixture(wire, timestamp: try await nextWireMillisecond(after: stamp))
-        await rig.push("message_end", details: ["message": echo2])
+        try await rig.push("message_end", details: ["message": echo2])
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
@@ -1587,7 +1587,7 @@ import Testing
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         try await waitUntil { rig.vm.connectionState == .attached }
-        await rig.push("agent_start")
+        try await rig.push("agent_start")
         let send = Task { await rig.vm.sendQuickReply("Fixture queued then removed", mode: .followUp) }
         await rig.sender.normalSendArrived.wait()
         await rig.sender.releaseNormalSend.open()
@@ -1596,16 +1596,16 @@ import Testing
         let olderIdle = RebirthRig.snapshot()
         let removed: [String: JSONValue] = ["queuedCount": .int(0), "steering": .array([]), "followUps": .array([])]
         let queued: [String: JSONValue] = ["queuedCount": .int(1), "steering": .array([]), "followUps": .array([.string(wire)])]
-        await rig.push("session_action_update", details: ["actions": .object(queued)])
+        try await rig.push("session_action_update", details: ["actions": .object(queued)])
         switch observation {
         case .removed:
-            await rig.push("session_action_update", details: ["actions": .object(removed)])
+            try await rig.push("session_action_update", details: ["actions": .object(removed)])
         case .stillQueued:
             break
         case .malformed:
-            await rig.push("session_action_update", details: ["actions": .object(["queuedCount": .int(0)])])
+            try await rig.push("session_action_update", details: ["actions": .object(["queuedCount": .int(0)])])
         case .wrongWorker:
-            await rig.push("session_action_update", details: ["actions": .object(removed)], activeID: "other-worker")
+            try await rig.push("session_action_update", details: ["actions": .object(removed)], activeID: "other-worker")
         }
         #expect(rig.vm.stageRebirth() == nil)
         rig.vm.applyRosterSnapshot(olderIdle)
@@ -1664,10 +1664,10 @@ import Testing
         await rig.sender.releaseNormalSend.open()
         await send.value
         let wire = try #require(await rig.sender.lastNormalWireMessage)
-        await rig.push("message_end", details: ["message": userPromptFixture(wire, timestamp: millisecond - 1)])
+        try await rig.push("message_end", details: ["message": userPromptFixture(wire, timestamp: millisecond - 1)])
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.push("message_end", details: ["message": userPromptFixture(wire, timestamp: millisecond)])
+        try await rig.push("message_end", details: ["message": userPromptFixture(wire, timestamp: millisecond)])
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
@@ -1880,7 +1880,7 @@ import Testing
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         await rig.sender.configureSideStartFailure(SideQuestionNotStarted(underlying: DaemonClient.ClientError.connectionClosed))
         await rig.vm.submitSideQuestion("Fixture known failure")
         let confirmation = try #require(rig.vm.stageRebirth())
@@ -1894,7 +1894,7 @@ import Testing
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         let confirmation = try #require(rig.vm.stageRebirth())
         let request = try #require(rig.vm.confirmRebirth(confirmation))
         await rig.sender.arrived.wait()
@@ -1912,7 +1912,7 @@ import Testing
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         await rig.sender.configure(outcome: outcome)
         let confirmation = try #require(rig.vm.stageRebirth())
         let request = try #require(rig.vm.confirmRebirth(confirmation))
@@ -1939,7 +1939,7 @@ import Testing
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         rig.vm.pin("bot-alpha")
         rig.vm.setDraft("Keep this draft", for: "bot-alpha")
         rig.vm.setSideQuestionPanelDraft("Original side draft")
@@ -1947,26 +1947,26 @@ import Testing
         let request = try #require(rig.vm.confirmRebirth(confirmation))
         await rig.sender.admit.open()
         await rig.sender.dispatched.wait()
-        await rig.push("agent_start")
-        await rig.push("agent_end")
+        try await rig.push("agent_start")
+        try await rig.push("agent_end")
         rig.vm.applyRosterSnapshot(.init(bots: RebirthRig.snapshot().bots, renames: [], fetchedAt: .now, failure: .daemonUnreachable("fixture")))
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.stageRebirth() == nil)
         // Authoritative rename with the same durable identity does not release it.
         await rig.attacher.setSnapshotName("bot-renamed")
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(name: "bot-renamed", renames: [.init(from: "bot-alpha", to: "bot-renamed")]))
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         #expect(rig.vm.selectedRebirthItem == .requesting)
         await rig.attacher.setSnapshotName("bot-alpha")
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(name: "bot-alpha", renames: [.init(from: "bot-renamed", to: "bot-alpha")]))
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         // Read and hold the old attachment's context response.
         let stats = try await rig.holdOldStats()
         let replacement = RebirthRig.edit(RebirthRig.edit(RebirthRig.root, "sessionId", .string("fixture-new")),
             "activeSessionId", .string("live-new"))
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: replacement))
         #expect(rig.vm.contextStats == nil)
-        await rig.waitForAttachment()
+        try await rig.waitForAttachment()
         await rig.vm.loadContextStats()
         #expect(rig.vm.contextStats == RebirthRig.newStats)
         await rig.status.releaseOldStats.open()
@@ -2044,12 +2044,37 @@ private func nextWireMillisecond(after stamp: Int64? = nil) async throws -> Int6
     return current()
 }
 
+@Test(.timeLimit(.minutes(1)))
+func waitUntilFailsLoudlyWhenThePredicateNeverBecomesTrue() async throws {
+    // #500: a wait that can never succeed must fail at the wait itself — the
+    // failure waitForAttachment and push now propagate — not continue against
+    // a stale rig and misreport downstream.
+    // #require records its issue before throwing, so catch manually: the
+    // throw itself is the pass condition, not an expectation failure.
+    var threw = false
+    do { try await waitUntil(timeout: .milliseconds(200)) { false } } catch { threw = true }
+    #expect(threw)
+}
+
+private struct WaitUntilTimedOut: Error, CustomStringConvertible {
+    let timeout: Duration
+    var description: String { "predicate did not become true within \(timeout)" }
+}
+
 @MainActor
-private func waitUntil(_ predicate: @MainActor () -> Bool) async throws {
+private func waitUntil(
+    timeout: Duration = .seconds(55),
+    _ predicate: @MainActor () -> Bool
+) async throws {
+    // Stall guard, not a timing budget (#500): hosted scheduling starvation
+    // expires short-bounded waiters together — PR #496's hosted run 52132102212
+    // failed 7 tests in 4 suites at once, every one a 3-5 s wait expiring while
+    // the same head passed 1230/1230 locally. 55 s absorbs that tier and stays
+    // under this file's one-minute per-test limits.
     let clock = ContinuousClock()
-    let deadline = clock.now + .seconds(3)
+    let deadline = clock.now + timeout
     while !predicate() && clock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-    try #require(predicate())
+    guard predicate() else { throw WaitUntilTimedOut(timeout: timeout) }
 }
 
 private actor RebirthLatch {
@@ -2506,22 +2531,22 @@ private final class RebirthRig {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    func waitForAttachment() async {
-        try? await waitUntil { vm.connectionState == .attached }
+    func waitForAttachment() async throws {
+        try await waitUntil { vm.connectionState == .attached }
     }
 
     func push(_ type: String, details: [String: JSONValue] = [:], activeID: String? = nil,
-              cursorGeneration: String? = nil) async {
+              cursorGeneration: String? = nil) async throws {
         guard let id = activeID ?? vm.selectedEntry?.activeSessionId else { return }
         let sequence = await attacher.push(type, activeID: id, details: details, cursorGeneration: cursorGeneration)
-        if activeID == nil { try? await waitUntil { vm.conversation.lastEventSequence == sequence } }
-        else { await push("fixture_event_barrier") }
+        if activeID == nil { try await waitUntil { vm.conversation.lastEventSequence == sequence } }
+        else { try await push("fixture_event_barrier") }
     }
 
-    func pushSideQuestion(_ status: SideQuestionStatus, runID: String, activeID: String? = nil) async {
+    func pushSideQuestion(_ status: SideQuestionStatus, runID: String, activeID: String? = nil) async throws {
         guard let activeID = activeID ?? vm.selectedEntry?.activeSessionId else { return }
         await attacher.pushSideQuestion(status, runID: runID, activeID: activeID)
-        await push("fixture_event_barrier") // Same event coalescer, next cursor; no UI side effect.
+        try await push("fixture_event_barrier") // Same event coalescer, next cursor; no UI side effect.
     }
 
     func holdOldStats() async throws -> Task<Void, Never> {
