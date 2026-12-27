@@ -667,7 +667,10 @@ struct QuietInstrumentComposerView: View {
     }
 
     private func acceptMention() {
-        guard let replacement = mentionSession.accept(in: viewModel.draft(for: entry.key)) else {
+        guard let replacement = mentionSession.accept(
+            in: viewModel.draft(for: entry.key),
+            cursorUTF16: cursorUTF16
+        ) else {
             return
         }
         cursorUTF16 = replacement.cursorUTF16

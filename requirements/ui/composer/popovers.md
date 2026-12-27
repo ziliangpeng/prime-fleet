@@ -70,6 +70,7 @@ Inline completion popovers directly above the composer for slash commands (`/`) 
 - **Read-only thinking models**: `/thinking` offers the same selectable levels as the status line and cannot set a level on a read-only model ([Status line](../status-line.md)).
 - **IME safety**: none of the popover keys (`↑`, `↓`, `Tab`, `Enter`, `Esc`) are intercepted while an input method has active marked text.
 - **Plain-text mentions**: `@<bot-name>` is plain text with no special wire protocol or routing. See [Markdown and media](../conversation/markdown-and-media.md) for how mentions render in replies.
+- **Live caret**: the mention popover and its Return/Tab acceptance follow the live caret. A programmatic draft update re-parses with the caret it placed, and acceptance happens only while the caret is inside (or at the end of) the active token — never from a stale caret elsewhere in the draft.
 
 ## 6. Unshipped approved targets
 

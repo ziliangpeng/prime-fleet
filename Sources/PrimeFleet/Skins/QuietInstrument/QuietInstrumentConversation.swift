@@ -453,13 +453,15 @@ struct QuietInstrumentTranscriptView: View {
         window.windowedItems(items)
     }
 
-    /// Row identity combines the transcript epoch and the item id (issue
-    /// #331): a bumped epoch rebuilds the rows. Disclosure state is
-    /// positional, so the epoch handler below clears it with the rebuild —
-    /// otherwise an expansion would move to another row.
+    /// Row identity combines the session, the transcript epoch and the item
+    /// id (issues #331, #450): a bumped epoch rebuilds the rows, and the
+    /// session prefix keeps row state from leaking into another session on
+    /// colliding item ids. Disclosure state is positional, so the epoch
+    /// handler below clears it with the rebuild — otherwise an expansion
+    /// would move to another row.
     private var transcriptRows: [TranscriptRow] {
         Array(windowedItems.enumerated().map { offset, item in
-            TranscriptRow(epoch: transcriptEpoch, index: offset, item: item)
+            TranscriptRow(sessionId: sessionId, epoch: transcriptEpoch, index: offset, item: item)
         })
     }
 
@@ -689,11 +691,12 @@ struct QuietInstrumentTranscriptView: View {
                     case let .link(link):
                         scrollToKeyboardControl(link, proxy: proxy)
                     case let .message(messageID):
-                        // The scroll target is the row's epoch-qualified id
-                        // (issue #331), built by the same function as the
-                        // row identity itself (issue #401).
+                        // The scroll target is the row's session- and
+                        // epoch-qualified id (issues #331, #450), built by
+                        // the same function as the row identity itself
+                        // (issue #401).
                         scrollToKeyboardControl(
-                            TranscriptRow.rowID(epoch: transcriptEpoch, itemID: messageID),
+                            TranscriptRow.rowID(sessionId: sessionId, epoch: transcriptEpoch, itemID: messageID),
                             proxy: proxy
                         )
                     }
@@ -903,18 +906,23 @@ private struct QuietShowEarlierButton: View {
 // MARK: - Rows
 
 /// Identifiable transcript row for the main stack (issue #331): identity is
-/// the epoch-qualified item id, so a bumped epoch rebuilds the row and its
-/// ephemeral state.
+/// the session- and epoch-qualified item id, so a bumped epoch rebuilds the
+/// row and its ephemeral state, and row state never crosses a session
+/// boundary even when item ids collide (issue #450).
 struct TranscriptRow: Identifiable {
+    let sessionId: String
     let epoch: UInt64
     let index: Int
     let item: ConversationItem
 
-    /// The row identity in one place (issues #331, #401): `ForEach` identity
-    /// and keyboard scroll targets both go through it, so they cannot drift
-    /// apart when the qualification changes.
-    static func rowID(epoch: UInt64, itemID: String) -> String { "\(epoch)#\(itemID)" }
-    var id: String { Self.rowID(epoch: epoch, itemID: item.id) }
+    /// The row identity in one place (issues #331, #401, #450): `ForEach`
+    /// identity and keyboard scroll targets both go through it, so they
+    /// cannot drift apart when the qualification changes.
+    static func rowID(sessionId: String, epoch: UInt64, itemID: String) -> String {
+        "\(sessionId)#\(epoch)#\(itemID)"
+    }
+
+    var id: String { Self.rowID(sessionId: sessionId, epoch: epoch, itemID: item.id) }
 }
 
 /// One transcript row (issue #149): the gutter time on a fixed 64 pt column,

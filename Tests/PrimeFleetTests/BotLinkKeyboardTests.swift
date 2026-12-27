@@ -497,17 +497,32 @@ private func linkID(_ name: String, messageID: String = "fake-message") -> BotLi
 
     @Test func keyboardScrollTargetSharesTheRowIdentity() {
         // Issue #401 scrolls to the focused link's row; issue #331 qualifies
-        // row identity with the transcript epoch. Both the ForEach identity
-        // and the scroll target go through `TranscriptRow.rowID`, so this
-        // pins them to each other: the scroll must land on the row the list
-        // actually built, never the bare message id.
+        // row identity with the transcript epoch, issue #450 with the session.
+        // Both the ForEach identity and the scroll target go through
+        // `TranscriptRow.rowID`, so this pins them to each other: the scroll
+        // must land on the row the list actually built, never the bare
+        // message id.
         let message = AssistantMessageItem(id: "fake-message", text: "Hi", isFinal: true)
-        let row = TranscriptRow(epoch: 7, index: 3, item: .assistant(message))
+        let row = TranscriptRow(sessionId: "fake-session", epoch: 7, index: 3, item: .assistant(message))
         let link = linkID("bot-alpha", messageID: message.id)
 
-        #expect(row.id == TranscriptRow.rowID(epoch: 7, itemID: message.id))
-        #expect(TranscriptRow.rowID(epoch: 7, itemID: link.messageID) == row.id)
+        #expect(row.id == TranscriptRow.rowID(sessionId: "fake-session", epoch: 7, itemID: message.id))
+        #expect(TranscriptRow.rowID(sessionId: "fake-session", epoch: 7, itemID: link.messageID) == row.id)
         // The qualification is real: another epoch is another row.
-        #expect(TranscriptRow.rowID(epoch: 8, itemID: link.messageID) != row.id)
+        #expect(TranscriptRow.rowID(sessionId: "fake-session", epoch: 8, itemID: link.messageID) != row.id)
+    }
+
+    @Test func rowIdentityDoesNotCrossSessionsOnCollidingItemIds() {
+        // Issue #450: a fresh conversation model starts its id counter at
+        // zero, so two sessions can mint the same item id ("0#user-1"
+        // collided before). SwiftUI keeps per-row @State alive across an
+        // id-equal row replacement, so the session must qualify the id.
+        let message = AssistantMessageItem(id: "fake-message", text: "Hi", isFinal: true)
+        let first = TranscriptRow(sessionId: "fake-session-a", epoch: 0, index: 0, item: .assistant(message))
+        let second = TranscriptRow(sessionId: "fake-session-b", epoch: 0, index: 0, item: .assistant(message))
+
+        #expect(first.id != second.id)
+        #expect(first.id == TranscriptRow.rowID(sessionId: "fake-session-a", epoch: 0, itemID: "fake-message"))
+        #expect(second.id == TranscriptRow.rowID(sessionId: "fake-session-b", epoch: 0, itemID: "fake-message"))
     }
 }

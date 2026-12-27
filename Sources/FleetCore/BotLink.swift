@@ -236,10 +236,15 @@ private enum BotMentionScanner {
             guard !decorated, allowsSuffix(in: chars, at: index) else { continue }
             let name = String(chars[tokenStart..<index])
             guard roster.lookup.contains(name) else { continue }
-            while excludedIndex < base.excluded.count, base.excluded[excludedIndex].upperBound < lo {
+            // Half-open comparisons (issue #451): ranges ending at the token's
+            // start are skipped, and a remaining range suppresses only when it
+            // overlaps the half-open token range [lo, scalarOffset) — a range
+            // that merely touches the token's start or end never suppresses
+            // the neighbouring mention.
+            while excludedIndex < base.excluded.count, base.excluded[excludedIndex].upperBound <= lo {
                 excludedIndex += 1
             }
-            if excludedIndex < base.excluded.count, base.excluded[excludedIndex].lowerBound <= scalarOffset { continue }
+            if excludedIndex < base.excluded.count, base.excluded[excludedIndex].lowerBound < scalarOffset { continue }
             mentions.append((lo..<scalarOffset, name))
             value[start..<index].link = URL(string: "\(BotLinkRoute.scheme):\(name)")
         }

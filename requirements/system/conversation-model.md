@@ -108,7 +108,8 @@ current projected items:
   evidence match — the tool call ids of an activity group, the child id of a spawn line, or the
   timestamp and text of a message — and that evidence occurs exactly once in both lists.
 - A diverged replacement with any unprovable shared id raises the transcript epoch; row identity
-  combines epoch and item id, so views rebuild rows instead of moving expanded state to another row.
+  combines the session, the epoch and the item id, so views rebuild rows instead of moving expanded
+  state to another row, and row state never crosses a session boundary even when item ids collide.
 - A replacement over a never-published transcript always raises the revision, even for an empty
   result; epoch and revision never affect model equality.
 

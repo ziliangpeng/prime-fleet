@@ -108,6 +108,16 @@ struct ComposerTextEditor: NSViewRepresentable {
         scrollView.documentView = textView
         context.coordinator.textView = textView
         context.coordinator.appliedStyle = currentStyle
+        // A recreated editor (recording removes it; Stop/Cancel rebuilds it)
+        // starts with its own caret while the tracked `cursorUTF16` keeps the
+        // previous editor's value (issue #449). Sync the binding to the live
+        // selection once the view is on screen — the same deferred read as
+        // the programmatic-rewrite path, so the mention parser never runs on
+        // the old editor's caret.
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView, !textView.hasMarkedText() else { return }
+            context.coordinator.parent.cursorUTF16 = textView.selectedRange().location
+        }
         DispatchQueue.main.async {
             context.coordinator.recalculateHeight()
         }
@@ -177,6 +187,18 @@ struct ComposerTextEditor: NSViewRepresentable {
             let nsLength = (text as NSString).length
             let location = pendingCursorUTF16.map { min($0, nsLength) } ?? nsLength
             textView.setSelectedRange(NSRange(location: location, length: 0))
+            // The programmatic caret move skips `textViewDidChangeSelection`
+            // (the `isProgrammaticUpdate` guard below), so the binding must
+            // be synced for the mention parser (issue #449) — but deferred:
+            // SwiftUI drops a synchronous `@State` write made during
+            // `updateNSView`, which left the parser on the caret from before
+            // the rewrite. Reading the text view's CURRENT selection on the
+            // next run-loop turn also means a newer caret that landed in
+            // between is never overwritten.
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView, !textView.hasMarkedText() else { return }
+                context.coordinator.parent.cursorUTF16 = textView.selectedRange().location
+            }
             context.coordinator.isProgrammaticUpdate = false
             if let pending = pendingCursorUTF16 {
                 // Consumed: clear it off the main update pass so a later
