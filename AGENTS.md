@@ -27,6 +27,14 @@ Instead:
 - Run `python3 scripts/check_hygiene.py` before every commit and push. CI runs it too.
 - Before pushing, read the full diff, not just the final file tree.
 
+The hygiene scan covers the working-tree files `git ls-files -co --exclude-standard` lists:
+tracked files plus nonignored untracked files, reading each file's current content rather than
+the staged version, with paths read NUL-delimited so names containing spaces or quotes are
+scanned, not skipped; the exempt names in the script's ALLOW set (the script itself) are not
+scanned. The checked-in pattern list is the baseline that runs everywhere; extra regexes from
+the local file described in the script header apply only where that file exists, and CI does
+not supply it, so CI checks the baseline only.
+
 Never pass PR, Issue or commit text inline in a shell string (backticks and `$()` get executed and can
 leak local paths). Write the text to a temp file and use `--body-file` / `git commit -F`.
 

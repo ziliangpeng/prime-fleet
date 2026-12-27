@@ -1,5 +1,18 @@
 #!/usr/bin/env python3
-"""Fail if tracked files contain likely personal or private data. Run before every commit/push."""
+"""Fail if tracked files contain likely personal or private data. Run before every commit/push.
+
+Coverage: the working-tree files `git ls-files -co --exclude-standard` lists, i.e. tracked
+files plus untracked files that are not ignored, reading each file's current worktree content
+(not the staged or committed version). The list is read NUL-delimited and decoded as filenames,
+so names containing spaces or quotes are scanned, not skipped. Files that are missing, are
+directories, or do not decode as UTF-8 are skipped; other read errors (such as missing
+permission) abort the run. The exempt file names in ALLOW are not scanned.
+
+Patterns come from two places. The checked-in PATTERNS below are the baseline: they run
+everywhere. EXTRA optionally adds one regex per line from a file outside the repository, so the
+terms themselves never become public; it applies only where that file exists, and CI does not
+supply it. The scan is a safety net, not a guarantee - always read the full diff before pushing.
+"""
 import os
 import re
 import subprocess
@@ -21,10 +34,14 @@ if os.path.exists(EXTRA):
 
 
 def main():
-    files = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], capture_output=True,
-                           text=True, check=True).stdout.split()
+    # -z: paths NUL-delimited, unquoted, so names with spaces or quotes survive verbatim.
+    out = subprocess.run(["git", "ls-files", "-coz", "--exclude-standard"], capture_output=True,
+                         check=True).stdout
     bad = []
-    for path in files:
+    for raw in out.split(b"\0"):
+        if not raw:
+            continue
+        path = os.fsdecode(raw)
         if path in ALLOW:
             continue
         try:
