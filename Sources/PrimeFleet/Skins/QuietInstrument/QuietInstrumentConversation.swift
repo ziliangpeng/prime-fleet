@@ -93,23 +93,58 @@ struct QuietInstrumentMainPaneView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-        case .offline where items.isEmpty && pending.isEmpty,
-            .reconnecting where items.isEmpty && pending.isEmpty:
-            if let wakeError = viewModel.wakeError(for: entry.key) {
+        default:
+            let wakeError = visibleWakeError(for: entry)
+            if let wakeError, items.isEmpty && pending.isEmpty {
                 quietState("Wake failed", systemImage: "exclamationmark.triangle", reason: wakeError) {
-                    Button("Retry") { Task { await viewModel.wake(entry.key) } }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(QuietInstrumentPalette.accent)
+                    wakeRetry(entry)
                 }
             } else {
                 statusBanner
+                if let wakeError {
+                    wakeFailureBanner(wakeError, entry: entry)
+                }
                 transcript(entry, items: items, pending: pending)
             }
-
-        default:
-            statusBanner
-            transcript(entry, items: items, pending: pending)
         }
+    }
+
+    private func visibleWakeError(for entry: SidebarEntry) -> String? {
+        switch viewModel.connectionState {
+        case .offline, .reconnecting:
+            guard !entry.isOnline, !viewModel.isWaking(entry.key) else { return nil }
+            return viewModel.wakeError(for: entry.key)
+        default:
+            return nil
+        }
+    }
+
+    private func wakeRetry(_ entry: SidebarEntry) -> some View {
+        Button("Retry") { Task { await viewModel.wake(entry.key) } }
+            .buttonStyle(.plain)
+            .foregroundStyle(QuietInstrumentPalette.accent)
+    }
+
+    private func wakeFailureBanner(_ reason: String, entry: SidebarEntry) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(QuietInstrumentPalette.amber)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Wake failed").fontWeight(.medium)
+                Text(reason)
+                    .lineLimit(2)
+                    .help(reason)
+            }
+            .foregroundStyle(QuietInstrumentPalette.ink2)
+            Spacer(minLength: 8)
+            wakeRetry(entry)
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 6)
+        .background(QuietInstrumentPalette.amberSoft)
+        .overlay(alignment: .bottom) { QuietHairline() }
     }
 
     private func transcript(

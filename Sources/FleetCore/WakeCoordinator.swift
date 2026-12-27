@@ -290,10 +290,16 @@ public final class WakeCoordinator {
     ) -> [String: SidebarEntry] {
         var result = next
         let currentTime = now()
-        for (key, entry) in result {
+        for (key, entry) in next {
             let id = SidebarEntryID(list, key)
-            if let old = previous[key], old.sessionId != entry.sessionId {
+            let old = previous[key]
+            let sessionChanged = old.map { $0.sessionId != entry.sessionId } ?? false
+            if sessionChanged {
                 recentlyWoken.removeValue(forKey: id)
+            }
+            // The previous row may already be online if the failure arrived after recovery.
+            if wakeErrorByEntry[id] != nil, entry.isOnline || old?.isOnline == true || sessionChanged {
+                wakeErrorByEntry.removeValue(forKey: id)
             }
             if let woken = recentlyWoken[id] {
                 if entry.isOnline {
