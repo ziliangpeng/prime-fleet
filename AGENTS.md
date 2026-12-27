@@ -61,6 +61,13 @@ Never commit with a work or company email address. Check with `git log --format=
 6. Every PR must have green CI (`.github/workflows/ci.yml`: hygiene, commit identity, macOS build + tests).
    The orchestrator merges only after review passes and CI is green, then closes the Issue.
 7. No drive-by changes outside the Issue scope.
+8. **Orchestration hierarchy (owner decision, 2026-12-27).** The main session does not run each change itself:
+   every Issue is owned end-to-end by a dedicated manager sub-agent, which spawns its own
+   implementation and review children (a depth-2 hierarchy). The main session only assigns Issues,
+   grants open-PR slots, verifies merged results against real evidence (merge sha, Issue state,
+   main CI), and reports to the owner. Inside a manager, routine reviews run on a cheaper reviewer
+   model; the strongest model is used only for the final green-light. Task templates for impl and
+   review children are maintained by the orchestrating session.
 
 This is a prototype: favour simple, working code over completeness. It is expected to be rewritten.
 
