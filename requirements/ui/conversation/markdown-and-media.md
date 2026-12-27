@@ -52,7 +52,7 @@ Rendering rules for Markdown elements, bot links, responsive tables, inline SVG 
 | Copy / Open in default app / Reveal in Finder | Loaded local image | Performs the explicit user-requested clipboard, open, or Finder reveal action |
 | Resize conversation pane | Markdown table rendered | Uses full conversation width and wraps cells; enables horizontal scrolling only when the pane cannot fit all columns at the readable minimum of 60 pt per column, plus gaps and insets |
 
-Bot links are not keyboard stops and cannot be activated from the keyboard ([Keyboard](../keyboard.md)). There is no verified VoiceOver link access. Clicking a bot link adds no daemon calls or writes beyond normal selection; it never sends, stops or kills a session, or changes the fleet roster.
+Bot links in the active transcript (root or subagent child) are keyboard stops in the window Tab cycle ([Keyboard](../keyboard.md)): `Tab` steps through them in transcript order and `Return` / keypad `Enter` activates the focused link with the same VM selection operation as the click row (`Space` is not bound). Links in the side-question panel stay click-only. In-flight, elided, and retained-partial replies render no links, so they add no stops. A focused link is exposed to assistive technology with the spoken label `bot link @<name>`, but there is no verified VoiceOver link access. Activating a bot link by either route adds no daemon calls or writes beyond normal selection; it never sends, stops or kills a session, or changes the fleet roster.
 
 ## 5. Edge cases and invariants
 

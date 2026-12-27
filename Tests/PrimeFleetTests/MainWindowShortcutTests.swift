@@ -129,7 +129,7 @@ import Testing
                 hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false }, hasQuickReply: { false },
                 activateVoiceButton: { actions.append("record") }, voiceInputState: { .idle },
                 cancelVoiceRecordingIfActive: { false }, exitSideQuestionIfActive: { false },
-                canActivateVoiceClipAction: { _ in false }, activateVoiceClipAction: { _ in }
+                canActivateVoiceClipAction: { _ in false }, activateVoiceClipAction: { _ in }, activateBotLink: { _ in }
             )
             #expect(recording == shouldConsume)
         }

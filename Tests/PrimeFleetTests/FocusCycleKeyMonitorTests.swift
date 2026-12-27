@@ -79,7 +79,7 @@ import Testing
                 hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false }, hasQuickReply: { false },
                 activateVoiceButton: { micActivations += 1 }, voiceInputState: { .idle },
                 cancelVoiceRecordingIfActive: { false }, exitSideQuestionIfActive: { false },
-                canActivateVoiceClipAction: { _ in false }, activateVoiceClipAction: { _ in }
+                canActivateVoiceClipAction: { _ in false }, activateVoiceClipAction: { _ in }, activateBotLink: { _ in }
             )
         }
 

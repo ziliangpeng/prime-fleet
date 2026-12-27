@@ -34,7 +34,8 @@ import Testing
             activateVoiceButton: { micActivations += 1 }, voiceInputState: { .idle },
             cancelVoiceRecordingIfActive: { false }, exitSideQuestionIfActive: { false },
             canActivateVoiceClipAction: { enabled.contains($0) },
-            activateVoiceClipAction: { activated.append($0) }
+            activateVoiceClipAction: { activated.append($0) },
+            activateBotLink: { _ in }
         )
         if !consumed && (key == 36 || key == 76) { deliveredToComposer += 1 }
         #expect(consumed)
@@ -121,7 +122,8 @@ import Testing
             activateVoiceButton: { micActivations += 1 }, voiceInputState: { .idle },
             cancelVoiceRecordingIfActive: { false }, exitSideQuestionIfActive: { false },
             canActivateVoiceClipAction: { enabled.contains($0) },
-            activateVoiceClipAction: { activated.append($0) }
+            activateVoiceClipAction: { activated.append($0) },
+            activateBotLink: { _ in }
         )
         if !consumed && (key == 36 || key == 49 || key == 76) { deliveredToComposer += 1 }
         #expect(consumed)
