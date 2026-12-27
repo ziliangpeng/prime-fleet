@@ -3994,18 +3994,14 @@ public final class FleetViewModel {
         subagentFailureKeys.contains(key)
     }
 
-    /// Show or hide the subagent tree panel (issue #50). Only the flag
-    /// changes here: the open time is recorded when the panel actually
-    /// appears on screen (`markSubagentPanelOpened`, issue #61) — a window
-    /// narrower than the panel's minimum width shows nothing, so the red dot
-    /// must survive the flag flip.
+    /// Show or hide the inspector. Only the flag changes here; the inspector
+    /// may be showing the BTW tab instead of the subagent tree.
     public func setSubagentPanelVisible(_ visible: Bool) {
         isSubagentPanelVisible = visible
     }
 
-    /// Record that the selected root's subagent failures are seen now: the
-    /// panel appeared on screen (its `onAppear`, issue #61). Clears the red
-    /// dot and persists the open time.
+    /// Clear the red dot and persist the open time when the visible Subagents
+    /// panel starts showing the selected root.
     public func markSubagentPanelOpened() {
         markSubagentFailuresSeen()
     }
@@ -4037,7 +4033,7 @@ public final class FleetViewModel {
         setSubagentPanelVisible(!isSubagentPanelVisible)
     }
 
-    /// Select a tree node in the panel (issue #50). `nil` selects the root.
+    /// Select a tree node in the panel (issue #50). The root is stored as `nil`.
     /// Issue #51: the main pane follows — selecting a child shows it there
     /// (live read-only conversation when its worker is loaded, the summary
     /// page otherwise); selecting the root returns to the root conversation.
@@ -4045,8 +4041,9 @@ public final class FleetViewModel {
     /// root's red dot, like opening the panel.
     public func selectSubagentNode(_ id: String?) {
         let wasViewingChild = isViewingSubagentChild
-        if id != selectedSubagentNodeID { invalidateUndispatchedRebirths() }
-        selectedSubagentNodeID = id
+        let childID = id == selectedSubagentTree?.id ? nil : id
+        if childID != selectedSubagentNodeID { invalidateUndispatchedRebirths() }
+        selectedSubagentNodeID = childID
         if wasViewingChild != isViewingSubagentChild { invalidateContinueEpisode() }
         markSubagentFailuresSeenIfViewingFailedChild()
         syncChildAttachment(trigger: .selection)
@@ -4057,7 +4054,7 @@ public final class FleetViewModel {
     public func goToParentSubagentNode() {
         let path = viewedSubagentPath
         guard path.count >= 2 else { return }
-        selectSubagentNode(path[path.count - 2].id)
+        selectSubagentNode(path.count == 2 ? nil : path[path.count - 2].id)
     }
 
     /// Whether `goToParentSubagentNode()` would do anything (issue #51).
@@ -4258,9 +4255,8 @@ public final class FleetViewModel {
         }
     }
 
-    /// Reset the per-entry status-line state (menus, popovers, a pending
-    /// context-window warning) when the selected row changes, so data from
-    /// one entry never leaks into another's status line.
+    /// Reset per-entry status-line and child-view state when the selected
+    /// row changes, so it never leaks into another conversation.
     private func resetStatusActionState() {
         isHeartbeatPopoverOpen = false
         availableModels = []
@@ -4275,6 +4271,7 @@ public final class FleetViewModel {
         // The tree selection follows the root: switching roots resets it
         // (issue #50).
         selectedSubagentNodeID = nil
+        childViewNotice = nil
         contextStatsGeneration &+= 1
         contextStats = nil
     }
@@ -4715,35 +4712,45 @@ public final class FleetViewModel {
         recomputeSubagentFailureFlags()
     }
 
-    /// Issue #51: a roster refresh can delete the viewed child (its row left
-    /// the list, or its parent linkage broke). The view then falls back to
-    /// the child's parent — the root when the parent is gone too — and shows
-    /// a notice. New children never move the selection.
-    private func reconcileViewedChildAfterRoster(previousForest: SubagentForest) {
+    /// Keep the same child selected if its roster key changes on unload or
+    /// reload. Only a missing child falls back to its parent (or the root).
+    private func reconcileViewedChildAfterRoster(
+        previousForest: SubagentForest,
+        previousDurableIDsByRowID: [String: String]
+    ) {
         guard let tree = selectedSubagentTree,
             let selectedID = selectedSubagentNodeID,
-            selectedID != tree.id,
             tree.path(to: selectedID) == nil
         else { return }
 
-        // Where the child used to sit: its parent from the previous forest's
-        // path (root first), named in the notice (requirements/system/subagents.md: the fallback is never
-        // silent when the child is known). Without a previous path the child
-        // cannot be named and the root takes over silently.
-        var fallbackID: String? = tree.id
+        var fallbackID: String?
         var childName: String?
         if let entry = selectedEntry,
             let previousTree = previousForest.tree(matching: SubagentForest.RootIdentity(entry: entry)),
-            let oldPath = previousTree.path(to: selectedID)
+            let oldPath = previousTree.path(to: selectedID),
+            oldPath.count > 1,
+            let oldChild = oldPath.last
         {
-            childName = oldPath.last?.name
-            fallbackID = oldPath.count >= 2 ? oldPath[oldPath.count - 2].id : tree.id
+            let oldParentID = oldPath[oldPath.count - 2].id
+            let durableParentID = previousDurableIDsByRowID[oldParentID] ?? oldParentID
+            let parent = ([tree] + tree.descendants).first {
+                durableSessionIDByRowID[$0.id] == durableParentID
+            }
+            if let durableChildID = previousDurableIDsByRowID[selectedID],
+                let child = parent?.childNodes.first(where: { durableSessionIDByRowID[$0.id] == durableChildID })
+            {
+                selectedSubagentNodeID = child.id
+                return
+            }
+            fallbackID = parent?.id
+            childName = oldChild.name
         }
+
+        // An old root selection or an unknown node does not name a missing child.
         selectedSubagentNodeID = fallbackID == tree.id ? nil : fallbackID
         if let childName {
             childViewNotice = "\(childName) is no longer listed — showing its parent."
         }
-        syncChildAttachment(trigger: .selection)
     }
 
     // MARK: - Creating a new session (issue #27, requirements/system/session-lifecycle.md; #36)
@@ -4988,6 +4995,9 @@ public final class FleetViewModel {
         var listState = state.listState(.sessions)
         listState.moveRecord(from: oldKey, to: newKey)
         state.updateList(.sessions, with: listState)
+        if let openedAt = state.subagentPanelOpenedAt.removeValue(forKey: oldKey) {
+            state.subagentPanelOpenedAt[newKey] = max(openedAt, state.subagentPanelOpenedAt[newKey] ?? openedAt)
+        }
         if unreadByList[.sessions]?.remove(oldKey) != nil {
             unreadByList[.sessions]?.insert(newKey)
         }
@@ -5155,6 +5165,7 @@ public final class FleetViewModel {
         // The previous forest is kept for the viewed-child reconciliation
         // below (issue #51).
         let previousForest = subagentForest
+        let previousDurableIDsByRowID = durableSessionIDByRowID
         subagentForest = SubagentForest.build(rows: snapshot.rawSessions)
         // The durable-id map follows the same rows (issue #323) and is
         // replaced wholesale, like the forest.
@@ -5323,7 +5334,9 @@ public final class FleetViewModel {
         // The child view follows the fresh tree: a deleted viewed child
         // falls back to its parent, a finished one switches to the summary
         // page, and the child attachment follows the worker axis (issue #51).
-        reconcileViewedChildAfterRoster(previousForest: previousForest)
+        reconcileViewedChildAfterRoster(
+            previousForest: previousForest, previousDurableIDsByRowID: previousDurableIDsByRowID
+        )
         syncChildAttachment(trigger: .roster)
 
         // A dwell of a row that came online (or vanished) ends here; a row

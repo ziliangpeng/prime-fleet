@@ -50,10 +50,10 @@ Clock skew (negative difference) clamps at zero. Duration formatting and accessi
 
 | Viewing state | Entered when | Does | Leaves when |
 |---|---|---|---|
-| Root view | Sidebar row selected (tree selection resets to root), or user selects root in tree / clicks root breadcrumb | Displays root conversation | User selects a child node in the tree |
-| Live child view | User selects a child whose worker is loaded | Attaches to the child session read-only only while viewed | User navigates away (detaches child); child unloads (→ Summary view); child disappears from roster (→ Fallback) |
-| Unloaded child summary | User selects an offline/unloaded child | Shows full task card plus final answer preview (from the parent's child-terminal notice data, the roster row, or the viewed child's own transcript captured when its worker stopped while viewed); never wakes or loads the child | User navigates away; child comes online |
-| Missing-child fallback | Viewed descendant disappears from the roster | Falls back to its parent if still listed, otherwise to the root; records a notice if the previous path identifies the missing child (notice shown only when falling back to the root) | Normal navigation |
+| Root view | Sidebar row selected (tree selection resets to root), or user selects root in tree / clicks root breadcrumb | Displays root conversation; no child is selected, even when the root's live ID changes | User selects a child node in the tree |
+| Live child view | User selects a child whose worker is loaded, or the viewed child comes online | Attaches to the child session read-only only while viewed | User navigates away (detaches child); child unloads (→ Summary view of the same child, even when its row changes from live ID to durable ID); child disappears from roster (→ Fallback). A worker replacement between refreshes keeps the same child selected |
+| Unloaded child summary | User selects an offline child, or the viewed child unloads | Shows full task card plus final answer preview (from the parent's child-terminal notice data, the roster row, or the viewed child's own transcript captured when its worker stopped while viewed); never wakes or loads the child | User navigates away; child comes online (→ Live view of the same child, even when its row changes to a live ID) |
+| Missing-child fallback | Viewed descendant disappears from the roster | Falls back to its parent if still listed, otherwise to the root; records a notice if the previous path identifies the missing child | Normal navigation; selecting another sidebar row clears the notice |
 
 ## 4. Interactions and contracts
 
@@ -66,7 +66,7 @@ Clock skew (negative difference) clamps at zero. Duration formatting and accessi
 ### Failed-descendant attention
 
 - A root's sidebar row displays a failed-descendant red dot while an unopened failed descendant exists ([Sidebar rows](../ui/sidebar/rows.md)).
-- Opening the subagent panel clears the root's red dot; the per-root last-open timestamp persists in `state.json` ([Persistence](persistence.md)).
+- Clear a root's red dot when the visible Subagents panel opens or starts showing that root, including when the first roster arrives or the selection changes. A hidden panel (including while the BTW tab is displayed) does not clear the dot. The per-root last-open timestamp persists in `state.json` ([Persistence](persistence.md)). When the roster confirms a durable Sessions row key for the same session, the timestamp follows the row.
 - Opening a failed child clears that child's red dot.
 
 ## 5. Edge cases and invariants
