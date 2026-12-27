@@ -60,7 +60,7 @@ Level 1 (group open — compact single-line rows):
 ## 5. Edge cases and invariants
 
 - **No auto-open or expand-all**: errors and newly arrived rows never auto-open; there is no bulk expand-all control.
-- **Session-scoped in-memory state**: closing and reopening a group within the same session restores its opened rows; switching sessions clears disclosure state, and nothing persists to disk.
+- **Session-scoped in-memory state**: closing and reopening a group within the same session restores its opened rows; switching sessions clears disclosure state, and so does a transcript row-epoch change (a replacement that cannot prove its shared rows rebuilds row identity — the open rows die with their rows instead of moving to another row, #331); nothing persists to disk.
 - **Alignment**: the fixed-width trailing chevron slot keeps row durations aligned across expandable and non-interactive rows.
 - **Visual tokens**: hover and keyboard focus use the interface's existing palette tokens ([Visual design](../visual-design.md)).
 - **Accessibility**: group and row buttons expose kind, title, duration, and expanded/collapsed state to assistive technology. VoiceOver follows the same timing rules as the visible labels: a partial tool subtotal is not announced, and unknown row times are omitted.

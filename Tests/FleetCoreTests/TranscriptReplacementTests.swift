@@ -373,3 +373,101 @@ private func replaceSnapshot(
     #expect(model.items.count == 1)
     #expect(model.transcriptEpoch == 0)
 }
+
+// MARK: - Replacement signal (issue #331)
+
+private func liveUserEventFrame(sequence: UInt64) -> DaemonEventFrame {
+    DaemonEventFrame(
+        type: "session_event",
+        value: .object([
+            "type": .string("session_event"),
+            "activeSessionId": .string("fake-replace-1"),
+            "event": .object([
+                "type": .string("message_start"),
+                "message": .object([
+                    "role": .string("user"),
+                    "content": .string("Live row \(sequence)"),
+                ]),
+            ]),
+            "meta": .object([
+                "sequence": .int(Int64(sequence)),
+                "cursor": .object([
+                    "generation": .string("g1"),
+                    "sequence": .int(Int64(sequence)),
+                ]),
+            ]),
+        ])
+    )
+}
+
+@Test func replacementRevisionRisesOnlyOnReplaceNotOnLiveOutput() {
+    var model = ConversationModel()
+    model.load(snapshot: replaceSnapshot(messages: [
+        userMessage("one", timestamp: "2026-01-01T00:00:01Z"),
+        assistantMessage("two", timestamp: "2026-01-01T00:00:02Z"),
+    ]))
+    #expect(model.replacementRevision == 0)
+    let revisionAfterLoad = model.itemsRevision
+
+    // Live output — a tail change and new rows — re-projects the items but
+    // never signals a replacement: a pinned window must not re-anchor on it.
+    _ = model.apply(liveUserEventFrame(sequence: 11))
+    #expect(model.itemsRevision > revisionAfterLoad)
+    #expect(model.items.count == 3)
+    #expect(model.replacementRevision == 0)
+    _ = model.apply(liveUserEventFrame(sequence: 12))
+    #expect(model.items.count == 4)
+    #expect(model.replacementRevision == 0)
+
+    // A replacement installs through the planner and signals it, even when
+    // the content is identical.
+    model.replace(snapshot: replaceSnapshot(messages: [
+        userMessage("one", timestamp: "2026-01-01T00:00:01Z"),
+        assistantMessage("two", timestamp: "2026-01-01T00:00:02Z"),
+    ]))
+    #expect(model.replacementRevision == 1)
+    model.replace(snapshot: replaceSnapshot(messages: [
+        userMessage("one edited", timestamp: "2026-01-01T00:00:01Z"),
+        assistantMessage("two", timestamp: "2026-01-01T00:00:02Z"),
+    ]))
+    #expect(model.replacementRevision == 2)
+    #expect(model.transcriptEpoch == 1)
+}
+
+@Test func disclosureStateDoesNotSurviveARowEpochBump() {
+    // The epoch signal: a diverged replacement with an unprovable shared row
+    // bumps the row epoch (covered above), and the transcript view clears
+    // its positional disclosure state on that signal (issue #331). The
+    // SwiftUI wiring itself is view-side; this pins the two semantics the
+    // wiring connects.
+    var state = ActivityTraceDisclosureState()
+    let entry = ActivityEntry(
+        id: "e-1",
+        kind: .toolCall(name: "bash"),
+        title: "bash echo hi",
+        detail: "hi",
+        isError: false,
+        isRunning: false,
+        timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+        duration: 0.4
+    )
+    state.toggleGroup("group-1")
+    state.toggleEntry(entry, inGroup: "group-1")
+    #expect(state.isGroupOpen("group-1"))
+    #expect(state.isEntryExpanded(entry, inGroup: "group-1"))
+
+    var model = ConversationModel()
+    model.load(snapshot: replaceSnapshot(messages: [
+        userMessage("one", timestamp: "2026-01-01T00:00:01Z"),
+        assistantMessage("two", timestamp: "2026-01-01T00:00:02Z"),
+    ]))
+    model.replace(snapshot: replaceSnapshot(messages: [
+        userMessage("one edited", timestamp: "2026-01-01T00:00:01Z"),
+        assistantMessage("two", timestamp: "2026-01-01T00:00:02Z"),
+    ]))
+    #expect(model.transcriptEpoch == 1)
+
+    state.reset()
+    #expect(!state.isGroupOpen("group-1"))
+    #expect(!state.isEntryExpanded(entry, inGroup: "group-1"))
+}

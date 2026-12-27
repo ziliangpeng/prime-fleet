@@ -457,6 +457,11 @@ public struct ConversationModel: Equatable, Sendable {
     /// rebuild row identity instead of moving expanded state to another
     /// row. Monotonic for the model's lifetime; excluded from `==`.
     public private(set) var transcriptEpoch: UInt64 = 0
+    /// Rises only when a transcript replacement was installed through
+    /// `replace` — never on a first `load` or an ordinary live `apply`
+    /// (issue #331): the view re-anchors a pinned reading position on this
+    /// signal, so live output never moves the pin. Excluded from `==`.
+    public private(set) var replacementRevision: UInt64 = 0
     public private(set) var isWorking: Bool = false
     public private(set) var lastEventSequence: UInt64?
     public private(set) var lastEventGeneration: String?
@@ -556,6 +561,7 @@ public struct ConversationModel: Equatable, Sendable {
     public mutating func replace(snapshot: DaemonSnapshot) {
         let oldRevision = itemsRevision
         let oldEpoch = transcriptEpoch
+        let oldReplacementRevision = replacementRevision
         var replacement = self
         replacement.load(snapshot: snapshot)
         let plan = TranscriptWindow.replacementPlan(
@@ -564,6 +570,7 @@ public struct ConversationModel: Equatable, Sendable {
             pinnedStartIndex: nil
         )
         self = replacement
+        replacementRevision = oldReplacementRevision &+ 1
         // Decision 10: identical content keeps the published revision (the
         // first install still publishes); append and diverged raise it. A
         // diverged replacement with an unprovable shared row raises the

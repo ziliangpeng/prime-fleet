@@ -92,6 +92,10 @@ private final class FakeAttacher: SessionAttacher, @unchecked Sendable {
     private var snapshots: [String: DaemonSnapshot]
     private var handles: [String: FakeHandle] = [:]
     private var attachedIds: [String] = []
+    private var holdsNextAttach = false
+    private var heldAttachArrived = false
+    private var heldArrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var heldReleases: [CheckedContinuation<Void, Never>] = []
 
     init(snapshots: [String: DaemonSnapshot] = [:]) {
         self.snapshots = snapshots
@@ -109,21 +113,62 @@ private final class FakeAttacher: SessionAttacher, @unchecked Sendable {
         lock.withLock { attachedIds }
     }
 
+    /// Hold the next attach's response until `releaseHeldAttach()` (#331
+    /// wake-race tests: the roster attach is still running when the wake's
+    /// open returns).
+    func holdNextAttach() {
+        lock.withLock { holdsNextAttach = true }
+    }
+
+    func releaseHeldAttach() {
+        let held: [CheckedContinuation<Void, Never>] = lock.withLock {
+            holdsNextAttach = false
+            let continuations = heldReleases
+            heldReleases = []
+            return continuations
+        }
+        held.forEach { $0.resume() }
+    }
+
+    func waitHeldAttachArrived() async {
+        await withCheckedContinuation { continuation in
+            let arrived: Bool = lock.withLock {
+                if heldAttachArrived { return true }
+                heldArrivalWaiters.append(continuation)
+                return false
+            }
+            if arrived { continuation.resume() }
+        }
+    }
+
     func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
-        let snapshot: DaemonSnapshot? = lock.withLock {
+        let (snapshot, hold): (DaemonSnapshot?, Bool) = lock.withLock {
             attachedIds.append(activeSessionId)
-            return snapshots[activeSessionId]
+            return (snapshots[activeSessionId], holdsNextAttach)
+        }
+        // The handle is registered before an optional hold, and the held
+        // attach is observable before its result exists.
+        let handle = FakeHandle(onEvent: onEvent)
+        lock.withLock { handles[activeSessionId] = handle }
+        if hold {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.withLock {
+                    holdsNextAttach = false
+                    heldAttachArrived = true
+                    heldArrivalWaiters.forEach { $0.resume() }
+                    heldArrivalWaiters = []
+                    heldReleases.append(continuation)
+                }
+            }
         }
         guard let snapshot else {
             throw DaemonClient.ClientError.daemonRefusal("attach", "no such session")
         }
-        let handle = FakeHandle(onEvent: onEvent)
-        lock.withLock { handles[activeSessionId] = handle }
         return AttachResult(snapshot: snapshot, handle: handle)
     }
 }
@@ -143,6 +188,10 @@ private final class FakeSender: SessionSender, @unchecked Sendable {
     private var wokenIdToReturn: String = "woken-session-1"
     private var openDelayNanos: UInt64 = 0
     private var onOpen: (@Sendable () -> Void)?
+    private var holdsNextOpen = false
+    private var openHeldArrived = false
+    private var openArrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var openReleases: [CheckedContinuation<Void, Never>] = []
 
     func setSendError(_ error: Error?) {
         lock.withLock { sendError = error }
@@ -171,6 +220,33 @@ private final class FakeSender: SessionSender, @unchecked Sendable {
         lock.withLock { openCalls }
     }
 
+    /// Hold the next open until `releaseHeldOpen()` (#331 wake-race tests:
+    /// the wake's open is still in flight while the roster attach runs).
+    func holdNextOpen() {
+        lock.withLock { holdsNextOpen = true }
+    }
+
+    func releaseHeldOpen() {
+        let held: [CheckedContinuation<Void, Never>] = lock.withLock {
+            holdsNextOpen = false
+            let continuations = openReleases
+            openReleases = []
+            return continuations
+        }
+        held.forEach { $0.resume() }
+    }
+
+    func waitOpenArrived() async {
+        await withCheckedContinuation { continuation in
+            let arrived: Bool = lock.withLock {
+                if openHeldArrived { return true }
+                openArrivalWaiters.append(continuation)
+                return false
+            }
+            if arrived { continuation.resume() }
+        }
+    }
+
     func send(activeSessionId: String, message: String, mode: SendMode) async throws {
         let error: Error? = lock.withLock {
             sendCalls.append(SendCall(activeSessionId: activeSessionId, message: message, mode: mode))
@@ -187,6 +263,18 @@ private final class FakeSender: SessionSender, @unchecked Sendable {
         callback?()
         if delay > 0 {
             try? await Task.sleep(nanoseconds: delay)
+        }
+        let hold: Bool = lock.withLock { holdsNextOpen }
+        if hold {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.withLock {
+                    holdsNextOpen = false
+                    openHeldArrived = true
+                    openArrivalWaiters.forEach { $0.resume() }
+                    openArrivalWaiters = []
+                    openReleases.append(continuation)
+                }
+            }
         }
         if let error { throw error }
         return wokenId
@@ -1280,6 +1368,108 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     #expect(vm.recentEntries.map(\.key) == ["bot-gamma", "bot-alpha"])
     #expect(vm.state.lastSentAt["bot-gamma"] == wakeTime)
     #expect(vm.currentDraft == "")
+}
+
+@Test @MainActor func aSendWakeReusingARunningAttachBaselinesOnLoadedHistory() async throws {
+    // #331 review: the roster attach races the wake's open. The wake reuses
+    // the running attach, but only after it settles, so the pending
+    // baseline is computed on the loaded history: the snapshot's old copy
+    // of the sent text is counted into the baseline instead of eating the
+    // bubble before its own echo.
+    let dir = makeTempDir("pf-wake-race-baseline")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}, {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}"#)
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+        ),
+    ])
+    // The saved history already contains an earlier tagged copy of the text
+    // the user is about to send.
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
+        "woken-gamma-9": fakeSnapshot(
+            sessionId: "woken-gamma-9",
+            messages: [
+                .object(["role": .string("user"), "content": .string("Old prompt")]),
+                .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\nHello there")]),
+            ],
+            sequence: 2
+        ),
+    ])
+    let sender = FakeSender()
+    sender.setWokenId("woken-gamma-9")
+
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: sender,
+        sessionPath: { AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path }
+    )
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached }) // bot-alpha
+
+    vm.select("bot-gamma")
+    #expect(vm.connectionState == .offline)
+
+    // The wake's open is held in flight; a roster refresh attaches the
+    // woken live id and that attach is held running.
+    sender.holdNextOpen()
+    attacher.holdNextAttach()
+    vm.currentDraft = "Hello there"
+    let sendTask = Task { await vm.sendMessage() }
+    await sender.waitOpenArrived()
+
+    lister.setSessions([
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "woken-gamma-9",
+            sessionId: "fake-session-gamma",
+            activity: "working",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-03T00:00:00Z")
+        ),
+    ])
+    await vm.refreshNow()
+    await attacher.waitHeldAttachArrived()
+
+    // The open returns the same live id: the wake reuses the running attach
+    // and waits for it. Releasing the attach commits the loaded history.
+    sender.releaseHeldOpen()
+    attacher.releaseHeldAttach()
+    await sendTask.value
+
+    // One attach for the live id (the wake reused it), the send went out,
+    // and the pending bubble survived the snapshot commit: the old copy was
+    // counted into the baseline, so only the bubble's own echo clears it.
+    #expect(attacher.recordedAttachedIds().filter { $0 == "woken-gamma-9" } == ["woken-gamma-9"])
+    #expect(sender.recordedSends() == [
+        FakeSender.SendCall(activeSessionId: "woken-gamma-9", message: "[agent-effort: balanced]\nHello there", mode: .steer),
+    ])
+    #expect(vm.connectionState == .attached)
+    #expect(vm.currentPendingMessages.count == 1)
+    #expect(vm.currentPendingMessages.first?.text == "Hello there")
+    #expect(vm.currentPendingMessages.first?.baselineMatchingCount == 1)
+
+    // The bubble's own echo clears it.
+    let handle = try #require(attacher.latestHandle(for: "woken-gamma-9"))
+    handle.push(userMessageEventFrame(
+        activeSessionId: "woken-gamma-9",
+        text: "[agent-effort: balanced]\nHello there",
+        sequence: 3
+    ))
+    let cleared = await waitUntil { vm.currentPendingMessages.isEmpty }
+    #expect(cleared)
 }
 
 @Test @MainActor func offlineWakeFailureRestoresDraftAndShowsError() async throws {

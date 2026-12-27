@@ -2071,6 +2071,9 @@ public final class FleetViewModel {
         var sessionId: String
         var identity: LocalWorkIdentity
         let isRebirth: Bool
+        /// Set once the prompt goes out on the wire: before it, a snapshot
+        /// copy of the sent text is history, not this send's echo (#331).
+        var dispatched: Bool = false
     }
 
     private struct RebirthDeliveryFailure: Error {
@@ -2262,6 +2265,7 @@ public final class FleetViewModel {
             }
 
             let willDispatch = { @MainActor in
+                self.inFlightSends[pending.id]?.dispatched = true
                 if let trace {
                     trace.dispatched()
                     if self.currentTarget?.activeSessionId == activeSessionId, self.connectionState == .attached {
@@ -5871,6 +5875,7 @@ public final class FleetViewModel {
             teardownAttachment(resetConversation: true)
             loadedTarget = nil
             loadedSessionId = nil
+            rootGenerationRing = []
             connectionState = .none
             return
         }
@@ -5878,6 +5883,11 @@ public final class FleetViewModel {
         guard let activeSessionId = entry.activeSessionId, entry.isOnline else {
             let sameLoadedSession = loadedTarget == entry.listID && loadedSessionId == entry.sessionId
             teardownAttachment(resetConversation: !sameLoadedSession)
+            // The generation ring belongs to the row: leaving the row clears
+            // it, staying on it keeps the committed generations (#331).
+            if !sameLoadedSession {
+                rootGenerationRing = []
+            }
             loadedTarget = entry.listID
             loadedSessionId = entry.sessionId
             connectionState = .offline
@@ -5923,6 +5933,9 @@ public final class FleetViewModel {
         }
         let isNewSession = loadedTarget != entry.listID || loadedSessionId != entry.sessionId
         teardownAttachment(resetConversation: isNewSession)
+        if isNewSession {
+            rootGenerationRing = []
+        }
         loadedTarget = entry.listID
         loadedSessionId = entry.sessionId
         currentTarget = target
@@ -6654,7 +6667,6 @@ public final class FleetViewModel {
         pendingEffortSync = nil
         attachedStatus = nil
         reconnectAttempts = 0
-        rootGenerationRing = []
         workerReplacementScheduledGeneration = nil
         let handle = activeHandle
         activeHandle = nil
@@ -6688,16 +6700,31 @@ public final class FleetViewModel {
             activeSessionId: activeSessionId,
             durableSessionId: rebirthEnabled ? durableSessionId : nil
         )
-        // Reuse an attach that already runs or finished for this live id
-        // (e.g. a roster tick won the race while the open was in flight):
-        // one attach per live id (#331).
-        if currentTarget == target, connectionState == .attached || connectionState == .attaching {
+        // Reuse a finished attach for this live id (e.g. a roster tick won
+        // the race while the open was in flight): the history is installed,
+        // so one attach per live id is enough (#331).
+        if currentTarget == target, connectionState == .attached {
             return
+        }
+        // Reuse a running attach, but let it settle first: a send that
+        // follows must compute its pending baseline on the loaded history,
+        // not on an empty transcript — otherwise the snapshot's copy of the
+        // sent text reconciles the pending bubble away before its own echo
+        // exists (issue #331 review). If the attach failed or the target
+        // moved on, the normal wake path below attaches as before.
+        if currentTarget == target, connectionState == .attaching, let running = attachTask {
+            await running.value
+            if currentTarget == target, connectionState == .attached {
+                return
+            }
         }
         // The durable id was captured before the open call (#331).
         let request = AttachRequest(target: target, durableSessionId: durableSessionId, trigger: .wake)
         let isNewSession = loadedTarget != id || loadedSessionId != sessionId
         teardownAttachment(resetConversation: isNewSession)
+        if isNewSession {
+            rootGenerationRing = []
+        }
         loadedTarget = id
         loadedSessionId = sessionId
         currentTarget = target
@@ -6985,6 +7012,13 @@ public final class FleetViewModel {
             !existing.isEmpty
         else { return }
         let remaining = existing.filter { pending in
+            // A send whose prompt has not gone out on the wire cannot have
+            // its echo in the transcript yet: a snapshot copy of its text is
+            // an earlier copy (history), so the bubble stays until its own
+            // echo (#331). Once dispatched, the count decides as before.
+            if let send = inFlightSends[pending.id], !send.dispatched {
+                return true
+            }
             let normalized = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
             return matchingUserMessageCount(for: normalized, effort: pending.agentEffort)
                 <= pending.baselineMatchingCount

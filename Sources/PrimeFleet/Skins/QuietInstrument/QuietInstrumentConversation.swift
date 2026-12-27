@@ -158,6 +158,7 @@ struct QuietInstrumentMainPaneView: View {
             items: items,
             itemsRevision: viewModel.conversationItemsRevision,
             transcriptEpoch: viewModel.conversation.transcriptEpoch,
+            replacementRevision: viewModel.conversation.replacementRevision,
             pendingMessages: pending,
             isWorking: viewModel.isSelectedEntryWorking,
             isWaking: viewModel.isWaking(entry.key),
@@ -403,6 +404,10 @@ struct QuietInstrumentTranscriptView: View {
     /// epoch rebuilds every row. The child pane keeps its current behavior
     /// with the default 0.
     var transcriptEpoch: UInt64 = 0
+    /// Rises only when a transcript replacement was installed (issue #331):
+    /// the pinned window re-anchors on this signal, never on ordinary live
+    /// output. The child pane keeps the default 0.
+    var replacementRevision: UInt64 = 0
     let pendingMessages: [PendingMessage]
     let isWorking: Bool
     let isWaking: Bool
@@ -443,6 +448,9 @@ struct QuietInstrumentTranscriptView: View {
     @State private var previousTailItem: ConversationItem?
     @State private var previousItemCount = 0
     @State private var previousItems: [ConversationItem] = []
+    /// The replacement revision the tail baseline was recorded at (issue
+    /// #331): a change means a replacement, not live output.
+    @State private var previousReplacementRevision: UInt64 = 0
     private let bottomID = "quiet-instrument-bottom-anchor"
 
     private var windowedItems: ArraySlice<ConversationItem> {
@@ -450,8 +458,9 @@ struct QuietInstrumentTranscriptView: View {
     }
 
     /// Row identity combines the transcript epoch and the item id (issue
-    /// #331): a bumped epoch rebuilds the rows, so expanded and disclosure
-    /// state dies with them instead of moving to another row.
+    /// #331): a bumped epoch rebuilds the rows. Disclosure state is
+    /// positional, so the epoch handler below clears it with the rebuild —
+    /// otherwise an expansion would move to another row.
     private var transcriptRows: [TranscriptRow] {
         Array(windowedItems.enumerated().map { offset, item in
             TranscriptRow(epoch: transcriptEpoch, index: offset, item: item)
@@ -470,6 +479,7 @@ struct QuietInstrumentTranscriptView: View {
         previousTailItem = items.last
         previousItemCount = items.count
         previousItems = items
+        previousReplacementRevision = replacementRevision
     }
 
     /// Decision 11: while the user reads history, a transcript replacement
@@ -630,12 +640,26 @@ struct QuietInstrumentTranscriptView: View {
                     recordTailBaseline()
                     syncTraceFocusState()
                 }
+                .onChange(of: transcriptEpoch) { _, _ in
+                    // A bumped epoch rebuilds every row's identity: the
+                    // positional disclosure state and native trace focus die
+                    // with the rows instead of moving to another row
+                    // (issue #331).
+                    traceDisclosure.reset()
+                    if focusState == nil {
+                        focusedTraceControl = nil
+                    }
+                    focusState?.clearActivityTraceFocus()
+                    syncTraceFocusState()
+                }
                 .onChange(of: itemsRevision) { _, _ in
                     let tailChanged = items.count != previousItemCount || items.last != previousTailItem
-                    // While the user reads history, a replacement re-anchors
-                    // the pinned window instead of following the tail
-                    // (issue #331).
-                    if window.pinnedStartIndex != nil {
+                    // While the user reads history, only a transcript
+                    // replacement re-anchors the pinned window —
+                    // `replacementRevision` rises on `replace` alone, so
+                    // ordinary live output never moves the pin (issue #331).
+                    if window.pinnedStartIndex != nil,
+                       replacementRevision != previousReplacementRevision {
                         reanchorPinnedWindowAfterReplacement()
                     }
                     recordTailBaseline()
@@ -870,9 +894,6 @@ private struct QuietShowEarlierButton: View {
 
 // MARK: - Rows
 
-/// One transcript row (issue #149): the gutter time on a fixed 64 pt column,
-/// the item's bespoke body to its right. The design keeps "when" and "what"
-/// in separate columns so the text never jitters.
 /// Identifiable transcript row for the main stack (issue #331): identity is
 /// the epoch-qualified item id, so a bumped epoch rebuilds the row and its
 /// ephemeral state.
@@ -883,6 +904,9 @@ private struct TranscriptRow: Identifiable {
     var id: String { "\(epoch)#\(item.id)" }
 }
 
+/// One transcript row (issue #149): the gutter time on a fixed 64 pt column,
+/// the item's bespoke body to its right. The design keeps "when" and "what"
+/// in separate columns so the text never jitters.
 private struct QuietTranscriptRow: View {
     @Environment(\.transcriptWorkingDirectory) private var transcriptWorkingDirectory
     let item: ConversationItem
