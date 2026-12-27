@@ -73,8 +73,9 @@ struct MainWindowMenuActions {
         // overlay's own key monitor passes non-Cmd+F combinations through to
         // menu matching and is itself gated on allowsShortcuts, so this
         // check must not go into isAppDialogBlocking (it would disable the
-        // monitor's overlay navigation too). Reopening quick search from the
-        // menu stays allowed.
+        // monitor's overlay navigation too). The Find Bot or Session command
+        // stays allowed (while already open, the open path is a guarded
+        // no-op).
         if quickSearchFlow.isPresented, !Self.isFindBotOrSession(command) { return nil }
 
         let viewModel = shortcutGate.viewModel

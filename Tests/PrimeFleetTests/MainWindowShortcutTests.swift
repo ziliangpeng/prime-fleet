@@ -343,12 +343,16 @@ import Testing
         let wasSubagentPanelVisible = viewModel.isSubagentPanelVisible
         let rootNode = try #require(viewModel.selectedSubagentTree)
         let childNode = try #require(rootNode.childNodes.first)
-        viewModel.selectSubagentNode(childNode.id)
         let visibleList = viewModel.visibleList
 
         rig.quickSearch.isPresented = true
         perform(.toggleSidebar)
         #expect(viewModel.isSidebarVisible == wasSidebarVisible)
+        // At the root with a bot selected, an unguarded Cmd+B would activate
+        // side-question mode and move focus into the hidden BTW draft (the
+        // Issue's lead symptom), so this root-level assertion pins the gate;
+        // the child-view selection for the parent-navigation check happens
+        // only after it.
         perform(.toggleSideQuestion)
         #expect(viewModel.isSideQuestionModeActive == wasSideQuestionActive)
         perform(.toggleSubagentPanel)
@@ -356,9 +360,12 @@ import Testing
         perform(.togglePin)
         #expect(viewModel.isSelectedEntryPinned == wasPinned)
         perform(.showList(.sessions))
+        #expect(viewModel.visibleList == visibleList)
         perform(.switchList)
+        #expect(viewModel.visibleList == visibleList)
         perform(.switchListBackward)
         #expect(viewModel.visibleList == visibleList)
+        viewModel.selectSubagentNode(childNode.id)
         perform(.goToParentSubagent)
         #expect(viewModel.selectedSubagentNode?.id == childNode.id)
         perform(.quickCreateSession)
@@ -375,10 +382,16 @@ import Testing
         perform(.findBotOrSession)
         #expect(rig.quickSearch.openRequestCount == 1)
 
-        // Negative control: with the overlay closed the same action runs.
+        // Negative controls: with the overlay closed the same actions run.
         rig.quickSearch.isPresented = false
         perform(.toggleSidebar)
         #expect(viewModel.isSidebarVisible != wasSidebarVisible)
+        // Back at the root with a bot selected, Cmd+B activates the mode.
+        viewModel.goToParentSubagentNode()
+        viewModel.select("bot-alpha")
+        perform(.toggleSideQuestion)
+        #expect(viewModel.isSideQuestionModeActive != wasSideQuestionActive)
+        viewModel.exitSideQuestionMode()
 
         // The overlay's own navigation keys stay owned by the overlay monitor;
         // full coverage in FleetCoreTests' QuickSearchTests
