@@ -39,6 +39,9 @@ None.
 ### Build and test
 
 - Must build and test with only the Xcode Command Line Tools.
+- NSAlert-style `.alert` sheets never attach to auxiliary windows on GitHub's macOS hosted
+  runners, while `.sheet` presentations attach fine. Verify alert presentation with local hosted
+  runs and launch probes instead; do not rely on an `.alert` presentation test there.
 - `scripts/test.sh` adds the flags needed for Swift Testing under Command Line Tools. It buffers
   SwiftPM output until the run ends and uses `python3` to verify the Swift Testing event file.
   The gate requires a final verdict consistent with SwiftPM's exit status, ordered and complete

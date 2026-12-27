@@ -8,11 +8,10 @@ import SwiftUI
 import Testing
 @testable import PrimeFleet
 
-// Tests for the single recovery alert queue. State corruption is admitted
-// once per run; voice-index reports are deduplicated by value, because the
-// clip store reports the same backup on every load while a corrupt
-// `index.json` sits in place. Notices queue in report order and present one
-// at a time, and the gate stays blocked until every notice is dismissed.
+// Tests for the single recovery alert queue. State and voice-index reports
+// are deduplicated by value; each distinct outcome is admitted once per run.
+// Notices queue in report order and present one at a time, and the gate
+// stays blocked until every notice is dismissed.
 // No real application support is ever touched.
 
 @MainActor
@@ -92,12 +91,18 @@ import Testing
     alerts.report(stateRecovery)
     alerts.presentNext(hasAttachedSheet: false)
     alerts.dismiss(alerts.current)
-    // The state notice is once per run: the same value after dismissal
-    // stays out, and so does a distinct outcome.
+    // The same state value stays out; a distinct outcome can still present.
     alerts.report(stateRecovery)
-    alerts.report(StateStore.CorruptStateRecovery.backupFailed(
-        FileManager.default.temporaryDirectory.appendingPathComponent("state.json.other")
-    ))
+    #expect(alerts.next == nil)
+    #expect(!alerts.isBlocking)
+    let stateFailure: StateStore.CorruptStateRecovery = .backupFailed(
+        FileManager.default.temporaryDirectory.appendingPathComponent("state.json")
+    )
+    alerts.report(stateFailure)
+    #expect(alerts.next == .state(stateFailure))
+    alerts.presentNext(hasAttachedSheet: false)
+    alerts.dismiss(alerts.current)
+    alerts.report(stateFailure)
     #expect(alerts.next == nil)
     #expect(!alerts.isBlocking)
 
@@ -228,23 +233,24 @@ import Testing
 }
 
 @MainActor
-@Test func corruptStateNoticeIsAdmittedOncePerRun() {
+@Test func distinctStateOutcomesBothPresentInReportOrder() {
     let alerts = RecoveryAlerts()
     let source = FileManager.default.temporaryDirectory.appendingPathComponent("state.json")
     let backup = source.appendingPathExtension("corrupt-fake")
 
-    #expect(alerts.next == nil)
-    let first: StateStore.CorruptStateRecovery = .backedUp(backup)
-    alerts.report(first)
-    let second: StateStore.CorruptStateRecovery = .backupFailed(source)
-    alerts.report(second)
-    #expect(alerts.next == .state(first))
+    let failure: StateStore.CorruptStateRecovery = .backupFailed(source)
+    let success: StateStore.CorruptStateRecovery = .backedUp(backup)
+    alerts.report(failure)
+    alerts.report(failure)
     alerts.presentNext(hasAttachedSheet: false)
-    #expect(alerts.current == .state(first))
 
+    alerts.report(success)
+    #expect(alerts.current == .state(failure))
     alerts.dismiss(alerts.current)
-    alerts.report(first)
-    #expect(alerts.next == nil)
+    alerts.presentNext(hasAttachedSheet: false)
+    #expect(alerts.current == .state(success))
+    #expect(alerts.isBlocking)
+    alerts.dismiss(alerts.current)
     #expect(!alerts.isBlocking)
 }
 
@@ -296,6 +302,39 @@ func productionStartupReportsUnreadableState() async throws {
     #expect(await startupNotice(in: alerts) == .state(.backupFailed(source)))
     try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: source.path)
     #expect(try Data(contentsOf: source) == original)
+}
+
+@MainActor
+@Test(.enabled(if: geteuid() != 0))
+func productionStartupReportsBackupAfterUnreadableStateBecomesReadable() async throws {
+    let fm = FileManager.default
+    let directory = try makeStartupStateDirectory()
+    defer { try? fm.removeItem(at: directory) }
+    let source = directory.appendingPathComponent("state.json")
+    let original = Data(#"{"version":2,"bots":{"pinned":["bot-alpha"]}}"#.utf8)
+    try original.write(to: source)
+    try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: source.path)
+    let alerts = RecoveryAlerts()
+
+    let viewModel = try makeProductionViewModel(in: directory, stateURL: source, alerts: alerts)
+    #expect(viewModel.visibleList == .bots)
+    try #require(await startupNotice(in: alerts) == .state(.backupFailed(source)))
+    alerts.presentNext(hasAttachedSheet: false)
+    alerts.dismiss(alerts.current)
+    #expect(!alerts.isBlocking)
+
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: source.path)
+    viewModel.setVisibleList(.sessions)
+
+    let notice = try #require(await startupNotice(in: alerts))
+    guard case .state(.backedUp(let backup)) = notice else {
+        Issue.record("Expected a recovery copy, got \(notice)")
+        return
+    }
+    #expect(backup != source)
+    #expect(backup.deletingLastPathComponent() == directory)
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(StateStore(url: source).load().sidebarList == .sessions)
 }
 
 @MainActor
@@ -356,6 +395,68 @@ func productionStartupReportsUnreadableState() async throws {
     #expect(fm.fileExists(atPath: backup.path))
 }
 
+// Hosted `.alert` sheets don't attach on macOS CI. Opt in on a local GUI
+// session to verify both notice sequences through real button clicks.
+@MainActor
+@Test(.enabled(if: ProcessInfo.processInfo.environment["PRIME_FLEET_TEST_HOSTED_RECOVERY_ALERTS"] == "1"),
+      .serialized, .timeLimit(.minutes(1)), arguments: [false, true])
+func queuedNoticesPresentOneAtATimeThroughTheRealAlertModifier(secondIsState: Bool) async throws {
+    _ = NSApplication.shared
+    let alerts = RecoveryAlerts()
+    let source = FileManager.default.temporaryDirectory.appendingPathComponent("state.json")
+    let backup = source.appendingPathExtension("corrupt-fake")
+    alerts.report(StateStore.CorruptStateRecovery.backedUp(backup))
+    if secondIsState {
+        alerts.report(StateStore.CorruptStateRecovery.backupFailed(source))
+    } else {
+        let voiceRecovery: VoiceClipStore.CorruptIndexRecovery = .backedUp(
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-clips", isDirectory: true)
+                .appendingPathComponent("index.json.corrupt-fake")
+        )
+        alerts.report(voiceRecovery)
+    }
+    try #require(alerts.isBlocking)
+
+    let parent = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 500, height: 240),
+                          styleMask: [.titled], backing: .buffered, defer: true)
+    defer {
+        if let sheet = parent.attachedSheet { parent.endSheet(sheet) }
+        parent.orderOut(nil)
+    }
+    let host = NSHostingView(rootView: Color.clear.modifier(RecoveryAlertPresenter(alerts: alerts)))
+    parent.contentView = host
+    parent.alphaValue = 0
+    parent.orderFront(nil)
+
+    let firstSheet = try #require(await waitAttachedSheet(of: parent))
+    let firstText = allText(in: firstSheet)
+    #expect(firstText.contains("Saved State Could Not Be Read"))
+    #expect(firstText.contains(backup.path))
+    try clickOK(in: firstSheet)
+
+    // Asserting the text catches a stale sheet even when the title is the same.
+    let secondSheet = try #require(await waitAttachedSheet(of: parent))
+    let secondText = allText(in: secondSheet)
+    if secondIsState {
+        #expect(secondText.contains("Saved State Could Not Be Read"))
+        #expect(secondText.contains("could not be backed up"))
+    } else {
+        #expect(secondText.contains("Voice Clip Index Could Not Be Read"))
+        #expect(!secondText.contains("Saved State Could Not Be Read"))
+    }
+    #expect(!secondText.contains(backup.path))
+    try clickOK(in: secondSheet)
+
+    let deadline = ContinuousClock.now + .seconds(5)
+    while (alerts.isBlocking || parent.attachedSheet != nil) && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(15))
+    }
+    #expect(!alerts.isBlocking)
+    #expect(alerts.current == nil)
+    #expect(parent.attachedSheet == nil)
+}
+
 private func makeStartupStateDirectory() throws -> URL {
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("pf-recovery-alerts-\(UUID())", isDirectory: true)
@@ -397,4 +498,40 @@ private func startupNotice(in alerts: RecoveryAlerts) async -> RecoveryNotice? {
     var events = changes.stream.makeAsyncIterator()
     _ = await events.next()
     return alerts.next
+}
+
+@MainActor
+private func waitAttachedSheet(of window: NSWindow, timeout: Duration = .seconds(5)) async -> NSWindow? {
+    let deadline = ContinuousClock.now + timeout
+    while window.attachedSheet == nil && ContinuousClock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(15))
+    }
+    return window.attachedSheet
+}
+
+@MainActor
+private func allText(in sheet: NSWindow) -> String {
+    var texts: [String] = []
+    func collect(_ view: NSView) {
+        if let field = view as? NSTextField { texts.append(field.stringValue) }
+        if let button = view as? NSButton { texts.append(button.title) }
+        for subview in view.subviews { collect(subview) }
+    }
+    if let content = sheet.contentView { collect(content) }
+    return texts.joined(separator: "\n")
+}
+
+@MainActor
+private func clickOK(in sheet: NSWindow) throws {
+    let content = try #require(sheet.contentView)
+    content.layoutSubtreeIfNeeded()
+    func findButton(titled title: String, in view: NSView) -> NSButton? {
+        if let button = view as? NSButton, button.title == title { return button }
+        for subview in view.subviews {
+            if let button = findButton(titled: title, in: subview) { return button }
+        }
+        return nil
+    }
+    let ok = try #require(findButton(titled: "OK", in: content))
+    ok.performClick(nil)
 }

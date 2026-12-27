@@ -140,7 +140,22 @@ func deferredSideQuestionAbortFailurePreservesTheDaemonStreamAndAllowsRetry() as
     #expect(try await stream.next() == nil)
 }
 
-private actor SideQuestionTestSender: SessionSender {
+private actor SideQuestionTestSender: ContinueSessionSender {
+    let startEntered = RebirthTestSignal()
+    let releaseStart = RebirthTestSignal()
+    private var holdsNextStart = false
+    private var nextStartError: (any Error)?
+
+    func holdNextStart(failingWith error: any Error) {
+        holdsNextStart = true
+        nextStartError = error
+    }
+
+    func sendContinue(activeSessionId: String, message: String, admit: ContinueAdmission) async -> RebirthDeliveryOutcome {
+        Issue.record("Unexpected Continue write")
+        return .preAdmission
+    }
+
     struct Start: Sendable {
         let sessionId: String
         let runId: String
@@ -166,6 +181,15 @@ private actor SideQuestionTestSender: SessionSender {
     func startSideQuestion(activeSessionId: String, sideQuestionId: String, question: String,
                            previousTurns: [SideQuestionPreviousTurn]) async throws -> AsyncThrowingStream<SideQuestionTurn, Error> {
         starts.append(Start(sessionId: activeSessionId, runId: sideQuestionId, question: question, previous: previousTurns))
+        if holdsNextStart {
+            holdsNextStart = false
+            startEntered.signal()
+            await releaseStart.wait()
+            if let error = nextStartError {
+                nextStartError = nil
+                throw error
+            }
+        }
         let (stream, continuation) = AsyncThrowingStream<SideQuestionTurn, Error>.makeStream()
         streams[sideQuestionId] = continuation
         return stream
@@ -369,26 +393,159 @@ private func sideQuestionBotMentions(_ turn: SideQuestionTurn, using roster: Bot
     #expect(await sender.mainMessages.isEmpty)
 }
 
-@Test @MainActor func sideQuestionRunAndDraftAreIsolatedBySessionAcrossSidebarSwitches() async throws {
-    let dir = try makeSideQuestionTestDirectory()
-    defer { try? FileManager.default.removeItem(at: dir) }
+@Test(arguments: [false, true]) @MainActor
+func sideQuestionRunAndDraftAreIsolatedBySessionAcrossSidebarSwitches(mainTerminalFirst: Bool) async throws {
     let sender = SideQuestionTestSender()
-    let vm = await makeVoiceViewModel(dir: dir, recorder: FakeVoiceRecorder(), transcriber: FakeVoiceTranscriber(),
-                                      sender: sender, withVoiceInput: false)
+    let rig = try ContinueRig(sender: sender)
+    defer { rig.close() }
+    await rig.refreshAndAttach()
+    try await rig.waitForRoot(wireLiveID)
+    let vm = rig.vm
     let originalKey = try #require(vm.selectedKey)
+    let firstHandle = try #require(rig.attach.handle())
+    let frames = try #require(vm.rootFrameCoalescer)
     vm.setSideQuestionPanelDraft("First draft")
     await vm.submitSideQuestion("First question")
     let first = try #require(await sender.starts.last)
-    vm.select("bot-beta")
+    vm.select(ContinueRig.betaID)
+    try await rig.waitForRoot(ContinueRig.betaLiveID)
+    #expect(firstHandle.detachCount == 0)
     #expect(vm.sideQuestions.turns.isEmpty)
     #expect(vm.sideQuestions.panelDraft.isEmpty)
     vm.setSideQuestionPanelDraft("Second draft")
+    if mainTerminalFirst {
+        try await deliverBTW([sideQuestionFrame("complete", runID: first.runId, liveID: wireLiveID)],
+                             to: firstHandle.event, through: frames)
+        try await waitForAttachmentFixture { firstHandle.detachCount == 1 }
+        #expect(vm.sideQuestions.turns.isEmpty)
+        vm.select(originalKey)
+        try await rig.waitForRoot(wireLiveID)
+        #expect(vm.sideQuestions.turns.first?.status == .running)
+        #expect(vm.sideQuestions.turns.first?.answer == "")
+        await sender.emit(runId: first.runId, answer: "Fixture buffered progress", status: .running)
+        try await waitForAttachmentFixture { vm.sideQuestions.turns.first?.answer == "Fixture buffered progress" }
+        try await rig.failRun()
+        await vm.refreshNow()
+        _ = try rig.availableAction() // The late dedicated frame must not re-create the guard.
+        vm.select(ContinueRig.betaID)
+        try await rig.waitForRoot(ContinueRig.betaLiveID)
+    }
     await sender.emit(runId: first.runId, answer: "Fake answer", status: .complete)
+    try await waitForAttachmentFixture { firstHandle.detachCount == 1 }
     vm.select(originalKey)
-    #expect(await waitForSideQuestion { vm.sideQuestions.turns.last?.status == .complete })
+    try await rig.waitForRoot(wireLiveID)
+    try await waitForAttachmentFixture { vm.sideQuestions.turns.last?.status == .complete }
     #expect(vm.sideQuestions.panelDraft == "First draft")
     #expect(vm.sideQuestions.turns.first?.answer == "Fake answer")
+    await vm.submitSideQuestion("Fixture follow-up question")
+    #expect(await sender.starts.last?.previous == [SideQuestionPreviousTurn(question: "First question", answer: "Fake answer")])
+    #expect(await sender.mainMessages.isEmpty)
 }
+
+@Test(arguments: [false, true]) @MainActor
+func sideQuestionStartFailureOnlyReleasesHeldRootWhenExplicitlyNotStarted(notStarted: Bool) async throws {
+    let sender = SideQuestionTestSender()
+    let error = DaemonClient.ClientError.connectionClosed
+    let failure: any Error = notStarted ? SideQuestionNotStarted(underlying: error) : error
+    await sender.holdNextStart(failingWith: failure)
+    let rig = try ContinueRig(sender: sender)
+    defer { rig.close() }
+    await rig.refreshAndAttach()
+    try await rig.waitForRoot(wireLiveID)
+    let old = try #require(rig.attach.handle())
+    let start = Task { await rig.vm.submitSideQuestion("Fixture question awaiting admission") }
+    await sender.startEntered.wait()
+    rig.vm.select(ContinueRig.betaID)
+    try await rig.waitForRoot(ContinueRig.betaLiveID)
+    #expect(old.detachCount == 0)
+    sender.releaseStart.signal()
+    await start.value
+    if notStarted { try await waitForAttachmentFixture { old.detachCount == 1 } }
+    else { #expect(old.detachCount == 0) }
+    rig.vm.select(wireDurableID)
+    try await rig.waitForRoot(wireLiveID)
+    try await rig.failRun()
+    await rig.vm.refreshNow()
+    if notStarted { _ = try rig.availableAction() }
+    else { #expect(rig.vm.selectedContinueAction == nil) }
+}
+
+@Test @MainActor func sideQuestionTerminalDuringLocalStartKeepsDispatchVeto() async throws {
+    let sender = SideQuestionTestSender()
+    await sender.holdNextStart(failingWith: DaemonClient.ClientError.connectionClosed)
+    let rig = try ContinueRig(sender: sender)
+    defer { rig.close() }
+    await rig.refreshAndAttach()
+    try await rig.waitForRoot(wireLiveID)
+    let old = try #require(rig.attach.handle())
+    let frames = try #require(rig.vm.rootFrameCoalescer)
+    let start = Task { await rig.vm.submitSideQuestion("Fixture question awaiting admission") }
+    await sender.startEntered.wait()
+    let runID = try #require(await sender.starts.last?.runId)
+    rig.vm.select(ContinueRig.betaID)
+    try await rig.waitForRoot(ContinueRig.betaLiveID)
+    rig.vm.select(wireDurableID)
+    try await rig.waitForRoot(wireLiveID)
+    try await rig.failRun()
+    await rig.vm.refreshNow()
+    try await deliverBTW([sideQuestionFrame("complete", runID: runID, liveID: wireLiveID)],
+                         to: old.event, through: frames)
+    #expect(old.detachCount == 0)
+    #expect(rig.vm.selectedContinueAction == nil)
+    sender.releaseStart.signal()
+    await start.value
+    try await waitForAttachmentFixture { old.detachCount == 1 }
+    // The episode that failed during the in-flight start was ineligible.
+    #expect(rig.vm.selectedContinueAction == nil)
+    try await rig.failRun(status: 502)
+    await rig.vm.refreshNow()
+    _ = try rig.availableAction()
+}
+
+@Test(arguments: [false, true]) @MainActor
+func sideQuestionListenerStopsExactlyOnceOnAppStopOrQuit(blocking: Bool) async throws {
+    let sender = SideQuestionTestSender()
+    let rig = try ContinueRig(sender: sender)
+    defer { rig.close() }
+    await rig.refreshAndAttach()
+    try await rig.waitForRoot(wireLiveID)
+    let initial = try #require(rig.attach.handle())
+    // No work: an ordinary navigation detaches immediately.
+    rig.vm.select(ContinueRig.betaID)
+    try await rig.waitForRoot(ContinueRig.betaLiveID)
+    try await waitForAttachmentFixture { initial.detachCount == 1 }
+    rig.vm.select(wireDurableID)
+    try await rig.waitForRoot(wireLiveID)
+    let retried = try #require(rig.attach.handle())
+    await rig.vm.submitSideQuestion("Fixture question pending through retry")
+    // A forced retry is not sidebar navigation, even with recorded work.
+    rig.vm.retryAttach()
+    try await rig.waitForRoot(wireLiveID)
+    try await waitForAttachmentFixture { retried.detachCount == 1 }
+    let retained = try #require(rig.attach.handle())
+    let frames = try #require(rig.vm.rootFrameCoalescer)
+    let runID = try #require(await sender.starts.last?.runId)
+    rig.vm.select(ContinueRig.betaID)
+    try await rig.waitForRoot(ContinueRig.betaLiveID)
+    let foreground = try #require(rig.attach.handle(ContinueRig.betaLiveID))
+    #expect(retained.detachCount == 0 && foreground.detachCount == 0)
+    if blocking {
+        let budget: TimeInterval = 0.5
+        rig.vm.stopBlocking(detachTimeout: budget)
+        // The root and retained handles share the original root budget.
+        #expect(foreground.quitTimeouts == [budget / 2])
+        #expect(retained.quitTimeouts == [budget / 2])
+    } else {
+        rig.vm.stop()
+    }
+    try await waitForAttachmentFixture { retained.detachCount == 1 && foreground.detachCount == 1 }
+    try await deliverBTW([sideQuestionFrame("complete", runID: runID, liveID: wireLiveID)],
+                         to: retained.event, through: frames)
+    rig.vm.stop()
+    #expect(initial.detachCount == 1 && retried.detachCount == 1)
+    #expect(retained.detachCount == 1 && foreground.detachCount == 1)
+}
+
 
 @Test @MainActor func sideQuestionVoiceDestinationCanChangeWithoutInterruptingRecording() async throws {
     let dir = try makeSideQuestionTestDirectory()

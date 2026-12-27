@@ -47,6 +47,7 @@ public final class DaemonClient: @unchecked Sendable {
     }
 
     typealias SocketWrite = @Sendable (Int32, UnsafeRawPointer, Int) -> Int
+    typealias SocketRead = @Sendable (Int32, UnsafeMutableRawPointer, Int) -> Int
 
     private struct WriteFailed: Error {}
 
@@ -64,6 +65,7 @@ public final class DaemonClient: @unchecked Sendable {
     private let clientId: String
     private let metrics: DaemonRPCMetrics?
     private let socketWrite: SocketWrite
+    private let socketRead: SocketRead
     private var nextRequestId = 0
     private let queue = DispatchQueue(label: "fleet.daemon-client")
     /// Serializes `writeAll` calls only. The main queue must never host a
@@ -100,12 +102,19 @@ public final class DaemonClient: @unchecked Sendable {
         self.init(socketPath: socketPath, clientId: clientId, metrics: metrics, socketWrite: Darwin.write)
     }
 
-    // Tests inject the syscall to observe attempted writes after a disconnect.
-    init(socketPath: String, clientId: String, metrics: DaemonRPCMetrics?, socketWrite: @escaping SocketWrite) {
+    // Tests inject the syscalls to observe reads and writes around a disconnect.
+    init(
+        socketPath: String,
+        clientId: String,
+        metrics: DaemonRPCMetrics?,
+        socketWrite: @escaping SocketWrite,
+        socketRead: @escaping SocketRead = Darwin.read
+    ) {
         self.socketPath = socketPath
         self.clientId = clientId + ":" + UUID().uuidString
         self.metrics = metrics
         self.socketWrite = socketWrite
+        self.socketRead = socketRead
     }
 
     deinit {
@@ -185,6 +194,16 @@ public final class DaemonClient: @unchecked Sendable {
             socketFinished(.connectFailed)
             throw ClientError.connectFailed(socketPath)
         }
+        // The reader keeps its own descriptor, so disconnect() cannot let its number be reused mid-read.
+        let readerFD = dup(fd)
+        guard readerFD >= 0 else {
+            close(fd)
+            socketFinished(.connectFailed)
+            throw ClientError.connectFailed(socketPath)
+        }
+        var readerThreadOwnsFD = false
+        defer { if !readerThreadOwnsFD { close(readerFD) } }
+
         let handshakeStarted = ContinuousClock.now
         socketFinished(.ok, at: handshakeStarted)
         trace?.begin(.hello, round: round, at: handshakeStarted)
@@ -208,7 +227,7 @@ public final class DaemonClient: @unchecked Sendable {
         // commands flow.
         let helloFrame: String
         do {
-            helloFrame = try readLine(timeout: timeout)
+            helloFrame = try readLine(fd: readerFD, timeout: timeout)
         } catch ReadError.timeout {
             helloFinished(.timeout)
             disconnect()
@@ -253,9 +272,11 @@ public final class DaemonClient: @unchecked Sendable {
             throw ClientError.reusedClient
         }
         let thread = Thread { [weak self] in
-            self?.readLoop()
+            defer { close(readerFD) }
+            self?.readLoop(fd: readerFD)
         }
         thread.name = "fleet-daemon-reader"
+        readerThreadOwnsFD = true
         thread.start()
         helloFinished(.ok)
     }
@@ -446,7 +467,31 @@ public final class DaemonClient: @unchecked Sendable {
         activeSessionId: String? = nil,
         timeout: TimeInterval = DaemonClient.requestTimeout
     ) async throws {
-        _ = try await request(.detach(activeSessionId: activeSessionId), timeout: timeout)
+        // Never join the serial write queue: a hung peer can leave an earlier
+        // write blocked on a full socket buffer, and detach is the caller's
+        // way out of that state — the caller's own disconnect() then unblocks
+        // the stuck write. The submission mirrors dispatchFollowUpPrompt, so
+        // only the bounded response wait below caps this call.
+        let request = try register(.detach(activeSessionId: activeSessionId))
+        writeQueue.async { [self] in
+            // Hold a reference to this exact socket while using it. If it
+            // closed since handoff, do not write to a recycled descriptor.
+            let fd = queue.sync { closed ? -1 : dup(socketFD) }
+            guard fd >= 0 else {
+                failWrite(request)
+                return
+            }
+            defer { close(fd) }
+            if !writeAll(fd: fd, data: request.frame) { failWrite(request) }
+        }
+        // The wait must outlive the caller's cancellation: a cancelled caller
+        // throws out of a structured wait at once, and its corrective
+        // disconnect() would overtake the queued frame above. The wait stays
+        // bounded by `timeout`.
+        let response = try await Task { try await waitForResponse(request, timeout: timeout) }.value
+        guard response.success else {
+            throw ClientError.daemonRefusal(response.command, response.error)
+        }
     }
 
     /// Open a saved (offline) session file through the daemon, returning its
@@ -778,8 +823,8 @@ public final class DaemonClient: @unchecked Sendable {
     /// running (closing a client detaches it, it does not stop the worker).
     ///
     /// Accepted tradeoff (issue #63): shut down the shared socket to unblock
-    /// writes, then close the original fd without waiting for writes to drain.
-    /// Each writer keeps and closes its own duplicate fd.
+    /// reads and writes, then close the original fd without waiting for them to drain.
+    /// The reader and each writer keep and close their own duplicate fd.
     public func disconnect() {
         queue.sync {
             if closed { return }
@@ -803,11 +848,11 @@ public final class DaemonClient: @unchecked Sendable {
 
     // MARK: - Reader
 
-    private func readLoop() {
+    private func readLoop(fd: Int32) {
         while true {
             let line: String
             do {
-                line = try readLine(timeout: 5)
+                line = try readLine(fd: fd, timeout: 5)
             } catch ReadError.timeout {
                 if isClosed {
                     failPendingOnClose()
@@ -852,10 +897,6 @@ public final class DaemonClient: @unchecked Sendable {
 
     private var isClosed: Bool {
         queue.sync { closed }
-    }
-
-    private func currentSocketFD() -> Int32 {
-        queue.sync { closed ? -1 : socketFD }
     }
 
     private func failPendingOnClose() {
@@ -903,7 +944,7 @@ public final class DaemonClient: @unchecked Sendable {
 
     /// Read one newline-terminated line with a deadline, preserving leftover
     /// bytes in `readBuffer` across calls so coalesced frames are never lost.
-    private func readLine(timeout: TimeInterval) throws -> String {
+    private func readLine(fd: Int32, timeout: TimeInterval) throws -> String {
         var chunk = [UInt8](repeating: 0, count: 16_384)
         let deadline = Date().addingTimeInterval(timeout)
         while true {
@@ -916,8 +957,7 @@ public final class DaemonClient: @unchecked Sendable {
                 readBuffer.removeSubrange(...index)
                 return line
             }
-            let fd = currentSocketFD()
-            guard fd >= 0 else {
+            guard !isClosed else {
                 throw ReadError.closed
             }
             let remaining = deadline.timeIntervalSinceNow
@@ -943,7 +983,7 @@ public final class DaemonClient: @unchecked Sendable {
             }
             let chunkCount = chunk.count
             let count = chunk.withUnsafeMutableBytes { pointer in
-                read(fd, pointer.baseAddress, chunkCount)
+                socketRead(fd, pointer.baseAddress!, chunkCount)
             }
             if count < 0 {
                 if errno == EINTR { continue }

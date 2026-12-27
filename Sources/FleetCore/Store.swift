@@ -13,13 +13,23 @@ public struct StateStore: Sendable {
     }
 
     public let url: URL
+    private let openOriginal: @Sendable (URL) throws -> FileHandle?
     private let onCorruptState: @Sendable (CorruptStateRecovery) -> Void
     // Copies of this store share the pending recovery, just as they share the recovery callback.
     private let pendingUnreadableOriginal = OSAllocatedUnfairLock(initialState: false)
 
     /// Reports the outcome of attempting a backup. The caller owns presentation and deduplication.
     public init(url: URL, onCorruptState: @escaping @Sendable (CorruptStateRecovery) -> Void = { _ in }) {
+        self.init(url: url, openOriginal: Self.openRegularFile, onCorruptState: onCorruptState)
+    }
+
+    init(
+        url: URL,
+        openOriginal: @escaping @Sendable (URL) throws -> FileHandle?,
+        onCorruptState: @escaping @Sendable (CorruptStateRecovery) -> Void
+    ) {
         self.url = url
+        self.openOriginal = openOriginal
         self.onCorruptState = onCorruptState
     }
 
@@ -102,24 +112,30 @@ public struct StateStore: Sendable {
 
     private func inspect(recoverReadableState: Bool = false) throws -> ExistingState {
         do {
-            guard let file = try Self.openRegularFile(at: url) else {
+            let existing = try (try? inspectOnce(recoverReadableState: recoverReadableState))
+                ?? inspectOnce(recoverReadableState: recoverReadableState)
+            if case .missing = existing {
                 pendingUnreadableOriginal.withLock { $0 = false }
-                return .missing
             }
-            defer { try? file.close() }
-            let data = try file.readToEnd() ?? Data()
-            if !recoverReadableState, let state = try? Self.decoder.decode(AppState.self, from: data),
-               (1...AppState.currentVersion).contains(state.version) {
-                return .supported(state)
-            }
-            if let version = Self.futureVersion(in: data) { return .future(version) }
-            // Permission may have been restored after the app loaded defaults. Even valid bytes need a copy then.
-            return .needsBackup(data, try FileSecurity(reading: file.fileDescriptor))
+            return existing
         } catch {
             pendingUnreadableOriginal.withLock { $0 = true }
             onCorruptState(.backupFailed(url))
             throw error
         }
+    }
+
+    private func inspectOnce(recoverReadableState: Bool) throws -> ExistingState {
+        guard let file = try openOriginal(url) else { return .missing }
+        defer { try? file.close() }
+        let data = try file.readToEnd() ?? Data()
+        if !recoverReadableState, let state = try? Self.decoder.decode(AppState.self, from: data),
+           (1...AppState.currentVersion).contains(state.version) {
+            return .supported(state)
+        }
+        if let version = Self.futureVersion(in: data) { return .future(version) }
+        // Permission may have been restored after the app loaded defaults. Even valid bytes need a copy then.
+        return .needsBackup(data, try FileSecurity(reading: file.fileDescriptor))
     }
 
     private static func openRegularFile(at url: URL) throws -> FileHandle? {

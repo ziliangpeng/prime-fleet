@@ -55,20 +55,29 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 - Side questions use a dedicated daemon attachment that stays open for `start_side_question`, `side_question_event`, and `abort_side_question`, independent of sidebar selection.
 - The daemon broadcasts `side_question_event` to attached clients. On the attached main stream,
   the app independently records a `running` broadcast as side-question work on the attached
-  session, scoped to live ID, run and durable store when known. A matching
-  terminal from either stream settles both forms of evidence; a matching `session_closed` ends
-  settled work on that worker route. Broadcasts carry no worker instance, even for a local run's
-  main-stream echo. That echo can retain a veto through a same-live-ID relaunch even when an
-  instance-stamped local ACK marker can be retired. An inferred local instance is used only
-  for list-based stop proof, not to split settlement of one run. This evidence is
+  session, scoped to live ID, run and durable store when known. A matching `running` broadcast
+  can add a veto while the foreground attachment generation is still current, even if that route
+  can no longer settle work. Without a valid route it only records work not already observed on
+  a compatible route. If the echo identifies an existing record unambiguously, it refreshes the
+  observation time and fills in a missing durable ID without changing the owner or ending its
+  listener's coverage. Main-stream side-question frames must include string `question` and
+  `answer` fields, which the daemon sends. A matching terminal from either stream settles both
+  forms of evidence, but main-stream settlement requires a valid route. Broadcasts carry no
+  worker instance, even for a local run's main-stream echo. That echo can retain a veto through
+  a same-live-ID relaunch even when an instance-stamped local ACK marker can be retired. An
+  inferred local instance is used only for list-based stop proof, not to split settlement of one
+  run. This evidence is
   independent of the dedicated side stream, the local thread, and thread visibility, and never
   projects another client's thread into the side panel, transcript, or main working status.
 - Run evidence outlives local failures. Clearing thread history, an abort error, or a dropped or
   closed dedicated stream never establishes that the daemon stopped the run: the evidence stays
   tied to its original session until a terminal `side_question_event` (even after the thread was
-  hidden or an abort error was shown), a matching `session_closed`, or proof that the start was
-  not admitted. Only an explicit pre-dispatch failure or correlated definitive refusal retires
-  the marker on a local failure; a generic transport failure leaves the run unknown. The sending
+  hidden or an abort error was shown), a matching `session_closed` on a valid foreground route,
+  or proof that the start was not admitted. A `session_closed` on a route already invalidated
+  by a topology notice does not settle the run. With Rebirth off, Continue can stay gated until
+  another matching settlement or an app restart. Only an explicit pre-dispatch failure or
+  correlated definitive refusal retires the marker on a local failure; a generic transport
+  failure leaves the run unknown. The sending
   guards use this evidence only for the original identity. A locally outstanding start remains a separate veto during handshake, attach and admission: a stopped
   predecessor does not prove the start cannot reach its successor. An ACK updates the local
   observation time. If the verified main attachment's live ID and instance did not change across
@@ -86,6 +95,20 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   settled run cannot recreate guard work from stale dedicated running frames, but those frames
   still reach the ordinary side thread. A late dedicated terminal still settles the same run's
   unbound main-stream evidence, even after list proof already retired its local marker.
+- When sidebar navigation leaves a committed root with a valid route and outstanding side-question
+  evidence, the app keeps that subscription only to witness terminal events for those recorded
+  runs or local starts. Returning to the row still uses a fresh full attachment. The held listener
+  accepts only `complete`, `cancelled`, or `error` for the same live ID and a nonempty recorded
+  run ID. Durable IDs from the frame, listener, and recorded run must not conflict. It settles only
+  the captured local run or attached evidence still owned by that subscription: a newer
+  subscription with a valid route takes ownership of the same run even when it learns a previously
+  unknown durable ID. The listener does not discover runs, project conversation or side-thread
+  content, or authorize a send. A terminal may remove a veto; normal send guards still apply.
+  A route invalidated before navigation is not retained. On socket loss, the app processes frames
+  already received before retiring the listener. It also detaches a held listener on route loss,
+  when it no longer covers unresolved evidence, or when the app stops. Dropping the listener,
+  an unqualified close on it, and an idle roster or empty snapshot never establish settlement.
+  A terminal lost on all eligible streams cannot be recovered by reattaching.
 - The dedicated attachment filters incoming updates by `activeSessionId` and nested `event.id`.
   It ignores attach snapshots and ordinary transcript events, but handles `session_closed` and
   `session_detached` on that socket independently of the main attachment.

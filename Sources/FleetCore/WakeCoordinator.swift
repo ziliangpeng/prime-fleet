@@ -248,15 +248,20 @@ public final class WakeCoordinator {
     /// its Retry (#83): open the entry's saved session through the daemon
     /// (`create` with the session file — the daemon list row's
     /// `sessionFile` for sessions, the transcript path for bots) and record
-    /// the live id for the roster overlay. Returns the live `activeSessionId`.
-    public func wake(entry: SidebarEntry) async throws -> String {
+    /// the live id for the roster overlay. When `isCurrent()` is false the
+    /// wake is no longer the row's current one, so it skips the overlay; the
+    /// live id is still returned for the caller's identity checks. Returns
+    /// the live `activeSessionId`.
+    public func wake(entry: SidebarEntry, isCurrent: () -> Bool = { true }) async throws -> String {
         let path = entry.savedSessionPath ?? sessionPath(entry.sessionId)
         let wokenId = try await openSavedSession(path)
-        recentlyWoken[entry.listID] = RecentlyWoken(
-            sessionId: entry.sessionId,
-            activeSessionId: wokenId,
-            wokenAt: now()
-        )
+        if isCurrent() {
+            recentlyWoken[entry.listID] = RecentlyWoken(
+                sessionId: entry.sessionId,
+                activeSessionId: wokenId,
+                wokenAt: now()
+            )
+        }
         return wokenId
     }
 

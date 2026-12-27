@@ -16,22 +16,17 @@ enum RecoveryNotice: Equatable {
 /// up is silently dropped and never re-presents, so notices queue here in
 /// report order and the next one is promoted only after AppKit has finished
 /// closing the current sheet.
-/// State corruption is reported once per run. Voice-index reports are
-/// deduplicated by value: the store may report the same backup on every load
-/// while a corrupt `index.json` sits in place, so each distinct outcome is
-/// shown once — a later `.backupFailed` or a different backup path still
-/// presents, and a seen value never returns after dismissal.
+/// Both kinds of recovery reports are deduplicated by value: each distinct
+/// outcome is shown once per run. A later success after failure (or failure
+/// after success), or a different backup path, still presents. A seen value
+/// never returns after dismissal.
 @MainActor
 @Observable
 final class RecoveryAlerts {
     /// Undismissed notices in report order; the head is the one shown.
     private var queue: [RecoveryNotice] = []
     private(set) var current: RecoveryNotice?
-    private var didReportState = false
-    /// The voice-index outcomes already reported. The store reports the same
-    /// value on every load while corruption persists, and distinct outcomes
-    /// are rare, so a value-equality list is enough.
-    private var seenVoice: [VoiceClipStore.CorruptIndexRecovery] = []
+    private var seen: [RecoveryNotice] = []
 
     var next: RecoveryNotice? { queue.first }
 
@@ -40,15 +35,17 @@ final class RecoveryAlerts {
     var isBlocking: Bool { !queue.isEmpty }
 
     func report(_ recovery: StateStore.CorruptStateRecovery) {
-        guard !didReportState else { return }
-        didReportState = true
-        queue.append(.state(recovery))
+        admit(.state(recovery))
     }
 
     func report(_ recovery: VoiceClipStore.CorruptIndexRecovery) {
-        guard !seenVoice.contains(recovery) else { return }
-        seenVoice.append(recovery)
-        queue.append(.voiceIndex(recovery))
+        admit(.voiceIndex(recovery))
+    }
+
+    private func admit(_ notice: RecoveryNotice) {
+        guard !seen.contains(notice) else { return }
+        seen.append(notice)
+        queue.append(notice)
     }
 
     /// Promotes the head of the queue unless a notice already shows or a

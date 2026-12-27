@@ -278,12 +278,11 @@ public enum DaemonDiscovery {
     /// - An `explicitSocketPath` (tests) is used verbatim; the cache is
     ///   neither consulted nor seeded, preserving test isolation.
     /// - Otherwise the path comes from `cachedSocketPath`. If the connection
-    ///   fails — typically a daemon restart that moved its socket — the cache
-    ///   is invalidated, a fresh discovery runs, and the connect is retried
-    ///   once. The retry is attempted only when the fresh discovery reports a
-    ///   different path: retrying the identical path would repeat the same
-    ///   failure, and for a handshake timeout it would block for the full
-    ///   timeout a second time.
+    ///   fails — typically a daemon restart — the cache is invalidated, a
+    ///   fresh discovery runs, and the connect is retried once on the
+    ///   discovered path, even when it is unchanged: a daemon with a fixed
+    ///   per-user socket re-creates the same path on restart, and the
+    ///   discovery round-trip is that restart window.
     ///
     /// Blocking (subprocess discovery + socket handshake): call it from a
     /// background queue, never the main actor.
@@ -329,7 +328,10 @@ public enum DaemonDiscovery {
                     cliPath: cliPath, homeDirectory: homeDirectory, environment: environment,
                     metrics: metrics, trace: trace, round: .second
                 )
-                guard freshPath != stalePath else { throw error }
+                // A fixed per-user socket path re-appears unchanged after a
+                // daemon restart; the discovery round-trip above was the
+                // restart window, so the same path is retried once instead of
+                // surfacing the first failure.
                 return try attempt(freshPath, round: .second)
             }
         } catch {

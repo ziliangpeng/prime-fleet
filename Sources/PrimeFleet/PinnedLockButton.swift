@@ -18,7 +18,7 @@ struct PinnedLockButton: View {
             Image(systemName: isLocked ? "lock" : "lock.open")
                 .accessibilityHidden(true)
                 .font(.system(size: 8.5, weight: .medium))
-                .foregroundStyle(ink.opacity(isHovered ? 1 : 0.56))
+                .foregroundStyle(ink.opacity(isHovered ? 1 : 0.70))
                 .frame(width: 14, height: 14)
                 .background(ink.opacity(isHovered ? 0.10 : 0), in: Capsule())
                 .contentShape(Rectangle())

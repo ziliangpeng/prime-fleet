@@ -73,6 +73,7 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
     private var detachCount = 0
     private var detachFinished = false
     private var detachGate: AsyncStream<Void>?
+    private var detachStartGate: AsyncStream<Void>?
 
     init(onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
          onDisconnect: @escaping @Sendable () -> Void = {}) {
@@ -84,6 +85,12 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
         lock.withLock { started = true }
     }
 
+    func holdDetachStart() -> AsyncStream<Void>.Continuation {
+        let (stream, release) = AsyncStream<Void>.makeStream()
+        lock.withLock { detachStartGate = stream }
+        return release
+    }
+
     func holdDetach() -> AsyncStream<Void>.Continuation {
         let (stream, release) = AsyncStream<Void>.makeStream()
         lock.withLock { detachGate = stream }
@@ -91,6 +98,9 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
     }
 
     func detach() async {
+        if let startGate = lock.withLock({ detachStartGate }) {
+            for await _ in startGate {}
+        }
         let gate = lock.withLock {
             detached = true
             detachCount += 1
@@ -463,7 +473,10 @@ private func makeViewModel(
     sender: FakeChildSender = FakeChildSender(),
     statusController: (any SessionStatusController)? = nil,
     reconnectDelay: TimeInterval = 1.0,
-    now: @escaping @Sendable () -> Date = { Date() }
+    now: @escaping @Sendable () -> Date = { Date() },
+    sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+    }
 ) -> FleetViewModel {
     FleetViewModel(
         store: StateStore(url: dir.appendingPathComponent("state.json")),
@@ -481,7 +494,8 @@ private func makeViewModel(
         creator: DaemonSessionCreator(socketPath: "/tmp/pf-child-no-daemon.sock"),
         statusController: statusController,
         reconnectDelay: reconnectDelay,
-        now: now
+        now: now,
+        sleep: sleep
     )
 }
 
@@ -750,6 +764,109 @@ private final class MutableClock: @unchecked Sendable {
     #expect(childHandle.detaches() == 1)
     #expect(vm.childConnectionState == .none)
     #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1"])
+}
+
+@Test @MainActor func stopBlockingWaitsForAChildReplacementDetachThatHasNotStarted() async throws {
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: makeTempDir(), lister: FakeChildLister(sessions: defaultRows()), attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    let root = try #require(attacher.latestHandle(for: "root-1"))
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let child = try #require(attacher.latestHandle(for: "sub-1"))
+    let release = child.holdDetachStart()
+    defer { release.finish() }
+    child.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 1, generation: "g2", event: childMessageEnd("Fake foreign worker frame.")
+    ))
+    try #require(await waitUntil { vm.childConnectionState == .reconnecting("Reconnecting to daemon…") })
+    try #require(child.detaches() == 0)
+
+    let start = ContinuousClock.now
+    vm.stopBlocking(detachTimeout: 0.1)
+    #expect(start.duration(to: .now) >= .milliseconds(90))
+    #expect(child.detaches() == 0)
+    #expect(child.blockingDetaches() == 0)
+    #expect(root.blockingDetaches() == 1)
+    #expect(vm.childConnectionState == .none)
+
+    release.finish()
+    try #require(await waitUntil { child.hasFinishedDetaching() })
+    #expect(child.detaches() == 1)
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1"])
+}
+
+@Test @MainActor func stopBlockingReturnsOnceTheChildReplacementDetachCompletes() async throws {
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: makeTempDir(), lister: FakeChildLister(sessions: defaultRows()), attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let child = try #require(attacher.latestHandle(for: "sub-1"))
+    let release = child.holdDetach()
+    defer { release.finish() }
+    child.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 1, generation: "g2", event: childMessageEnd("Fake foreign worker frame.")
+    ))
+    try #require(await waitUntil { child.detaches() == 1 })
+
+    release.finish()
+    let start = ContinuousClock.now
+    vm.stopBlocking(detachTimeout: 30)
+    #expect(child.hasFinishedDetaching())
+    #expect(start.duration(to: .now) < .seconds(15))
+    #expect(child.blockingDetaches() == 0)
+}
+
+@Test @MainActor func stopBlockingDetachesTheActiveChildAndWaitsForAPendingReplacementDetach() async throws {
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+        "sub-1-1": fakeSnapshot(sessionId: "sub-1-1"),
+    ])
+    let vm = makeViewModel(dir: makeTempDir(), lister: FakeChildLister(sessions: defaultRows()), attacher: attacher)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    let root = try #require(attacher.latestHandle(for: "root-1"))
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let child = try #require(attacher.latestHandle(for: "sub-1"))
+    let release = child.holdDetach()
+    defer { release.finish() }
+    child.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 1, generation: "g2", event: childMessageEnd("Fake foreign worker frame.")
+    ))
+    try #require(await waitUntil { child.detaches() == 1 })
+    vm.selectSubagentNode("sub-1-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let grandchild = try #require(attacher.latestHandle(for: "sub-1-1"))
+
+    let start = ContinuousClock.now
+    vm.stopBlocking(detachTimeout: 0.1)
+    #expect(grandchild.blockingDetaches() == 1)
+    #expect(start.duration(to: .now) >= .milliseconds(90))
+    #expect(child.detaches() == 1)
+    #expect(child.blockingDetaches() == 0)
+    #expect(!child.hasFinishedDetaching())
+    #expect(root.blockingDetaches() == 1)
+
+    release.finish()
+    try #require(await waitUntil { child.hasFinishedDetaching() })
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1", "sub-1-1"])
 }
 
 // MARK: - Read-only guard
@@ -1612,6 +1729,127 @@ private enum ChildReloadPath: CaseIterable {
 }
 
 // MARK: - Child reconnect keeps its cursor (#331)
+
+private final class ReplacementSleepGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waits: [TimeInterval] = []
+    private var cancellations = 0
+    private var pending: AsyncStream<Void>.Continuation?
+
+    var durations: [TimeInterval] { lock.withLock { waits } }
+    var cancelledCount: Int { lock.withLock { cancellations } }
+
+    func sleep(_ duration: TimeInterval) async throws {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        lock.withLock {
+            waits.append(duration)
+            pending = continuation
+        }
+        try await withTaskCancellationHandler {
+            for await _ in stream {}
+            try Task.checkCancellation()
+        } onCancel: {
+            self.lock.withLock { self.cancellations += 1 }
+            continuation.finish()
+        }
+    }
+
+    func release() {
+        let continuation = lock.withLock {
+            defer { pending = nil }
+            return pending
+        }
+        continuation?.finish()
+    }
+}
+
+@Test(arguments: [false, true]) @MainActor
+func persistentGenerationMismatchSpacesReplacementAttaches(child: Bool) async throws {
+    let liveID = child ? "sub-1" : "root-1"
+    let text = "Fake snapshot retained during pacing."
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1", messages: [assistantMessage(text)]),
+        "sub-1": fakeSnapshot(sessionId: "sub-1", messages: [assistantMessage(text)]),
+    ])
+    let clock = MutableClock()
+    let gate = ReplacementSleepGate()
+    let vm = makeViewModel(
+        dir: makeTempDir(), lister: FakeChildLister(sessions: defaultRows()), attacher: attacher,
+        reconnectDelay: 1, now: { clock.now }, sleep: gate.sleep
+    )
+    defer { vm.stop(); gate.release() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    if child { vm.selectSubagentNode("sub-1") }
+
+    func connectionState() -> ConversationConnectionState { child ? vm.childConnectionState : vm.connectionState }
+    func attachCount() -> Int { attacher.recordedAttachedIds().filter { $0 == liveID }.count }
+    try #require(await waitUntil { connectionState() == .attached })
+    let mismatch = sessionEventFrame(
+        sessionId: liveID, sequence: 2, generation: "g2", event: childMessageEnd("Fake foreign worker frame.")
+    )
+    let first = try #require(attacher.latestHandle(for: liveID))
+    first.push(mismatch)
+    try #require(await waitUntil { attachCount() == 2 && connectionState() == .attached })
+    #expect(gate.durations.isEmpty)
+
+    let expected: [TimeInterval] = [1, 2, 4]
+    for (index, delay) in expected.enumerated() {
+        let before = attachCount()
+        let previous = try #require(attacher.latestHandle(for: liveID))
+        previous.push(mismatch)
+        try #require(await waitUntil { gate.durations.count == index + 1 })
+        #expect(gate.durations == Array(expected.prefix(index + 1)))
+        #expect(attachCount() == before)
+        #expect(previous.detaches() == 1)
+        #expect(connectionState() == .reconnecting("Reconnecting to daemon…"))
+        #expect(childAssistantTexts(child ? vm.childConversation : vm.conversation) == [text])
+
+        clock.advance(delay)
+        gate.release()
+        try #require(await waitUntil { attachCount() == before + 1 && connectionState() == .attached })
+    }
+
+    clock.advance(60)
+    let last = try #require(attacher.latestHandle(for: liveID))
+    last.push(mismatch)
+    try #require(await waitUntil { attachCount() == 6 && connectionState() == .attached })
+    #expect(gate.durations == expected)
+}
+
+@Test @MainActor func aLateDropDoesNotShortenTheReplacementWait() async throws {
+    let attacher = FakeChildAttacher(snapshots: ["root-1": fakeSnapshot(sessionId: "root-1")])
+    let clock = MutableClock()
+    let gate = ReplacementSleepGate()
+    let vm = makeViewModel(
+        dir: makeTempDir(), lister: FakeChildLister(sessions: defaultRows()), attacher: attacher,
+        reconnectDelay: 1, now: { clock.now }, sleep: gate.sleep
+    )
+    defer { vm.stop(); gate.release() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    let mismatch = sessionEventFrame(
+        sessionId: "root-1", sequence: 2, generation: "g2", event: childMessageEnd("Fake foreign worker frame.")
+    )
+    let first = try #require(attacher.latestHandle(for: "root-1"))
+    first.push(mismatch)
+    try #require(await waitUntil { attacher.recordedAttachedIds().count == 2 && vm.connectionState == .attached })
+    let second = try #require(attacher.latestHandle(for: "root-1"))
+    second.push(mismatch)
+    try #require(await waitUntil { gate.durations == [1] })
+    #expect(second.detaches() == 1)
+    second.triggerDisconnect(evenIfDetached: true)
+    await Task { @MainActor in }.value
+    #expect(gate.cancelledCount == 0)
+    #expect(attacher.recordedAttachedIds().count == 2)
+
+    clock.advance(1)
+    gate.release()
+    try #require(await waitUntil { attacher.recordedAttachedIds().count == 3 && vm.connectionState == .attached })
+    #expect(gate.cancelledCount == 0)
+}
 
 @Test @MainActor func childWorkerReplacementRejectsOldFramesAndResumesFromNewSnapshot() async throws {
     let dir = makeTempDir()
@@ -2751,5 +2989,85 @@ private func streamingDeltaEvent(_ text: String) -> JSONValue {
     #expect(await waitUntil { vm.childConnectionState == .none })
     #expect(await waitUntil { vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta two") } else { return false } } })
     #expect(await waitUntil { vm.conversation.isStreamingRebuildPending == false })
+    vm.stop()
+}
+
+
+// MARK: - Root teardown leaves the scheduled flush intact (#487)
+
+@Test @MainActor func rootTeardownKeepsTheScheduledFlushOnItsOwnSchedule() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    guard let rootHandle = attacher.latestHandle(for: "root-1") else {
+        Issue.record("expected an attached root handle")
+        vm.stop()
+        return
+    }
+
+    // The root streams: the first delta renders right away, the second is
+    // left to the scheduled flush (issue #71). Under parallel suite load the
+    // second delta may coalesce into the first's flush and render at once,
+    // so the strict schedule pin below only applies when it is actually
+    // throttled.
+    rootHandle.push(sessionEventFrame(sessionId: "root-1", sequence: 2, event: streamingDeltaEvent("root delta one")))
+    #expect(await waitUntil { vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta one") } else { return false } } })
+    rootHandle.push(sessionEventFrame(sessionId: "root-1", sequence: 3, event: streamingDeltaEvent("root delta two")))
+    #expect(await waitUntil { vm.conversation.isStreamingRebuildPending || vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta two") } else { return false } } })
+    let throttled = vm.conversation.isStreamingRebuildPending
+
+    // stop() tears the root attachment down but keeps the conversation: the
+    // scheduled flush must stay on its own schedule — not be cancelled into
+    // firing early, and not be dropped (#487).
+    vm.stop()
+    if throttled {
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta two") } else { return false } } == false)
+    }
+    #expect(await waitUntil { vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta two") } else { return false } } })
+    #expect(vm.conversation.isStreamingRebuildPending == false)
+}
+
+@Test @MainActor func entrySwitchDuringRootStreamingDoesNotFlushIntoTheNewConversation() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeChildLister(sessions: defaultRows())
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    guard let rootHandle = attacher.latestHandle(for: "root-1") else {
+        Issue.record("expected an attached root handle")
+        vm.stop()
+        return
+    }
+
+    // A throttled rebuild may be pending when the entry switches (the
+    // conversation is reset); under parallel load the delta can also have
+    // rendered already (the coalesced case, where nothing is pending at the
+    // reset and the reset-cleanliness assertions below run vacuously) —
+    // either way, the late flush must find nothing to flush in the fresh
+    // conversation: no stale rows (#487).
+    rootHandle.push(sessionEventFrame(sessionId: "root-1", sequence: 2, event: streamingDeltaEvent("root delta one")))
+    #expect(await waitUntil { vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta one") } else { return false } } })
+    rootHandle.push(sessionEventFrame(sessionId: "root-1", sequence: 3, event: streamingDeltaEvent("root delta two")))
+    #expect(await waitUntil { vm.conversation.isStreamingRebuildPending || vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta two") } else { return false } } })
+
+    // Deselecting tears the attachment down with a conversation reset.
+    vm.select(nil)
+    #expect(await waitUntil { vm.conversation.items.isEmpty })
+    try await Task.sleep(nanoseconds: 250_000_000)
+    #expect(vm.conversation.items.contains { if case let .assistant(item) = $0 { return item.text.contains("root delta two") } else { return false } } == false)
+    #expect(vm.conversation.isStreamingRebuildPending == false)
     vm.stop()
 }

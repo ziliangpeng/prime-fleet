@@ -83,6 +83,28 @@ public enum ReconnectBackoff {
     }
 }
 
+/// Spaces worker-replacement attaches of one live id. The first starts at once; each further one
+/// is scheduled no earlier than the backoff delay after the previous scheduled start.
+struct ReplacementAttachPacing {
+    private var liveID: String?
+    private var count = 0
+    private var lastStart = Date.distantPast
+
+    /// Seconds to wait before the replacement attach needed at `now`; records its scheduled start.
+    mutating func nextDelay(liveID: String, now: Date, base: TimeInterval) -> TimeInterval {
+        let elapsed = now.timeIntervalSince(lastStart)
+        if self.liveID != liveID || elapsed >= ReconnectBackoff.maxDelay {
+            self.liveID = liveID
+            count = 0
+        }
+        let window = count == 0 ? 0 : ReconnectBackoff.delay(base: base, attempt: count - 1)
+        let wait = min(window, max(0, window - elapsed))
+        count += 1
+        lastStart = now.addingTimeInterval(wait)
+        return wait
+    }
+}
+
 /// Connection lifecycle of the conversation pane for the currently selected row.
 public enum ConversationConnectionState: Equatable, Sendable {
     case none
@@ -161,8 +183,6 @@ public final class FleetViewModel {
     private var rebirthHasMatchingAttach = false
     private var rebirthVerifiedAttachedDurableID: String?
     private var rebirthAttachedInstanceID: String?
-    // Identity-only provenance, even when name/idle eligibility is invalid.
-    private var attachedBTWProvenance: LocalWorkIdentity?
     private var rebirthAttachmentObservedAt: ContinuousClock.Instant?
     private var rebirthAttachedWorkAt: ContinuousClock.Instant?
     private var rebirthIdentityChangedAt: ContinuousClock.Instant?
@@ -248,7 +268,16 @@ public final class FleetViewModel {
         let identity: LocalWorkIdentity
         let runID: String
     }
-    private var attachedSideQuestionRuns: [AttachedSideQuestionKey: ObservedWorker] = [:]
+    private struct AttachedSideQuestionObservation {
+        let worker: ObservedWorker
+        let generation: UInt64
+        var identity: LocalWorkIdentity { worker.identity }
+
+        func matches(durableID: String, liveID: String) -> Bool {
+            worker.matches(durableID: durableID, liveID: liveID)
+        }
+    }
+    private var attachedSideQuestionRuns: [AttachedSideQuestionKey: AttachedSideQuestionObservation] = [:]
 
     private struct SideQuestionSessionKey: Hashable {
         let row: SidebarEntryID
@@ -500,7 +529,9 @@ public final class FleetViewModel {
     /// (issues #82, #83): waking rows, wake errors, the selection dwell and
     /// the post-wake overlay.
     private let wakeCoordinator: WakeCoordinator
-    @ObservationIgnored private var activeWakeTasks: [SidebarEntryID: (token: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var activeWakeTasks: [
+        SidebarEntryID: (token: UUID, sessionId: String, task: Task<Void, Never>)
+    ] = [:]
     private var standaloneWakeTargets: [UUID: LocalWorkIdentity] = [:]
     private let now: @Sendable () -> Date
     private let turnLatencyTracer: TurnLatencyTracer?
@@ -550,6 +581,9 @@ public final class FleetViewModel {
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
     private let reconnectDelay: TimeInterval
+    private let sleep: @Sendable (TimeInterval) async throws -> Void
+    @ObservationIgnored private var rootReplacementPacing = ReplacementAttachPacing()
+    @ObservationIgnored private var childReplacementPacing = ReplacementAttachPacing()
     private let activityFlag = ActiveFlag(isActive: true)
     /// Consecutive failed reconnect attempts of the root attachment (backoff).
     private var reconnectAttempts: Int = 0
@@ -671,8 +705,26 @@ public final class FleetViewModel {
         var awaitingRosterConfirmation: ModelIdentity?
     }
     @ObservationIgnored private var modelSwitchEvidence: [String: ModelSwitchEvidence] = [:]
-    private var activeHandle: (any AttachedSessionHandle)?
-    @ObservationIgnored private var rootFrameCoalescer: DaemonFrameCoalescer?
+    private struct RootAttachment {
+        let generation: UInt64
+        let handle: any AttachedSessionHandle
+        let coalescer: DaemonFrameCoalescer
+        var sideQuestionRoute: LocalWorkIdentity?
+    }
+    private struct RetainedSideQuestionAttachment {
+        let attachment: RootAttachment
+        let route: LocalWorkIdentity
+        var attachedKeys: Set<AttachedSideQuestionKey>
+        let localIDs: Set<String>
+        let eventGenerations: [String]
+    }
+    private var rootAttachment: RootAttachment?
+    // The current generation may still report work after losing its handle or
+    // settlement authority. Keep its observation identity until it is superseded.
+    @ObservationIgnored private var rootSideQuestionObservationRoute: LocalWorkIdentity?
+    @ObservationIgnored private var retainedSideQuestionAttachments: [UInt64: RetainedSideQuestionAttachment] = [:]
+    private var activeHandle: (any AttachedSessionHandle)? { rootAttachment?.handle }
+    var rootFrameCoalescer: DaemonFrameCoalescer? { rootAttachment?.coalescer }
     @ObservationIgnored private var continueEpisode: ContinueEpisode?
     @ObservationIgnored private var continueAttachedAt: ContinuousClock.Instant?
     private var continueConflictAt: ContinuousClock.Instant?
@@ -766,6 +818,7 @@ public final class FleetViewModel {
         self.foregroundInterval = foregroundInterval
         self.backgroundInterval = backgroundInterval
         self.reconnectDelay = reconnectDelay
+        self.sleep = sleep
         self.now = now
         self.state = loaded
         self.visibleList = loaded.sidebarList
@@ -1184,14 +1237,15 @@ public final class FleetViewModel {
         stopConversationTiming()
         teardownChildAttachment(resetConversation: false)
         teardownAttachment(resetConversation: false)
+        for generation in Array(retainedSideQuestionAttachments.keys) {
+            closeRetainedSideQuestionAttachment(generation)
+        }
         rpcMetrics?.stopExporting()
     }
 
-    /// Quit path (#170): like `stop()`, but detaches both the viewed child
-    /// and the root handle synchronously, bounded by `detachTimeout`, so the
-    /// polite `detach` frames are flushed to the daemon sockets before the
-    /// process exits. `willTerminateNotification` has no time to run a
-    /// scheduled `Task { await handle.detach() }`.
+    /// Quit path (#170): preserve the child's bounded detach wait and share
+    /// the root's separate budget with held side-question listeners. A
+    /// scheduled async detach may not run before `willTerminateNotification` returns.
     public func stopBlocking(
         detachTimeout: TimeInterval = 0.5,
         metricsFlushTimeout: TimeInterval = OTLPMetricsExporter.defaultQuitFlushTimeout
@@ -1201,7 +1255,13 @@ public final class FleetViewModel {
         refresher = nil
         stopConversationTiming()
         teardownChildAttachment(resetConversation: false, detachTimeout: detachTimeout)
-        teardownAttachment(resetConversation: false, detachTimeout: detachTimeout)
+        let heldGenerations = Array(retainedSideQuestionAttachments.keys)
+        let rootHandleCount = heldGenerations.count + (activeHandle == nil ? 0 : 1)
+        let perRootTimeout = detachTimeout / Double(max(1, rootHandleCount))
+        teardownAttachment(resetConversation: false, detachTimeout: perRootTimeout)
+        for generation in heldGenerations {
+            closeRetainedSideQuestionAttachment(generation, detachTimeout: perRootTimeout)
+        }
         rpcMetrics?.flushAndStopBlocking(timeout: metricsFlushTimeout)
     }
 
@@ -1344,7 +1404,7 @@ public final class FleetViewModel {
         wakeCoordinator.select(entry: entry)
         syncStatusActionState()
         syncVoiceClipsForSelection()
-        syncAttachmentForSelection(forceReconnect: false)
+        syncAttachmentForSelection(forceReconnect: false, sidebarNavigation: true)
     }
 
     public func isShownInBots(_ entry: SidebarEntry) -> Bool {
@@ -2224,7 +2284,20 @@ public final class FleetViewModel {
 
     private func finishSend(_ token: UUID, didWake: Bool) -> SidebarEntry? {
         guard let send = inFlightSends.removeValue(forKey: token) else { return nil }
-        if didWake { wakeCoordinator.endWake(send.row) }
+        if didWake {
+            // A send-wake shares the row's Waking state with a tracked wake only while
+            // that wake still targets the row's current session; a stale tracked wake
+            // left on the row by a replacement must not hold Waking past this send.
+            let current = entriesByList[send.row.list]?[send.row.key]
+            let trackedTargetsCurrentSession = activeWakeTasks[send.row].map { wake in
+                guard let identity = standaloneWakeTargets[wake.token] else { return false }
+                guard let current else { return false }
+                return identity.mayAffect(durableID: current.sessionId, liveID: current.activeSessionId ?? "")
+            } ?? false
+            if !trackedTargetsCurrentSession {
+                wakeCoordinator.endWake(send.row)
+            }
+        }
         guard let current = currentSendTarget(send) else {
             removePendingMessage(id: token, for: send.row)
             return nil
@@ -2551,7 +2624,10 @@ public final class FleetViewModel {
             localSideQuestionStreams[runId] = identity
             localSideQuestionWork[runId] = ObservedWorker(identity, instanceID: nil)
         }
-        defer { sideQuestionStartsInFlight.removeValue(forKey: runId) }
+        defer {
+            sideQuestionStartsInFlight.removeValue(forKey: runId)
+            pruneRetainedSideQuestionAttachments()
+        }
         do {
             let events = try await sender.startSideQuestion(activeSessionId: activeId, sideQuestionId: runId,
                                                             question: text, previousTurns: previous)
@@ -2646,7 +2722,6 @@ public final class FleetViewModel {
         // echo of the same run still waits for this dedicated terminal.
         if tracksSideQuestionWork {
             if event.status != .running {
-                noteLocalSideQuestionSettlement(runID: event.id, identity: identity)
                 settleSideQuestionWork(runID: event.id, identity: identity)
             } else if !settledLocalSideQuestionStreams.contains(event.id) {
                 let owner = localSideQuestionWork[event.id]
@@ -2670,27 +2745,97 @@ public final class FleetViewModel {
 
     private var tracksSideQuestionWork: Bool { rebirthEnabled || sender is any ContinueSessionSender }
 
-    private func observeAttachedSideQuestion(_ frame: DaemonEventFrame, target: AttachTarget) {
-        guard tracksSideQuestionWork, frame.activeSessionId == target.activeSessionId,
-              let event = frame.value["event"], let runID = event["id"]?.stringValue, !runID.isEmpty,
-              let status = event["status"]?.stringValue.flatMap(SideQuestionStatus.init(rawValue:)) else { return }
-        let identity = sideQuestionRoute(target)
-        // The broadcast contains no process stamp, even on a subscriber
-        // attached before a transparent same-live-ID worker replacement.
-        let key = AttachedSideQuestionKey(identity: identity, runID: runID)
-        if status == .running {
-            if attachedSideQuestionRuns[key] == nil { noteContinueWork(identity) }
-            attachedSideQuestionRuns[key] = ObservedWorker(identity, instanceID: nil)
+    private func observeAttachedSideQuestion(_ frame: DaemonEventFrame, generation: UInt64) {
+        guard tracksSideQuestionWork, let event = frame.sideQuestionTurn, !event.id.isEmpty else { return }
+        let settlementRoute = rootAttachment?.generation == generation ? rootAttachment?.sideQuestionRoute : nil
+        if event.status == .running {
+            guard let route = settlementRoute ?? rootSideQuestionObservationRoute,
+                  let evidence = Self.sideQuestionEvidence(frame, route: route) else { return }
+            observeRunningSideQuestion(event.id, identity: evidence, generation: generation,
+                                       transfersOwnership: settlementRoute != nil)
         } else {
-            // The dedicated stream can still drain an earlier running frame.
-            noteLocalSideQuestionSettlement(runID: runID, identity: identity)
-            settleSideQuestionWork(runID: runID, identity: identity)
+            guard let settlementRoute,
+                  let evidence = Self.sideQuestionEvidence(frame, route: settlementRoute) else { return }
+            settleSideQuestionWork(runID: event.id, identity: evidence)
         }
     }
 
-    private func sideQuestionRoute(_ target: AttachTarget) -> LocalWorkIdentity {
-        let durable = continueEpisode?.root.durableID ?? target.durableSessionId
-        return attachedBTWProvenance ?? LocalWorkIdentity(durableID: durable, liveID: target.activeSessionId)
+    private func observeRunningSideQuestion(
+        _ runID: String, identity: LocalWorkIdentity, generation: UInt64, transfersOwnership: Bool
+    ) {
+        let compatible = attachedSideQuestionRuns.keys.filter {
+            $0.runID == runID && Self.sameSideQuestionRoute($0.identity, identity)
+        }
+        // A socket that cannot settle a run must not take it away from one that can.
+        if !transfersOwnership, !compatible.isEmpty {
+            let exact = AttachedSideQuestionKey(identity: identity, runID: runID)
+            if let key = compatible.contains(exact) ? exact : (compatible.count == 1 ? compatible.first : nil) {
+                refreshAttachedSideQuestion(key, durableID: identity.durableID)
+            }
+            return
+        }
+        let stores = Set(compatible.compactMap(\.identity.durableID))
+        // Preserve a known store on an unidentified echo, but do not join
+        // observations from two conflicting known stores via an unknown ID.
+        let store = identity.durableID ?? (stores.count == 1 ? stores.first : nil)
+        let route = LocalWorkIdentity(durableID: store, liveID: identity.liveID)
+        let key = AttachedSideQuestionKey(identity: route, runID: runID)
+        let predecessors = stores.count > 1 ? compatible.filter { $0 == key } : compatible
+        if predecessors.isEmpty { noteContinueWork(route) }
+        for predecessor in predecessors { attachedSideQuestionRuns.removeValue(forKey: predecessor) }
+        // The broadcast remains instance-unbound even across a transparent
+        // same-live-ID replacement. Only observation ownership transfers.
+        attachedSideQuestionRuns[key] = AttachedSideQuestionObservation(
+            worker: ObservedWorker(route, instanceID: nil), generation: generation
+        )
+        if transfersOwnership { pruneRetainedSideQuestionAttachments() }
+    }
+
+    private func refreshAttachedSideQuestion(_ key: AttachedSideQuestionKey, durableID: String?) {
+        guard let owner = attachedSideQuestionRuns[key] else { return }
+        let identity = LocalWorkIdentity(durableID: owner.identity.durableID ?? durableID, liveID: owner.identity.liveID)
+        let refined = AttachedSideQuestionKey(identity: identity, runID: key.runID)
+        if refined != key {
+            // Carry the existing listener's coverage, not the echo's generation.
+            attachedSideQuestionRuns.removeValue(forKey: key)
+            if retainedSideQuestionAttachments[owner.generation]?.attachedKeys.remove(key) != nil {
+                retainedSideQuestionAttachments[owner.generation]?.attachedKeys.insert(refined)
+            }
+        }
+        attachedSideQuestionRuns[refined] = AttachedSideQuestionObservation(
+            worker: ObservedWorker(identity, instanceID: owner.worker.instanceID), generation: owner.generation
+        )
+    }
+
+    private static func sideQuestionEvidence(_ frame: DaemonEventFrame, route: LocalWorkIdentity) -> LocalWorkIdentity? {
+        let frameRoute = LocalWorkIdentity(durableID: frame.value["sessionId"]?.stringValue,
+                                           liveID: frame.activeSessionId)
+        guard sameSideQuestionRoute(frameRoute, route) else { return nil }
+        // Preserve explicit frame evidence when the listener did not know the
+        // store. Settlement then checks this union against each recorded route.
+        return LocalWorkIdentity(durableID: route.durableID ?? frameRoute.durableID, liveID: route.liveID)
+    }
+
+    private func handleRetainedSideQuestionEvent(
+        _ frame: DaemonEventFrame, retained: RetainedSideQuestionAttachment
+    ) {
+        let generation = retained.attachment.generation
+        if frame.type == "daemon_closing"
+            || Self.rootAttachmentTopologyChanged(frame, liveID: retained.route.liveID)
+            || (frame.type == "session_closed" && frame.activeSessionId == retained.route.liveID) {
+            // This socket alone cannot bind a close to a worker instance.
+            closeRetainedSideQuestionAttachment(generation)
+            return
+        }
+        if frame.type == "session_event", frame.activeSessionId == retained.route.liveID,
+           let eventGeneration = frame.eventGeneration, !retained.eventGenerations.isEmpty,
+           !retained.eventGenerations.contains(eventGeneration) {
+            closeRetainedSideQuestionAttachment(generation)
+            return
+        }
+        guard let event = frame.sideQuestionTurn, !event.id.isEmpty, event.status != .running,
+              let evidence = Self.sideQuestionEvidence(frame, route: retained.route) else { return }
+        settleSideQuestionWork(runID: event.id, identity: evidence, retained: retained)
     }
 
     // A run's terminal settles all stamps of the same route; process stamps
@@ -2706,13 +2851,60 @@ public final class FleetViewModel {
         settledLocalSideQuestionStreams.insert(runID)
     }
 
-    private func settleSideQuestionWork(runID: String, identity: LocalWorkIdentity) {
-        if let local = localSideQuestionWork[runID], Self.sameSideQuestionRoute(local.identity, identity) {
-            localSideQuestionWork.removeValue(forKey: runID)
+    private func settleSideQuestionWork(
+        runID: String, identity: LocalWorkIdentity, retained: RetainedSideQuestionAttachment? = nil
+    ) {
+        // The dedicated stream can still drain an earlier running frame.
+        if retained == nil || retained?.localIDs.contains(runID) == true {
+            noteLocalSideQuestionSettlement(runID: runID, identity: identity)
+            if let local = localSideQuestionWork[runID], Self.sameSideQuestionRoute(local.identity, identity) {
+                localSideQuestionWork.removeValue(forKey: runID)
+            }
         }
-        attachedSideQuestionRuns = attachedSideQuestionRuns.filter { key, _ in
-            key.runID != runID || !Self.sameSideQuestionRoute(key.identity, identity)
+        attachedSideQuestionRuns = attachedSideQuestionRuns.filter { key, owner in
+            guard key.runID == runID, Self.sameSideQuestionRoute(key.identity, identity) else { return true }
+            guard let retained else { return false }
+            return owner.generation != retained.attachment.generation || !retained.attachedKeys.contains(key)
         }
+        pruneRetainedSideQuestionAttachments()
+    }
+
+    private func retainSideQuestionAttachment() -> Bool {
+        guard connectionState == .attached, let attachment = rootAttachment,
+              attachment.generation == attachGeneration, let route = attachment.sideQuestionRoute else { return false }
+        let attachedKeys = Set(attachedSideQuestionRuns.compactMap { key, owner in
+            owner.generation == attachment.generation ? key : nil
+        })
+        let localIDs = Set(localSideQuestionWork.compactMap { id, owner in
+            Self.sameSideQuestionRoute(owner.identity, route) ? id : nil
+        }).union(sideQuestionStartsInFlight.compactMap { id, identity in
+            Self.sameSideQuestionRoute(identity, route) ? id : nil
+        }).subtracting(retainedSideQuestionAttachments.values.flatMap(\.localIDs))
+        guard !attachedKeys.isEmpty || !localIDs.isEmpty else { return false }
+        retainedSideQuestionAttachments[attachment.generation] = RetainedSideQuestionAttachment(
+            attachment: attachment, route: route, attachedKeys: attachedKeys, localIDs: localIDs,
+            eventGenerations: rootGenerationRing
+        )
+        return true
+    }
+
+    private func pruneRetainedSideQuestionAttachments() {
+        let settled = retainedSideQuestionAttachments.compactMap { generation, retained -> UInt64? in
+            guard !retained.attachedKeys.contains(where: { attachedSideQuestionRuns[$0]?.generation == generation }),
+                  !retained.localIDs.contains(where: {
+                      localSideQuestionWork[$0] != nil || sideQuestionStartsInFlight[$0] != nil
+                  }) else { return nil }
+            return generation
+        }
+        for generation in settled { closeRetainedSideQuestionAttachment(generation) }
+    }
+
+    private func closeRetainedSideQuestionAttachment(_ generation: UInt64, detachTimeout: TimeInterval? = nil) {
+        // Revoke delivery before invoking detach, which can itself call back.
+        guard let retained = retainedSideQuestionAttachments.removeValue(forKey: generation) else { return }
+        let handle = retained.attachment.handle
+        if let detachTimeout { handle.detachBlocking(timeout: detachTimeout) }
+        else { Task { await handle.detach() } }
     }
 
     // MARK: - Voice input actions (issue #115)
@@ -3487,10 +3679,18 @@ public final class FleetViewModel {
                 // Otherwise the row disappeared or was replaced; its wake no longer applies.
             }
         }
-        activeWakeTasks[id] = (token, task)
+        activeWakeTasks[id] = (token, entry.sessionId, task)
         return task
     }
 
+
+    /// Move a wake with its row's key. If both keys have a wake, the one for the row's current
+    /// session keeps the row; the other still runs but no longer owns the row's waking state.
+    private func moveActiveWake(from old: SidebarEntryID, to new: SidebarEntryID, rowSessionId: String?) {
+        guard let moved = activeWakeTasks.removeValue(forKey: old) else { return }
+        if let held = activeWakeTasks[new], held.sessionId == rowSessionId { return }
+        activeWakeTasks[new] = moved
+    }
 
     // MARK: - Retire / Archive (issue #99)
 
@@ -4725,6 +4925,7 @@ public final class FleetViewModel {
 
     private func scheduleChildWorkerReplacementReconnect(generation: UInt64, target: ChildAttachTarget) {
         guard childAttachGeneration == generation, childTarget == target else { return }
+        let delay = childReplacementPacing.nextDelay(liveID: target.activeSessionId, now: now(), base: reconnectDelay)
         // Invalidate callbacks from the old socket, even during detach.
         childAttachGeneration += 1
         let replacementGeneration = childAttachGeneration
@@ -4747,8 +4948,10 @@ public final class FleetViewModel {
                 await handle.detach()
             }
         }
+        let sleep = self.sleep
         childAttachTask = Task { @MainActor [weak self] in
             await detachTask?.value
+            if delay > 0 { try? await sleep(delay) }
             guard let self, self.childAttachGeneration == replacementGeneration,
                   self.childTarget == target, !Task.isCancelled else { return }
             self.beginChildAttach(target: target, mode: .workerReplacement)
@@ -5256,11 +5459,7 @@ public final class FleetViewModel {
             inFlightSends[token]?.identity = LocalWorkIdentity(confirmed)
         }
         wakeCoordinator.rekey(from: old, to: new)
-        if let wakeTask = activeWakeTasks.removeValue(forKey: old),
-            activeWakeTasks[new] == nil
-        {
-            activeWakeTasks[new] = wakeTask
-        }
+        moveActiveWake(from: old, to: new, rowSessionId: confirmed.sessionId)
     }
 
     // MARK: - Roster application
@@ -5365,8 +5564,9 @@ public final class FleetViewModel {
                     rebirthHasMatchingAttach = false
                     invalidateUndispatchedRebirths()
                 }
-                attachedSideQuestionRuns = attachedSideQuestionRuns.filter { _, owner in
-                    owner.observedAt >= listStartedAt || !evidence.provesWorkerStopped(
+                attachedSideQuestionRuns = attachedSideQuestionRuns.filter { _, observation in
+                    let owner = observation.worker
+                    return owner.observedAt >= listStartedAt || !evidence.provesWorkerStopped(
                         durableID: owner.identity.durableID, liveID: owner.identity.liveID, instanceID: owner.instanceID)
                 }
                 for (runID, owner) in localSideQuestionWork where sideQuestionStartsInFlight[runID] == nil
@@ -5376,6 +5576,7 @@ public final class FleetViewModel {
                     noteLocalSideQuestionSettlement(runID: runID, identity: owner.identity)
                     localSideQuestionWork.removeValue(forKey: runID)
                 }
+                pruneRetainedSideQuestionAttachments()
                 pendingSendEvidence.removeAll { work in
                     // A local send may still be in its handshake or write,
                     // even though the worker observed at claim is now gone.
@@ -5489,11 +5690,10 @@ public final class FleetViewModel {
                         inFlightSends[token]?.row = new
                     }
                     wakeCoordinator.rekey(from: old, to: new)
-                    if let wakeTask = activeWakeTasks.removeValue(forKey: old),
-                        activeWakeTasks[new] == nil
-                    {
-                        activeWakeTasks[new] = wakeTask
-                    }
+                    moveActiveWake(
+                        from: old, to: new,
+                        rowSessionId: snapshot.bots.first { $0.key == rename.to }?.sessionId
+                    )
                 }
             }
         }
@@ -5723,11 +5923,7 @@ public final class FleetViewModel {
                     inFlightSends[token]?.row = new
                 }
                 wakeCoordinator.rekey(from: old, to: new)
-                if let wakeTask = activeWakeTasks.removeValue(forKey: old),
-                    activeWakeTasks[new] == nil
-                {
-                    activeWakeTasks[new] = wakeTask
-                }
+                moveActiveWake(from: old, to: new, rowSessionId: nextEntry.sessionId)
                 if voiceTarget?.listID == old && voiceTarget?.sessionId == nextEntry.sessionId {
                     voiceTarget = nextEntry
                 }
@@ -5904,8 +6100,11 @@ public final class FleetViewModel {
     }
 
     private func openTimedWake(_ entry: SidebarEntry) async throws -> String {
+        let isCurrent = {
+            self.currentBotOrSessionEntry(for: entry).map { $0.sessionId == entry.sessionId } ?? true
+        }
         guard let metrics = timingMetrics, timedSelectionIdentity == TimedSelectionIdentity(entry)
-            else { return try await wakeCoordinator.wake(entry: entry) }
+            else { return try await wakeCoordinator.wake(entry: entry, isCurrent: isCurrent) }
         let selection = selectionTiming
         selection?.begin(.wake)
         wakeTiming?.cancel()
@@ -5913,7 +6112,7 @@ public final class FleetViewModel {
         wakeTiming = trace
         defer { if wakeTiming === trace { wakeTiming = nil } }
         do {
-            let liveID = try await wakeCoordinator.wake(entry: entry)
+            let liveID = try await wakeCoordinator.wake(entry: entry, isCurrent: isCurrent)
             trace.finishWake()
             selection?.end(.wake)
             return liveID
@@ -6008,9 +6207,9 @@ public final class FleetViewModel {
     // MARK: - Attachment & streaming
 
     private func syncAttachmentForSelection(forceReconnect: Bool, refreshContextOnAttach: Bool = true,
-                                            trigger: AttachTrigger = .selection) {
+                                            trigger: AttachTrigger = .selection, sidebarNavigation: Bool = false) {
         guard let entry = selectedEntry else {
-            teardownAttachment(resetConversation: true)
+            teardownAttachment(resetConversation: true, retainSideQuestionListener: sidebarNavigation && !forceReconnect)
             loadedTarget = nil
             loadedSessionId = nil
             rootGenerationRing = []
@@ -6021,7 +6220,8 @@ public final class FleetViewModel {
 
         guard let activeSessionId = entry.activeSessionId, entry.isOnline else {
             let sameLoadedSession = loadedTarget == entry.listID && loadedSessionId == entry.sessionId
-            teardownAttachment(resetConversation: !sameLoadedSession)
+            teardownAttachment(resetConversation: !sameLoadedSession,
+                               retainSideQuestionListener: sidebarNavigation && !forceReconnect && !sameLoadedSession)
             // The generation ring belongs to the row: leaving the row clears
             // it, staying on it keeps the committed generations (#331).
             if !sameLoadedSession {
@@ -6072,7 +6272,8 @@ public final class FleetViewModel {
             attachRetryFailedAt = nil
         }
         let isNewSession = loadedTarget != entry.listID || loadedSessionId != entry.sessionId
-        teardownAttachment(resetConversation: isNewSession)
+        teardownAttachment(resetConversation: isNewSession,
+                           retainSideQuestionListener: sidebarNavigation && !forceReconnect && isNewSession)
         if isNewSession {
             rootGenerationRing = []
             rootGenerationRingLiveID = nil
@@ -6098,6 +6299,8 @@ public final class FleetViewModel {
         attachmentChanged()
         attachGeneration += 1
         let generation = attachGeneration
+        rootSideQuestionObservationRoute = LocalWorkIdentity(durableID: request.durableSessionId,
+                                                              liveID: target.activeSessionId)
         // Any new attach supersedes a pending worker replacement.
         workerReplacementScheduledGeneration = nil
         attachTask?.cancel()
@@ -6131,8 +6334,7 @@ public final class FleetViewModel {
                         eventCoalescer.enqueue(frame)
                     },
                     onDisconnect: { [weak self] in
-                        eventCoalescer.noteDisconnect()
-                        Task { @MainActor [weak self] in
+                        eventCoalescer.noteDisconnect { [weak self] in
                             self?.handleUnexpectedDisconnect(generation: generation, target: target)
                         }
                     }
@@ -6200,8 +6402,10 @@ public final class FleetViewModel {
 
         trace?.beginLoad()
         let replacedHandle = activeHandle
-        activeHandle = result.handle
-        rootFrameCoalescer = eventCoalescer
+        let settlementRoute = Self.sideQuestionRoute(request, snapshot: result.snapshot)
+        if let settlementRoute { rootSideQuestionObservationRoute = settlementRoute }
+        rootAttachment = RootAttachment(generation: generation, handle: result.handle, coalescer: eventCoalescer,
+                                        sideQuestionRoute: settlementRoute)
         workerReplacementScheduledGeneration = nil
         // Every root install goes through the replacement planner: identical
         // content keeps the published revision, append/diverged bump it, an
@@ -6262,6 +6466,31 @@ public final class FleetViewModel {
         trace?.end(.postAttach)
     }
 
+    /// Freeze provenance before delivery starts. A verified attach may
+    /// identify the store even if its name is not eligible for Rebirth.
+    private static func sideQuestionRoute(_ request: AttachRequest, snapshot: DaemonSnapshot) -> LocalWorkIdentity? {
+        let liveID = request.target.activeSessionId
+        let requestedDurableID = request.durableSessionId
+        let header = snapshot.snapshot
+        let state = header["state"], summary = header["summary"]
+        let claimedStore = state?["sessionId"]?.stringValue
+        let claimedSummaryStore = summary?["sessionId"]?.stringValue
+        if let requestedDurableID,
+           [claimedStore, claimedSummaryStore].compactMap({ $0 }).contains(where: { !$0.isEmpty && $0 != requestedDurableID }) {
+            return nil
+        }
+        let verifiedStore: String?
+        if snapshot.hasVerifiedAttachIdentity, snapshot.activeSessionId == liveID,
+           header["activeSessionId"] == .string(liveID), state?["activeSessionId"] == .string(liveID),
+           summary?["activeSessionId"] == .string(liveID), let claimedStore, !claimedStore.isEmpty,
+           claimedStore == claimedSummaryStore {
+            verifiedStore = claimedStore
+        } else {
+            verifiedStore = nil
+        }
+        return LocalWorkIdentity(durableID: requestedDurableID ?? verifiedStore, liveID: liveID)
+    }
+
     /// The selected row's raw durable session id when it still matches
     /// `target` (#331).
     private static func rowDurableSessionID(for target: AttachTarget, entry: SidebarEntry?) -> String? {
@@ -6295,6 +6524,13 @@ public final class FleetViewModel {
         }
     }
 
+    private static func rootAttachmentTopologyChanged(_ frame: DaemonEventFrame, liveID: String?) -> Bool {
+        guard let liveID else { return false }
+        return (frame.type == "session_binding" && frame.value["previousActiveSessionId"] == .string(liveID))
+            || (frame.activeSessionId == liveID
+                && ["session_replaced", "session_resynced", "session_attached", "session_detached"].contains(frame.type))
+    }
+
     private func handleLiveEvent(
         _ frame: DaemonEventFrame,
         firstReceipt: ContinuousClock.Instant,
@@ -6302,12 +6538,13 @@ public final class FleetViewModel {
         generation: UInt64,
         target: AttachTarget
     ) {
+        if let retained = retainedSideQuestionAttachments[generation] {
+            handleRetainedSideQuestionEvent(frame, retained: retained)
+            return
+        }
         guard attachGeneration == generation, currentTarget == target else { return }
-        let bindingChanged = frame.type == "session_binding"
-            && frame.value["previousActiveSessionId"] == .string(target.activeSessionId)
-        let topologyChanged = frame.activeSessionId == target.activeSessionId
-            && ["session_replaced", "session_resynced", "session_attached", "session_detached"].contains(frame.type)
-        if bindingChanged || topologyChanged {
+        if Self.rootAttachmentTopologyChanged(frame, liveID: target.activeSessionId) {
+            rootAttachment?.sideQuestionRoute = nil
             resetContinueAttachment()
             if rebirthEnabled {
                 // The replacement notice cannot establish a new attachment.
@@ -6319,7 +6556,7 @@ public final class FleetViewModel {
         }
         // Read activity broadcasts without projecting another client's thread.
         if frame.type == "side_question_event" {
-            observeAttachedSideQuestion(frame, target: target)
+            observeAttachedSideQuestion(frame, generation: generation)
             return
         }
 
@@ -6375,8 +6612,7 @@ public final class FleetViewModel {
                     }
                     pruneConsumedPendingEchoes()
                 }
-                if tracksSideQuestionWork {
-                    let closingIdentity = sideQuestionRoute(target)
+                if tracksSideQuestionWork, let closingIdentity = rootAttachment?.sideQuestionRoute {
                     attachedSideQuestionRuns = attachedSideQuestionRuns.filter {
                         !Self.sameSideQuestionRoute($0.key.identity, closingIdentity)
                     }
@@ -6385,13 +6621,14 @@ public final class FleetViewModel {
                         noteLocalSideQuestionSettlement(runID: runID, identity: owner.identity)
                         localSideQuestionWork.removeValue(forKey: runID)
                     }
+                    pruneRetainedSideQuestionAttachments()
                 }
             }
             _ = conversation.apply(frame)
             projectTurnLatency()
             stopTracingAttachment(activeOutcome: .aborted)
             let handle = activeHandle
-            activeHandle = nil
+            rootAttachment = nil
             currentTarget = nil
             connectionState = .offline
             attachmentChanged()
@@ -6414,7 +6651,7 @@ public final class FleetViewModel {
         // `session_event` frame. Other or missing live ids, sequences at or
         // below the watermark, and generations of earlier attachments of
         // this live id are ignored; an unknown generation means the worker
-        // was replaced (one immediate fresh full attach).
+        // was replaced (one fresh full attach, paced for repeats).
         if frame.type == "session_event" {
             switch Self.admitSessionEvent(
                 frame: frame,
@@ -6616,8 +6853,13 @@ public final class FleetViewModel {
     }
 
     private func handleUnexpectedDisconnect(generation: UInt64, target: AttachTarget) {
-        guard attachGeneration == generation, currentTarget == target else { return }
-        activeHandle = nil
+        if retainedSideQuestionAttachments[generation] != nil {
+            closeRetainedSideQuestionAttachment(generation)
+            return
+        }
+        guard attachGeneration == generation, currentTarget == target,
+            workerReplacementScheduledGeneration != generation else { return }
+        rootAttachment = nil
         stopTracingAttachment()
         scheduleReconnect(generation: generation, target: target, reason: "Reconnecting to daemon…")
     }
@@ -6654,28 +6896,29 @@ public final class FleetViewModel {
     }
 
     /// An unknown cursor generation means the worker was replaced (#331):
-    /// treat it like a drop, not a connectivity failure — detach the current
-    /// handle once, keep the transcript visible, and start one immediate
-    /// fresh full attach with the reconnect counters reset. A fresh attach
-    /// that succeeds supplies the new snapshot generation; one that fails
-    /// enters the normal error/backoff path, so there is no retry storm.
+    /// detach the current handle once and keep the transcript visible while
+    /// starting a fresh full attach. Repeats for one live ID are paced even
+    /// after successful attaches; failures enter the normal reconnect backoff.
     private func scheduleWorkerReplacementReconnect(generation: UInt64, target: AttachTarget) {
         guard attachGeneration == generation, currentTarget == target else { return }
-        // A redelivered unknown-generation frame during the detach window
+        // A redelivered unknown-generation frame during the detach or wait
         // still passes the generation guard (a new attach bumps it only once
         // the replacement starts): schedule once per attach generation.
         if workerReplacementScheduledGeneration == generation { return }
         workerReplacementScheduledGeneration = generation
+        let delay = rootReplacementPacing.nextDelay(liveID: target.activeSessionId, now: now(), base: reconnectDelay)
         let handle = activeHandle
-        activeHandle = nil
+        rootAttachment = nil
         stopTracingAttachment()
         connectionState = .reconnecting("Reconnecting to daemon…")
         resetContinueAttachment()
         invalidateUndispatchedRebirths()
         reconnectAttempts = 0
         attachTask?.cancel()
+        let sleep = self.sleep
         attachTask = Task { @MainActor [weak self] in
             if let handle { await handle.detach() }
+            if delay > 0 { try? await sleep(delay) }
             guard let self, self.attachGeneration == generation, !Task.isCancelled else { return }
             guard self.currentTarget == target else { return }
             self.beginAttach(request: self.reconnectRequest(for: target), isReconnect: true)
@@ -6757,7 +7000,6 @@ public final class FleetViewModel {
         rebirthHasMatchingAttach = false
         rebirthVerifiedAttachedDurableID = nil
         rebirthAttachedInstanceID = nil
-        attachedBTWProvenance = nil
         rebirthAttachmentObservedAt = nil
         rebirthAttachedWorkAt = nil
         rebirthObservedLiveTurnAt = nil
@@ -6774,8 +7016,6 @@ public final class FleetViewModel {
               summary["sessionId"] == .string(durableID),
               let instanceID = RebirthEvidence.workerInstanceID(summary),
               target.durableSessionId == nil || target.durableSessionId == durableID else { return }
-        let identity = LocalWorkIdentity(durableID: durableID, liveID: target.activeSessionId)
-        attachedBTWProvenance = identity
         guard let name = state["sessionName"]?.stringValue, !name.isEmpty,
               summary["sessionName"] == .string(name), !target.list.isBotList || name == target.key,
               let summaryBusy = RebirthEvidence.rootSummaryHasWork(summary),
@@ -6794,14 +7034,12 @@ public final class FleetViewModel {
     }
 
     private func attachmentChanged() {
-        rootFrameCoalescer = nil
         resetContinueAttachment()
         guard rebirthEnabled else { return }
         invalidateUndispatchedRebirths()
         rebirthHasMatchingAttach = false
         rebirthVerifiedAttachedDurableID = nil
         rebirthAttachedInstanceID = nil
-        attachedBTWProvenance = nil
         rebirthAttachmentObservedAt = nil
         rebirthAttachedWorkAt = nil
         rebirthIdentityChangedAt = nil
@@ -6817,23 +7055,32 @@ public final class FleetViewModel {
     /// to a synchronous bounded `detachBlocking` (the app-quit path, #170).
     private func teardownAttachment(
         resetConversation: Bool,
-        detachTimeout: TimeInterval? = nil
+        detachTimeout: TimeInterval? = nil,
+        retainSideQuestionListener: Bool = false
     ) {
+        let retained = retainSideQuestionListener && retainSideQuestionAttachment()
+        let handle = activeHandle
+        rootAttachment = nil
+        rootSideQuestionObservationRoute = nil
         cancelAttachTiming()
         attachmentChanged()
         attachGeneration += 1
         attachTask?.cancel()
         attachTask = nil
         if !rebirthEnabled { contextStatsRefreshTask?.cancel() }
-        streamingRenderFlushTask?.cancel()
-        streamingRenderFlushTask = nil
+        // The shared flush task is deliberately NOT cancelled here (#487,
+        // like the child teardown in #460): its body swallows cancellation
+        // and self-clears, so cancelling it only fires the flush early and
+        // can clobber a newer task's reference — breaking the one-pending-
+        // task invariant of the streaming render throttle (issue #71). A
+        // reset conversation has nothing pending left to flush; a kept one
+        // (stop, reconnect) is flushed on its own schedule — on the quit
+        // path the process exits first, which is harmless.
         stopTracingAttachment()
         currentTarget = nil
         reconnectAttempts = 0
         workerReplacementScheduledGeneration = nil
-        let handle = activeHandle
-        activeHandle = nil
-        if let handle {
+        if let handle, !retained {
             if let detachTimeout {
                 handle.detachBlocking(timeout: detachTimeout)
             } else {
@@ -6903,6 +7150,8 @@ public final class FleetViewModel {
         let selection = selectionTiming
         attachGeneration += 1
         let generation = attachGeneration
+        rootSideQuestionObservationRoute = LocalWorkIdentity(durableID: request.durableSessionId,
+                                                              liveID: target.activeSessionId)
         // Any new attach supersedes a pending worker replacement.
         workerReplacementScheduledGeneration = nil
         connectionState = .attaching
@@ -6926,8 +7175,7 @@ public final class FleetViewModel {
                     eventCoalescer.enqueue(frame)
                 },
                 onDisconnect: { [weak self] in
-                    eventCoalescer.noteDisconnect()
-                    Task { @MainActor [weak self] in
+                    eventCoalescer.noteDisconnect { [weak self] in
                         self?.handleUnexpectedDisconnect(generation: generation, target: target)
                     }
                 }

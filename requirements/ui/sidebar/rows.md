@@ -25,7 +25,7 @@ Visual anatomy, status indicators, background tints, shortcut badges, and contex
 +----------------------------------------------------------+
 ```
 
-- **Status dot**: filled green dot with a soft glow ring when online; hollow gray ring when offline. A parent row also carries a red dot while a failed descendant is unopened (cleared by opening the subagent panel; see [Subagents](../../system/subagents.md)).
+- **Status dot**: filled green dot with a soft glow ring when online; hollow gray ring when offline (the accessible grey from [Visual design](../visual-design.md)'s sidebar contrast rule). A parent row also carries a red dot while a failed descendant is unopened (cleared by opening the subagent panel; see [Subagents](../../system/subagents.md)).
 - **Display name**: single-line truncated label supplied by [Roster](../../system/roster.md); unnamed Sessions rows render their fallback text in italics.
 - **Staff indentation**: in the [Staff section](../sidebar.md#2-model), the status dot and name move right by `15 pt` per reporting level (dot width plus item spacing), so a report's dot sits under the first letter of its manager's name. Levels below the third use the third level's indent. Hover, selection, and status backgrounds keep the full row width, and trailing items keep their positions. There are no guide lines or disclosure controls.
 - **Staff details**: the name's tooltip and accessibility label add, when known, the title, `Reports to <manager>`, and `1 direct report` / `N direct reports`. They describe the tree as drawn and come before the labels.
