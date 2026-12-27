@@ -95,8 +95,8 @@ Report the reviewed SHA, pass or block, findings with a failing case or violated
 checks run, and anything not verified. Reproduce the acceptance evidence independently on the
 reviewed change. Verify that the PR correctly updates all affected requirements in their owning
 pages, follows the page template, does not repeat rules, and does not regress requirements. Block
-on unmet acceptance, reproducible bugs, missing tests, hygiene leaks, or a missing, wrong or
-misplaced requirements update. Style alone does not block.
+on unmet acceptance, reproducible bugs, missing tests, hygiene leaks, a missing, wrong or
+misplaced requirements update, or any regression of an existing requirement. Style alone does not block.
 
 **Fix here or file.** Fix relevant findings, including adjacent problems found in review, in the same
 PR before the final push. Defer only when the fix needs a design or owner decision, touches a
@@ -117,7 +117,7 @@ filing another. Value tiers on Issues: `t1-do-now` (user-visible reliability or 
 
 | Change since review | What to repeat |
 | --- | --- |
-| A review fix | The reviewer who found the issue checks the fix; the manager may verify a text or small test fix. |
+| A review fix | The reviewer who found the issue checks the fix; a manager who did not author the change may verify a text or small test fix. |
 | Clean rebase, same patch | Confirm the patch is unchanged (for example with `git range-diff`). Rebuild, run full tests and get fresh hosted CI; no new review. |
 | A logic conflict or design change | Repeat full review and run the checks again. |
 
@@ -135,7 +135,9 @@ the tested SHA is pushed, publish a successful `local-ci` commit status on that 
 ```sh
 gh api --method POST 'repos/{owner}/{repo}/statuses/<SHA>' -f state=success -f context=local-ci -f description='Local CI passed'
 gh pr edit <PR> --add-label local-ci-green
-``` The label is valid only with a successful `local-ci` status on the current
+```
+
+The label is valid only with a successful `local-ci` status on the current
 head; clear stale labels on a new push and check the SHA again. A label, a local test run, and an older
 hosted run never substitute for hosted green on the exact head.
 
