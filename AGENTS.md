@@ -63,14 +63,17 @@ Never commit with a work or company email address. Check with `git log --format=
    `requirements/` that the PR accurately updates every affected golden requirement and does not
    regress any existing golden requirement. If either check fails, **BLOCK**. Other demonstrated
    problems also block a merge (unmet acceptance criterion, reproducible bug, missing tests,
-   hygiene leak). Style preferences are non-blocking. Fix small findings about the changed code, tests or
-   text in the same PR. Open a new Issue only for a real problem that is outside this change or needs
-   its own design.
+   hygiene leak). Style preferences are non-blocking. Review findings about the changed code, tests or
+   text - including adjacent problems the reviewer found - are fixed in this same PR before the final
+   push. Open a new Issue only if the finding needs a design or owner decision, touches another
+   high-risk area, or fixing it here would roughly double the PR; otherwise fix it in the PR or drop it
+   with one line. Reviewers write findings into the review report only; the manager decides - reviewers
+   never file Issues. Group anything that must be deferred into one Issue per PR, not one per finding.
    The reviewer also checks that each change is in the owning page, follows the page template,
    and is not restated in a second page.
 6. Every PR must have green CI (`.github/workflows/ci.yml`: hygiene, commit identity, macOS build + tests).
    The orchestrator merges only after review passes and CI is green, then closes the Issue.
-7. No unrelated changes. Small fixes that review finds in the code, tests or pages this PR already touches are in scope.
+7. No unrelated changes. Fixes that review finds in the changed code, tests or pages - including adjacent problems the reviewer found - are in scope for this PR.
 
 This is a prototype: favour simple, working code over completeness. It is expected to be rewritten.
 
