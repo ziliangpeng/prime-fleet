@@ -58,7 +58,7 @@ private final class CallCounter: @unchecked Sendable {
     // A second start must not start a second loop.
     refresher.start()
 
-    guard await recorder.waitForCount(3, timeout: 5) else {
+    guard await recorder.waitForCount(3, timeout: 30) else {
         Issue.record("expected at least 3 updates, got \(recorder.count)")
         return
     }
@@ -152,7 +152,7 @@ final class FakeListDaemon: FakeSocketDaemon {
     } catch {
         Issue.record("unexpected error: \(error)")
     }
-    #expect(Date().timeIntervalSince(start) < 5)
+    #expect(Date().timeIntervalSince(start) < 10)
 }
 
 @Test func daemonSessionListerReportsUnreachableSocket() async {

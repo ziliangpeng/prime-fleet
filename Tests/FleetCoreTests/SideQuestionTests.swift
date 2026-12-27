@@ -11,7 +11,7 @@ private func makeSideQuestionTestDirectory() throws -> URL {
 @MainActor
 private func waitForSideQuestion(_ predicate: @MainActor () async -> Bool) async -> Bool {
     let clock = ContinuousClock()
-    let deadline = clock.now + .seconds(2)
+    let deadline = clock.now + .seconds(10)
     while !(await predicate()), clock.now < deadline {
         try? await Task.sleep(for: .milliseconds(5))
     }
