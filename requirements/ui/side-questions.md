@@ -53,7 +53,7 @@ Panel layout (inspector BTW tab, trailing placement):
 | Inline card visible | A side-question turn exists in `inline` layout | Streams Markdown above composer with teal left rule and `not saved to main context`; `Dismiss` hides card without deleting the thread | `Dismiss`, `Clear`, or `Promote to panel` |
 | Panel layout | User clicks `Promote to panel` while inspector placement is `trailing` ([Inspector](inspector.md)) | BTW thread moves to inspector's `BTW` tab with dedicated input; main composer continues sending main messages; turns and draft preserved | User clicks `Move inline`, or inspector placement switches to `top` |
 | Non-trailing fallback | `sideQuestionLayoutMode` is `panel` and inspector placement is `top` ([Inspector](inspector.md)) | Uses the inline surface without rewriting `sideQuestionLayoutMode` | Inspector placement returns to `trailing` |
-| Running question | Side question submitted | Streams answer; `Stop` cancels it (submission gated by [Side questions system](../system/side-questions.md)) | Answer completes, `Stop`, or `Clear` |
+| Running question | Side question submitted | Streams answer; `Stop` cancels it (submission gated by [Side questions system](../system/side-questions.md)) | Answer completes, a successful `Stop`, or `Clear` |
 
 ## 4. Interactions and contracts
 
@@ -62,7 +62,7 @@ Panel layout (inspector BTW tab, trailing placement):
 | `Cmd+B`, status-line `/btw` button, or bare `/btw` | Root session selected | Toggles Side Question mode |
 | `/btw <question>` (case-insensitive) | Typed in composer | Always routes `<question>` to the side thread, never to the main conversation |
 | Click `Dismiss` | Inline card visible | Hides the card without deleting the thread |
-| Click `Stop` | Side question running | Cancels the running side question |
+| Click `Stop` | Side question running | Cancels the running side question; if the stop request fails, the question keeps running, `Stop` stays available, and the failure is shown in the thread ([rule](../system/side-questions.md)) |
 | Click `Clear` | Side thread present | Stops a running question if needed and erases the thread |
 | Click `Promote to panel` / `Move inline` | Inspector placement is `trailing` (for promote; [Inspector](inspector.md)) | Switches between inline card and inspector BTW tab without losing turns or draft |
 | `Esc` | Inline BTW mode active (no open popover, no active recording) | Exits Side Question mode ([Keyboard](keyboard.md)) |

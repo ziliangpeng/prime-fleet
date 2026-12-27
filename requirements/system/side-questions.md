@@ -29,6 +29,7 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 | Side / panel draft | Sidebar row + session identity | In memory only; independent of main composer draft |
 | Card visibility | Sidebar row + session identity | In memory only |
 | Running state and active `sideQuestionId` | Sidebar row + session identity | In memory only |
+| Stop-request error | Sidebar row + session identity | In memory only; latest failed stop request for the active run, cleared when the run settles or a stop succeeds |
 
 ### Wire messages
 
@@ -104,6 +105,7 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 - **No replay on lost stream**: if the side attachment stream drops while a question is running, the turn fails without replaying `start_side_question`; the failure does not prove the daemon stopped the run, so the run evidence persists until a terminal event or proven stop (§4).
 - **Single in-flight question per thread**: while a question is running on a thread, that thread cannot submit another question until it finishes or is cancelled.
 - **No Agent Effort prefix and no tools**: `start_side_question` sends the raw `question` without an `[agent-effort: ...]` prefix ([Agent effort](agent-effort.md)), and the daemon runs it without tools.
+- **Failed stop keeps the run live**: a failed `abort_side_question` request does not end the run locally — the turn stays Running, later `side_question_event` updates still apply, Stop remains available, and the failure is shown as a stop-request error until the run settles or a later stop request succeeds.
 
 ## 6. Unshipped approved targets
 

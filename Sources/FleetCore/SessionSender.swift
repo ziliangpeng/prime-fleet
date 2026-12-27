@@ -462,7 +462,12 @@ public struct DaemonSessionSender: RebirthSessionSender, ContinueSessionSender {
             }
             try Task.checkCancellation()
             if runs.acknowledge(run, client: pinned) {
-                try await abortSideQuestion(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+                do {
+                    try await abortSideQuestion(activeSessionId: activeSessionId, sideQuestionId: sideQuestionId)
+                } catch {
+                    continuation.yield(SideQuestionTurn(id: sideQuestionId, question: question, answer: "",
+                                                        status: .running, errorMessage: String(describing: error)))
+                }
             }
             return stream
         } catch {

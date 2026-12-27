@@ -2410,6 +2410,7 @@ public final class FleetViewModel {
             turn.status == .complete ? SideQuestionPreviousTurn(question: turn.question, answer: turn.answer) : nil
         } ?? []
         let runId = UUID().uuidString
+        sideQuestionsBySession[key, default: .init()].stopRequestError = nil
         sideQuestionsBySession[key, default: .init()].turns.append(SideQuestionTurn(id: runId, question: text))
         sideQuestionsBySession[key]?.isInlineCardVisible = true
         if selectedEntry.map(SideQuestionSessionKey.init) == key {
@@ -2464,6 +2465,7 @@ public final class FleetViewModel {
         let activeId = runId.flatMap { sideQuestionRunTargets.removeValue(forKey: $0) }
         sideQuestionsBySession[key]?.turns.removeAll()
         sideQuestionsBySession[key]?.isInlineCardVisible = false
+        sideQuestionsBySession[key]?.stopRequestError = nil
         if let activeId, let runId {
             try? await sender.abortSideQuestion(activeSessionId: activeId, sideQuestionId: runId)
         }
@@ -2474,11 +2476,18 @@ public final class FleetViewModel {
         let key = SideQuestionSessionKey(entry)
         guard let runId = sideQuestionsBySession[key]?.activeRunId,
               let activeId = sideQuestionRunTargets[runId] else { return }
+        let stopRequestError: String?
         do {
             try await sender.abortSideQuestion(activeSessionId: activeId, sideQuestionId: runId)
+            stopRequestError = nil
         } catch {
-            failSideQuestion(key: key, runId: runId, message: String(describing: error))
+            // A failed stop request says nothing about the daemon run: keep the turn
+            // running, keep the abort target so Stop is retryable, and show a notice.
+            stopRequestError = String(describing: error)
         }
+        let resolvedKey = sideQuestionSessionKey(forRunId: runId, fallback: key)
+        guard sideQuestionsBySession[resolvedKey]?.activeRunId == runId else { return }
+        sideQuestionsBySession[resolvedKey]?.stopRequestError = stopRequestError
     }
 
     private func sideQuestionSessionKey(forRunId runId: String, fallback: SideQuestionSessionKey) -> SideQuestionSessionKey {
@@ -2494,6 +2503,7 @@ public final class FleetViewModel {
         guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
               let turn = sideQuestionsBySession[resolvedKey]?.turns[index],
               turn.id == runId, turn.status == .running else { return }
+        sideQuestionsBySession[resolvedKey]?.stopRequestError = nil
         let displayError = turn.answer.isEmpty ? message : "\(message) The side question finished in this view."
         sideQuestionsBySession[resolvedKey]?.turns[index] = SideQuestionTurn(
             id: runId, question: turn.question, answer: turn.answer, status: .error, errorMessage: displayError
@@ -2525,8 +2535,15 @@ public final class FleetViewModel {
         let resolvedKey = sideQuestionSessionKey(forRunId: event.id, fallback: key)
         guard let index = sideQuestionsBySession[resolvedKey]?.turns.indices.last,
               sideQuestionsBySession[resolvedKey]?.activeRunId == event.id else { return }
+        if event.status == .running, let stopRequestError = event.errorMessage {
+            sideQuestionsBySession[resolvedKey]?.stopRequestError = stopRequestError
+            return
+        }
         sideQuestionsBySession[resolvedKey]?.turns[index] = event
-        if event.status != .running { sideQuestionRunTargets.removeValue(forKey: event.id) }
+        if event.status != .running {
+            sideQuestionRunTargets.removeValue(forKey: event.id)
+            sideQuestionsBySession[resolvedKey]?.stopRequestError = nil
+        }
     }
 
     private var tracksSideQuestionWork: Bool { rebirthEnabled || sender is any ContinueSessionSender }

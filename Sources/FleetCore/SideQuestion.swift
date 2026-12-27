@@ -55,6 +55,8 @@ public struct SideQuestionSessionState: Equatable, Sendable {
     /// Dedicated BTW draft, edited in either layout but never in the main composer mode.
     public internal(set) var panelDraft = ""
     public internal(set) var isInlineCardVisible = false
+    /// Latest failed stop request for the active run; a transient notice that never ends the run.
+    public internal(set) var stopRequestError: String?
 
     public var activeRunId: String? { turns.last(where: { $0.status == .running })?.id }
     public var isRunning: Bool { activeRunId != nil }
