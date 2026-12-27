@@ -263,7 +263,8 @@ public struct SubagentNode: Equatable, Identifiable, Sendable {
     }
 
     /// When the latest failure among the error descendants happened (their
-    /// last activity); the red-dot comparison point (issue #50).
+    /// last activity). Informational only: the red dot itself is keyed by
+    /// failure identity, not timestamps (issue #473).
     public var latestFailureAt: Date? {
         errorDescendants.compactMap(\.lastActivityAt).max()
     }
@@ -652,18 +653,20 @@ public enum SubagentTreeNavigation {
     }
 }
 
-/// The red-dot rule (issue #50): a failed descendant needs attention until
-/// the user has opened the panel for that root after the failure.
+/// The red-dot rule (issues #50, #473): a failed descendant needs attention
+/// until the user has seen it. The seen state is keyed by failure identity,
+/// not timestamps — a failed row's id is the failure-event identity, and a
+/// roster refresh that only bumps an unloaded row's timestamps never re-arms
+/// a cleared dot. A seen descendant that is observed running again leaves
+/// the seen set, so a later failure of the same session re-arms the dot
+/// (reconciled by the roster refresh, not by this check).
 public enum SubagentAttention {
-    /// True when `tree` has an error descendant the user has not seen: the
-    /// panel was never opened for the root (`panelOpenedAt` nil), or was
-    /// last opened before the latest failure.
-    public static func needsAttention(tree: SubagentNode?, panelOpenedAt: Date?) -> Bool {
-        guard let tree, !tree.errorDescendants.isEmpty else { return false }
-        guard let openedAt = panelOpenedAt else { return true }
-        // A failure without a timestamp is treated as unseen.
-        guard let failedAt = tree.latestFailureAt else { return true }
-        return openedAt < failedAt
+    /// True when `tree` has an error descendant whose id is not in
+    /// `seenFailedChildIDs`: the panel was never opened for the root, or was
+    /// opened before this failure appeared.
+    public static func needsAttention(tree: SubagentNode?, seenFailedChildIDs: Set<String>) -> Bool {
+        guard let tree else { return false }
+        return tree.errorDescendants.contains { !seenFailedChildIDs.contains($0.id) }
     }
 }
 
@@ -692,15 +695,17 @@ public struct SubagentLineInfo: Equatable, Sendable {
         self.hasUnopenedFailure = hasUnopenedFailure
     }
 
-    /// The readout of one root's tree (issue #50).
-    public init(tree: SubagentNode, panelOpenedAt: Date?) {
+    /// The readout of one root's tree (issue #50). `seenFailedChildIDs` is
+    /// the root's seen set (issue #473); an empty set means the panel was
+    /// never opened for the root.
+    public init(tree: SubagentNode, seenFailedChildIDs: Set<String>) {
         let live = tree.liveDescendants
         let running = live.filter { $0.outcome == .running }
         self.init(
             runningCount: running.count,
             runningNames: running.map(\.name),
             idleNames: live.filter { $0.outcome == .idle }.map(\.name),
-            hasUnopenedFailure: SubagentAttention.needsAttention(tree: tree, panelOpenedAt: panelOpenedAt)
+            hasUnopenedFailure: SubagentAttention.needsAttention(tree: tree, seenFailedChildIDs: seenFailedChildIDs)
         )
     }
 }

@@ -1657,7 +1657,7 @@ private enum ChildReloadPath: CaseIterable {
     try #require(vm.selectedKey == liveID)
     try #require(vm.hasUnopenedSubagentFailure(liveID))
     vm.markSubagentPanelOpened()
-    let seenAt = try #require(store.load().subagentPanelOpenedAt[liveID])
+    #expect(store.load().subagentSeenFailedChildren[liveID] == ["sub-err"])
     #expect(!vm.hasUnopenedSubagentFailure(liveID))
 
     // The same worker remains live while the roster confirms its durable Sessions key.
@@ -1667,7 +1667,7 @@ private enum ChildReloadPath: CaseIterable {
     try #require(vm.selectedSubagentTree?.errorDescendants.count == 1)
     #expect(!vm.hasUnopenedSubagentFailure(durableID))
     #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == false)
-    #expect(store.load().subagentPanelOpenedAt == [durableID: seenAt])
+    #expect(store.load().subagentSeenFailedChildren[durableID] == ["sub-err"])
 }
 
 @Test @MainActor func openingAFailedChildClearsTheRedDot() async throws {
@@ -1684,15 +1684,183 @@ private enum ChildReloadPath: CaseIterable {
     #expect(vm.hasUnopenedSubagentFailure("bot-alpha"))
     #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == true)
 
-    // Opening the failed child clears it and persists the open time
+    // Opening the failed child clears it and persists the seen ids
     // (issue #51), like opening the panel does.
     vm.selectSubagentNode("sub-err")
     #expect(vm.viewedSubagentChild?.outcome == .error)
     #expect(vm.hasUnopenedSubagentFailure("bot-alpha") == false)
     #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == false)
     let saved = StateStore(url: dir.appendingPathComponent("state.json")).load()
-    #expect(saved.subagentPanelOpenedAt["bot-alpha"] != nil)
+    #expect(saved.subagentSeenFailedChildren["bot-alpha"] == ["sub-err"])
     vm.stop()
+}
+
+@Test @MainActor func unloadedFailedChildTimestampBumpKeepsTheClearedDot() async throws {
+    // The #473 regression: a seen failed child unloads, and a later roster
+    // refresh bumps its fallback modified timestamp far past every earlier
+    // comparison point. Seen state is keyed by failure identity, not
+    // timestamps, so the cleared dot stays cleared; a new failure with an
+    // unseen id still re-arms it.
+    let dir = makeTempDir()
+    let rootFile = "/tmp/pf-child/root-1.jsonl"
+    func failedChildRow(id: String, activityAt: Date?) -> DaemonSessionInfo {
+        DaemonSessionInfo(
+            activeSessionId: id, sessionId: id, name: "\(id)-worker",
+            activity: "idle", hasLiveWorker: false, lastActivityAt: activityAt,
+            rlmDepth: 1, sessionFile: "/tmp/pf-child/\(id).jsonl",
+            parentSessionPath: rootFile, rlmChildId: id, createdAt: date(10),
+            taskState: "error"
+        )
+    }
+    let lister = FakeChildLister(sessions: [rootRow(), failedChildRow(id: "sub-err", activityAt: date(50))])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: FakeChildAttacher())
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(vm.hasUnopenedSubagentFailure("bot-alpha"))
+    vm.markSubagentPanelOpened()
+    try #require(!vm.hasUnopenedSubagentFailure("bot-alpha"))
+
+    // The child unloads; the next refresh reports the same failure row with
+    // its fallback modified timestamp bumped far into the future.
+    lister.setSessions([
+        rootRow(online: false),
+        failedChildRow(id: "sub-err", activityAt: date(999_999)),
+    ])
+    await vm.refreshNow()
+    try #require(vm.selectedSubagentTree?.errorDescendants.first?.lastActivityAt == date(999_999))
+    #expect(!vm.hasUnopenedSubagentFailure("bot-alpha"))
+    #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == false)
+
+    // A new failure with an unseen id re-arms the dot.
+    lister.setSessions([
+        rootRow(online: false),
+        failedChildRow(id: "sub-err", activityAt: date(999_999)),
+        failedChildRow(id: "sub-err-2", activityAt: date(1_000_000)),
+    ])
+    await vm.refreshNow()
+    #expect(vm.hasUnopenedSubagentFailure("bot-alpha"))
+    #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == true)
+}
+
+@Test @MainActor func seenFailureStaysSeenWhenTheRowReloadsUnderANewLiveID() async throws {
+    // #473 with #443: a failed child's live id changes when its worker
+    // unloads and reloads. The seen set records both the live and the
+    // durable id, and a new live id for an already-seen durable session is
+    // unioned in on first sight, so the failure stays seen.
+    let dir = makeTempDir()
+    let rootFile = "/tmp/pf-child/root-1.jsonl"
+    func failedChildRow(activeID: String) -> DaemonSessionInfo {
+        DaemonSessionInfo(
+            activeSessionId: activeID, sessionId: "sub-durable", name: "sub-worker",
+            activity: "idle", hasLiveWorker: true, lastActivityAt: date(50),
+            rlmDepth: 1, sessionFile: "/tmp/pf-child/sub-durable.jsonl",
+            parentSessionPath: rootFile, rlmChildId: "sub-err", createdAt: date(10),
+            taskState: "error"
+        )
+    }
+    let lister = FakeChildLister(sessions: [rootRow(), failedChildRow(activeID: "sub-live-1")])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: FakeChildAttacher())
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(vm.hasUnopenedSubagentFailure("bot-alpha"))
+    vm.markSubagentPanelOpened()
+    try #require(!vm.hasUnopenedSubagentFailure("bot-alpha"))
+    // Both the live id and the durable id were recorded as seen.
+    #expect(store.load().subagentSeenFailedChildren["bot-alpha"] == ["sub-live-1", "sub-durable"])
+
+    // The worker reloads under a new live id (same durable session).
+    lister.setSessions([rootRow(), failedChildRow(activeID: "sub-live-2")])
+    await vm.refreshNow()
+    #expect(!vm.hasUnopenedSubagentFailure("bot-alpha"))
+    #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == false)
+    // The new live id joined the persisted set on first sight.
+    #expect(store.load().subagentSeenFailedChildren["bot-alpha"]
+        == ["sub-live-1", "sub-live-2", "sub-durable"])
+}
+
+@Test @MainActor func seenFailureRearmsWhenTheSameSessionRunsAgain() async throws {
+    // N1 hardening: a live worker can be flagged failed and later run
+    // again, so an id in the seen set is not a settled failure. While the
+    // descendant is observed running, its ids leave the seen set, and a
+    // re-failure of the same session re-arms the dot.
+    let dir = makeTempDir()
+    let rootFile = "/tmp/pf-child/root-1.jsonl"
+    func childRow(running: Bool) -> DaemonSessionInfo {
+        DaemonSessionInfo(
+            activeSessionId: "sub-err", sessionId: "sub-err", name: "sub-err-worker",
+            activity: running ? "working" : "idle",
+            hasLiveWorker: running,
+            lastActivityAt: date(50),
+            rlmDepth: 1, sessionFile: "/tmp/pf-child/sub-err.jsonl",
+            parentSessionPath: rootFile, rlmChildId: "sub-err", createdAt: date(10),
+            taskState: running ? nil : "error"
+        )
+    }
+    let lister = FakeChildLister(sessions: [rootRow(), childRow(running: false)])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: FakeChildAttacher())
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(vm.hasUnopenedSubagentFailure("bot-alpha"))
+    vm.markSubagentPanelOpened()
+    try #require(!vm.hasUnopenedSubagentFailure("bot-alpha"))
+    try #require(store.load().subagentSeenFailedChildren["bot-alpha"] == ["sub-err"])
+
+    // The same session runs again: its id leaves the seen set.
+    lister.setSessions([rootRow(), childRow(running: true)])
+    await vm.refreshNow()
+    try #require(vm.selectedSubagentTree?.errorDescendants.isEmpty == true)
+    #expect(store.load().subagentSeenFailedChildren["bot-alpha"]?.isEmpty == true)
+
+    // It fails again under the same id: the dot re-arms.
+    lister.setSessions([rootRow(), childRow(running: false)])
+    await vm.refreshNow()
+    #expect(vm.hasUnopenedSubagentFailure("bot-alpha"))
+    #expect(vm.selectedSubagentLineInfo?.hasUnopenedFailure == true)
+}
+
+@Test @MainActor func durableIDBackfillKeepsAFailureSeenAcrossLiveIDChanges() async throws {
+    // N2 hardening: the durable id can be missing when the failure is first
+    // seen and appear on a later roster row; the seen set backfills it, so a
+    // later live-id change of the same session stays seen.
+    let dir = makeTempDir()
+    let rootFile = "/tmp/pf-child/root-1.jsonl"
+    func failedChildRow(activeID: String, durableID: String?) -> DaemonSessionInfo {
+        DaemonSessionInfo(
+            activeSessionId: activeID, sessionId: durableID, name: "sub-worker",
+            activity: "idle", hasLiveWorker: true, lastActivityAt: date(50),
+            rlmDepth: 1, sessionFile: "/tmp/pf-child/sub-durable.jsonl",
+            parentSessionPath: rootFile, rlmChildId: "sub-err", createdAt: date(10),
+            taskState: "error"
+        )
+    }
+    let lister = FakeChildLister(sessions: [rootRow(), failedChildRow(activeID: "sub-live-1", durableID: nil)])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: FakeChildAttacher())
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(vm.hasUnopenedSubagentFailure("bot-alpha"))
+    vm.markSubagentPanelOpened()
+    try #require(store.load().subagentSeenFailedChildren["bot-alpha"] == ["sub-live-1"])
+
+    // The roster later reports the durable id for the same live row: the
+    // set backfills it.
+    lister.setSessions([rootRow(), failedChildRow(activeID: "sub-live-1", durableID: "sub-durable")])
+    await vm.refreshNow()
+    #expect(!vm.hasUnopenedSubagentFailure("bot-alpha"))
+    #expect(store.load().subagentSeenFailedChildren["bot-alpha"] == ["sub-live-1", "sub-durable"])
+
+    // The worker reloads under a new live id: still seen.
+    lister.setSessions([rootRow(), failedChildRow(activeID: "sub-live-2", durableID: "sub-durable")])
+    await vm.refreshNow()
+    #expect(!vm.hasUnopenedSubagentFailure("bot-alpha"))
+    #expect(store.load().subagentSeenFailedChildren["bot-alpha"]
+        == ["sub-live-1", "sub-live-2", "sub-durable"])
 }
 
 // MARK: - Child transcript and ctx

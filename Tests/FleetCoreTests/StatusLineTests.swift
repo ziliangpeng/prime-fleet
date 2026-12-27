@@ -359,7 +359,7 @@ private func row(_ fields: String) -> JSONValue {
         }
         let tree = SubagentNode(id: "root", name: "bot-alpha", depth: 0, outcome: .idle,
                                 workerLoaded: true, childNodes: children)
-        let info = SubagentLineInfo(tree: tree, panelOpenedAt: nil)
+        let info = SubagentLineInfo(tree: tree, seenFailedChildIDs: [])
         #expect(info.countLabel == label)
         #expect(StatusLineItem.subagents(info).text == "⑂ \(label)")
     }

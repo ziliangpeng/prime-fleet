@@ -4302,7 +4302,7 @@ public final class FleetViewModel {
         guard let tree = subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry)),
             tree.hasDescendants
         else { return nil }
-        return SubagentLineInfo(tree: tree, panelOpenedAt: state.subagentPanelOpenedAt[entry.key])
+        return SubagentLineInfo(tree: tree, seenFailedChildIDs: subagentSeenFailedChildIDs(tree: tree, rootKey: entry.key))
     }
 
     /// Whether `key`'s row carries the red dot: a failed descendant the user
@@ -4317,8 +4317,8 @@ public final class FleetViewModel {
         isSubagentPanelVisible = visible
     }
 
-    /// Clear the red dot and persist the open time when the visible Subagents
-    /// panel starts showing the selected root.
+    /// Clear the red dot by recording the selected root's failed descendants
+    /// as seen when the visible Subagents panel starts showing that root.
     public func markSubagentPanelOpened() {
         markSubagentFailuresSeen()
     }
@@ -4519,23 +4519,99 @@ public final class FleetViewModel {
         selectSubagentNode(node.id)
     }
 
-    /// Refresh the red-dot set from the last forest and the persisted open
-    /// times (issue #50); called after each roster snapshot and whenever a
-    /// panel open marks a root's failures seen.
+    /// Refresh the red-dot set from the last forest and the persisted seen
+    /// sets (issues #50, #473); called after each roster snapshot and
+    /// whenever a panel open marks a root's failures seen. This is the write
+    /// context that absorbs reloaded failed-row ids into the persisted sets.
     private func recomputeSubagentFailureFlags() {
+        absorbReloadedFailedChildIDs()
         var keys: Set<String> = []
         for list in SidebarListKind.allCases {
             for entry in (entriesByList[list] ?? [:]).values {
                 let tree = subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry))
                 if SubagentAttention.needsAttention(
                     tree: tree,
-                    panelOpenedAt: state.subagentPanelOpenedAt[entry.key]
+                    seenFailedChildIDs: subagentSeenFailedChildIDs(tree: tree, rootKey: entry.key)
                 ) {
                     keys.insert(entry.key)
                 }
             }
         }
         subagentFailureKeys = keys
+    }
+
+    /// Reconcile the persisted seen sets with the fresh roster (issues #473,
+    /// #443): a row's live id can change when its worker unloads and
+    /// reloads, so a failure seen under one id stays seen under the other —
+    /// durable to live and back. A descendant currently observed running is
+    /// not a settled failure (a live worker can be flagged failed and run
+    /// again), so its ids leave the seen set and a re-failure re-arms the
+    /// dot; the conservative direction is an extra re-arm, never a hidden
+    /// failure. Runs only in write contexts (after each roster snapshot and
+    /// each seen-mark), so reads never write state.
+    private func absorbReloadedFailedChildIDs() {
+        var stateChanged = false
+        for list in SidebarListKind.allCases {
+            for entry in (entriesByList[list] ?? [:]).values {
+                guard let tree = subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry)),
+                    !tree.descendants.isEmpty
+                else { continue }
+                var seen = state.subagentSeenFailedChildren[entry.key] ?? []
+                var entryChanged = false
+                for node in tree.errorDescendants {
+                    let durableID = durableSessionIDByRowID[node.id] ?? node.id
+                    // Durable to live: a failure seen under the durable id
+                    // stays seen under the current live id.
+                    if seen.contains(durableID), !seen.contains(node.id) {
+                        seen.insert(node.id)
+                        entryChanged = true
+                    }
+                    // Live to durable: backfill the durable id when only the
+                    // live id is seen, so a later live-id change stays seen
+                    // even when the durable id was missing at mark time.
+                    if seen.contains(node.id), !seen.contains(durableID) {
+                        seen.insert(durableID)
+                        entryChanged = true
+                    }
+                }
+                // A seen descendant currently running is not a settled
+                // failure: drop its ids so a re-failure re-arms the dot.
+                for node in tree.descendants where node.outcome == .running {
+                    let durableID = durableSessionIDByRowID[node.id] ?? node.id
+                    if seen.contains(node.id) || seen.contains(durableID) {
+                        seen.remove(node.id)
+                        seen.remove(durableID)
+                        entryChanged = true
+                    }
+                }
+                if entryChanged {
+                    state.subagentSeenFailedChildren[entry.key] = seen
+                    stateChanged = true
+                }
+            }
+        }
+        if stateChanged {
+            persistState()
+        }
+    }
+
+    /// The seen-id set that decides `tree`'s red dot under `rootKey`
+    /// (issues #50, #473): the persisted set, plus any current failed-row id
+    /// whose durable id was already seen (a seen failure stays seen when its
+    /// row reloads under a new live id, the same session identity #443 keeps
+    /// the selection on). Pure: the reload transition itself is absorbed
+    /// into the persisted set by the recompute path, so a read from a view
+    /// body never writes state.
+    private func subagentSeenFailedChildIDs(tree: SubagentNode?, rootKey: String) -> Set<String> {
+        guard let tree else { return [] }
+        var seen = state.subagentSeenFailedChildren[rootKey] ?? []
+        for node in tree.errorDescendants {
+            let durableID = durableSessionIDByRowID[node.id] ?? node.id
+            if seen.contains(durableID) {
+                seen.insert(node.id)
+            }
+        }
+        return seen
     }
 
     /// Monotonic counter invalidating stale in-flight `get_session_stats`
@@ -5131,12 +5207,22 @@ public final class FleetViewModel {
     }
 
     /// Record that the selected root's subagent failures are seen now
-    /// (issue #51; the same bookkeeping as opening the panel, issue #50).
+    /// (issue #51; the same bookkeeping as opening the panel, issue #50):
+    /// the ids of the root's current failed descendants join the persisted
+    /// seen set (both each row's live id and its durable id, so a row that
+    /// reloads under a different live id stays seen, issue #473).
     private func markSubagentFailuresSeen() {
         guard let key = selectedKey else { return }
-        let openedAt = now()
-        if state.subagentPanelOpenedAt[key] != openedAt {
-            state.subagentPanelOpenedAt[key] = openedAt
+        var seen = state.subagentSeenFailedChildren[key] ?? []
+        if let entry = selectedEntry,
+            let tree = subagentForest.tree(matching: SubagentForest.RootIdentity(entry: entry)) {
+            for node in tree.errorDescendants {
+                seen.insert(node.id)
+                seen.insert(durableSessionIDByRowID[node.id] ?? node.id)
+            }
+        }
+        if state.subagentSeenFailedChildren[key] != seen {
+            state.subagentSeenFailedChildren[key] = seen
             persistState()
         }
         recomputeSubagentFailureFlags()
@@ -5431,8 +5517,8 @@ public final class FleetViewModel {
         var listState = state.listState(.sessions)
         listState.moveRecord(from: oldKey, to: newKey)
         state.updateList(.sessions, with: listState)
-        if let openedAt = state.subagentPanelOpenedAt.removeValue(forKey: oldKey) {
-            state.subagentPanelOpenedAt[newKey] = max(openedAt, state.subagentPanelOpenedAt[newKey] ?? openedAt)
+        if let seen = state.subagentSeenFailedChildren.removeValue(forKey: oldKey) {
+            state.subagentSeenFailedChildren[newKey] = seen.union(state.subagentSeenFailedChildren[newKey] ?? [])
         }
         if unreadByList[.sessions]?.remove(oldKey) != nil {
             unreadByList[.sessions]?.insert(newKey)

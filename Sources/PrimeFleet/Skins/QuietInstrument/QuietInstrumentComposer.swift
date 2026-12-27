@@ -41,6 +41,16 @@ struct QuietInstrumentComposerView: View {
         )
     }
 
+    /// A stable identity of the draft the binding currently reads: the row
+    /// plus the composer mode. The inline BTW toggle swaps the draft source
+    /// for the same row, and the two drafts can carry equal text (both
+    /// empty), so the editor's deferral logic (issue #476) keys on this id
+    /// as well as on the text.
+    private var draftID: String {
+        "\(entry.listID.list):\(entry.listID.key):"
+            + (viewModel.isInlineSideQuestionComposerActive ? "btw" : "main")
+    }
+
     private var isWaking: Bool { viewModel.isWaking(entry.key) }
     private var isSending: Bool { viewModel.isSending(entry.key) }
     private var unsentVoiceClips: [VoiceClipItem] {
@@ -218,6 +228,7 @@ struct QuietInstrumentComposerView: View {
 
                     ComposerTextEditor(
                         text: draftBinding,
+                        draftID: draftID,
                         dynamicHeight: $editorHeight,
                         isComposing: $isComposing,
                         isDisabled: !viewModel.isInlineSideQuestionComposerActive && (isWaking || isSending),

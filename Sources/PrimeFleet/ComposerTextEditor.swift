@@ -36,6 +36,12 @@ struct ComposerTextEditor: NSViewRepresentable {
     static let maxHeight: CGFloat = 132
 
     @Binding var text: String
+    /// A stable identity of the draft source the binding reads (the row plus
+    /// the composer mode, e.g. main vs inline side question). Two drafts can
+    /// carry equal text — both empty is common — so the deferral logic of
+    /// issue #476 detects a programmatic switch by this id as well as by the
+    /// text.
+    var draftID: String
     @Binding var dynamicHeight: CGFloat
     @Binding var isComposing: Bool
     var isDisabled: Bool
@@ -118,6 +124,10 @@ struct ComposerTextEditor: NSViewRepresentable {
             guard let textView, !textView.hasMarkedText() else { return }
             context.coordinator.parent.cursorUTF16 = textView.selectedRange().location
         }
+        // The initial draft value and identity are current from the start
+        // (issue #476: a switch between passes is what defers an update).
+        context.coordinator.lastDraftBinding = text
+        context.coordinator.lastDraftID = draftID
         DispatchQueue.main.async {
             context.coordinator.recalculateHeight()
         }
@@ -178,40 +188,13 @@ struct ComposerTextEditor: NSViewRepresentable {
             }
         }
 
-        // Never overwrite while an input method has active marked text.
-        if !textView.hasMarkedText(), textView.string != text {
-            context.coordinator.isProgrammaticUpdate = true
-            textView.string = text
-            // A mention replacement (issue #107) places the caret itself;
-            // any other programmatic update keeps the end-of-text jump.
-            let nsLength = (text as NSString).length
-            let location = pendingCursorUTF16.map { min($0, nsLength) } ?? nsLength
-            textView.setSelectedRange(NSRange(location: location, length: 0))
-            // The programmatic caret move skips `textViewDidChangeSelection`
-            // (the `isProgrammaticUpdate` guard below), so the binding must
-            // be synced for the mention parser (issue #449) — but deferred:
-            // SwiftUI drops a synchronous `@State` write made during
-            // `updateNSView`, which left the parser on the caret from before
-            // the rewrite. Reading the text view's CURRENT selection on the
-            // next run-loop turn also means a newer caret that landed in
-            // between is never overwritten.
-            DispatchQueue.main.async { [weak textView] in
-                guard let textView, !textView.hasMarkedText() else { return }
-                context.coordinator.parent.cursorUTF16 = textView.selectedRange().location
-            }
-            context.coordinator.isProgrammaticUpdate = false
-            if let pending = pendingCursorUTF16 {
-                // Consumed: clear it off the main update pass so a later
-                // render does not reuse it (a newer pending value wins).
-                DispatchQueue.main.async {
-                    guard context.coordinator.parent.pendingCursorUTF16 == pending else { return }
-                    context.coordinator.parent.pendingCursorUTF16 = nil
-                }
-            }
-            DispatchQueue.main.async {
-                context.coordinator.recalculateHeight()
-            }
-        }
+        // The programmatic draft update (issue #476): applied directly when
+        // no input method is composing, deferred while one is. The caret
+        // binding sync for the mention parser (issue #449) lives inside the
+        // programmatic apply path.
+        context.coordinator.applyProgrammaticDraftUpdate(
+            text, draftID: draftID, pendingCursorUTF16: pendingCursorUTF16
+        )
     }
 
     @MainActor
@@ -219,6 +202,24 @@ struct ComposerTextEditor: NSViewRepresentable {
         var parent: ComposerTextEditor
         weak var textView: ComposerTextView?
         var isProgrammaticUpdate = false
+        /// The draft binding value last known to be current — recorded by
+        /// `makeNSView`, every `updateNSView` pass, and every coordinator
+        /// write of the draft (issue #476: without the write records, an IME
+        /// that commits and immediately recomposes inside one key event
+        /// would look like a programmatic switch and the next segment would
+        /// be discarded).
+        var lastDraftBinding: String?
+        /// The draft identity last known to be current, recorded alongside
+        /// `lastDraftBinding`; a change of text OR id is a programmatic draft
+        /// switch (issue #476: two drafts can carry equal text).
+        var lastDraftID: String?
+        /// Whether a programmatic draft update arrived while an input method
+        /// was composing (issue #476): the composition is left alone and the
+        /// update is applied when the composition ends — on the commit's
+        /// `textDidChange`, or the next unmarked `updateNSView` pass. Only
+        /// the flag is needed: the draft binding itself always carries the
+        /// newest programmatic value, so the drain applies the binding.
+        var hasPendingProgrammaticDraft = false
         /// The style last applied to the text view (issue #133); `nil` until
         /// `makeNSView` records its initial application.
         var appliedStyle: AppliedStyle?
@@ -233,11 +234,93 @@ struct ComposerTextEditor: NSViewRepresentable {
             if parent.isComposing != marked {
                 parent.isComposing = marked
             }
+            // The composition just ended with a programmatic draft pending
+            // (the draft switched while an input method was composing,
+            // issue #476): the programmatic draft wins, the just-committed
+            // composition text belonged to the pre-switch draft and is
+            // never read into the binding.
+            if !marked, hasPendingProgrammaticDraft {
+                hasPendingProgrammaticDraft = false
+                applyProgrammaticDraft(parent.text, pendingCursorUTF16: parent.pendingCursorUTF16)
+                parent.cursorUTF16 = textView.selectedRange().location
+                recalculateHeight()
+                return
+            }
             if !marked {
                 parent.text = textView.string
+                // The commit is the draft's newest value: record it, or a
+                // recomposition in the same key event would look like a
+                // programmatic switch (issue #476).
+                lastDraftBinding = textView.string
                 parent.cursorUTF16 = textView.selectedRange().location
             }
             recalculateHeight()
+        }
+
+        /// Apply (or defer) a programmatic draft update (issue #476). While
+        /// an input method has active marked text the text view is never
+        /// touched and the update is only flagged pending — but only when
+        /// the draft itself changed since the last known value, by text OR
+        /// by id (two drafts can carry equal text), so an ordinary
+        /// composition (which also makes the view's string diverge from the
+        /// binding) still commits normally. Without marked text a pending
+        /// update drains with the current draft (last-wins: the binding
+        /// always carries the newest programmatic value) and the text view
+        /// is rewritten whenever it differs.
+        func applyProgrammaticDraftUpdate(_ draft: String, draftID: String, pendingCursorUTF16: Int?) {
+            defer {
+                lastDraftBinding = draft
+                lastDraftID = draftID
+            }
+            guard let textView else { return }
+            if textView.hasMarkedText() {
+                if draft != lastDraftBinding || draftID != lastDraftID {
+                    hasPendingProgrammaticDraft = true
+                }
+                return
+            }
+            hasPendingProgrammaticDraft = false
+            guard textView.string != draft else { return }
+            applyProgrammaticDraft(draft, pendingCursorUTF16: pendingCursorUTF16)
+        }
+
+        /// Overwrite the text view's draft programmatically: guarded by
+        /// `isProgrammaticUpdate`, the caret placed by a pending mention
+        /// replacement (issue #107) or at the end of the text.
+        func applyProgrammaticDraft(_ draft: String, pendingCursorUTF16: Int?) {
+            guard let textView else { return }
+            // The applied draft is the binding's current value: record it so
+            // the next composition is not mistaken for a switch (issue #476).
+            lastDraftBinding = draft
+            isProgrammaticUpdate = true
+            textView.string = draft
+            let nsLength = (draft as NSString).length
+            let location = pendingCursorUTF16.map { min($0, nsLength) } ?? nsLength
+            textView.setSelectedRange(NSRange(location: location, length: 0))
+            // The programmatic caret move skips `textViewDidChangeSelection`
+            // (the `isProgrammaticUpdate` guard below), so the binding must
+            // be synced for the mention parser (issue #449) — but deferred:
+            // SwiftUI drops a synchronous `@State` write made during
+            // `updateNSView`, which left the parser on the caret from before
+            // the rewrite. Reading the text view's CURRENT selection on the
+            // next run-loop turn also means a newer caret that landed in
+            // between is never overwritten.
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView, !textView.hasMarkedText() else { return }
+                self.parent.cursorUTF16 = textView.selectedRange().location
+            }
+            isProgrammaticUpdate = false
+            if let pending = pendingCursorUTF16 {
+                // Consumed: clear it off the main update pass so a later
+                // render does not reuse it (a newer pending value wins).
+                DispatchQueue.main.async {
+                    guard self.parent.pendingCursorUTF16 == pending else { return }
+                    self.parent.pendingCursorUTF16 = nil
+                }
+            }
+            DispatchQueue.main.async {
+                self.recalculateHeight()
+            }
         }
 
         /// Track the caret for the mention popover (issue #107): every caret
@@ -354,9 +437,19 @@ struct ComposerTextEditor: NSViewRepresentable {
 
             switch action {
             case let .send(mode):
+                // A deferred programmatic draft switch (issue #476) can
+                // still be pending when the composition ended silently — no
+                // change notification, no update pass. The deferred draft
+                // wins over the stale pre-switch string, so the send
+                // proceeds on it instead of syncing the old draft back.
+                if hasPendingProgrammaticDraft {
+                    hasPendingProgrammaticDraft = false
+                    applyProgrammaticDraft(parent.text, pendingCursorUTF16: parent.pendingCursorUTF16)
+                }
                 // Sync the final committed string before submitting.
                 if parent.text != textView.string {
                     parent.text = textView.string
+                    lastDraftBinding = textView.string
                 }
                 parent.onSubmit(mode)
                 return true

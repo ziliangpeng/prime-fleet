@@ -60,7 +60,7 @@ Example version 2 document:
 | `archivedSessionKeys` | array of durable session IDs | `[]` | This page; newest first ([session-lifecycle](session-lifecycle.md)) |
 | `sideQuestionLayoutMode` | `"inline"` \| `"panel"` | `"inline"` | [ui/side-questions.md](../ui/side-questions.md) |
 | `subagentPanelWidth` | number (optional) | Unset (default width in [ui/inspector.md](../ui/inspector.md)) | [ui/inspector.md](../ui/inspector.md) |
-| `subagentPanelOpenedAt` | map (root key → ISO 8601 timestamp) | `{}` | [subagents](subagents.md) |
+| `subagentSeenFailedChildren` | map (root key → array of seen failed-descendant session ids), omitted when empty | `{}` | [subagents](subagents.md) |
 | `voiceClipsDirectory`, `voiceInput` | string / object | `voice-clips/` next to `state.json` / unset | [voice](voice.md) |
 | `voiceClipsMaxCount` | integer (optional) | Unset (active in shipped code until Target T3 ships) | [voice](voice.md) |
 
