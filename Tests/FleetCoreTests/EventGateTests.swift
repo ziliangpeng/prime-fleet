@@ -36,11 +36,36 @@ private func frameNumber(_ frame: DaemonEventFrame) -> Int {
     frame.value["n"]?.intValue.map(Int.init) ?? -1
 }
 
-/// Blocks the calling synchronous context until the semaphore fires. The
-/// drain and reader threads keep running, so this sequences their callbacks
-/// without sleeps.
-private func blockOn(_ semaphore: DispatchSemaphore, timeout: TimeInterval = 10) -> Bool {
-    semaphore.wait(timeout: .now() + timeout) == .success
+/// Level-triggered async signal (issue #409): callbacks on arbitrary threads
+/// fire it; the test awaits it. Unlike a wall-clock-bounded semaphore wait,
+/// a runner that stalls the process mid-test cannot false-fail it — the
+/// signal arrives when the stall ends. A real hang is caught by the test's
+/// time limit.
+private final class TestSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func signal() {
+        let resume = lock.withLock {
+            fired = true
+            let waiter = waiter
+            self.waiter = nil
+            return waiter
+        }
+        resume?.resume()
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resume = lock.withLock {
+                if fired { return true }
+                waiter = continuation
+                return false
+            }
+            if resume { continuation.resume() }
+        }
+    }
 }
 
 /// Holder for a gate under construction, so the gate's own callback can
@@ -68,9 +93,9 @@ private final class GateBox: @unchecked Sendable {
     #expect(recorder.entries == ["e1", "e2", "d", "e3"])
 }
 
-@Test func gateDeliversFrameArrivingDuringDrainAfterAllEarlierFrames() async {
+@Test(.timeLimit(.minutes(1))) func gateDeliversFrameArrivingDuringDrainAfterAllEarlierFrames() async {
     let recorder = DeliveryRecorder()
-    let drainEntered = DispatchSemaphore(value: 0)
+    let drainEntered = TestSignal()
     let release = DispatchSemaphore(value: 0)
     let gate = EventGate(
         onEvent: { frame in
@@ -88,7 +113,7 @@ private final class GateBox: @unchecked Sendable {
     gate.receiveEvent(numberedFrame(1))
     gate.receiveEvent(numberedFrame(2))
     let drain = Task.detached { gate.start() }
-    #expect(blockOn(drainEntered))
+    await drainEntered.wait()
     // Arrives while frame 1 is still being delivered: it must wait behind 1
     // and 2 and be delivered exactly once.
     gate.receiveEvent(numberedFrame(3))
@@ -167,7 +192,7 @@ private final class GateBox: @unchecked Sendable {
     }
 }
 
-@Test func attacherHoldsThenDeliversSnapshotTailFramesInOrderOnce() async throws {
+@Test(.timeLimit(.minutes(1))) func attacherHoldsThenDeliversSnapshotTailFramesInOrderOnce() async throws {
     // Frame 101 rides in the same write as the snapshot, placed before the
     // attach response line: the reader thread dispatches it before the
     // response can resume the attach call, so it is queued in the gate when
@@ -186,7 +211,8 @@ private final class GateBox: @unchecked Sendable {
     defer { server.stop() }
 
     let recorder = DeliveryRecorder()
-    let deliveryEntered = DispatchSemaphore(value: 0)
+    let deliveryEntered = TestSignal()
+    let deliveredBoth = TestSignal()
     let release = DispatchSemaphore(value: 0)
     let attacher = DaemonSessionAttacher(socketPath: server.socketPath)
     let result = try await attacher.attach(
@@ -195,6 +221,11 @@ private final class GateBox: @unchecked Sendable {
         onEvent: { frame in
             let n = frameNumber(frame)
             recorder.append("e\(n)")
+            if recorder.entries.count == 2 {
+                // Event-driven completion (#409): a wall-clock poll here
+                // false-fails on the nightly slow runners.
+                deliveredBoth.signal()
+            }
             if n == 101 {
                 deliveryEntered.signal()
                 release.wait()
@@ -206,17 +237,14 @@ private final class GateBox: @unchecked Sendable {
     #expect(recorder.entries.isEmpty)
 
     let drain = Task.detached { result.handle.startDeliveringEvents() }
-    #expect(blockOn(deliveryEntered))
+    await deliveryEntered.wait()
     server.push(#"{"type":"session_event","activeSessionId":"fake-1","n":102,"event":{"type":"turn_end"},"meta":{"sequence":102,"cursor":{"generation":"g1","sequence":102}}}"#)
     release.signal()
     _ = await drain.value
 
     // 102 may be drained from the queue or delivered live after the drain;
-    // either way the order is 101 then 102, each exactly once.
-    let deadline = Date().addingTimeInterval(5)
-    while recorder.entries.count < 2, Date() < deadline {
-        try await Task.sleep(nanoseconds: 10_000_000)
-    }
+    // either way the order is 101 then 102, each exactly once (#409).
+    await deliveredBoth.wait()
     #expect(recorder.entries == ["e101", "e102"])
 
     await result.handle.detach()
