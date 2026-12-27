@@ -52,6 +52,32 @@ final class AppRuntime {
     private var newSessionKeyMonitor: NewSessionKeyMonitor?
     private var composerFocusMonitor: ComposerFocusKeyMonitor?
 
+    enum StartupInput {
+        case demo(DemoEnvironment)
+        case production(stateURL: URL, agentDirectory: URL, cliPath: String, userDefaults: UserDefaults)
+    }
+
+    static func makeStartupViewModel(
+        for input: StartupInput,
+        stateRecoveryAlert: StateRecoveryAlert
+    ) -> FleetViewModel {
+        let reportCorruption: @Sendable (StateStore.CorruptStateRecovery) -> Void = { recovery in
+            Task { @MainActor in stateRecoveryAlert.report(recovery) }
+        }
+        switch input {
+        case .demo(let demo):
+            return demo.makeViewModel(onCorruptState: reportCorruption)
+        case let .production(stateURL, agentDirectory, cliPath, userDefaults):
+            return FleetViewModel.makeProduction(
+                agentDirectory: agentDirectory,
+                stateStore: StateStore(url: stateURL, onCorruptState: reportCorruption),
+                cliPath: cliPath,
+                isDemoMode: false,
+                userDefaults: userDefaults
+            )
+        }
+    }
+
     init() {
         self.buildStamp = Bundle.main.infoDictionary.flatMap(BuildStamp.init(info:))
         let args = ProcessInfo.processInfo.arguments
@@ -59,9 +85,6 @@ final class AppRuntime {
         let useDemo = args.contains("--fixtures")
             || args.contains("--demo")
             || env["PRIME_FLEET_DEMO"] == "1"
-        let reportCorruption: @Sendable (StateStore.CorruptStateRecovery) -> Void = { [stateRecoveryAlert] recovery in
-            Task { @MainActor in stateRecoveryAlert.report(recovery) }
-        }
 
         if useDemo {
             do {
@@ -70,7 +93,7 @@ final class AppRuntime {
                     includeRebirthFixture: true
                 )
                 self.demoEnvironment = demo
-                self.viewModel = demo.makeViewModel(onCorruptState: reportCorruption)
+                self.viewModel = Self.makeStartupViewModel(for: .demo(demo), stateRecoveryAlert: stateRecoveryAlert)
                 self.startupError = nil
             } catch {
                 // Never fall back to the real daemon when demo mode fails to start.
@@ -80,9 +103,14 @@ final class AppRuntime {
             }
         } else {
             self.demoEnvironment = nil
-            self.viewModel = FleetViewModel.makeProduction(
-                stateStore: StateStore(url: StateStore.defaultURL(), onCorruptState: reportCorruption),
-                isDemoMode: false
+            self.viewModel = Self.makeStartupViewModel(
+                for: .production(
+                    stateURL: StateStore.defaultURL(),
+                    agentDirectory: AgentPaths.agentDirectory(),
+                    cliPath: DaemonDiscovery.cliPath,
+                    userDefaults: .standard
+                ),
+                stateRecoveryAlert: stateRecoveryAlert
             )
             self.startupError = nil
         }

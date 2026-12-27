@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 import Testing
 @testable import FleetCore
@@ -133,6 +135,327 @@ func corruptStateIsBackedUpBeforeTheNextSave(contents: String) throws {
     #expect(store.load() == fullState())
     #expect(try Data(contentsOf: backup) == original)
     #expect(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)) == Set(neighbors))
+}
+
+@Test(arguments: [0, -1], [false, true])
+func unsupportedOldVersionIsBackedUpBeforeReplacement(version: Int, loadFirst: Bool) throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let original = Data(#"{"version":\#(version),"pinned":["bot-alpha"]}"#.utf8)
+    try original.write(to: url)
+    // It really decodes as AppState; checking decoder failure alone would miss it.
+    #expect(try JSONDecoder().decode(AppState.self, from: original).version == version)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url) { recovery in
+        reports.record(recovery)
+        if case .backedUp(let copy) = recovery {
+            #expect((try? Data(contentsOf: url)) == original)
+            #expect((try? Data(contentsOf: copy)) == original)
+        }
+    }
+    let backup = corruptBackupURL(for: url, data: original)
+    if loadFirst {
+        #expect(store.load() == AppState())
+        #expect(reports.values == [.backedUp(backup)])
+        #expect(try Data(contentsOf: url) == original)
+        #expect(try Data(contentsOf: backup) == original)
+    }
+
+    try store.save(fullState())
+    #expect(reports.values == Array(repeating: .backedUp(backup), count: loadFirst ? 2 : 1))
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(store.load() == fullState())
+    #expect(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)) == [url.lastPathComponent, backup.lastPathComponent])
+}
+
+@Test(.enabled(if: geteuid() != 0), arguments: [false, true])
+func unreadableStateCannotBeReplaced(unsearchableParent: Bool) throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let original = Data("{ unreadable fake state".utf8)
+    try original.write(to: url)
+    let restricted = unsearchableParent ? dir : url
+    let restoredMode = unsearchableParent ? 0o700 : 0o600
+    try fm.setAttributes([.posixPermissions: unsearchableParent ? 0o600 : 0o000], ofItemAtPath: restricted.path)
+    defer { try? fm.setAttributes([.posixPermissions: restoredMode], ofItemAtPath: restricted.path) }
+    let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+    let openError = errno
+    if fd >= 0 { _ = Darwin.close(fd) }
+    try #require(fd == -1 && openError == EACCES)
+
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(store.load() == AppState())
+    #expect(reports.values == [.backupFailed(url)])
+    #expect(throws: Error.self) { try store.save(fullState()) }
+    #expect(reports.values == [.backupFailed(url), .backupFailed(url)])
+
+    try fm.setAttributes([.posixPermissions: restoredMode], ofItemAtPath: restricted.path)
+    #expect(try fm.contentsOfDirectory(atPath: dir.path) == [url.lastPathComponent])
+    #expect(try Data(contentsOf: url) == original)
+    try store.save(fullState())
+    let backup = corruptBackupURL(for: url, data: original)
+    #expect(reports.values.last == .backedUp(backup))
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(store.load() == fullState())
+}
+
+@Test(.enabled(if: geteuid() != 0))
+func readableStateIsBackedUpAfterAnEarlierReadFailure() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let original = Data(#"{"version":2,"bots":{"pinned":["bot-alpha"]}}"#.utf8)
+    try original.write(to: url)
+    try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    let writer = store
+    #expect(store.load() == AppState())
+    #expect(reports.values == [.backupFailed(url)])
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+
+    // A successful reread does not make defaults already loaded by another copy safe to save.
+    #expect(store.load().pinned == ["bot-alpha"])
+    #expect(try fm.contentsOfDirectory(atPath: dir.path) == [url.lastPathComponent])
+    try writer.save(AppState())
+    let backup = corruptBackupURL(for: url, data: original)
+    #expect(reports.values == [.backupFailed(url), .backedUp(backup)])
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(store.load() == AppState())
+
+    // Successful recovery clears the pending flag: ordinary supported saves create no further copy.
+    try writer.save(fullState())
+    #expect(reports.values == [.backupFailed(url), .backedUp(backup)])
+    #expect(Set(try fm.contentsOfDirectory(atPath: dir.path)) == [url.lastPathComponent, backup.lastPathComponent])
+}
+
+@Test(.enabled(if: geteuid() != 0))
+func unreadableFutureStateCannotDisplaceAnExistingVersionBackup() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let backup = url.appendingPathExtension("v99")
+    let original = Data(#"{"version":99,"bots":{"pinned":"fake future representation"}}"#.utf8)
+    let earlier = Data(#"{"version":99,"bots":{"pinned":"earlier fake representation"}}"#.utf8)
+    try original.write(to: url)
+    try earlier.write(to: backup)
+    try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(store.load() == AppState())
+    #expect(reports.values == [.backupFailed(url)])
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+
+    #expect(throws: Error.self) { try store.save(AppState()) }
+    #expect(reports.values == [.backupFailed(url), .backupFailed(url)])
+    #expect(try Data(contentsOf: url) == original)
+    #expect(try Data(contentsOf: backup) == earlier)
+
+    let moved = dir.appendingPathComponent("earlier-version-copy.json")
+    try fm.moveItem(at: backup, to: moved)
+    try store.save(fullState())
+    #expect(reports.values == [.backupFailed(url), .backupFailed(url), .backedUp(backup)])
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(try Data(contentsOf: moved) == earlier)
+    #expect(try fm.attributesOfItem(atPath: backup.path)[.posixPermissions] as? Int == 0o600)
+    #expect(store.load() == fullState())
+}
+
+@Test(.enabled(if: geteuid() != 0))
+func deleteDenyACLDoesNotLeaveFailedRecoveryStagingBehind() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let original = Data("{ fake state that cannot be renamed".utf8)
+    try original.write(to: url)
+    try addStateACL("everyone deny delete", at: url)
+    defer {
+        // Remove the fixture's deny rule so the test can clean up its own files.
+        let chmod = Process()
+        chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        chmod.arguments = ["-N", url.path]
+        try? chmod.run()
+        chmod.waitUntilExit()
+    }
+    let sourceACL = try #require(try stateACL(at: url))
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(throws: Error.self) { try store.save(fullState()) }
+    #expect(reports.values == [.backupFailed(url)])
+    #expect(try fm.contentsOfDirectory(atPath: dir.path) == [url.lastPathComponent])
+    #expect(try Data(contentsOf: url) == original)
+    #expect(try stateACL(at: url) == sourceACL)
+}
+
+@Test(arguments: [false, true])
+func finalStateSymlinkIsNotReadOrReplaced(dangling: Bool) throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let target = dir.appendingPathComponent("fake-target.json")
+    let original = Data("{ fake state behind a link".utf8)
+    if !dangling { try original.write(to: target) }
+    try fm.createSymbolicLink(atPath: url.path, withDestinationPath: target.lastPathComponent)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+
+    #expect(store.load() == AppState())
+    #expect(throws: Error.self) { try store.save(fullState()) }
+    #expect(reports.values == [.backupFailed(url), .backupFailed(url)])
+    #expect(try fm.destinationOfSymbolicLink(atPath: url.path) == target.lastPathComponent)
+    if dangling {
+        #expect(try fm.contentsOfDirectory(atPath: dir.path) == [url.lastPathComponent])
+    } else {
+        #expect(try Data(contentsOf: target) == original)
+        #expect(Set(try fm.contentsOfDirectory(atPath: dir.path)) == [url.lastPathComponent, target.lastPathComponent])
+    }
+}
+
+@Test(arguments: [false, true])
+func corruptBackupKeepsSourceAccessWithoutInheritingParentGrants(sourceHasACL: Bool) throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let original = Data("{ private fake state".utf8)
+    try original.write(to: url)
+    let mode = sourceHasACL ? 0o640 : 0o600
+    try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+    let groupCount = getgroups(0, nil)
+    if groupCount > 0 {
+        var groups = [gid_t](repeating: 0, count: Int(groupCount))
+        try #require(getgroups(groupCount, &groups) == groupCount)
+        if let group = groups.first(where: { $0 != getegid() }) {
+            try fm.setAttributes([.groupOwnerAccountID: Int(group)], ofItemAtPath: url.path)
+        }
+    }
+    if sourceHasACL { try addStateACL("nobody deny read", at: url) }
+    let sourceACL = try stateACL(at: url)
+    try #require((sourceACL != nil) == sourceHasACL)
+    let source = try fm.attributesOfItem(atPath: url.path)
+    try addStateACL("everyone allow read,search,file_inherit,directory_inherit", at: dir)
+    let controlDir = dir.appendingPathComponent("ordinary-private-dir", isDirectory: true)
+    try fm.createDirectory(at: controlDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let control = controlDir.appendingPathComponent("ordinary-created-file")
+    try Data().write(to: control)
+    // A regular POSIX-mode-only staging directory and child would inherit broader access.
+    try #require(try stateACL(at: controlDir) != nil)
+    try #require(try stateACL(at: control) != nil)
+    try fm.removeItem(at: controlDir)
+
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    let backup = corruptBackupURL(for: url, data: original)
+    #expect(store.load() == AppState())
+    #expect(reports.values == [.backedUp(backup)])
+    let copy = try fm.attributesOfItem(atPath: backup.path)
+    #expect(copy[.posixPermissions] as? Int == mode)
+    #expect(copy[.ownerAccountID] as? Int == source[.ownerAccountID] as? Int)
+    #expect(copy[.groupOwnerAccountID] as? Int == source[.groupOwnerAccountID] as? Int)
+    #expect(try stateACL(at: backup) == sourceACL)
+    #expect(try Data(contentsOf: backup) == original)
+    let inode = try #require(copy[.systemFileNumber] as? UInt64)
+
+    try store.save(fullState())
+    #expect(reports.values == [.backedUp(backup), .backedUp(backup)])
+    let reused = try fm.attributesOfItem(atPath: backup.path)
+    #expect(reused[.systemFileNumber] as? UInt64 == inode)
+    #expect(Set(try fm.contentsOfDirectory(atPath: dir.path)) == [url.lastPathComponent, backup.lastPathComponent])
+}
+
+@Test func broaderLegacyBackupBlocksReplacementUntilItIsMovedAside() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let original = Data("{ fake state with an older insecure copy".utf8)
+    try original.write(to: url)
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    let backup = corruptBackupURL(for: url, data: original)
+    try original.write(to: backup)
+    try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: backup.path)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+
+    #expect(store.load() == AppState())
+    #expect(throws: CocoaError.self) { try store.save(fullState()) }
+    #expect(reports.values == [.backupFailed(url), .backupFailed(url)])
+    #expect(try Data(contentsOf: url) == original)
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(try fm.attributesOfItem(atPath: backup.path)[.posixPermissions] as? Int == 0o644)
+
+    let moved = dir.appendingPathComponent("older-copy.json")
+    try fm.moveItem(at: backup, to: moved)
+    try store.save(fullState())
+    #expect(reports.values.last == .backedUp(backup))
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(try Data(contentsOf: moved) == original)
+    #expect(try fm.attributesOfItem(atPath: backup.path)[.posixPermissions] as? Int == 0o600)
+    #expect(store.load() == fullState())
+}
+
+@Test func matchingBytesBehindBackupSymlinkDoNotAllowReplacement() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let original = Data("{ fake state and fake symlink destination".utf8)
+    try original.write(to: url)
+    let backup = corruptBackupURL(for: url, data: original)
+    let target = dir.appendingPathComponent("fake-target.json")
+    try original.write(to: target)
+    try fm.createSymbolicLink(atPath: backup.path, withDestinationPath: target.lastPathComponent)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+
+    #expect(store.load() == AppState())
+    #expect(throws: Error.self) { try store.save(fullState()) }
+    #expect(reports.values == [.backupFailed(url), .backupFailed(url)])
+    #expect(try Data(contentsOf: url) == original)
+    #expect(try Data(contentsOf: target) == original)
+    #expect(try fm.destinationOfSymbolicLink(atPath: backup.path) == target.lastPathComponent)
+}
+
+private func corruptBackupURL(for url: URL, data: Data) -> URL {
+    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    return url.appendingPathExtension("corrupt-\(digest)")
+}
+
+private func addStateACL(_ entry: String, at url: URL) throws {
+    let chmod = Process()
+    chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
+    chmod.arguments = ["+a", entry, url.path]
+    try chmod.run()
+    chmod.waitUntilExit()
+    try #require(chmod.terminationStatus == 0)
+}
+
+private func stateACL(at url: URL) throws -> String? {
+    guard let acl = acl_get_file(url.path, ACL_TYPE_EXTENDED) else {
+        if errno == ENOENT { return nil }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    let text = try #require(acl_to_text(acl, nil))
+    defer { acl_free(text) }
+    return String(cString: text)
 }
 
 @Test func distinctCorruptFilesKeepTheirOwnCopiesEvenOnSaveWithoutLoad() throws {
