@@ -8,6 +8,9 @@ import Foundation
 /// remote session.
 public protocol AttachedSessionHandle: Sendable {
     func startDeliveringEvents()
+    /// Check revocation and enqueue in one synchronous handoff. The closure
+    /// must only sample the echo boundary and enqueue prepared bytes.
+    @MainActor func handoffIfNotRevoked(_ submit: () -> Bool) -> Bool
     func detach() async
     /// Synchronous, bounded polite detach for process-exit paths (#170): the
     /// `detach` frame must be flushed to the daemon socket before the app
@@ -16,6 +19,8 @@ public protocol AttachedSessionHandle: Sendable {
 }
 
 extension AttachedSessionHandle {
+    @MainActor public func handoffIfNotRevoked(_ submit: () -> Bool) -> Bool { false }
+
     /// Default bounded synchronous detach: run the async `detach()` on a
     /// detached task and wait at most `timeout` seconds for it. Test fakes
     /// only implement `detach()` and get this for free; anything slower than
@@ -60,9 +65,36 @@ public protocol SessionAttacher: Sendable {
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult
+
+    /// The root caller passes the committed ring for this live id, oldest
+    /// first. The new snapshot may itself change the current generation.
+    func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        trace: AttachTrace?,
+        durableSessionId: String?,
+        priorEventGenerations: [String],
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult
 }
 
 extension SessionAttacher {
+    public func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        trace: AttachTrace?,
+        durableSessionId: String?,
+        priorEventGenerations: [String],
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        try await attach(
+            activeSessionId: activeSessionId, resumeCursor: resumeCursor, trace: trace,
+            durableSessionId: durableSessionId, onEvent: onEvent, onDisconnect: onDisconnect
+        )
+    }
+
     /// Traced attach without a captured durable id (pre-#331 shape).
     public func attach(
         activeSessionId: String,
@@ -138,7 +170,22 @@ public struct DaemonSessionAttacher: SessionAttacher {
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
-        let gate = EventGate(onEvent: onEvent, onDisconnect: onDisconnect)
+        try await attach(
+            activeSessionId: activeSessionId, resumeCursor: resumeCursor, trace: trace,
+            durableSessionId: durableSessionId, priorEventGenerations: [], onEvent: onEvent, onDisconnect: onDisconnect
+        )
+    }
+
+    public func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        trace: AttachTrace?,
+        durableSessionId: String?,
+        priorEventGenerations: [String],
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        let gate = EventGate(activeSessionId: activeSessionId, onEvent: onEvent, onDisconnect: onDisconnect)
         let cliPath = self.cliPath
         let explicitSocketPath = self.socketPath
         let handshakeTimeout = self.handshakeTimeout
@@ -180,6 +227,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
                 timeout: attachTimeout,
                 trace: trace
             )
+            gate.setEventGenerations(current: snapshot.lastEventGeneration, prior: priorEventGenerations)
             let handle = DaemonAttachedHandle(
                 client: client,
                 activeSessionId: activeSessionId,
@@ -214,6 +262,11 @@ private final class DaemonAttachedHandle: AttachedSessionHandle, @unchecked Send
 
     func startDeliveringEvents() {
         gate.start()
+    }
+
+    @MainActor
+    func handoffIfNotRevoked(_ submit: () -> Bool) -> Bool {
+        gate.handoffIfNotRevoked(submit)
     }
 
     func detach() async {

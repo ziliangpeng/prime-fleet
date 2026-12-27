@@ -50,6 +50,16 @@ Outputs:
   gone out on the wire does not reconcile against a snapshot copy of its text — that copy is an
   earlier one (history), not this send's echo; reconciliation resumes once the prompt is dispatched.
 
+- Guarded bubbles do not reconcile while preparing. Their boundary is sampled before enqueue:
+  monotonic receipt time and wall time in milliseconds. Match an exact projected user row, not a
+  frame, by text and effort; require a timestamp at or after that boundary, plus receipt after the
+  boundary for live rows. Without a timestamp only a qualifying live row counts. A start/end pair
+  projects one row. One row clears one matching bubble, oldest first, and used rows are remembered
+  for that durable ID while guarded bubbles remain, including across snapshot replacement.
+- The roster heuristic for detached rows cannot clear a guarded bubble. Slash commands return to
+  the ordinary reconciliation path after acceptance. Another client's identical text arriving
+  after the boundary cannot be distinguished; that can affect the bubble, never prompt dispatch.
+
 ### Timing in loaded history
 
 - A saved `toolResult` can supply measured kernel elapsed time only with a nonempty

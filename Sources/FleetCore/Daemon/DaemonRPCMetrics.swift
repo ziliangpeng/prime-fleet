@@ -49,6 +49,10 @@ enum SelectionStart: String, CaseIterable, Sendable {
     case offline
 }
 
+enum SelectionSource: String, CaseIterable, Sendable {
+    case memory, none
+}
+
 enum SelectionResult: String, CaseIterable, Sendable {
     case transcript
     case empty
@@ -240,17 +244,19 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
         let phase: SelectionPhase
         let start: SelectionStart
         let result: SelectionResult?
+        let source: SelectionSource
         let outcome: Outcome
 
         static func < (lhs: Self, rhs: Self) -> Bool {
-            (lhs.phase.rawValue, lhs.start.rawValue, lhs.result?.rawValue ?? "", lhs.outcome.rawValue)
-                < (rhs.phase.rawValue, rhs.start.rawValue, rhs.result?.rawValue ?? "", rhs.outcome.rawValue)
+            (lhs.phase.rawValue, lhs.start.rawValue, lhs.result?.rawValue ?? "", lhs.source.rawValue, lhs.outcome.rawValue)
+                < (rhs.phase.rawValue, rhs.start.rawValue, rhs.result?.rawValue ?? "", rhs.source.rawValue, rhs.outcome.rawValue)
         }
 
         var attributes: [(String, String)] {
             var attrs: [(String, String)] = outcome == .ok ? [] : [("error.type", outcome.rawValue)]
             attrs.append(("primefleet.selection.phase", phase.rawValue))
             if let result { attrs.append(("primefleet.selection.result", result.rawValue)) }
+            attrs.append(("primefleet.selection.source", source.rawValue))
             attrs.append(("primefleet.selection.start", start.rawValue))
             return attrs
         }
@@ -319,9 +325,10 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
         }
 
         func selectionDataPoint(
-            phase: SelectionPhase, start: SelectionStart, result: SelectionResult? = nil, outcome: Outcome
+            phase: SelectionPhase, start: SelectionStart, result: SelectionResult? = nil,
+            source: SelectionSource = .none, outcome: Outcome
         ) -> ConversationHistogramDataPoint<SelectionSeries>? {
-            let key = SelectionSeries(phase: phase, start: start, result: result, outcome: outcome)
+            let key = SelectionSeries(phase: phase, start: start, result: result, source: source, outcome: outcome)
             return selectionDataPoints.first { $0.key == key }
         }
 
@@ -496,9 +503,11 @@ public final class DaemonRPCMetrics: @unchecked Sendable {
     }
 
     func recordSelection(
-        phase: SelectionPhase, start: SelectionStart, result: SelectionResult? = nil, outcome: Outcome, seconds: Double
+        phase: SelectionPhase, start: SelectionStart, result: SelectionResult? = nil,
+        source: SelectionSource = .none, outcome: Outcome, seconds: Double
     ) {
-        let key = SelectionSeries(phase: phase, start: start, result: phase.isTotal ? result : nil, outcome: outcome)
+        let key = SelectionSeries(phase: phase, start: start, result: phase.isTotal ? result : nil,
+                                  source: source, outcome: outcome)
         lock.withLock { selectionSeries[key, default: MutableHistogram()].observe(seconds) }
     }
 

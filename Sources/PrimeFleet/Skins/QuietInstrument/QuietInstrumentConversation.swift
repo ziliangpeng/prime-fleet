@@ -1202,6 +1202,7 @@ private struct QuietPendingBubble: View {
     }
 
     private var statusCaption: String {
+        if pending.isPreparing { return "Preparing…" }
         if isWaking {
             return "waking…"
         }

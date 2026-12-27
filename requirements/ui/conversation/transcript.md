@@ -61,6 +61,7 @@ The chronological list of rendered conversation items, pending user bubbles, sub
 |---|---|---|---|
 | Idle | Attached session is not running a turn | Static transcript items | User sends or daemon streams a turn |
 | Streaming | Daemon emits live turn events | New output streams live at the bottom (as in the terminal UI); `working` indicator shown at the bottom | Turn finishes, fails, or aborts |
+| Preparing delivery | User starts a [guarded send](../../system/sending.md#sending-from-a-saved-transcript) | Pending bubble with the `Preparing…` caption and mode tag | Handoff changes it to Pending delivery; refusal removes it |
 | Pending delivery | User submits a message | Pending bubble with `steer` or `follow-up` tag | Daemon delivers the message into the transcript (or send fails; see [Composer](../composer.md)) |
 
 ## 4. Interactions and contracts

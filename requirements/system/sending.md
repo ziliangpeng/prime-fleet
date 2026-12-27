@@ -56,6 +56,47 @@ identity plus its own single-request guard (see Interactions).
 
 - Sending to an offline row wakes it automatically and shows `waking…` while waiting to dispatch.
 
+### Sending from a saved transcript
+
+- At the button or key press, capture the original row and durable ID, known live and worker IDs,
+  model provider/ID if known, settings revision, and mode. A typed send captures its text, clears
+  that draft and shows a preparing bubble immediately. **OK** captures `OK` and never clears a draft.
+  A batch captures the ready clip IDs and transcripts; new clips are not added to that send, and
+  discarding or changing a captured clip before handoff cancels the send. Voice routing and Clip
+  Retry follow [Voice](voice.md). Side questions do not use this path.
+- A send from a saved copy has a single-use token. It stays bound during transcription, then
+  waits for a verified attachment and becomes ready for exactly one durable, live, worker and
+  attachment-generation tuple. The guard stays in force even after the transcript goes live.
+  An offline send binds only after the open call returns a live ID and a proven attach for that ID
+  is committed. An unknown model binds only from matching provider/ID in the snapshot state and summary.
+- Another canonical root, rebirth, Archive, Retire, quit, cancellation, model/settings or worker
+  change, revocation, loss of the bound connection, or a superseding attach once ready refuses the token.
+  The same root in another tab or a child view is not another root. An attach failure or rejection
+  while waiting refuses delivery. A failure before delivery started can be followed by a fresh attach.
+- The row unlocks once on refusal. The ten-second monotonic limit starts at delivery for online
+  rows and at open completion for an offline delivery; it bounds admission/UI, not the transport.
+  A late open or late validation cannot revive a refused token. Only an explicit new press retries.
+- The per-durable-session settings revision increments when a model or thinking choice is made,
+  even if the roster has not changed. A running model switch blocks admission. A thinking write
+  started before the press must finish within the admission limit.
+- Open one short connection; prepare the prompt off the main actor and then `list(all: false)` on
+  that connection. Require an explicit successful raw response without `errorInfo` and exactly
+  one row matching either ID. That row must have both exact IDs, the exact ready worker, the root
+  proof used for a full attach, and the bound model provider and ID. Check token, settings, clips
+  and attachment again in the main-actor turn that attempts handoff.
+- Revocation is recorded at attachment gate ingress, even while frames are held or queued.
+  Disconnect, daemon closing, binding away from that live ID, attach/detach/close/replace/resync
+  for that live ID (or unaddressed), and unknown named generations of it revoke permanently.
+  Earlier generations and ordinary frames do not. Under the gate lock, check the mark, capture
+  the [echo boundary](conversation-model.md#pending-reconciliation) and enqueue the prepared bytes.
+  No serialization or socket I/O happens there. Only actual handoff records delivery, Continue,
+  Rebirth evidence and trace. A denied preparation is discarded and the connection closes.
+- Before handoff, refusal shows `Not sent: the conversation could not be refreshed.` (the existing
+  settings-change message applies to a settings change). A typed draft is restored only on its
+  original row and only when empty. **OK** leaves the draft alone. A single clip stays playable
+  with Retry; batch clips stay ready and unsent. After handoff, a missing acknowledgment is
+  uncertain delivery and never claims the message was not sent.
+
 ### Rebirth requests
 
 - **One genuine user prompt on explicit confirmation.** Explicitly confirming the rebirth dialog

@@ -67,12 +67,15 @@ public final class DaemonClient: @unchecked Sendable {
     private let socketWrite: SocketWrite
     private let socketRead: SocketRead
     private var nextRequestId = 0
-    private let queue = DispatchQueue(label: "fleet.daemon-client")
+    private let queue: DispatchQueue
     /// Serializes `writeAll` calls only. The main queue must never host a
     /// stalled write (it also runs event dispatch), so writes get their own
     /// queue: two concurrent requests on one client write whole lines one
     /// after the other instead of interleaving bytes on the socket (#60).
-    private let writeQueue = DispatchQueue(label: "fleet.daemon-client.write")
+    private let writeQueue: DispatchQueue
+    private let preparedNow: @Sendable () -> ContinuousClock.Instant
+    private let encodePrepared: @Sendable (JSONValue) throws -> Data
+    private let duplicatePreparedSocket: @Sendable (Int32) -> Int32
     private var pending: [String: PendingSlot] = [:]
     private var eventSink: ((DaemonEventFrame) -> Void)?
     private var disconnectSink: (() -> Void)?
@@ -102,19 +105,30 @@ public final class DaemonClient: @unchecked Sendable {
         self.init(socketPath: socketPath, clientId: clientId, metrics: metrics, socketWrite: Darwin.write)
     }
 
-    // Tests inject the syscalls to observe reads and writes around a disconnect.
+    // Tests inject the syscalls to observe reads and writes around a
+    // disconnect, and the prepared-prompt dependencies.
     init(
         socketPath: String,
-        clientId: String,
-        metrics: DaemonRPCMetrics?,
+        clientId: String = "prime-fleet",
+        metrics: DaemonRPCMetrics? = nil,
         socketWrite: @escaping SocketWrite,
-        socketRead: @escaping SocketRead = Darwin.read
+        socketRead: @escaping SocketRead = Darwin.read,
+        queue: DispatchQueue = DispatchQueue(label: "fleet.daemon-client"),
+        writeQueue: DispatchQueue = DispatchQueue(label: "fleet.daemon-client.write"),
+        preparedNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+        encodePrepared: @escaping @Sendable (JSONValue) throws -> Data = { try JSONEncoder().encode($0) },
+        duplicatePreparedSocket: @escaping @Sendable (Int32) -> Int32 = { dup($0) }
     ) {
         self.socketPath = socketPath
         self.clientId = clientId + ":" + UUID().uuidString
         self.metrics = metrics
         self.socketWrite = socketWrite
         self.socketRead = socketRead
+        self.queue = queue
+        self.writeQueue = writeQueue
+        self.preparedNow = preparedNow
+        self.encodePrepared = encodePrepared
+        self.duplicatePreparedSocket = duplicatePreparedSocket
     }
 
     deinit {
@@ -704,13 +718,85 @@ public final class DaemonClient: @unchecked Sendable {
         return request
     }
 
+    /// A prompt with no registered response slot until the writer takes it.
+    /// Only the main actor may consume or discard the bytes.
+    final class PreparedPrompt: Sendable {
+        fileprivate let ownerID: String
+        fileprivate let id: String
+        fileprivate let fd: Int32
+        fileprivate let slot = PendingSlot(trace: nil, onResponse: nil)
+        @MainActor fileprivate var bytes: Data?
+
+        fileprivate init(ownerID: String, id: String, fd: Int32, bytes: Data) {
+            self.ownerID = ownerID
+            self.id = id
+            self.fd = fd
+            self.bytes = bytes
+        }
+    }
+
+    func prepare(activeSessionId: String, message: String, behavior: StreamingBehavior) async throws -> PreparedPrompt {
+        try Task.checkCancellation()
+        let prompt = try await Task.detached(priority: .userInitiated) { [self] in
+            let (envelope, fd) = try queue.sync {
+                guard readerStarted, !closed, socketFD >= 0 else { throw ClientError.connectionClosed }
+                nextRequestId += 1
+                return (CommandEnvelope(
+                    id: "daemon_\(nextRequestId)", clientId: clientId,
+                    protocolVersion: negotiatedProtocolVersion,
+                    command: .prompt(activeSessionId: activeSessionId, message: message,
+                                     behavior: behavior, queueIfBusy: true)
+                ), socketFD)
+            }
+            var bytes = try encodePrepared(envelope.json)
+            bytes.append(0x0A)
+            return PreparedPrompt(ownerID: clientId, id: envelope.id, fd: fd, bytes: bytes)
+        }.value
+        try Task.checkCancellation()
+        return prompt
+    }
+
+    /// No connection state or socket is touched by the caller. The writer
+    /// registers the response slot and pins the original socket before writing.
+    @MainActor
+    func submit(_ prompt: PreparedPrompt) -> RequestReceipt? {
+        guard prompt.ownerID == clientId, let bytes = prompt.bytes else { return nil }
+        prompt.bytes = nil
+        let request = RequestReceipt(id: prompt.id, command: "prompt", operation: .prompt,
+                                     started: preparedNow(), frame: bytes, fd: prompt.fd, slot: prompt.slot,
+                                     isPrepared: true)
+        writeQueue.async { [self] in
+            let fd = queue.sync { () -> Int32 in
+                guard !closed, socketFD == request.fd else { return -1 }
+                let fd = duplicatePreparedSocket(socketFD)
+                if fd >= 0, request.slot.take() == nil { pending[request.id] = request.slot }
+                return fd
+            }
+            guard fd >= 0 else {
+                failWrite(request)
+                return
+            }
+            defer { close(fd) }
+            if !writeAll(fd: fd, data: request.frame) { failWrite(request) }
+        }
+        return request
+    }
+
+    @MainActor
+    func discard(_ prompt: PreparedPrompt) {
+        guard prompt.ownerID == clientId else { return }
+        prompt.bytes = nil
+    }
+
     struct RequestReceipt: Sendable {
         fileprivate let id: String
         fileprivate let command: String
         fileprivate let operation: DaemonRPCMetrics.Operation
         fileprivate let started: ContinuousClock.Instant
         fileprivate let frame: Data
+        fileprivate let fd: Int32
         fileprivate let slot: PendingSlot
+        fileprivate let isPrepared: Bool
     }
 
     private func register(
@@ -745,7 +831,7 @@ public final class DaemonClient: @unchecked Sendable {
             let slot = PendingSlot(trace: trace, onResponse: onResponse)
             pending[envelope.id] = slot
             return RequestReceipt(id: envelope.id, command: command.type, operation: operation,
-                                  started: started, frame: frame, slot: slot)
+                                  started: started, frame: frame, fd: socketFD, slot: slot, isPrepared: false)
         }
     }
 
@@ -762,6 +848,8 @@ public final class DaemonClient: @unchecked Sendable {
         let id = request.id
         let slot = request.slot
         let deadline = Date().addingTimeInterval(timeout)
+        let preparedDeadline = request.isPrepared ? started + .seconds(timeout) : nil
+        func now() -> ContinuousClock.Instant { request.isPrepared ? preparedNow() : .now }
         while true {
             if let result = slot.take() {
                 switch result {
@@ -770,7 +858,7 @@ public final class DaemonClient: @unchecked Sendable {
                         operation: operation,
                         phase: .rpc,
                         outcome: response.success ? .ok : .daemonRefusal,
-                        started: started
+                        started: started, ended: now()
                     )
                     return response
                 case let .failure(error):
@@ -778,13 +866,22 @@ public final class DaemonClient: @unchecked Sendable {
                         operation: operation,
                         phase: .rpc,
                         outcome: error is WriteFailed ? .writeFailed : .connectionClosed,
-                        started: started
+                        started: started, ended: now()
                     )
                     throw error is WriteFailed ? ClientError.connectionClosed : error
                 }
             }
-            if Date() >= deadline {
+            if preparedDeadline.map({ now() >= $0 }) ?? (Date() >= deadline) {
                 let dropped: Bool = queue.sync {
+                    if request.isPrepared {
+                        // The writer may still be queued. Settle the local
+                        // slot even if it has not entered `pending` yet.
+                        guard slot.fail(ClientError.requestTimeout(request.command), outcome: .timeout) else {
+                            return false
+                        }
+                        if pending[id] === slot { pending.removeValue(forKey: id) }
+                        return true
+                    }
                     if pending[id] === slot {
                         pending.removeValue(forKey: id)
                         slot.trace?.fail(.timeout)
@@ -797,7 +894,7 @@ public final class DaemonClient: @unchecked Sendable {
                         operation: operation,
                         phase: .rpc,
                         outcome: .timeout,
-                        started: started
+                        started: started, ended: now()
                     )
                     throw ClientError.requestTimeout(request.command)
                 }
@@ -812,7 +909,7 @@ public final class DaemonClient: @unchecked Sendable {
                     operation: operation,
                     phase: .rpc,
                     outcome: .cancelled,
-                    started: started
+                    started: started, ended: now()
                 )
                 throw error
             }
@@ -1020,11 +1117,13 @@ final class PendingSlot: @unchecked Sendable {
         }
     }
 
-    func fail(_ error: Error, outcome failure: DaemonRPCMetrics.Outcome) {
+    @discardableResult
+    func fail(_ error: Error, outcome failure: DaemonRPCMetrics.Outcome) -> Bool {
         lock.withLock {
-            guard outcome == nil else { return }
+            guard outcome == nil else { return false }
             trace?.fail(failure)
             outcome = .failure(error)
+            return true
         }
     }
 

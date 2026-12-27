@@ -30,6 +30,12 @@ public struct UserMessageItem: Equatable, Sendable, Identifiable {
     public let id: String
     public let text: String
     public let timestamp: Date?
+    var echoReceipt: ContinuousClock.Instant? = nil
+    var echoEffort: String? = nil
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.text == rhs.text && lhs.timestamp == rhs.timestamp
+    }
 
     public init(id: String, text: String, timestamp: Date? = nil) {
         self.id = id
@@ -705,7 +711,8 @@ public struct ConversationModel: Equatable, Sendable {
         accepted = true
         let previousWorking = isWorking
         let isStreamingDelta = eventType == "message_update"
-        let handled = applySessionEvent(type: eventType, event: event, frameTimestamp: frameTimestamp)
+        let handled = applySessionEvent(type: eventType, event: event, frameTimestamp: frameTimestamp,
+                                        receipt: frame.receivedAt)
         if handled {
             // Issue #71: streaming deltas are re-projected at most once per
             // `ConversationLimits.streamingRenderInterval` (each delta carries
@@ -960,7 +967,8 @@ public struct ConversationModel: Equatable, Sendable {
 
     // MARK: - Live event handling
 
-    private mutating func applySessionEvent(type: String, event: JSONValue, frameTimestamp: Date?) -> Bool {
+    private mutating func applySessionEvent(type: String, event: JSONValue, frameTimestamp: Date?,
+                                            receipt: ContinuousClock.Instant) -> Bool {
         switch type {
         case "agent_start", "turn_start":
             isWorking = true
@@ -1014,7 +1022,7 @@ public struct ConversationModel: Equatable, Sendable {
             }
             if Self.isKnownNonAssistantRole(role) {
                 finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
-                let applied = appendTranscriptMessage(message)
+                let applied = appendTranscriptMessage(message, receipt: receipt)
                 pendingNonAssistantEnds[role, default: 0] += 1
                 return applied
             }
@@ -1068,7 +1076,7 @@ public struct ConversationModel: Equatable, Sendable {
                     return false
                 }
                 finalizeStreamingAssistant(endedAt: finalizingTimestamp(event: event, frameTimestamp: frameTimestamp))
-                return appendTranscriptMessage(message)
+                return appendTranscriptMessage(message, receipt: receipt)
             }
             return false
 
@@ -1227,11 +1235,12 @@ public struct ConversationModel: Equatable, Sendable {
     /// Returns whether the message added or changed anything visible (issue
     /// #71: `apply` reports this instead of diffing whole item arrays).
     @discardableResult
-    private mutating func appendTranscriptMessage(_ message: JSONValue, isFromSnapshot: Bool = false) -> Bool {
+    private mutating func appendTranscriptMessage(_ message: JSONValue, isFromSnapshot: Bool = false,
+                                                  receipt: ContinuousClock.Instant? = nil) -> Bool {
         if let role = message["role"]?.stringValue {
             switch role {
             case "user":
-                return appendUserMessage(message)
+                return appendUserMessage(message, receipt: receipt)
             case "assistant":
                 let baseId = nextId("assistant")
                 committedRecords.append(
@@ -1305,7 +1314,7 @@ public struct ConversationModel: Equatable, Sendable {
     }
 
     @discardableResult
-    private mutating func appendUserMessage(_ message: JSONValue) -> Bool {
+    private mutating func appendUserMessage(_ message: JSONValue, receipt: ContinuousClock.Instant?) -> Bool {
         guard let text = extractUserDisplayText(message) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -1340,9 +1349,9 @@ public struct ConversationModel: Equatable, Sendable {
             return true
         }
 
-        let item = UserMessageItem(
-            id: nextId("user"), text: text, timestamp: timestamp
-        )
+        var item = UserMessageItem(id: nextId("user"), text: text, timestamp: timestamp)
+        item.echoReceipt = receipt
+        item.echoEffort = message["effort"]?.stringValue
         if !hasSeenStartPrompt {
             hasSeenStartPrompt = true
             committedRecords.append(.startPrompt(item))

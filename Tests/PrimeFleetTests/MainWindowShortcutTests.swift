@@ -205,18 +205,10 @@ import Testing
         try #require(viewModel.state.voiceInput == nil)
         #expect(viewModel.voiceInputError == nil)
         for blocker in Blocker.allCases {
-            await menu.perform(.toggleVoice, state: { blocker.state })?.value
+            menu.perform(.toggleVoice, state: { blocker.state })
             #expect(viewModel.voiceInputError == nil, "Blocked by \(blocker)")
         }
-        var stateReads = 0
-        await menu.perform(.toggleVoice, state: {
-            stateReads += 1
-            return stateReads == 1 ? Self.unblocked : Blocker.appDialog.state
-        })?.value
-        #expect(stateReads == 2)
-        #expect(viewModel.voiceInputError == nil)
-
-        await menu.perform(.toggleVoice, state: { Self.unblocked })?.value
+        menu.perform(.toggleVoice, state: { Self.unblocked })
         #expect(viewModel.voiceInputError == VoiceInputError.notConfigured.errorDescription)
     }
 

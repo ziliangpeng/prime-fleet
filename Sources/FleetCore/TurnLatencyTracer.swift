@@ -167,17 +167,18 @@ public final class TurnLatencyTracer: Sendable {
         var needsProjection: Bool { record.sendToFirstReasoningMs == nil || record.sendToFirstTextMs == nil }
 
         init(tracer: TurnLatencyTracer, wasOffline: Bool, wasBusy: Bool, mode: SendMode,
-             sessionId: String? = nil, model: String? = nil, thinkingLevel: String? = nil) {
+             sessionId: String? = nil, model: String? = nil, thinkingLevel: String? = nil,
+             startedAt: ContinuousClock.Instant = .now, clickedAt: Date = Date()) {
             self.tracer = tracer
-            started = .now
-            record = Record(turnTraceId: UUID(), sendClicked: Date(), wasOffline: wasOffline,
+            started = startedAt
+            record = Record(turnTraceId: UUID(), sendClicked: clickedAt, wasOffline: wasOffline,
                             wasBusy: wasBusy, sendMode: mode,
                             sessionId: sessionId, model: model, thinkingLevel: thinkingLevel)
         }
 
-        func pendingShown() { record.sendToPendingMs = elapsed() }
+        func pendingShown(at instant: ContinuousClock.Instant = .now) { record.sendToPendingMs = elapsed(to: instant) }
         func woke() { record.sendToWakeMs = elapsed() }
-        func dispatched() { dispatchedAt = .now }
+        func dispatched(at boundary: ContinuousClock.Instant = .now) { dispatchedAt = boundary }
 
         func accepted() {
             record.sendToAcceptedMs = elapsed()

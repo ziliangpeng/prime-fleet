@@ -9,15 +9,17 @@ private let beta = SidebarEntry(kind: .bots, key: "bot-beta", sessionId: "fake-b
 
 // Use the same 0.10.2 wire shape as the full proof tests, but run it through
 // the real proof evaluator and deterministic in-memory attach completion.
-private func rootSnapshot(_ row: SidebarEntry, _ texts: [String], sequence: Int = 5,
-                          proven: Bool = true) -> DaemonSnapshot {
+func cacheTestRootSnapshot(_ row: SidebarEntry, _ texts: [String], sequence: Int = 5,
+                           proven: Bool = true, stateModel: String? = "fake-model",
+                           summaryModel: String? = "fake-model") -> DaemonSnapshot {
     let live = row.activeSessionId!
     let cursor: JSONValue = .object(["generation": .string("g1"), "sequence": .int(Int64(sequence))])
-    let identity: [String: JSONValue] = ["activeSessionId": .string(live), "sessionId": .string(row.sessionId)]
+    var identity: [String: JSONValue] = ["activeSessionId": .string(live), "sessionId": .string(row.sessionId)]
     let summary = identity.merging([
         "workerInstanceId": .string("fake-worker"), "workerState": .string("ready"),
         "rlmDepth": .int(proven ? 0 : 1), "runtimeKind": .string("top-level")
-    ]) { _, new in new }
+    ]) { _, new in new }.merging(summaryModel.map { ["model": cacheTestModel($0)] } ?? [:]) { _, new in new }
+    if let stateModel { identity["model"] = cacheTestModel(stateModel) }
     let header: JSONValue = .object([
         "activeSessionId": .string(live), "state": .object(identity), "summary": .object(summary),
         "lastEventCursor": cursor, "lastEventSequence": .int(Int64(sequence)),
@@ -48,6 +50,10 @@ private func rootSnapshot(_ row: SidebarEntry, _ texts: [String], sequence: Int 
         ]
     ))
     return snapshot
+}
+
+func cacheTestModel(_ name: String) -> JSONValue {
+    .object(["provider": .string("fake-provider"), "id": .string(name)])
 }
 
 private struct CacheListen: SessionLister {
@@ -94,10 +100,11 @@ private actor CacheAttacher: SessionAttacher {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         cache = TranscriptCache(enabled: enabled, maxEntryTextBytes: 24)
+        let fleetURL = directory.appendingPathComponent("fleet.json")
+        try Data(#"{"version":1,"bots":[{"name":"bot-alpha","sessionId":"fake-alpha","status":"active"}]}"#.utf8).write(to: fleetURL)
         vm = FleetViewModel(store: StateStore(url: directory.appendingPathComponent("state.json")),
-                            rosterService: RosterService(fleetFile: FleetFile(url: directory.appendingPathComponent("fleet.json")),
-                                                         lister: CacheListen()),
-                            attacher: attacher, killer: nil, transcriptCache: cache)
+                            rosterService: RosterService(fleetFile: FleetFile(url: fleetURL), lister: CacheListen()),
+                            attacher: attacher, fleetStore: FleetStore(url: fleetURL), killer: nil, transcriptCache: cache)
     }
 
     func roster(_ rows: [SidebarEntry], failure: RosterFailure? = nil) {
@@ -105,8 +112,8 @@ private actor CacheAttacher: SessionAttacher {
     }
 
     func start() async {
-        await attacher.set(rootSnapshot(alpha, ["old text"]))
-        await attacher.set(rootSnapshot(beta, ["beta text"]))
+        await attacher.set(cacheTestRootSnapshot(alpha, ["old text"]))
+        await attacher.set(cacheTestRootSnapshot(beta, ["beta text"]))
         roster([alpha, beta])
         vm.select(alpha.key)
         await vm.attachTask?.value
@@ -131,7 +138,7 @@ private actor CacheAttacher: SessionAttacher {
         await rig.start()
         #expect(rig.cache.entry(durableSessionId: alpha.sessionId) != nil)
         await rig.leave()
-        await rig.attacher.set(rootSnapshot(alpha, new, sequence: 6))
+        await rig.attacher.set(cacheTestRootSnapshot(alpha, new, sequence: 6))
         rig.vm.select(alpha.key)
         #expect(rig.vm.transcriptSource == .saved)
         #expect(rig.vm.connectionState == .attaching)
@@ -147,7 +154,7 @@ private actor CacheAttacher: SessionAttacher {
         defer { rig.clean() }
         await rig.start()
         await rig.leave()
-        await rig.attacher.set(rootSnapshot(alpha, [], sequence: 6))
+        await rig.attacher.set(cacheTestRootSnapshot(alpha, [], sequence: 6))
         rig.vm.select(alpha.key)
         #expect(rig.vm.transcriptSource == (enabled ? .saved : .none))
         await rig.vm.attachTask?.value
@@ -165,7 +172,7 @@ private actor CacheAttacher: SessionAttacher {
         defer { rig.clean() }
         await rig.start()
         await rig.leave()
-        await rig.attacher.set(rootSnapshot(alpha, ["old response"], sequence: proven ? 4 : 6, proven: proven))
+        await rig.attacher.set(cacheTestRootSnapshot(alpha, ["old response"], sequence: proven ? 4 : 6, proven: proven))
         rig.vm.select(alpha.key)
         #expect(rig.vm.transcriptSource == .saved)
         await rig.vm.attachTask?.value
@@ -199,16 +206,34 @@ private actor CacheAttacher: SessionAttacher {
         #expect(rig.cache.entry(durableSessionId: alpha.sessionId) == nil)
     }
 
+    @Test func localRetireAndArchiveRemoveRememberedCopies() async throws {
+        let rig = try CacheRig()
+        defer { rig.clean() }
+        await rig.start()
+        rig.vm.requestRetireBot(alpha.key)
+        let retire = try #require(rig.vm.beginRetireBot(rig.vm.pendingRetireBot))
+        await retire.value
+        #expect(rig.cache.entry(durableSessionId: alpha.sessionId) == nil)
+
+        let session = beta.withKind(.sessions)
+        rig.vm.applyRosterSnapshot(.init(bots: [], sessions: [session], renames: [], fetchedAt: Date()))
+        _ = rig.vm.select(key: session.key, in: .sessions)
+        await rig.vm.attachTask?.value
+        #expect(rig.cache.entry(durableSessionId: session.sessionId) != nil)
+        await rig.vm.archiveSession(session.key)
+        #expect(rig.cache.entry(durableSessionId: session.sessionId) == nil)
+    }
+
     @Test func overBudgetRefreshAndSameNameRebirthCannotReviveCopy() async throws {
         let rig = try CacheRig()
         defer { rig.clean() }
         await rig.start()
         await rig.leave()
-        await rig.attacher.set(rootSnapshot(alpha, [String(repeating: "x", count: 25)], sequence: 6))
+        await rig.attacher.set(cacheTestRootSnapshot(alpha, [String(repeating: "x", count: 25)], sequence: 6))
         rig.vm.select(alpha.key)
         await rig.vm.attachTask?.value
         #expect(rig.cache.entry(durableSessionId: alpha.sessionId) == nil)
-        await rig.attacher.set(rootSnapshot(alpha, ["old text"], sequence: 7))
+        await rig.attacher.set(cacheTestRootSnapshot(alpha, ["old text"], sequence: 7))
         rig.vm.retryAttach()
         await rig.vm.attachTask?.value
         #expect(rig.cache.entry(durableSessionId: alpha.sessionId) != nil)

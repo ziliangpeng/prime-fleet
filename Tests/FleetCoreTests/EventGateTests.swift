@@ -41,7 +41,7 @@ private func frameNumber(_ frame: DaemonEventFrame) -> Int {
 /// a runner that stalls the process mid-test cannot false-fail it — the
 /// signal arrives when the stall ends. A real hang is caught by the test's
 /// time limit.
-private final class TestSignal: @unchecked Sendable {
+final class TestSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var fired = false
     private var waiter: CheckedContinuation<Void, Never>?
@@ -77,6 +77,7 @@ private final class GateBox: @unchecked Sendable {
 @Test func gateHoldsFramesUntilStartThenDeliversInArrivalOrder() {
     let recorder = DeliveryRecorder()
     let gate = EventGate(
+        activeSessionId: "fake-1",
         onEvent: { recorder.append("e\(frameNumber($0))") },
         onDisconnect: { recorder.append("d") }
     )
@@ -98,6 +99,7 @@ private final class GateBox: @unchecked Sendable {
     let drainEntered = TestSignal()
     let release = DispatchSemaphore(value: 0)
     let gate = EventGate(
+        activeSessionId: "fake-1",
         onEvent: { frame in
             let n = frameNumber(frame)
             recorder.append("e\(n)")
@@ -127,6 +129,7 @@ private final class GateBox: @unchecked Sendable {
 @Test func gateCancelDropsBufferedFramesAndStopsAllCallbacks() {
     let recorder = DeliveryRecorder()
     let gate = EventGate(
+        activeSessionId: "fake-1",
         onEvent: { recorder.append("e\(frameNumber($0))") },
         onDisconnect: { recorder.append("d") }
     )
@@ -142,6 +145,7 @@ private final class GateBox: @unchecked Sendable {
 @Test func gateCancelAfterStartStopsLiveDelivery() {
     let recorder = DeliveryRecorder()
     let gate = EventGate(
+        activeSessionId: "fake-1",
         onEvent: { recorder.append("e\(frameNumber($0))") },
         onDisconnect: { recorder.append("d") }
     )
@@ -161,6 +165,7 @@ private final class GateBox: @unchecked Sendable {
         let recorder = DeliveryRecorder()
         let box = GateBox()
         box.gate = EventGate(
+            activeSessionId: "fake-1",
             onEvent: { frame in
                 recorder.append("e\(frameNumber(frame))")
                 if frameNumber(frame) == 1 {
@@ -179,6 +184,7 @@ private final class GateBox: @unchecked Sendable {
         let recorder = DeliveryRecorder()
         let box = GateBox()
         box.gate = EventGate(
+            activeSessionId: "fake-1",
             onEvent: { frame in
                 recorder.append("e\(frameNumber(frame))")
                 if frameNumber(frame) == 1 {

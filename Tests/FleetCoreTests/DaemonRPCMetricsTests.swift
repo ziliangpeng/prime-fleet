@@ -889,7 +889,8 @@ private actor InventorySessionLister: SessionLister {
     let firstRoster = try #require(firstSelectionPoints[selectionMetric]?.first)
     #expect(firstSelectionPoints[selectionMetric]?.count == 1)
     #expect(firstRoster.count == 1)
-    #expect(firstRoster.attributes == ["primefleet.selection.phase": "first_roster", "primefleet.selection.start": "launch"])
+    #expect(firstRoster.attributes == ["primefleet.selection.phase": "first_roster", "primefleet.selection.start": "launch",
+                                       "primefleet.selection.source": "none"])
 
     // A changed successful roster is applied to the UI, but sampling is not yet due.
     clock.advance(by: 59)
@@ -1102,14 +1103,15 @@ func conversationMetricExportsOnItsOwn(_ name: String) async throws {
     case "primefleet.selection.phase.duration":
         metrics.recordSelection(phase: .wake, start: .offline, result: .transcript, outcome: .ok, seconds: 2.5)
         metrics.recordSelection(phase: .visibleTotal, start: .launch, result: .offlineIdle, outcome: .ok, seconds: 0.5)
-        metrics.recordSelection(phase: .liveTotal, start: .online, outcome: .cancelled, seconds: 0.25)
+        metrics.recordSelection(phase: .liveTotal, start: .online, source: .memory, outcome: .cancelled, seconds: 0.25)
         expected = [
-            .init(attributes: ["primefleet.selection.phase": "wake", "primefleet.selection.start": "offline"],
+            .init(attributes: ["primefleet.selection.phase": "wake", "primefleet.selection.start": "offline",
+                               "primefleet.selection.source": "none"],
                   count: 1, sumSeconds: 2.5),
             .init(attributes: ["primefleet.selection.phase": "visible_total", "primefleet.selection.start": "launch",
-                               "primefleet.selection.result": "offline_idle"], count: 1, sumSeconds: 0.5),
+                               "primefleet.selection.result": "offline_idle", "primefleet.selection.source": "none"], count: 1, sumSeconds: 0.5),
             .init(attributes: ["primefleet.selection.phase": "live_total", "primefleet.selection.start": "online",
-                               "error.type": "cancelled"], count: 1, sumSeconds: 0.25),
+                               "error.type": "cancelled", "primefleet.selection.source": "memory"], count: 1, sumSeconds: 0.25),
         ]
     default:
         metrics.recordSlow(phase: .mainResume, trigger: .selection)

@@ -36,6 +36,7 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 | Main composer draft | Sidebar row | In memory only while the app runs; a row-keyed draft is not a guarantee of session-scoped delivery. |
 | Pending send and wake completion | Original session identity | Rekey only when the roster confirms the same session; never complete against a replacement. An in-flight standalone wake clears its waking state under the new row key after a bot rename or provisional rekey. |
 | Voice clips and transcription | Original durable session ID | Persist clips and follow proven provisional rekeys; no automatic move to a reborn session. |
+| [Guarded-send token](sending.md#sending-from-a-saved-transcript) | Original durable ID, then one verified live worker and attachment generation | Single-use and in memory only. Returning to a previously selected root does not revive it. |
 | [Saved transcript](transcript-cache.md) | Durable root session ID | In memory for this launch only. Never transferred on rebirth. |
 | Continue evidence, claim and action status | Verified root attachment (durable, live, worker, cursor and local attachment identity) | In memory only for that attachment. Never transferred to a successor. |
 | Side thread and draft | Sidebar row plus session identity | Run-time only; no cross-rebirth reuse. |

@@ -120,7 +120,7 @@ public enum OTLPMetricsEncoder {
         if !snapshot.selectionDataPoints.isEmpty {
             conversationMetrics.append(encodeHistogramMetric(
                 name: selectionDurationMetricName,
-                description: "Duration of root conversation selection phases.",
+                description: "Duration of root conversation selection phases, labelled by initial transcript source.",
                 unit: "s",
                 dataPoints: snapshot.selectionDataPoints,
                 startTimeUnixNano: snapshot.startTimeUnixNano,

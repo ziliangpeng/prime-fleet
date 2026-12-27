@@ -284,7 +284,7 @@ struct MainWindowView: View {
                     else { return }
                     viewModel.startVoiceRecording(for: entry)
                 case .recording:
-                    Task { await viewModel.stopAndSendVoiceRecording() }
+                    viewModel.beginStopVoiceRecording()
                 }
             },
             voiceInputState: { viewModel.voiceInputState },

@@ -263,7 +263,8 @@ private func checkConversationAttributes(_ name: String, _ labels: [String: Stri
             #expect(["first", "second"].contains(labels["primefleet.connect.round"] ?? ""))
         }
     case "primefleet.selection.phase.duration":
-        keys.formUnion(["primefleet.selection.phase", "primefleet.selection.start"])
+        keys.formUnion(["primefleet.selection.phase", "primefleet.selection.start", "primefleet.selection.source"])
+        #expect(["memory", "none"].contains(labels["primefleet.selection.source"] ?? ""))
         let phase = labels["primefleet.selection.phase"] ?? ""
         #expect(["first_roster", "dwell", "wake", "visible_total", "live_total"].contains(phase))
         #expect(["launch", "online", "offline"].contains(labels["primefleet.selection.start"] ?? ""))
