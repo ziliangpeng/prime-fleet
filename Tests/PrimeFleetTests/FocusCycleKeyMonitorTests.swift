@@ -1,4 +1,5 @@
 import AppKit
+import FleetCore
 import Testing
 @testable import PrimeFleet
 
@@ -43,6 +44,57 @@ import Testing
     @Test func localEditorsKeepTab() {
         #expect(action([], in: .custom, hasMarkedText: true) == .passThrough)
         #expect(action([], in: .custom, hasActiveComposerPopover: true) == .passThrough)
+    }
+
+    @Test func fullKeyboardAccessReadsTheAccessibilityPreference() {
+        for value in [false, true] {
+            let actual = FocusCycleKeyMonitor.readFullKeyboardAccess { key, domain in
+                #expect(key == "keyboardAccessEnabled")
+                #expect(domain == "com.apple.universalaccess")
+                return value
+            }
+            #expect(actual == value)
+        }
+    }
+
+    @Test func interceptLeavesTabAndMicActivationToFullKeyboardAccess() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 200, height: 100),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        let editor = ComposerTextView(frame: .init(x: 0, y: 0, width: 200, height: 100))
+        window.contentView = editor
+        try #require(window.makeFirstResponder(editor))
+        defer { window.orderOut(nil) }
+        let focus = WindowFocusState()
+        var focusMoves: [AppFocusTarget?] = []
+        var micActivations = 0
+
+        func intercept(_ key: Int, _ flags: NSEvent.ModifierFlags = [], in mode: FocusCycleKeyMonitor.FocusMode) -> Bool {
+            FocusCycleKeyMonitor.intercept(
+                in: window, keyCode: key, flags: flags, focusMode: mode,
+                setAppFocus: { focusMoves.append($0) }, focusState: focus,
+                hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false }, hasQuickReply: { false },
+                activateVoiceButton: { micActivations += 1 }, voiceInputState: { .idle },
+                cancelVoiceRecordingIfActive: { false }, exitSideQuestionIfActive: { false },
+                canActivateVoiceClipAction: { _ in false }, activateVoiceClipAction: { _ in }
+            )
+        }
+
+        #expect(!intercept(48, in: .fullKeyboardAccess))
+        #expect(!intercept(48, [.shift, .capsLock], in: .fullKeyboardAccess))
+        #expect(window.firstResponder === editor)
+        #expect(focusMoves.isEmpty)
+
+        #expect(intercept(48, in: .custom))
+        #expect(focusMoves == [.voiceButton])
+        #expect(focus.isVoiceButtonFocused)
+        #expect(!intercept(49, in: .fullKeyboardAccess))
+        #expect(micActivations == 0)
+
+        #expect(!intercept(49, [.option, .capsLock], in: .custom))
+        #expect(micActivations == 0)
+        #expect(intercept(49, .capsLock, in: .custom))
+        #expect(micActivations == 1)
     }
 
     private func action(

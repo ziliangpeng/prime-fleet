@@ -49,6 +49,18 @@ final class FocusCycleKeyMonitor {
         }
     }
 
+    /// AppKit's `isFullKeyboardAccessEnabled` reports Keyboard navigation,
+    /// not Accessibility Full Keyboard Access. macOS has no public getter for
+    /// the latter. This undocumented preference is read-only; if absent, the
+    /// system accessor returns false and the app retains its usual focus mode.
+    static func readFullKeyboardAccess(
+        readBoolean: (String, String) -> Bool = { key, domain in
+            CFPreferencesGetAppBooleanValue(key as CFString, domain as CFString, nil)
+        }
+    ) -> Bool {
+        readBoolean("keyboardAccessEnabled", "com.apple.universalaccess")
+    }
+
     enum TabAction: Equatable {
         case passThrough
         case rebirthKeyView(FocusCycleTab)
@@ -384,12 +396,7 @@ final class FocusCycleKeyMonitor {
                     keyCode: keyCode,
                     flags: flags,
                     focusMode: FocusMode(
-                        // The AppKit property below reflects Keyboard navigation, not
-                        // Accessibility > Keyboard > Full Keyboard Access. macOS has no
-                        // public getter for the latter; read its preference without writing it.
-                        fullKeyboardAccess: CFPreferencesGetAppBooleanValue(
-                            "keyboardAccessEnabled" as CFString, "com.apple.universalaccess" as CFString, nil
-                        ),
+                        fullKeyboardAccess: FocusCycleKeyMonitor.readFullKeyboardAccess(),
                         keyboardNavigation: NSApp.isFullKeyboardAccessEnabled,
                         hasRebirthButton: hasRebirthButton()
                     ),
