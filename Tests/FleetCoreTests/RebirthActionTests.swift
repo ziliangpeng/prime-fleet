@@ -944,7 +944,7 @@ import Testing
         try await waitUntil { rig.vm.connectionState == .attached }
         let alpha = try #require(await rig.attacher.handles.last)
         let oldFrames = try #require(rig.vm.rootFrameCoalescer)
-        await rig.pushSideQuestion(.running, runID: "fake-side-run")
+        try await rig.pushSideQuestion(.running, runID: "fake-side-run")
         rig.vm.select("bot-beta")
         try await waitUntil { rig.vm.connectionState == .attached }
         let beta = try #require(await rig.attacher.handles.last)
@@ -980,7 +980,7 @@ import Testing
         rig.vm.select("bot-alpha")
         try await waitUntil { rig.vm.connectionState == .attached }
         let alpha = try #require(await rig.attacher.handles.last)
-        await rig.pushSideQuestion(.running, runID: "fake-side-run")
+        try await rig.pushSideQuestion(.running, runID: "fake-side-run")
         rig.vm.select("bot-beta")
         try await waitUntil { rig.vm.connectionState == .attached }
         rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
@@ -1195,9 +1195,9 @@ import Testing
         try await waitForAttachmentFixture { newer.detachCount == 1 }
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
         // The daemon may reuse an ID after termination: no tombstones.
-        await rig.pushSideQuestion(.running, runID: shared)
+        try await rig.pushSideQuestion(.running, runID: shared)
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: shared)
+        try await rig.pushSideQuestion(.complete, runID: shared)
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
         #expect(old.detachCount == 1 && newer.detachCount == 1 && revisit.detachCount == 1)
     }
@@ -1335,7 +1335,7 @@ import Testing
         #expect(rig.vm.conversation.items.isEmpty)
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: runID)
+        try await rig.pushSideQuestion(.complete, runID: runID)
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -1361,7 +1361,7 @@ import Testing
         try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
         rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: runID)
+        try await rig.pushSideQuestion(.complete, runID: runID)
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -1393,7 +1393,7 @@ import Testing
         rig.vm.select("bot-alpha")
         try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
         #expect(rig.vm.stageRebirth() == nil)
-        await rig.pushSideQuestion(.complete, runID: runID)
+        try await rig.pushSideQuestion(.complete, runID: runID)
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -1407,7 +1407,7 @@ import Testing
         try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
         let old = try #require(await rig.attacher.handles.last)
         let frames = try #require(rig.vm.rootFrameCoalescer)
-        await rig.pushSideQuestion(.running, runID: "fake-route-loss-run")
+        try await rig.pushSideQuestion(.running, runID: "fake-route-loss-run")
         rig.vm.select("bot-beta")
         try await waitForAttachmentFixture { rig.vm.conversation.activeSessionId == "live-beta" }
         let beta = try #require(await rig.attacher.handles.last)
@@ -1439,18 +1439,18 @@ import Testing
         try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
         let old = try #require(await rig.attacher.handles.last)
         let frames = try #require(rig.vm.rootFrameCoalescer)
-        await rig.pushSideQuestion(.running, runID: "fake-busy-main-run")
+        try await rig.pushSideQuestion(.running, runID: "fake-busy-main-run")
         rig.vm.select("bot-beta")
         try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
         rig.vm.select("bot-alpha")
         try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
-        await rig.push("turn_start")
+        try await rig.push("turn_start")
         try await deliverBTW([sideQuestionFrame("complete", runID: "fake-busy-main-run", liveID: "live-alpha")],
                              to: old.event, through: frames)
         try await waitForAttachmentFixture { old.detachCount == 1 }
         #expect(rig.vm.stageRebirth() == nil)
         #expect(await rig.sender.dispatchCount == 0)
-        await rig.push("turn_end")
+        try await rig.push("turn_end")
         rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
