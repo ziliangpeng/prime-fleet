@@ -569,6 +569,59 @@ private func stateACL(at url: URL) throws -> String? {
     #expect(dir.filter { $0.hasPrefix("state.json.v") }.count == 1)
 }
 
+@Test(.enabled(if: geteuid() != 0))
+func blockedFutureVersionBackupCannotReplaceTheOriginal() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let future = Data(#"{"version":99,"pinned":["bot-alpha"]}"#.utf8)
+    try future.write(to: url)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(store.load() == AppState())
+    #expect(reports.values.isEmpty)
+
+    // The best-effort removeItem clears any removable stale backup, empty
+    // directory included. A non-writable directory with a file inside survives
+    // it, and the move onto the occupied path then fails.
+    let backup = url.appendingPathExtension("v99")
+    try fm.createDirectory(at: backup, withIntermediateDirectories: false)
+    try Data("occupied".utf8).write(to: backup.appendingPathComponent("fake-stale-entry"))
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: backup.path)
+    defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: backup.path) }
+
+    #expect(throws: CocoaError.self) { try store.save(fullState()) }
+    #expect(try Data(contentsOf: url) == future)
+    #expect(reports.values == [.backupFailed(url)])
+}
+
+@Test(.enabled(if: geteuid() != 0))
+func blockedFutureVersionBackupStaysBlockedOnRepeatSave() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let future = Data(#"{"version":99,"pinned":["bot-alpha"]}"#.utf8)
+    try future.write(to: url)
+    let backup = url.appendingPathExtension("v99")
+    try fm.createDirectory(at: backup, withIntermediateDirectories: false)
+    try Data("occupied".utf8).write(to: backup.appendingPathComponent("fake-stale-entry"))
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: backup.path)
+    defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: backup.path) }
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(throws: CocoaError.self) { try store.save(fullState()) }
+
+    // The block is not a one-shot: while the backup path stays undeletable,
+    // every save throws and the newer-schema file stays in place.
+    #expect(throws: CocoaError.self) { try store.save(fullState()) }
+    #expect(try Data(contentsOf: url) == future)
+    #expect(reports.values == [.backupFailed(url), .backupFailed(url)])
+}
+
 @Test func fractionalSecondDatesLoadInsteadOfResetting() throws {
     // A hand-edited state file may carry fractional seconds; plain ISO 8601
     // decoding would reject it and silently reset all state to empty.
