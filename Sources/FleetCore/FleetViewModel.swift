@@ -1215,9 +1215,9 @@ public final class FleetViewModel {
         rpcMetrics?.stopExporting()
     }
 
-    /// Quit path (#170): flush polite detaches for the child, root and held
-    /// side-question listeners within one budget. A scheduled async detach
-    /// alone may not run before `willTerminateNotification` returns.
+    /// Quit path (#170): preserve the child's bounded detach wait and share
+    /// the root's separate budget with held side-question listeners. A
+    /// scheduled async detach may not run before `willTerminateNotification` returns.
     public func stopBlocking(
         detachTimeout: TimeInterval = 0.5,
         metricsFlushTimeout: TimeInterval = OTLPMetricsExporter.defaultQuitFlushTimeout
@@ -1226,13 +1226,13 @@ public final class FleetViewModel {
         refresher?.stop()
         refresher = nil
         stopConversationTiming()
+        teardownChildAttachment(resetConversation: false, detachTimeout: detachTimeout)
         let heldGenerations = Array(retainedSideQuestionAttachments.keys)
-        // Keep time for each handle, even if another daemon detach does not reply.
-        let perAttachmentTimeout = detachTimeout / Double(2 + heldGenerations.count)
-        teardownChildAttachment(resetConversation: false, detachTimeout: perAttachmentTimeout)
-        teardownAttachment(resetConversation: false, detachTimeout: perAttachmentTimeout)
+        let rootHandleCount = heldGenerations.count + (activeHandle == nil ? 0 : 1)
+        let perRootTimeout = detachTimeout / Double(max(1, rootHandleCount))
+        teardownAttachment(resetConversation: false, detachTimeout: perRootTimeout)
         for generation in heldGenerations {
-            closeRetainedSideQuestionAttachment(generation, detachTimeout: perAttachmentTimeout)
+            closeRetainedSideQuestionAttachment(generation, detachTimeout: perRootTimeout)
         }
         rpcMetrics?.flushAndStopBlocking(timeout: metricsFlushTimeout)
     }

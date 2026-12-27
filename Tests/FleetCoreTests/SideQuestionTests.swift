@@ -532,8 +532,9 @@ func sideQuestionListenerStopsExactlyOnceOnAppStopOrQuit(blocking: Bool) async t
     if blocking {
         let budget: TimeInterval = 0.5
         rig.vm.stopBlocking(detachTimeout: budget)
-        #expect(foreground.quitTimeouts.count == 1 && retained.quitTimeouts.count == 1)
-        #expect((foreground.quitTimeouts + retained.quitTimeouts).reduce(0, +) <= budget)
+        // The root and retained handles share the original root budget.
+        #expect(foreground.quitTimeouts == [budget / 2])
+        #expect(retained.quitTimeouts == [budget / 2])
     } else {
         rig.vm.stop()
     }
