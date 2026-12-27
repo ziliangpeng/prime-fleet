@@ -1861,8 +1861,12 @@ private func assistantSnapshotMessage(_ text: String) -> JSONValue {
 
 @MainActor
 private func waitForCondition(_ predicate: () -> Bool) async -> Bool {
+    // Stall guard, not a timing budget (#501): the 2 s deadline converted
+    // scheduling starvation into a false failure in #500's deliberate
+    // load-50 full-suite run while the same tree passed standalone. 55 s
+    // absorbs that tier (matches the #500/#507 hardened helpers).
     let clock = ContinuousClock()
-    let deadline = clock.now + .seconds(2)
+    let deadline = clock.now + .seconds(55)
     while !predicate(), clock.now < deadline {
         try? await Task.sleep(for: .milliseconds(5))
     }

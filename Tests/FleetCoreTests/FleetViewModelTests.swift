@@ -29,7 +29,12 @@ private func isoDate(_ raw: String) -> Date {
 }
 
 private func waitUntil(
-    timeout: TimeInterval = 5,
+    // Stall guard, not a timing budget (#501): scheduling starvation
+    // expires short-bounded waiters together — the deliberate load-50 run of
+    // #500's full suite failed the generation-ring wait here while the same
+    // tree passed standalone. 55 s absorbs that tier (matches the #500/#507
+    // hardened helpers).
+    timeout: TimeInterval = 55,
     _ condition: @MainActor () -> Bool
 ) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
@@ -147,6 +152,14 @@ private final class FakeSessionAttacher: SessionAttacher, @unchecked Sendable {
     /// commit-staleness tests: the result arrives after the world moved on).
     func holdNextAttach() {
         lock.withLock { holdsNextAttach = true }
+    }
+
+    /// True once a held attach has parked on its release continuation, so a
+    /// test can wait for the park before releasing (a release that lands
+    /// between the hold request and the park is lost and parks the attach
+    /// forever).
+    func hasHeldAttach() -> Bool {
+        lock.withLock { !heldReleases.isEmpty }
     }
 
     func releaseHeldAttach() {
@@ -1167,8 +1180,10 @@ private struct BotLinkSelectionFixture {
 
     func waitForAttachment(activeID: String, callCount: Int) async throws {
         try #require(await waitUntil { vm.connectionState == .attached && vm.conversation.activeSessionId == activeID })
-        // Let both the proactive selection fetches and the post-attach fetches finish.
-        let deadline = ContinuousClock.now + .seconds(5)
+        // Let both the proactive selection fetches and the post-attach fetches
+        // finish. Stall guard, not a timing budget (#501): same class as the
+        // file's waitUntil bound above.
+        let deadline = ContinuousClock.now + .seconds(55)
         while await recorder.calls.count < callCount, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -1337,9 +1352,14 @@ func rootReconnectReplacesUnfinishedTextAndOnlyAnAssistantEndLinksIt(endArrives:
     // gone. The old view stays readable until the commit.
     attacher.setSnapshot(fakeSnapshot(sessionId: "live-alpha", messages: [message(history)], sequence: 3),
                          for: "live-alpha")
+    // Hold the re-attach so .reconnecting is a stable state, not a race
+    // between the poll and the immediate (delay 0) reconnect commit.
+    attacher.holdNextAttach()
     original.triggerDisconnect()
     try #require(await waitUntil { vm.connectionState == .reconnecting("Reconnecting to daemon…") })
+    try #require(await waitUntil { attacher.hasHeldAttach() }) // parked before release
     #expect(mentions() == [["bot-alpha"], []])
+    attacher.releaseHeldAttach()
     try #require(await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached })
     #expect(attacher.calls().last?.resumeCursor == nil)
     #expect(mentions() == [["bot-alpha"]])
@@ -1464,10 +1484,15 @@ func rootReconnectReplacesUnfinishedTextAndOnlyAnAssistantEndLinksIt(endArrives:
         ),
         for: "fake-alpha"
     )
+    // Hold the re-attach so .reconnecting is a stable state, not a race
+    // with the 0.02 s reconnect schedule.
+    attacher.holdNextAttach()
     firstHandle.triggerDisconnect()
     let noticedDrop = await waitUntil { vm.connectionState == .reconnecting("Reconnecting to daemon…") }
     #expect(noticedDrop)
+    try #require(await waitUntil { attacher.hasHeldAttach() }) // parked before release
     #expect(vm.conversation.items.count == 3) // old view readable until the commit
+    attacher.releaseHeldAttach()
     let reconnected = await waitUntil { attacher.calls().count == 2 && vm.connectionState == .attached }
     #expect(reconnected)
     #expect(attacher.calls()[1].resumeCursor == nil)
@@ -1737,9 +1762,10 @@ func rootReconnectReplacesUnfinishedTextAndOnlyAnAssistantEndLinksIt(endArrives:
     // reconnects on its backoff schedule with a fresh full attach — no
     // resume cursor (#331).
     demo.server.disconnectAllClients()
-    let noticedDrop = await waitUntil { vm.connectionState == .reconnecting("Reconnecting to daemon…") }
-    #expect(noticedDrop)
-    let reconnected = await waitUntil(timeout: 10) {
+    // No .reconnecting poll here: the state is transient (0.05 s reconnect
+    // delay) and polling for it can false-fail under load. The attach-count
+    // wait below proves the drop was noticed and the reconnect happened.
+    let reconnected = await waitUntil {
         vm.connectionState == .attached && demo.server.recordedAttachCursors().count > attachCountBefore
     }
     #expect(reconnected)
@@ -1830,14 +1856,19 @@ private final class MutableClock: @unchecked Sendable {
     #expect(attacher.calls().count == failedAt)
 
     // A manual Retry attaches at once and succeeds; the counter resets.
+    // The synchronous .attaching check is what proves "at once": the 55 s
+    // stall guard on the waits below can no longer catch a Retry that
+    // waits out the backoff before attaching.
     attacher.setFailure(nil)
     vm.retryAttach()
+    #expect(vm.connectionState == .attaching)
     try #require(await waitUntil { vm.connectionState == .attached })
     #expect(attacher.calls().count == failedAt + 1)
 
     // Failing again: one consecutive failure waits the base window (60 s).
     attacher.setFailure(AttachFailed())
     vm.retryAttach()
+    #expect(vm.connectionState == .attaching) // still immediate
     try #require(await waitUntil {
         if case .error = vm.connectionState { return true }
         return false
