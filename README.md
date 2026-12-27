@@ -13,7 +13,8 @@ Requires macOS 14+ and the Swift toolchain (Xcode Command Line Tools are enough)
 ```
 scripts/test.sh             # unit tests
 scripts/test.sh --filter X  # unit tests matching X (suite or test name, or regex)
-scripts/build.sh --install  # builds PrimeFleet.app and copies it to ~/Applications
+scripts/build.sh            # builds a signed PrimeFleet.app (build only)
+scripts/deploy.sh           # builds, tests, and safely swaps it into ~/Applications
 python3 scripts/check_hygiene.py
 ```
 
@@ -52,14 +53,25 @@ text are owned by [Voice](requirements/system/voice.md#microphone-permission-tex
 
 ## Deployment and rollback
 
-Before deploying a build that supports Discard in the unsent voice-clips bar, back up the
-`index.json` in the [configured voice clips directory](requirements/system/voice.md#configuration-and-storage).
-If it contains a `discarded` clip, a build without Discard cannot read the entire index: all saved
-clips are hidden and saving new recordings fails. If rolling back to such a build, save a separate
-copy of the current index and restore the pre-deploy index while the app is quit. Leave the WAV
-files in place. Restoring the older index also restores its pending statuses and omits metadata
-created after the backup. Check what was already sent before sending any clips that reappear as
-unsent.
+`scripts/deploy.sh` builds and tests, refuses to swap while a voice recording is active, asks the
+running app to quit politely (never kills it), backs up the installed bundle, `state.json`, and the
+voice-clip `index.json`, swaps the new bundle in with move-back on failure, and relaunches and
+verifies it. `--yes` skips the confirmation, `--status` reports the installed build against main,
+and `--rollback` restores the previous bundle only. The full contract — recording check, backups,
+status semantics, rollback scope — is owned by
+[Deployment](requirements/system/platform/deployment.md).
+
+Rolling back to a build that predates Discard in the unsent voice-clips bar is the one risky
+direction: if the `index.json` in the [configured voice clips
+directory](requirements/system/voice.md#configuration-and-storage) contains a `discarded` clip, a
+build without Discard cannot read the entire index — all saved clips are hidden and saving new
+recordings fails. `--rollback` relaunches the app, so quit the app before restoring an index copy
+manually. Then save a separate copy of the current `index.json` first (the `index.json.deploy-backup`
+that every deploy writes is a snapshot from before that deploy, not the current index; without your
+own copy, clip metadata saved since the deploy would be overwritten with no copy kept), and only
+then restore the pre-deploy copy over `index.json`. Leave the WAV files in place. Restoring the
+older index also restores its pending statuses and omits metadata created after the backup. Check
+what was already sent before sending any clips that reappear as unsent.
 
 ## Optional app metrics
 
