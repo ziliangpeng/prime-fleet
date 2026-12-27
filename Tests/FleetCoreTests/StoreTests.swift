@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import FleetCore
 
@@ -139,6 +140,114 @@ private final class CorruptStateReports: Sendable {
     var values: [StateStore.CorruptStateRecovery] {
         lock.withLock { events }
     }
+}
+
+private enum OriginalReadFault: Sendable {
+    case open, read
+}
+
+private func stateStoreWithOriginalFaults(
+    at url: URL, faults: [OriginalReadFault?], reports: CorruptStateReports
+) -> StateStore {
+    let remaining = OSAllocatedUnfairLock(initialState: faults)
+    return StateStore(url: url, openOriginal: { url in
+        let fault = remaining.withLock { $0.isEmpty ? nil : $0.removeFirst() }
+        switch fault {
+        case .open:
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+        case .read:
+            return try FileHandle(forWritingTo: url)
+        case nil:
+            return try FileHandle(forReadingFrom: url)
+        }
+    }, onCorruptState: reports.record)
+}
+
+@Test(arguments: [OriginalReadFault.open, .read])
+private func transientLoadFailureKeepsSavedState(fault: OriginalReadFault) throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    defer { try? fm.removeItem(at: dir) }
+    let original = fullState()
+    try StateStore(url: url).save(original)
+    let reports = CorruptStateReports()
+    let store = stateStoreWithOriginalFaults(at: url, faults: [fault], reports: reports)
+
+    var loaded = store.load()
+    #expect(loaded == original)
+    loaded.wakePrompt = "New wake prompt."
+    try store.save(loaded)
+
+    var expected = original
+    expected.wakePrompt = "New wake prompt."
+    #expect(StateStore(url: url).load() == expected)
+    #expect(reports.values.isEmpty)
+    #expect(try fm.contentsOfDirectory(atPath: dir.path) == [url.lastPathComponent])
+}
+
+@Test func transientSaveFailureKeepsSavedState() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    defer { try? fm.removeItem(at: dir) }
+    try StateStore(url: url).save(fullState())
+    let reports = CorruptStateReports()
+    let store = stateStoreWithOriginalFaults(at: url, faults: [nil, .read], reports: reports)
+
+    var loaded = store.load()
+    #expect(loaded == fullState())
+    loaded.wakePrompt = "New wake prompt."
+    try store.save(loaded)
+
+    #expect(StateStore(url: url).load() == loaded)
+    #expect(reports.values.isEmpty)
+    #expect(try fm.contentsOfDirectory(atPath: dir.path) == [url.lastPathComponent])
+}
+
+@Test func healedSaveRetryStillBacksUpAfterBothLoadReadsFail() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    defer { try? fm.removeItem(at: dir) }
+    try StateStore(url: url).save(fullState())
+    let original = try Data(contentsOf: url)
+    let reports = CorruptStateReports()
+    let store = stateStoreWithOriginalFaults(at: url, faults: [.open, .read, .open], reports: reports)
+
+    let loaded = store.load()
+    #expect(loaded == AppState())
+    #expect(reports.values == [.backupFailed(url)])
+    #expect(try Data(contentsOf: url) == original)
+
+    try store.save(loaded)
+
+    let backup = corruptBackupURL(for: url, data: original)
+    #expect(reports.values == [.backupFailed(url), .backedUp(backup)])
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(StateStore(url: url).load() == loaded)
+}
+
+@Test func transientFutureStateLoadFailureUsesOrdinaryVersionBackup() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let original = Data(#"{"version":99,"bots":{"pinned":"fake future representation"}}"#.utf8)
+    try original.write(to: url)
+    let reports = CorruptStateReports()
+    let store = stateStoreWithOriginalFaults(at: url, faults: [.read], reports: reports)
+
+    let loaded = store.load()
+    #expect(loaded == AppState())
+    try store.save(loaded)
+
+    let backup = url.appendingPathExtension("v99")
+    #expect(try Data(contentsOf: backup) == original)
+    #expect(StateStore(url: url).load() == loaded)
+    #expect(reports.values.isEmpty)
+    #expect(Set(try fm.contentsOfDirectory(atPath: dir.path)) == [url.lastPathComponent, backup.lastPathComponent])
 }
 
 @Test(arguments: ["{ not json }", #"{"version":2,"bots":{"pinned":["bot-alpha"]"#, ""])
