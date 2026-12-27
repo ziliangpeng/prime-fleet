@@ -269,7 +269,7 @@ func readableStateIsBackedUpAfterAnEarlierReadFailure() throws {
 }
 
 @Test(.enabled(if: geteuid() != 0))
-func unreadableFutureStateCannotDisplaceAnExistingVersionBackup() throws {
+func unreadableFutureStateReplacesAStaleVersionBackup() throws {
     let url = temporaryStateURL()
     let dir = url.deletingLastPathComponent()
     let fm = FileManager.default
@@ -287,19 +287,148 @@ func unreadableFutureStateCannotDisplaceAnExistingVersionBackup() throws {
     #expect(reports.values == [.backupFailed(url)])
     try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
 
-    #expect(throws: Error.self) { try store.save(AppState()) }
-    #expect(reports.values == [.backupFailed(url), .backupFailed(url)])
-    #expect(try Data(contentsOf: url) == original)
-    #expect(try Data(contentsOf: backup) == earlier)
-
-    let moved = dir.appendingPathComponent("earlier-version-copy.json")
-    try fm.moveItem(at: backup, to: moved)
+    // The live file is the newest data of that future version — the same tradeoff
+    // preserveFutureVersionFile makes — so the stale v99 backup is replaced by it
+    // instead of blocking the save.
     try store.save(fullState())
-    #expect(reports.values == [.backupFailed(url), .backupFailed(url), .backedUp(backup)])
+    #expect(reports.values == [.backupFailed(url), .backedUp(backup)])
     #expect(try Data(contentsOf: backup) == original)
-    #expect(try Data(contentsOf: moved) == earlier)
     #expect(try fm.attributesOfItem(atPath: backup.path)[.posixPermissions] as? Int == 0o600)
     #expect(store.load() == fullState())
+    #expect(Set(try fm.contentsOfDirectory(atPath: dir.path)) == [url.lastPathComponent, backup.lastPathComponent])
+}
+
+@Test(.enabled(if: geteuid() != 0))
+func staleVersionBackupDoesNotBrickSavesAfterAReadFailure() throws {
+    // Issue #422 regression: a stale same-version backup (normal version ping-pong
+    // output) plus a failed read used to make every save throw EEXIST until the
+    // backup was removed by hand, bricking all state persistence.
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let backup = url.appendingPathExtension("v99")
+    let future = Data(#"{"version":99,"bots":{"pinned":"fake future representation"}}"#.utf8)
+    try future.write(to: url)
+    try Data(#"{"version":99,"bots":{"pinned":"stale fake representation"}}"#.utf8).write(to: backup)
+    try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(store.load() == AppState())
+    #expect(reports.values == [.backupFailed(url)])
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+
+    try store.save(fullState())
+    #expect(reports.values == [.backupFailed(url), .backedUp(backup)])
+    #expect(try Data(contentsOf: backup) == future)
+    #expect(store.load() == fullState())
+
+    // Not a one-shot reprieve: ordinary saves keep working with no further backup.
+    try store.save(fullState())
+    #expect(reports.values == [.backupFailed(url), .backedUp(backup)])
+    #expect(store.load() == fullState())
+}
+
+@Test(.enabled(if: geteuid() != 0))
+func undeletableVersionBackupBlocksTheRecoverySaveUntilItIsClearable() throws {
+    // The recovery arm's failure path: a squatter the store cannot remove
+    // (here a 0500 directory with a file inside) still fails the save, leaves
+    // the original bytes untouched, and reports one backup failure per save —
+    // recovery resumes the moment the path can be cleared.
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let backup = url.appendingPathExtension("v99")
+    let future = Data(#"{"version":99,"bots":{"pinned":"fake future representation"}}"#.utf8)
+    try future.write(to: url)
+    try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+    try Data("fake stuck entry".utf8).write(to: backup.appendingPathComponent("entry.json"))
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: backup.path)
+    try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(store.load() == AppState())
+    #expect(reports.values == [.backupFailed(url)])
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: backup.path)
+    #expect(throws: Error.self) { try store.save(fullState()) }
+    #expect(reports.values == [.backupFailed(url), .backupFailed(url)])
+    #expect(try Data(contentsOf: url) == future)
+    #expect(try fm.contentsOfDirectory(atPath: backup.path) == ["entry.json"])
+
+    // Still blocked on a second save, one report per attempt, nothing deleted.
+    #expect(throws: Error.self) { try store.save(fullState()) }
+    #expect(reports.values == [.backupFailed(url), .backupFailed(url), .backupFailed(url)])
+    #expect(try Data(contentsOf: url) == future)
+
+    // The moment the squatter can be removed, the recovery save succeeds.
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: backup.path)
+    try store.save(fullState())
+    #expect(reports.values.last == .backedUp(backup))
+    #expect(try Data(contentsOf: backup) == future)
+    #expect(store.load() == fullState())
+}
+
+@Test(.enabled(if: geteuid() != 0))
+func foreignObjectAtTheVersionBackupPathIsReplacedAfterAReadFailure() throws {
+    // A directory squatting on the vN path (or any non-regular file) is not a
+    // usable verified copy: it is replaced by the live future-version file.
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let backup = url.appendingPathExtension("v99")
+    let future = Data(#"{"version":99,"bots":{"pinned":"fake future representation"}}"#.utf8)
+    try future.write(to: url)
+    try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+    try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(store.load() == AppState())
+    #expect(reports.values == [.backupFailed(url)])
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+
+    try store.save(fullState())
+    #expect(reports.values == [.backupFailed(url), .backedUp(backup)])
+    #expect(try Data(contentsOf: backup) == future)
+    #expect(store.load() == fullState())
+}
+
+@Test(.enabled(if: geteuid() != 0))
+func equalVersionBackupIsReusedInsteadOfReplacedAfterAReadFailure() throws {
+    let url = temporaryStateURL()
+    let dir = url.deletingLastPathComponent()
+    let fm = FileManager.default
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let backup = url.appendingPathExtension("v99")
+    let future = Data(#"{"version":99,"bots":{"pinned":"fake future representation"}}"#.utf8)
+    try future.write(to: url)
+    try future.write(to: backup)
+    // The reuse check compares access settings too, so the backup starts with the
+    // same mode the live file is restored to below.
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+    let backupInode = try fm.attributesOfItem(atPath: backup.path)[.systemFileNumber] as? Int
+    try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+    let reports = CorruptStateReports()
+    let store = StateStore(url: url, onCorruptState: reports.record)
+    #expect(store.load() == AppState())
+    #expect(reports.values == [.backupFailed(url)])
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+
+    // The existing backup already holds the verified bytes: it is reused as the
+    // verified copy, not replaced (no rename, no file churn).
+    try store.save(fullState())
+    #expect(reports.values == [.backupFailed(url), .backedUp(backup)])
+    #expect(try Data(contentsOf: backup) == future)
+    #expect(try fm.attributesOfItem(atPath: backup.path)[.systemFileNumber] as? Int == backupInode)
+    #expect(store.load() == fullState())
+    #expect(Set(try fm.contentsOfDirectory(atPath: dir.path)) == [url.lastPathComponent, backup.lastPathComponent])
 }
 
 @Test(.enabled(if: geteuid() != 0))

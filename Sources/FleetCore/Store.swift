@@ -57,8 +57,22 @@ public struct StateStore: Sendable {
             if recoveryPending {
                 do {
                     let backup = url.appendingPathExtension("v\(version)")
-                    guard renamex_np(url.path, backup.path, UInt32(RENAME_EXCL)) == 0 else {
-                        throw Self.posixError()
+                    if renamex_np(url.path, backup.path, UInt32(RENAME_EXCL)) != 0 {
+                        let error = Self.posixError()
+                        guard error.code == Int(EEXIST) else { throw error }
+                        // A same-version backup is the normal output of version
+                        // ping-pong between two installs; throwing on it here would
+                        // brick every save until the file is removed by hand (#422).
+                        // The live file is the newest data of that version — the same
+                        // tradeoff preserveFutureVersionFile makes — so a backup that
+                        // already holds its exact bytes and access settings is reused
+                        // as the verified copy, and any other one is replaced.
+                        if try !Self.versionBackupMatchesLive(backup: backup, source: url) {
+                            try? FileManager.default.removeItem(at: backup)
+                            guard renamex_np(url.path, backup.path, UInt32(RENAME_EXCL)) == 0 else {
+                                throw Self.posixError()
+                            }
+                        }
                     }
                     didBackUp(backup)
                 } catch {
@@ -122,6 +136,28 @@ public struct StateStore: Sendable {
             throw CocoaError(.fileReadUnknown)
         }
         return file
+    }
+
+    /// Whether an existing same-version backup already holds the live file's
+    /// exact bytes and access settings, so it can serve as the verified copy
+    /// without a rename. Reading the live file is a precondition: if it is
+    /// already missing at this check the answer is an error, so the caller
+    /// fails the save without removing the existing backup. The backup side
+    /// has no such precondition: a backup that cannot be opened — missing,
+    /// not a regular file, or unreadable — simply does not match and is
+    /// replaced. (A backup that opens but persistently fails to read blocks
+    /// the save instead; nothing is deleted, so that fails safe.)
+    private static func versionBackupMatchesLive(backup: URL, source: URL) throws -> Bool {
+        guard let live = try openRegularFile(at: source) else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        defer { try? live.close() }
+        guard let existing = try? openRegularFile(at: backup) else { return false }
+        defer { try? existing.close() }
+        guard try (existing.readToEnd() ?? Data()) == (live.readToEnd() ?? Data()),
+            try FileSecurity(reading: existing.fileDescriptor).matches(live.fileDescriptor)
+        else { return false }
+        return true
     }
 
     private func backUpForRecovery(_ data: Data, security: FileSecurity) throws {
