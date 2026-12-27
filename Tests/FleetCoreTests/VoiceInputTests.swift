@@ -519,17 +519,30 @@ private func tokenHelperConfig(_ command: String) -> VoiceInputConfig {
     )
 }
 
-@Test func slowHelperKeepsTheMainActorResponsive() async throws {
+@Test func slowHelperKeepsTheCallingActorResponsive() async throws {
     let script = try makeTokenHelper("slowtoken", "sleep 1.5\necho slow-token")
-    // While the helper blocks for 1.5 s, the main actor must stay available:
-    // a detached probe round-trips MainActor.run {} and records the worst
-    // hop. It would be ≥ 1.5 s if the token resolution ran on the actor.
-    let resolve = Task { @MainActor in try await OpenAIVoiceTranscriber.resolveBearerToken(tokenHelperConfig(script)) }
+    // The production caller is the main-actor transcribe, but the mechanism
+    // is actor-generic: a nonisolated async callee hops off the calling
+    // actor, so the actor stays available while the helper blocks for
+    // 1.5 s. The probe targets a private actor standing in for that caller:
+    // unlike the shared main actor, nothing else in the parallel test run
+    // queues on it, so a worst hop ≥ 1.5 s can only mean the token
+    // resolution held the actor — the original bug. (Probing MainActor
+    // directly is unreliable on hosted runners: unrelated @MainActor tests
+    // queue ahead there; CI measured a 3.12 s hop with this same code.)
+    actor Caller {
+        func resolve(_ config: VoiceInputConfig) async throws -> String? {
+            try await OpenAIVoiceTranscriber.resolveBearerToken(config)
+        }
+        func noop() {}
+    }
+    let caller = Caller()
+    let resolve = Task { try await caller.resolve(tokenHelperConfig(script)) }
     let probe = Task { () -> TimeInterval in
         var worst: TimeInterval = 0
         while !Task.isCancelled {
             let start = Date()
-            await MainActor.run {}
+            await caller.noop()
             worst = max(worst, Date().timeIntervalSince(start))
         }
         return worst
