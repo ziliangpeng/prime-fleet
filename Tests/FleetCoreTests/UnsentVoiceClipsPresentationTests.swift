@@ -57,6 +57,26 @@ import Testing
         #expect(!batch.visibleClips.contains(pending))
     }
 
+    @Test func viewportRowCountGrowsWhenExpandedThenCapsForScrolling() {
+        let four = (0..<4).map { clip("clip-0\($0 + 1)", seconds: Double($0), transcript: "Fake clip \($0)") }
+        let collapsedFour = present(four)
+        #expect(collapsedFour.visibleClips.count == UnsentVoiceClipsPresentation.collapsedLimit)
+        #expect(collapsedFour.viewportRowCount == UnsentVoiceClipsPresentation.collapsedLimit)
+        let expandedFour = present(four, expanded: true)
+        #expect(expandedFour.viewportRowCount == 4)
+
+        let eight = (0..<8).map { clip("clip-e\($0)", seconds: Double($0), transcript: "Fake clip \($0)") }
+        #expect(present(eight, expanded: true).viewportRowCount == UnsentVoiceClipsPresentation.expandedLimit)
+        #expect(present(eight, expanded: true).visibleClips.elementsEqual(eight))
+
+        let ten = (0..<10).map { clip("clip-\(String(format: "%02d", $0 + 1))", seconds: Double($0), transcript: "Fake clip \($0)") }
+        let collapsedTen = present(ten)
+        #expect(collapsedTen.viewportRowCount == UnsentVoiceClipsPresentation.collapsedLimit)
+        let expandedTen = present(ten, expanded: true)
+        #expect(expandedTen.viewportRowCount == UnsentVoiceClipsPresentation.expandedLimit)
+        #expect(expandedTen.visibleClips.elementsEqual(ten))
+    }
+
     @Test func disclosureKeepsRecordingOrderIncludingTies() {
         let clips = [
             clip("clip-01", seconds: 0), clip("clip-03", seconds: 1),

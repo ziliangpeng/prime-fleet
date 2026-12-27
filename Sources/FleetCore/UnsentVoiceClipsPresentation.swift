@@ -2,11 +2,17 @@
 public struct UnsentVoiceClipsPresentation {
     public static let badgeText = "Unsent"
     public static let collapsedLimit = 3
+    /// Rows the expanded viewport grows to before the list scrolls (issue #474).
+    public static let expandedLimit = 8
 
     public let statusText: String
     public let sendButtonTitle: String
     public let visibleClips: ArraySlice<VoiceClipItem>
     public let disclosureTitle: String?
+    /// Rows the viewport shows: the whole visible batch, capped at the
+    /// collapsed limit while collapsed and at the expanded limit while
+    /// expanded, so Show all N grows the list and longer lists scroll.
+    public let viewportRowCount: Int
 
     public init(clips: [VoiceClipItem], isExpanded: Bool) {
         let total = clips.count
@@ -23,6 +29,7 @@ public struct UnsentVoiceClipsPresentation {
         }
         sendButtonTitle = readyCount > 1 ? "Send \(readyCount) clips" : "Send clip"
         visibleClips = isExpanded ? clips[...] : clips.prefix(Self.collapsedLimit)
+        viewportRowCount = min(visibleClips.count, isExpanded ? Self.expandedLimit : Self.collapsedLimit)
         disclosureTitle = total > Self.collapsedLimit ? (isExpanded ? "Show less" : "Show all \(total)") : nil
     }
 }
