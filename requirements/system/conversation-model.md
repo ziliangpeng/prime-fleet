@@ -73,6 +73,24 @@ Outputs:
   required: neither later message dates nor measured kernel time identify that end.
   The current history projection does not infer it.
 
+### Timing in live tool execution
+
+- A live tool row's execution start comes from its own `tool_execution_start` event:
+  the event's `timestamp` when present, else the delivering frame's `meta.emittedAt`,
+  else the frame's arrival time at the model. The assistant message start is never a
+  tool start: a live tool row without its own execution start stays untimed.
+- The execution end is the `tool_execution_end` event's `timestamp` or the tool result
+  message's `timestamp`, else the delivering frame's `meta.emittedAt`. An unknown end
+  leaves the duration unknown.
+- The duration is the difference between the row's execution start and end, recorded
+  once: the first end wins, and later duplicate ends or results do not extend it.
+  Non-positive differences are ignored.
+- Parallel tool batches may mint results only after the whole batch finishes, so a
+  tool's wall time can include waiting for its siblings. This imprecision is accepted;
+  no queueing is modeled.
+- Snapshot-origin rows follow the loaded-history rules above and never take execution
+  starts or ends from live timestamps.
+
 ### Continue failure evidence
 
 - Use ordered root events from the verified live [attachment](identity.md#continue-attachment-identity), not attach snapshots, history, replay, or the rendered error rows. The terminal assistant messages must have `stopReason: error` and a single unambiguous numeric HTTP `429` or `502` in `provider_stream_failure` diagnostic `details.status`. Do not infer status from other diagnostics, error text, RPC errors, or `message_end`. Normal error projection stays unchanged.

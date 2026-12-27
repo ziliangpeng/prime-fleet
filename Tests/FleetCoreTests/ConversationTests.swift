@@ -1243,7 +1243,7 @@ func historyDoesNotInferThinkingTimeFromFollowingMessages(_ later: String) throw
     #expect(tool.detail.contains("Fake result."))
 }
 
-@Test func liveCreatedToolRetainsLegacyTimingBesideSnapshotTool() throws {
+@Test func liveToolWithoutExecutionStartStaysUntimedBesideSnapshotTool() throws {
     let saved = try fakeHistoryToolResult(callId: "fake-saved", details: "{}")
     let assistant = try fakeHistoryAssistant()
     let result = try fakeHistoryToolResult()
@@ -1257,11 +1257,178 @@ func historyDoesNotInferThinkingTimeFromFollowingMessages(_ later: String) throw
     let group = try firstActivityGroup(of: model)
     #expect(group.toolCount == 2)
     #expect(group.entries.first?.duration == nil)
-    let duration = try #require(group.entries.last?.duration)
-    #expect(abs(duration - 60.2) < 0.001) // Live-created rows remain on the compatibility path.
+    // No tool_execution_start: the assistant message start never times the row.
+    #expect(group.entries.last?.duration == nil)
     #expect(group.thinkingDuration == 60.0)
     #expect(group.completeToolDuration == nil)
     #expect(group.summaryWithDurations == "ran 2 tools · thinking 1m")
+}
+
+@Test func liveToolDurationRunsFromExecutionStartNotAssistantStart() throws {
+    let assistant = try fakeHistoryAssistant()
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+    let committedAssistant = model.apply(sessionEventFrame(sequence: 1, event: assistantMessageEndEvent(
+        message: assistant, eventTimestamp: "2026-01-01T00:01:00Z"
+    )))
+    #expect(committedAssistant)
+    let started = model.apply(sessionEventFrame(
+        sequence: 2,
+        emittedAt: "2026-01-01T00:01:10Z",
+        event: try json(#"{"type":"tool_execution_start","toolCallId":"fake-call-1","toolName":"python_repl"}"#)
+    ))
+    #expect(started)
+    let ended = model.apply(sessionEventFrame(
+        sequence: 3,
+        event: try json(#"{"type":"tool_execution_end","toolCallId":"fake-call-1","toolName":"python_repl","timestamp":"2026-01-01T00:01:13Z","result":{"content":[{"type":"text","text":"Fake execution output."}]}}"#)
+    ))
+    #expect(ended)
+    let group = try firstActivityGroup(of: model)
+    let tool = try #require(group.entries.last)
+    #expect(tool.toolCallId == "fake-call-1")
+    #expect(tool.duration == 3.0) // 00:01:10 → 00:01:13, not 73s back to the assistant start.
+    #expect(tool.timestamp == Date(timeIntervalSince1970: 1_767_225_600)) // Display timestamp stays the assistant start.
+    #expect(group.completeToolDuration == 3.0)
+    #expect(group.thinkingDuration == 60.0)
+}
+
+@Test func executionStartEventTimestampWinsOverFrameEmittedAt() throws {
+    let assistant = try fakeHistoryAssistant()
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+    let committedAssistant = model.apply(sessionEventFrame(sequence: 1, event: assistantMessageEndEvent(
+        message: assistant, eventTimestamp: "2026-01-01T00:01:00Z"
+    )))
+    #expect(committedAssistant)
+    let started = model.apply(sessionEventFrame(
+        sequence: 2,
+        emittedAt: "2026-01-01T00:01:20Z",
+        event: try json(#"{"type":"tool_execution_start","toolCallId":"fake-call-1","toolName":"python_repl","timestamp":"2026-01-01T00:01:05Z"}"#)
+    ))
+    #expect(started)
+    let ended = model.apply(sessionEventFrame(
+        sequence: 3,
+        event: try json(#"{"type":"tool_execution_end","toolCallId":"fake-call-1","toolName":"python_repl","timestamp":"2026-01-01T00:01:08Z","result":{"content":[{"type":"text","text":"Fake execution output."}]}}"#)
+    ))
+    #expect(ended)
+    let tool = try #require(try firstActivityGroup(of: model).entries.last)
+    #expect(tool.duration == 3.0) // The event's 00:01:05 start wins over the frame's 00:01:20.
+}
+
+@Test func arrivalClockFallbackTimesLiveToolStart() throws {
+    let assistant = try fakeHistoryAssistant()
+    var model = ConversationModel(
+        snapshot: makeSnapshot(messages: [], lastEventSequence: 0),
+        clock: { Date(timeIntervalSince1970: 1_767_225_670) } // 2026-01-01T00:01:10Z
+    )
+    let committedAssistant = model.apply(sessionEventFrame(sequence: 1, event: assistantMessageEndEvent(
+        message: assistant, eventTimestamp: nil
+    )))
+    #expect(committedAssistant)
+    let started = model.apply(sessionEventFrame(
+        sequence: 2,
+        event: try json(#"{"type":"tool_execution_start","toolCallId":"fake-call-1","toolName":"python_repl"}"#)
+    ))
+    #expect(started)
+    let ended = model.apply(sessionEventFrame(
+        sequence: 3,
+        emittedAt: "2026-01-01T00:01:14Z",
+        event: try json(#"{"type":"tool_execution_end","toolCallId":"fake-call-1","toolName":"python_repl","result":{"content":[{"type":"text","text":"Fake execution output."}]}}"#)
+    ))
+    #expect(ended)
+    let tool = try #require(try firstActivityGroup(of: model).entries.last)
+    #expect(tool.duration == 4.0) // Injected arrival clock 00:01:10 → frame emittedAt 00:01:14.
+}
+
+@Test func toolResultWithoutExecutionStartLeavesLiveToolUntimed() throws {
+    let assistant = try fakeHistoryAssistant()
+    let result = try fakeHistoryToolResult()
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+    let committedAssistant = model.apply(sessionEventFrame(sequence: 1, event: assistantMessageEndEvent(
+        message: assistant, eventTimestamp: "2026-01-01T00:01:00Z"
+    )))
+    #expect(committedAssistant)
+    let appliedResult = model.apply(sessionEventFrame(sequence: 2, event: .object(["type": .string("message_end"), "message": result])))
+    #expect(appliedResult)
+    let group = try firstActivityGroup(of: model)
+    #expect(group.toolCount == 1)
+    #expect(try #require(group.entries.last).duration == nil) // No 60.2s back to the assistant start.
+    #expect(group.completeToolDuration == nil)
+    #expect(group.summaryWithDurations == "ran 1 tool · thinking 1m")
+}
+
+@Test func laterDuplicateEndDoesNotExtendLiveToolDuration() throws {
+    let assistant = try fakeHistoryAssistant()
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+    let committedAssistant = model.apply(sessionEventFrame(sequence: 1, event: assistantMessageEndEvent(
+        message: assistant, eventTimestamp: "2026-01-01T00:01:00Z"
+    )))
+    #expect(committedAssistant)
+    let started = model.apply(sessionEventFrame(
+        sequence: 2,
+        event: try json(#"{"type":"tool_execution_start","toolCallId":"fake-call-1","toolName":"python_repl","timestamp":"2026-01-01T00:01:02Z"}"#)
+    ))
+    #expect(started)
+    let ended = model.apply(sessionEventFrame(
+        sequence: 3,
+        event: try json(#"{"type":"tool_execution_end","toolCallId":"fake-call-1","toolName":"python_repl","timestamp":"2026-01-01T00:01:07Z","result":{"content":[{"type":"text","text":"Fake execution output."}]}}"#)
+    ))
+    #expect(ended)
+    let group = try firstActivityGroup(of: model)
+    #expect(try #require(group.entries.last).duration == 5.0)
+    // A later duplicate end and a result message must not extend it.
+    let duplicateEnd = model.apply(sessionEventFrame(
+        sequence: 4,
+        event: try json(#"{"type":"tool_execution_end","toolCallId":"fake-call-1","toolName":"python_repl","timestamp":"2026-01-01T00:01:40Z","result":{"content":[{"type":"text","text":"Fake duplicate output."}]}}"#)
+    ))
+    #expect(duplicateEnd)
+    let lateResult = try fakeHistoryToolResult(timestampField: #", "timestamp": 1767225700000"#)
+    let appliedLateResult = model.apply(sessionEventFrame(sequence: 5, event: .object(["type": .string("message_end"), "message": lateResult])))
+    #expect(appliedLateResult)
+    let tool = try #require(try firstActivityGroup(of: model).entries.last)
+    #expect(tool.duration == 5.0)
+    #expect(tool.detail.contains("Fake result.")) // The late result still updates the output.
+    #expect(try firstActivityGroup(of: model).completeToolDuration == 5.0)
+}
+
+@Test func parallelToolsKeepIndependentLiveDurations() throws {
+    let assistant = try json(#"""
+    {
+      "role": "assistant",
+      "content": [
+        {"type": "toolCall", "id": "fake-call-1", "name": "bash", "arguments": {}},
+        {"type": "toolCall", "id": "fake-call-2", "name": "bash", "arguments": {}}
+      ],
+      "timestamp": 1767225600000
+    }
+    """#)
+    var model = ConversationModel(snapshot: makeSnapshot(messages: [], lastEventSequence: 0))
+    let committedAssistant = model.apply(sessionEventFrame(sequence: 1, event: assistantMessageEndEvent(
+        message: assistant, eventTimestamp: nil
+    )))
+    #expect(committedAssistant)
+    let firstStarted = model.apply(sessionEventFrame(
+        sequence: 2,
+        event: try json(#"{"type":"tool_execution_start","toolCallId":"fake-call-1","toolName":"bash","timestamp":"2026-01-01T00:01:00Z"}"#)
+    ))
+    #expect(firstStarted)
+    let secondStarted = model.apply(sessionEventFrame(
+        sequence: 3,
+        event: try json(#"{"type":"tool_execution_start","toolCallId":"fake-call-2","toolName":"bash","timestamp":"2026-01-01T00:01:20Z"}"#)
+    ))
+    #expect(secondStarted)
+    let firstEnded = model.apply(sessionEventFrame(
+        sequence: 4,
+        event: try json(#"{"type":"tool_execution_end","toolCallId":"fake-call-1","toolName":"bash","timestamp":"2026-01-01T00:01:04Z","result":{"content":[{"type":"text","text":"Fake first output."}]}}"#)
+    ))
+    #expect(firstEnded)
+    let secondEnded = model.apply(sessionEventFrame(
+        sequence: 5,
+        event: try json(#"{"type":"tool_execution_end","toolCallId":"fake-call-2","toolName":"bash","timestamp":"2026-01-01T00:01:23Z","result":{"content":[{"type":"text","text":"Fake second output."}]}}"#)
+    ))
+    #expect(secondEnded)
+    let group = try firstActivityGroup(of: model)
+    #expect(group.toolCount == 2)
+    #expect(group.entries.map(\.duration) == [4.0, 3.0])
+    #expect(group.completeToolDuration == 7.0)
 }
 
 @Test func activityGroupSummarySplitsThinkingAndToolDurations() {
