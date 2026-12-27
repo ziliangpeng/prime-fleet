@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import FleetCore
 
@@ -221,6 +222,52 @@ func daemonClientRecordsSnapshotTerminalBeforeAttachResponse(
     if terminal == .end {
         #expect(recorded.attachDataPoint(phase: .mainResume, trigger: .selection, outcome: .ok)?.count == 1)
     }
+}
+
+@Test func rawRequestDoesNotWriteAfterDisconnectBetweenRegisterAndWrite() async throws {
+    let server = try FakeDaemonServer()
+    defer { server.stop() }
+
+    let metrics = DaemonRPCMetrics()
+    let attemptedWrites = OSAllocatedUnfairLock(initialState: 0)
+    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client", metrics: metrics) { _, _, length in
+        // Model a recycled descriptor that accepts the write. Using the real fd
+        // number here could overwrite another parallel test's socket.
+        attemptedWrites.withLock { $0 += 1 }
+        return length
+    }
+    try client.connect(timeout: 5)
+    defer { client.disconnect() }
+
+    let disconnectOnNextRead = OSAllocatedUnfairLock(initialState: false)
+    let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init(now: {
+        let shouldDisconnect = disconnectOnNextRead.withLock { armed in
+            defer { armed = false }
+            return armed
+        }
+        if shouldDisconnect {
+            Thread.detachNewThread { client.disconnect() }
+            // disconnect shuts down the socket before it needs the trace lock
+            // held here. Wait for peer EOF, not for disconnect to return.
+            // Allow for hosted CI stalls; this is only a hang guard.
+            #expect(server.waitForServeExit(timeout: 55))
+        }
+        return .now
+    }, after: { _, _ in }))
+
+    // The next clock read starts .attachResponse inside rawRequest, after
+    // registration and before the write.
+    disconnectOnNextRead.withLock { $0 = true }
+    do {
+        _ = try await client.attach(activeSessionId: "fake-1", timeout: 5, trace: trace)
+        Issue.record("expected connectionClosed error")
+    } catch DaemonClient.ClientError.connectionClosed {
+        // This also distinguishes a write suppressed before the syscall from
+        // a request rejected at registration or closed while awaiting a reply.
+        #expect(metrics.snapshot().dataPoint(operation: .attach, phase: .rpc, outcome: .writeFailed)?.count == 1)
+    }
+    #expect(attemptedWrites.withLock { $0 } == 0)
+    #expect(server.commands().isEmpty)
 }
 
 @Test func clientRefusesASecondConnectAfterDisconnect() async throws {
