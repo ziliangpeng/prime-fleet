@@ -88,6 +88,47 @@ public struct ConversationFollowState: Equatable, Sendable {
         isFlipped ? (afterOriginY < beforeOriginY) : (afterOriginY > beforeOriginY)
     }
 
+    /// Classifies one live (trackpad momentum) scroll step as "moved up"
+    /// (away from the bottom) or not, from the origin movement only
+    /// (issue #424).
+    ///
+    /// The bottom distance alone cannot classify the step: while a reply
+    /// streams, content grows below the viewport, so during a downward
+    /// trackpad flick the distance can grow even though the user scrolled
+    /// toward the bottom. Reading that growth as a move up stopped following
+    /// and pinned the render window, showing "New messages" though the user
+    /// never scrolled away — the same misclassification issue #77 fixed for
+    /// keyboard scrolls. The origin movement is the user's own action and is
+    /// immune to content arriving below the viewport.
+    ///
+    /// A `nil` start or previous origin contributes nothing; classification
+    /// needs at least one non-`nil` reference. When both are `nil`, the step
+    /// never classifies as moved up (issue #62 fallbacks).
+    public static func liveScrollStepMovedUp(
+        startOriginY: CGFloat?,
+        previousOriginY: CGFloat?,
+        currentOriginY: CGFloat,
+        isFlipped: Bool
+    ) -> Bool {
+        var movedUp = false
+        if let previousOriginY {
+            movedUp = keyboardScrollMovedUp(
+                beforeOriginY: previousOriginY,
+                afterOriginY: currentOriginY,
+                isFlipped: isFlipped
+            )
+        }
+        if let startOriginY,
+            keyboardScrollMovedUp(
+                beforeOriginY: startOriginY,
+                afterOriginY: currentOriginY,
+                isFlipped: isFlipped
+            ) {
+            movedUp = true
+        }
+        return movedUp
+    }
+
     /// Whether a measured bottom distance counts as "at the bottom".
     /// A `nil` reading (unmeasured / unmounted anchor) is not at the bottom.
     public func isAtBottom(_ distance: CGFloat?) -> Bool {

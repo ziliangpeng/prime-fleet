@@ -231,6 +231,61 @@ import Testing
     #expect(!ConversationFollowState.keyboardScrollMovedUp(beforeOriginY: 400, afterOriginY: 400, isFlipped: true))
 }
 
+@Test func liveScrollClassificationIsDirectionOnly() {
+    // Issue #424: while a reply streams, content grows below the viewport,
+    // so during a downward trackpad flick the bottom distance can grow even
+    // though the user scrolled toward the bottom. The live classification
+    // uses the origin movement only; distance growth from new content
+    // arriving below is not a move up (the same rule as issue #77's
+    // keyboard classification).
+
+    // Downward live step while content grows below (start origin 400,
+    // previous 400, current 1000 in a flipped document; the bottom distance
+    // grew from 0 to 400): not a move up.
+    #expect(!ConversationFollowState.liveScrollStepMovedUp(
+        startOriginY: 400, previousOriginY: 400, currentOriginY: 1000, isFlipped: true))
+
+    // Genuine upward step within the gesture (1000 -> 400, flipped): a move
+    // up, and above the start as well.
+    #expect(ConversationFollowState.liveScrollStepMovedUp(
+        startOriginY: 1000, previousOriginY: 1000, currentOriginY: 400, isFlipped: true))
+
+    // A step below the gesture start that still moved up from the previous
+    // step (momentum bouncing back up partway): a move up.
+    #expect(ConversationFollowState.liveScrollStepMovedUp(
+        startOriginY: 400, previousOriginY: 1200, currentOriginY: 1000, isFlipped: true))
+
+    // Stray didLiveScroll without a preceding willStartLiveScroll: no start,
+    // no previous — contributes nothing, never a move up (#62).
+    #expect(!ConversationFollowState.liveScrollStepMovedUp(
+        startOriginY: nil, previousOriginY: nil, currentOriginY: 1000, isFlipped: true))
+    #expect(!ConversationFollowState.liveScrollStepMovedUp(
+        startOriginY: nil, previousOriginY: nil, currentOriginY: 400, isFlipped: true))
+
+    // Unflipped mirror: upward in flipped coordinates is downward in
+    // unflipped, and vice versa.
+    #expect(ConversationFollowState.liveScrollStepMovedUp(
+        startOriginY: 400, previousOriginY: 400, currentOriginY: 1000, isFlipped: false))
+    #expect(!ConversationFollowState.liveScrollStepMovedUp(
+        startOriginY: 1000, previousOriginY: 1000, currentOriginY: 400, isFlipped: false))
+}
+
+@Test func downwardLiveFlickWhileFollowingKeepsFollowing() {
+    // The issue #424 regression at the state level, mirroring
+    // downwardKeyboardStepWhileFollowingKeepsFollowing: while following and
+    // a reply streams, a downward trackpad flick grows the bottom distance
+    // (400) from content arriving below the viewport. The live scroll
+    // reports movedUp: false, so following continues and streamed items keep
+    // auto-scrolling instead of accumulating below the pinned window with a
+    // "New messages" button the user never asked for.
+    var state = ConversationFollowState()
+    state.handleUserScroll(bottomDistance: 400, movedUp: false)
+    #expect(state.isFollowing)
+    #expect(!state.hasNewMessages)
+    let scrolls = state.contentArrived()
+    #expect(scrolls)
+}
+
 @Test func downwardKeyboardStepWhileFollowingKeepsFollowing() {
     // The issue #77 regression at the state level: following had just resumed
     // (End reached the bottom), then the user pages down again while the

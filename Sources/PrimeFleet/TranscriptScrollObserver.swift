@@ -111,7 +111,6 @@ struct TranscriptScrollObserver: NSViewRepresentable {
         private var lastKnownOriginY: CGFloat?
         private var liveScrollStartOriginY: CGFloat?
         private var liveScrollLastOriginY: CGFloat?
-        private var liveScrollStartDistance: CGFloat?
         private var liveScrollMovedUp = false
         /// True between a keyboard scroll key press and the completion of its
         /// async origin measurement, so geometry changes in that window count
@@ -270,7 +269,6 @@ struct TranscriptScrollObserver: NSViewRepresentable {
         private func resetLiveScrollTracking() {
             liveScrollStartOriginY = nil
             liveScrollLastOriginY = nil
-            liveScrollStartDistance = nil
             liveScrollMovedUp = false
         }
 
@@ -283,50 +281,34 @@ struct TranscriptScrollObserver: NSViewRepresentable {
             )
         }
 
-        private func didMoveUp(from previousY: CGFloat, to currentY: CGFloat, isFlipped: Bool) -> Bool {
-            isFlipped ? (currentY < previousY) : (currentY > previousY)
-        }
-
         private func handleWillStartLiveScroll() {
             guard let scrollView else { return }
             let originY = scrollView.contentView.bounds.origin.y
             liveScrollStartOriginY = originY
             liveScrollLastOriginY = originY
-            liveScrollStartDistance = bottomDistance(of: scrollView)
             liveScrollMovedUp = false
         }
 
         private func handleDidLiveScroll() {
             guard let scrollView, let distance = bottomDistance(of: scrollView) else { return }
             let originY = scrollView.contentView.bounds.origin.y
-            let isFlipped = scrollView.documentView?.isFlipped ?? true
 
-            // Without a preceding willStartLiveScroll there is no gesture
-            // start to compare against; the fallbacks default to false (not
-            // "moved up"), so a stray didLiveScroll cannot stop following on
-            // its own (#62).
-            let movedUpStep: Bool
-            if let previousY = liveScrollLastOriginY ?? lastKnownOriginY {
-                movedUpStep = didMoveUp(from: previousY, to: originY, isFlipped: isFlipped)
-            } else {
-                movedUpStep = false
-            }
-
-            let movedUpFromStart: Bool
-            if let startY = liveScrollStartOriginY {
-                movedUpFromStart = didMoveUp(from: startY, to: originY, isFlipped: isFlipped)
-            } else {
-                movedUpFromStart = movedUpStep
-            }
-
-            let movedAwayFromBottom: Bool
-            if let startDistance = liveScrollStartDistance {
-                movedAwayFromBottom = distance > startDistance
-            } else {
-                movedAwayFromBottom = false
-            }
-
-            if movedUpStep || movedUpFromStart || movedAwayFromBottom {
+            // Direction only (issue #424): while a reply streams, content
+            // grows below the viewport, so during a downward trackpad flick
+            // the bottom distance can grow even though the user scrolled
+            // toward the bottom. That growth is new content arriving, not the
+            // user moving up, and must not stop following — the same
+            // classification as keyboard scrolls (issue #77). A nil start or
+            // previous origin contributes nothing; when both are nil (a stray
+            // didLiveScroll with no willStartLiveScroll and no known origin),
+            // the step never classifies as moved up (#62).
+            let movedUp = ConversationFollowState.liveScrollStepMovedUp(
+                startOriginY: liveScrollStartOriginY,
+                previousOriginY: liveScrollLastOriginY ?? lastKnownOriginY,
+                currentOriginY: originY,
+                isFlipped: scrollView.documentView?.isFlipped ?? true
+            )
+            if movedUp {
                 liveScrollMovedUp = true
             }
             liveScrollLastOriginY = originY
@@ -339,12 +321,17 @@ struct TranscriptScrollObserver: NSViewRepresentable {
             defer { resetLiveScrollTracking() }
             guard let scrollView, let distance = bottomDistance(of: scrollView) else { return }
             let originY = scrollView.contentView.bounds.origin.y
-            let isFlipped = scrollView.documentView?.isFlipped ?? true
-            if let startY = liveScrollStartOriginY,
-               didMoveUp(from: startY, to: originY, isFlipped: isFlipped) {
-                liveScrollMovedUp = true
-            }
-            if let startDistance = liveScrollStartDistance, distance > startDistance {
+            // Direction only (issue #424), same as each live step: the bottom
+            // distance can grow across the whole gesture from content
+            // arriving below the viewport (streaming output, lazy rows
+            // mounting), which is not the user moving up.
+            let movedUpFromStart = ConversationFollowState.liveScrollStepMovedUp(
+                startOriginY: liveScrollStartOriginY,
+                previousOriginY: liveScrollStartOriginY,
+                currentOriginY: originY,
+                isFlipped: scrollView.documentView?.isFlipped ?? true
+            )
+            if movedUpFromStart {
                 liveScrollMovedUp = true
             }
             lastKnownOriginY = originY
