@@ -2239,6 +2239,27 @@ private final class MutableClock: @unchecked Sendable {
     #expect(ReconnectBackoff.delay(base: 0, attempt: 5) == 0)
 }
 
+@Test func replacementAttachPacingSpacesRepeatsAndStartsTheFirstAtOnce() {
+    let start = Date(timeIntervalSince1970: 1_700_000_000)
+    var pacing = ReplacementAttachPacing()
+    var now = start
+    for delay in [0.0, 1, 2, 4, 8, 16, 30, 30] {
+        #expect(pacing.nextDelay(liveID: "fake-1", now: now, base: 1) == delay)
+        now = now.addingTimeInterval(delay)
+    }
+    #expect(pacing.nextDelay(liveID: "fake-1", now: now.addingTimeInterval(30), base: 1) == 0)
+    #expect(pacing.nextDelay(liveID: "fake-2", now: now.addingTimeInterval(30), base: 1) == 0)
+    #expect(pacing.nextDelay(liveID: "fake-2", now: now.addingTimeInterval(-3_600), base: 1) == 1)
+
+    var partial = ReplacementAttachPacing()
+    #expect(partial.nextDelay(liveID: "fake-1", now: start, base: 1) == 0)
+    #expect(abs(partial.nextDelay(liveID: "fake-1", now: start.addingTimeInterval(0.4), base: 1) - 0.6) < 0.000_001)
+
+    var spaced = ReplacementAttachPacing()
+    #expect(spaced.nextDelay(liveID: "fake-1", now: start, base: 1) == 0)
+    #expect(spaced.nextDelay(liveID: "fake-1", now: start.addingTimeInterval(1), base: 1) == 0)
+}
+
 // MARK: - Per-list entry counts (issue #177)
 
 @Test @MainActor func entryCountReturnsOwnListCountRegardlessOfVisibleList() async throws {

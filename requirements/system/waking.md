@@ -65,6 +65,13 @@ Outputs:
   if no wake is in flight, even when both tabs show the same session. Switching presentations of
   that session does not cancel its in-flight wake.
 - **No auto-retry on failure**: a failed wake never retries automatically, and a roster refresh must not restart the dwell. Reselecting the row later (selecting another row, then back) starts a fresh `1 s` dwell; Retry wakes immediately.
+- **One wake per row**: a second wake request for a row is ignored while its wake is in flight. If a
+  tab move or a rename brings two in-flight wakes to one row, the wake for the row's current session
+  keeps the row: only its end leaves Waking, and voice delivery waits for it. The other wake keeps
+  running but no longer changes the row's waking state, and its result applies only to its own session.
+  This holds for wakes started by the dwell, Retry or the mic. A send-wake is not tracked this way:
+  a send-wake sharing the row with a tracked wake can leave Waking early or late, and two send-wakes
+  on one row leave Waking when the first one ends.
 - **Rebirth isolation**: a wake already in progress when a bot is reborn cannot attach the old transcript or display a wake error in the replacement session ([Identity](identity.md)).
 - **No manual wake controls**: there is no wake button, no `"Wake"` context-menu item, and no double-click wake.
 - **Subagents never wake**: offline subagent children show a read-only summary page only ([Subagents](subagents.md)).

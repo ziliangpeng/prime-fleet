@@ -83,6 +83,28 @@ public enum ReconnectBackoff {
     }
 }
 
+/// Spaces worker-replacement attaches of one live id. The first starts at once; each further one
+/// is scheduled no earlier than the backoff delay after the previous scheduled start.
+struct ReplacementAttachPacing {
+    private var liveID: String?
+    private var count = 0
+    private var lastStart = Date.distantPast
+
+    /// Seconds to wait before the replacement attach needed at `now`; records its scheduled start.
+    mutating func nextDelay(liveID: String, now: Date, base: TimeInterval) -> TimeInterval {
+        let elapsed = now.timeIntervalSince(lastStart)
+        if self.liveID != liveID || elapsed >= ReconnectBackoff.maxDelay {
+            self.liveID = liveID
+            count = 0
+        }
+        let window = count == 0 ? 0 : ReconnectBackoff.delay(base: base, attempt: count - 1)
+        let wait = min(window, max(0, window - elapsed))
+        count += 1
+        lastStart = now.addingTimeInterval(wait)
+        return wait
+    }
+}
+
 /// Connection lifecycle of the conversation pane for the currently selected row.
 public enum ConversationConnectionState: Equatable, Sendable {
     case none
@@ -507,7 +529,9 @@ public final class FleetViewModel {
     /// (issues #82, #83): waking rows, wake errors, the selection dwell and
     /// the post-wake overlay.
     private let wakeCoordinator: WakeCoordinator
-    @ObservationIgnored private var activeWakeTasks: [SidebarEntryID: (token: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var activeWakeTasks: [
+        SidebarEntryID: (token: UUID, sessionId: String, task: Task<Void, Never>)
+    ] = [:]
     private var standaloneWakeTargets: [UUID: LocalWorkIdentity] = [:]
     private let now: @Sendable () -> Date
     private let turnLatencyTracer: TurnLatencyTracer?
@@ -557,6 +581,9 @@ public final class FleetViewModel {
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
     private let reconnectDelay: TimeInterval
+    private let sleep: @Sendable (TimeInterval) async throws -> Void
+    @ObservationIgnored private var rootReplacementPacing = ReplacementAttachPacing()
+    @ObservationIgnored private var childReplacementPacing = ReplacementAttachPacing()
     private let activityFlag = ActiveFlag(isActive: true)
     /// Consecutive failed reconnect attempts of the root attachment (backoff).
     private var reconnectAttempts: Int = 0
@@ -791,6 +818,7 @@ public final class FleetViewModel {
         self.foregroundInterval = foregroundInterval
         self.backgroundInterval = backgroundInterval
         self.reconnectDelay = reconnectDelay
+        self.sleep = sleep
         self.now = now
         self.state = loaded
         self.visibleList = loaded.sidebarList
@@ -2256,7 +2284,20 @@ public final class FleetViewModel {
 
     private func finishSend(_ token: UUID, didWake: Bool) -> SidebarEntry? {
         guard let send = inFlightSends.removeValue(forKey: token) else { return nil }
-        if didWake { wakeCoordinator.endWake(send.row) }
+        if didWake {
+            // A send-wake shares the row's Waking state with a tracked wake only while
+            // that wake still targets the row's current session; a stale tracked wake
+            // left on the row by a replacement must not hold Waking past this send.
+            let current = entriesByList[send.row.list]?[send.row.key]
+            let trackedTargetsCurrentSession = activeWakeTasks[send.row].map { wake in
+                guard let identity = standaloneWakeTargets[wake.token] else { return false }
+                guard let current else { return false }
+                return identity.mayAffect(durableID: current.sessionId, liveID: current.activeSessionId ?? "")
+            } ?? false
+            if !trackedTargetsCurrentSession {
+                wakeCoordinator.endWake(send.row)
+            }
+        }
         guard let current = currentSendTarget(send) else {
             removePendingMessage(id: token, for: send.row)
             return nil
@@ -3638,10 +3679,18 @@ public final class FleetViewModel {
                 // Otherwise the row disappeared or was replaced; its wake no longer applies.
             }
         }
-        activeWakeTasks[id] = (token, task)
+        activeWakeTasks[id] = (token, entry.sessionId, task)
         return task
     }
 
+
+    /// Move a wake with its row's key. If both keys have a wake, the one for the row's current
+    /// session keeps the row; the other still runs but no longer owns the row's waking state.
+    private func moveActiveWake(from old: SidebarEntryID, to new: SidebarEntryID, rowSessionId: String?) {
+        guard let moved = activeWakeTasks.removeValue(forKey: old) else { return }
+        if let held = activeWakeTasks[new], held.sessionId == rowSessionId { return }
+        activeWakeTasks[new] = moved
+    }
 
     // MARK: - Retire / Archive (issue #99)
 
@@ -4876,6 +4925,7 @@ public final class FleetViewModel {
 
     private func scheduleChildWorkerReplacementReconnect(generation: UInt64, target: ChildAttachTarget) {
         guard childAttachGeneration == generation, childTarget == target else { return }
+        let delay = childReplacementPacing.nextDelay(liveID: target.activeSessionId, now: now(), base: reconnectDelay)
         // Invalidate callbacks from the old socket, even during detach.
         childAttachGeneration += 1
         let replacementGeneration = childAttachGeneration
@@ -4898,8 +4948,10 @@ public final class FleetViewModel {
                 await handle.detach()
             }
         }
+        let sleep = self.sleep
         childAttachTask = Task { @MainActor [weak self] in
             await detachTask?.value
+            if delay > 0 { try? await sleep(delay) }
             guard let self, self.childAttachGeneration == replacementGeneration,
                   self.childTarget == target, !Task.isCancelled else { return }
             self.beginChildAttach(target: target, mode: .workerReplacement)
@@ -5407,11 +5459,7 @@ public final class FleetViewModel {
             inFlightSends[token]?.identity = LocalWorkIdentity(confirmed)
         }
         wakeCoordinator.rekey(from: old, to: new)
-        if let wakeTask = activeWakeTasks.removeValue(forKey: old),
-            activeWakeTasks[new] == nil
-        {
-            activeWakeTasks[new] = wakeTask
-        }
+        moveActiveWake(from: old, to: new, rowSessionId: confirmed.sessionId)
     }
 
     // MARK: - Roster application
@@ -5642,11 +5690,10 @@ public final class FleetViewModel {
                         inFlightSends[token]?.row = new
                     }
                     wakeCoordinator.rekey(from: old, to: new)
-                    if let wakeTask = activeWakeTasks.removeValue(forKey: old),
-                        activeWakeTasks[new] == nil
-                    {
-                        activeWakeTasks[new] = wakeTask
-                    }
+                    moveActiveWake(
+                        from: old, to: new,
+                        rowSessionId: snapshot.bots.first { $0.key == rename.to }?.sessionId
+                    )
                 }
             }
         }
@@ -5876,11 +5923,7 @@ public final class FleetViewModel {
                     inFlightSends[token]?.row = new
                 }
                 wakeCoordinator.rekey(from: old, to: new)
-                if let wakeTask = activeWakeTasks.removeValue(forKey: old),
-                    activeWakeTasks[new] == nil
-                {
-                    activeWakeTasks[new] = wakeTask
-                }
+                moveActiveWake(from: old, to: new, rowSessionId: nextEntry.sessionId)
                 if voiceTarget?.listID == old && voiceTarget?.sessionId == nextEntry.sessionId {
                     voiceTarget = nextEntry
                 }
@@ -6057,8 +6100,11 @@ public final class FleetViewModel {
     }
 
     private func openTimedWake(_ entry: SidebarEntry) async throws -> String {
+        let isCurrent = {
+            self.currentBotOrSessionEntry(for: entry).map { $0.sessionId == entry.sessionId } ?? true
+        }
         guard let metrics = timingMetrics, timedSelectionIdentity == TimedSelectionIdentity(entry)
-            else { return try await wakeCoordinator.wake(entry: entry) }
+            else { return try await wakeCoordinator.wake(entry: entry, isCurrent: isCurrent) }
         let selection = selectionTiming
         selection?.begin(.wake)
         wakeTiming?.cancel()
@@ -6066,7 +6112,7 @@ public final class FleetViewModel {
         wakeTiming = trace
         defer { if wakeTiming === trace { wakeTiming = nil } }
         do {
-            let liveID = try await wakeCoordinator.wake(entry: entry)
+            let liveID = try await wakeCoordinator.wake(entry: entry, isCurrent: isCurrent)
             trace.finishWake()
             selection?.end(.wake)
             return liveID
@@ -6605,7 +6651,7 @@ public final class FleetViewModel {
         // `session_event` frame. Other or missing live ids, sequences at or
         // below the watermark, and generations of earlier attachments of
         // this live id are ignored; an unknown generation means the worker
-        // was replaced (one immediate fresh full attach).
+        // was replaced (one fresh full attach, paced for repeats).
         if frame.type == "session_event" {
             switch Self.admitSessionEvent(
                 frame: frame,
@@ -6811,7 +6857,8 @@ public final class FleetViewModel {
             closeRetainedSideQuestionAttachment(generation)
             return
         }
-        guard attachGeneration == generation, currentTarget == target else { return }
+        guard attachGeneration == generation, currentTarget == target,
+            workerReplacementScheduledGeneration != generation else { return }
         rootAttachment = nil
         stopTracingAttachment()
         scheduleReconnect(generation: generation, target: target, reason: "Reconnecting to daemon…")
@@ -6849,18 +6896,17 @@ public final class FleetViewModel {
     }
 
     /// An unknown cursor generation means the worker was replaced (#331):
-    /// treat it like a drop, not a connectivity failure — detach the current
-    /// handle once, keep the transcript visible, and start one immediate
-    /// fresh full attach with the reconnect counters reset. A fresh attach
-    /// that succeeds supplies the new snapshot generation; one that fails
-    /// enters the normal error/backoff path, so there is no retry storm.
+    /// detach the current handle once and keep the transcript visible while
+    /// starting a fresh full attach. Repeats for one live ID are paced even
+    /// after successful attaches; failures enter the normal reconnect backoff.
     private func scheduleWorkerReplacementReconnect(generation: UInt64, target: AttachTarget) {
         guard attachGeneration == generation, currentTarget == target else { return }
-        // A redelivered unknown-generation frame during the detach window
+        // A redelivered unknown-generation frame during the detach or wait
         // still passes the generation guard (a new attach bumps it only once
         // the replacement starts): schedule once per attach generation.
         if workerReplacementScheduledGeneration == generation { return }
         workerReplacementScheduledGeneration = generation
+        let delay = rootReplacementPacing.nextDelay(liveID: target.activeSessionId, now: now(), base: reconnectDelay)
         let handle = activeHandle
         rootAttachment = nil
         stopTracingAttachment()
@@ -6869,8 +6915,10 @@ public final class FleetViewModel {
         invalidateUndispatchedRebirths()
         reconnectAttempts = 0
         attachTask?.cancel()
+        let sleep = self.sleep
         attachTask = Task { @MainActor [weak self] in
             if let handle { await handle.detach() }
+            if delay > 0 { try? await sleep(delay) }
             guard let self, self.attachGeneration == generation, !Task.isCancelled else { return }
             guard self.currentTarget == target else { return }
             self.beginAttach(request: self.reconnectRequest(for: target), isReconnect: true)
