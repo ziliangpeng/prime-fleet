@@ -492,10 +492,28 @@ import Testing
         case .wrongMetaRoute: meta["activeSessionId"] = .string("fake-other-live")
         }
         value["meta"] = .object(meta)
-        rig.attach.emit(DaemonEventFrame(type: "session_event", value: .object(value)))
-        let barrier = rig.makeFrame("fixture_event_barrier")
-        rig.attach.emit(barrier)
-        try await waitForChange { rig.vm.conversation.lastEventSequence == barrier.eventSequence }
+        if bad == .otherGeneration {
+            // A foreign cursor generation is a worker-replacement signal
+            // (#331): the frame starts one immediate fresh attach, and a
+            // barrier emitted behind it on the old socket can be dropped by
+            // that detach window — the fresh snapshot supersedes it — so the
+            // barrier watermark is not a reliable sync point. Hold the
+            // replacement attach instead: its arrival is the bad frame's own
+            // observable effect, and the hold replaces the detach race with
+            // a deterministic sequence. A regression that stops the frame
+            // from scheduling the replacement hangs here and fails at the
+            // time limit.
+            let held = rig.attach.holdNextRootAttachment()
+            rig.attach.emit(DaemonEventFrame(type: "session_event", value: .object(value)))
+            await held.entered.wait()
+            await held.release.open()
+            try await waitForChange { rig.vm.connectionState == .attached }
+        } else {
+            rig.attach.emit(DaemonEventFrame(type: "session_event", value: .object(value)))
+            let barrier = rig.makeFrame("fixture_event_barrier")
+            rig.attach.emit(barrier)
+            try await waitForChange { rig.vm.conversation.lastEventSequence == barrier.eventSequence }
+        }
         rig.vm.retryAttach() // A fresh binding, so only the ledger can hide Continue.
         try await waitForChange { rig.vm.connectionState != .attaching }
         try await settleFailure(in: rig)

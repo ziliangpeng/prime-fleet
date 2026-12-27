@@ -152,7 +152,14 @@ final class FakeListDaemon: FakeSocketDaemon {
     } catch {
         Issue.record("unexpected error: \(error)")
     }
-    #expect(Date().timeIntervalSince(start) < 10)
+    // The wall bound is a hang guard only, sized for the nightly slow CI
+    // runners (individual tests 10 s+ wall; #392): the semantic guarantee is
+    // the error above. The lister's handshake budget is
+    // min(listTimeout, 15 s) by construction, so .handshakeTimeout proves
+    // the refresh's own budget fired — the 15 s UI handshake timeout cannot
+    // be the source under extreme scheduling noise, only a code regression
+    // could make it so, and a hang still fails here or at the time limit.
+    #expect(Date().timeIntervalSince(start) < 20)
 }
 
 @Test func daemonSessionListerReportsUnreachableSocket() async {

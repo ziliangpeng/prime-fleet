@@ -39,7 +39,13 @@ private func frameNumber(_ frame: DaemonEventFrame) -> Int {
 /// Blocks the calling synchronous context until the semaphore fires. The
 /// drain and reader threads keep running, so this sequences their callbacks
 /// without sleeps.
-private func blockOn(_ semaphore: DispatchSemaphore, timeout: TimeInterval = 10) -> Bool {
+///
+/// The bound is a hang guard only, sized for the nightly slow CI runners
+/// where an individual test's thread scheduling alone can cost 10 s+ of
+/// wall time: the wait itself is event-driven (a delivered frame signals
+/// the semaphore), so a healthy run returns in milliseconds. A real hang
+/// still fails — first here, or at the suite's per-test time limit.
+private func blockOn(_ semaphore: DispatchSemaphore, timeout: TimeInterval = 45) -> Bool {
     semaphore.wait(timeout: .now() + timeout) == .success
 }
 
