@@ -69,6 +69,7 @@ The hierarchical tree view inside the inspector's Subagents tab showing the sele
 - **Matching semantics across surfaces**: status help/VoiceOver descriptions and duration help/accessibility labels match between tree rows and the child header ([Subagent view](../conversation/subagent-view.md)). Unloaded durations are labeled as approximate time from creation to last activity (not completion time or work duration).
 - **No live accessibility chatter**: 1-second duration ticks never attach live accessibility announcements.
 - **No extra polling**: 1-second ticking is purely local and never increases daemon roster polling.
+- **Preview identity**: final-answer previews captured from a parent's child-terminal notices or a viewed child's transcript are keyed by the verified parent and child identity — `rlmChildId` is unique only within its parent, so two parents reporting the same child ID (including nested children in one tree) never share a preview; a node with no matching capture falls back to the roster row's own preview field.
 
 ## 6. Unshipped approved targets
 

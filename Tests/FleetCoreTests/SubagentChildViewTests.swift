@@ -203,7 +203,8 @@ private func childRow(
     online: Bool,
     firstMessage: String? = nil,
     taskState: String? = nil,
-    thinkingLevel: String? = nil
+    thinkingLevel: String? = nil,
+    rlmChildId: String? = nil
 ) -> DaemonSessionInfo {
     DaemonSessionInfo(
         activeSessionId: id,
@@ -216,7 +217,7 @@ private func childRow(
         firstMessage: firstMessage,
         sessionFile: "/tmp/pf-child/\(id).jsonl",
         parentSessionPath: parentFile,
-        rlmChildId: id,
+        rlmChildId: rlmChildId ?? id,
         createdAt: date(10),
         taskState: taskState,
         status: SessionStatus(modelName: "demo-glm-5.3", thinkingLevel: thinkingLevel)
@@ -705,6 +706,222 @@ private func makeViewModel(
     #expect(
         vm.subagentAnswerPreview(for: vm.viewedSubagentChild!) == "The child's final fake answer."
     )
+    vm.stop()
+}
+
+// Two parents can report the same child id: previews stay scoped to the
+// verified parent (issue #323) — within one tree (nested children), while a
+// grandchild is viewed, and across two roots.
+
+@Test @MainActor func sameChildIDUnderTwoParentsInOneTreeKeepsPreviewsSeparate() async throws {
+    let dir = makeTempDir()
+    let rows = [
+        rootRow(),
+        childRow(
+            id: "sub-1",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: true,
+            firstMessage: "Fake task for sub-1."
+        ),
+        childRow(
+            id: "dup-at-root",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: false,
+            taskState: "completed",
+            rlmChildId: "dup"
+        ),
+        childRow(
+            id: "dup-under-sub-1",
+            parentFile: "/tmp/pf-child/sub-1.jsonl",
+            depth: 2,
+            online: false,
+            taskState: "completed",
+            rlmChildId: "dup"
+        ),
+    ]
+    let lister = FakeChildLister(sessions: rows)
+    // The root's history carries a terminal notice for its own child "dup".
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(
+            sessionId: "root-1",
+            messages: [terminalNoticeMessage(childId: "dup", preview: "Root's dup finished with fake data.")]
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+
+    // The root's direct child "dup" gets the root's captured notice…
+    vm.selectSubagentNode("dup-at-root")
+    let rootDup = try #require(vm.viewedSubagentChild)
+    #expect(vm.subagentAnswerPreview(for: rootDup) == "Root's dup finished with fake data.")
+
+    // …while sub-1's grandchild "dup" gets no captured preview at all.
+    vm.selectSubagentNode("dup-under-sub-1")
+    let grandDup = try #require(vm.viewedSubagentChild)
+    #expect(grandDup.rlmChildId == "dup")
+    #expect(vm.subagentAnswerPreview(for: grandDup) == nil)
+    vm.stop()
+}
+
+@Test @MainActor func grandchildFinishingWhileViewedKeysItsPreviewByItsOwnParent() async throws {
+    let dir = makeTempDir()
+    let rows = [
+        rootRow(),
+        childRow(
+            id: "sub-1",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: true,
+            firstMessage: "Fake task for sub-1."
+        ),
+        childRow(
+            id: "dup-at-root",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: false,
+            taskState: "completed",
+            rlmChildId: "dup"
+        ),
+        childRow(
+            id: "dup-under-sub-1",
+            parentFile: "/tmp/pf-child/sub-1.jsonl",
+            depth: 2,
+            online: true,
+            firstMessage: "Fake task for the grandchild.",
+            rlmChildId: "dup"
+        ),
+    ]
+    let lister = FakeChildLister(sessions: rows)
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(
+            sessionId: "root-1",
+            messages: [terminalNoticeMessage(childId: "dup", preview: "Root's dup finished with fake data.")]
+        ),
+        "dup-under-sub-1": fakeSnapshot(
+            sessionId: "dup-under-sub-1",
+            messages: [assistantMessage("Grandchild's own fake answer.")]
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("dup-under-sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+
+    // The roster refresh reports the grandchild finished (worker unloaded):
+    // the view falls back to the summary page, and the transcript capture is
+    // keyed under the grandchild's own parent (sub-1), not the root.
+    let offlineRows = [
+        rootRow(),
+        childRow(
+            id: "sub-1",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: true,
+            firstMessage: "Fake task for sub-1."
+        ),
+        childRow(
+            id: "dup-at-root",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: false,
+            taskState: "completed",
+            rlmChildId: "dup"
+        ),
+        childRow(
+            id: "dup-under-sub-1",
+            parentFile: "/tmp/pf-child/sub-1.jsonl",
+            depth: 2,
+            online: false,
+            taskState: "completed",
+            rlmChildId: "dup"
+        ),
+    ]
+    lister.setSessions(offlineRows)
+    await vm.refreshNow()
+
+    let grandchild = try #require(vm.viewedSubagentChild)
+    #expect(grandchild.id == "dup-under-sub-1")
+    #expect(grandchild.workerLoaded == false)
+    #expect(vm.childConnectionState == .none)
+    #expect(vm.subagentAnswerPreview(for: grandchild) == "Grandchild's own fake answer.")
+
+    // The root's own child "dup" still shows the root's captured notice.
+    vm.selectSubagentNode("dup-at-root")
+    let rootDup = try #require(vm.viewedSubagentChild)
+    #expect(vm.subagentAnswerPreview(for: rootDup) == "Root's dup finished with fake data.")
+    vm.stop()
+}
+
+@Test @MainActor func sameChildIDAcrossTwoRootsKeepsPreviewsSeparate() async throws {
+    let dir = makeTempDir()
+    let rows = [
+        rootRow(),
+        DaemonSessionInfo(
+            activeSessionId: "root-2",
+            sessionId: "root-2",
+            name: "bot-beta",
+            activity: "idle",
+            hasLiveWorker: true,
+            rlmDepth: 0,
+            sessionFile: "/tmp/pf-child/root-2.jsonl"
+        ),
+        childRow(
+            id: "dup-alpha",
+            parentFile: "/tmp/pf-child/root-1.jsonl",
+            depth: 1,
+            online: false,
+            taskState: "completed",
+            rlmChildId: "dup"
+        ),
+        childRow(
+            id: "dup-beta",
+            parentFile: "/tmp/pf-child/root-2.jsonl",
+            depth: 1,
+            online: false,
+            taskState: "completed",
+            rlmChildId: "dup"
+        ),
+    ]
+    let lister = FakeChildLister(sessions: rows)
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(
+            sessionId: "root-1",
+            messages: [terminalNoticeMessage(childId: "dup", preview: "Alpha root's fake answer.")]
+        ),
+        "root-2": fakeSnapshot(sessionId: "root-2"),
+    ])
+    let fleetFile = writeFleetJSON(
+        dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "root-1", "status": "active"},
+            {"name": "bot-beta", "sessionId": "root-2", "status": "active"}
+            """#
+    )
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("dup-alpha")
+    let alphaDup = try #require(vm.viewedSubagentChild)
+    #expect(vm.subagentAnswerPreview(for: alphaDup) == "Alpha root's fake answer.")
+
+    // The cache is never cleared on selection switch: bot-beta's child with
+    // the same child id still gets no captured preview.
+    vm.select("bot-beta")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    vm.selectSubagentNode("dup-beta")
+    let betaDup = try #require(vm.viewedSubagentChild)
+    #expect(vm.subagentAnswerPreview(for: betaDup) == nil)
     vm.stop()
 }
 
