@@ -134,6 +134,7 @@ final class FocusCycleKeyMonitor {
             focusState.clearVoiceButtonFocus()
             focusState.clearActivityTraceFocus()
             focusState.clearVoiceClipActionFocus()
+            focusState.clearVoiceClipDisclosureFocus()
         } else if isOtherActiveTextResponder {
             // Another editable field (subagent filter, BTW draft, etc.) or an
             // active transcript text selection owns focus: clear stale
@@ -142,6 +143,7 @@ final class FocusCycleKeyMonitor {
             focusState.clearVoiceButtonFocus()
             focusState.clearActivityTraceFocus()
             focusState.clearVoiceClipActionFocus()
+            focusState.clearVoiceClipDisclosureFocus()
             current = focusState.appFocus
         } else if focusState.isVoiceButtonFocused {
             current = .voiceButton
@@ -158,6 +160,14 @@ final class FocusCycleKeyMonitor {
             }
             if focusState.appFocus == .quickReplyButton, !hasQuickReply() {
                 focusState.appFocus = nil
+            }
+            // A disclosure stop without its composer (the bar lives in the
+            // composer card) is stale and clears; a merely unavailable
+            // disclosure keeps its stop so the activation keys below stay
+            // swallowed, exactly like a focused clip action that disappeared
+            // (issue #311).
+            if focusState.appFocus == .voiceClipDisclosure, !hasComposer() {
+                focusState.clearVoiceClipDisclosureFocus()
             }
             current = focusState.appFocus
         }
@@ -179,6 +189,7 @@ final class FocusCycleKeyMonitor {
                 focusState.clearVoiceButtonFocus()
                 focusState.clearActivityTraceFocus()
                 focusState.clearVoiceClipActionFocus()
+                focusState.clearVoiceClipDisclosureFocus()
                 guard composerTextView != nil else { return false }
                 if tab == .plain {
                     window.selectNextKeyView(nil)
@@ -193,6 +204,7 @@ final class FocusCycleKeyMonitor {
             let subagentTree = hasSubagentTree()
             let activityTrace = !focusState.activityTraceControls.isEmpty
             let quickReply = composer && hasQuickReply()
+            let voiceClipDisclosure = composer && focusState.isVoiceClipDisclosureAvailable
             let voiceClipActions = composer ? focusState.voiceClipActions.filter(canActivateVoiceClipAction) : []
             let isForward = tab == .plain
 
@@ -218,6 +230,7 @@ final class FocusCycleKeyMonitor {
                     hasSubagentTree: subagentTree,
                     hasActivityTrace: activityTrace,
                     hasQuickReply: quickReply,
+                    hasVoiceClipDisclosure: voiceClipDisclosure,
                     voiceClipActions: voiceClipActions
                 )
                 : AppFocusCycle.previous(
@@ -227,6 +240,7 @@ final class FocusCycleKeyMonitor {
                     hasSubagentTree: subagentTree,
                     hasActivityTrace: activityTrace,
                     hasQuickReply: quickReply,
+                    hasVoiceClipDisclosure: voiceClipDisclosure,
                     voiceClipActions: voiceClipActions
                 )
             guard let target else { return false }
@@ -310,6 +324,22 @@ final class FocusCycleKeyMonitor {
             }
             return true
         }
+        // Space (49), Return (36), or keypad Enter (76) on the focused
+        // unsent-clips Show-all disclosure: expand or collapse the bar list
+        // (issue #311). Swallowed even when the disclosure disappeared before
+        // SwiftUI reconciled, so the key never falls through to the composer —
+        // the same rule as clip actions above.
+        if focusMode == .custom, current == .voiceClipDisclosure,
+           keyCode == 49 || keyCode == 36 || keyCode == 76
+        {
+            if flags.isEmpty, !hasMarkedText,
+               focusState.isVoiceClipDisclosureAvailable,
+               let activate = focusState.activateVoiceClipDisclosure
+            {
+                activate()
+            }
+            return true
+        }
         guard flags.isEmpty else { return false }
         // Space (49) or Return (36) on the mic button: start a recording, or
         // stop the running one, transcribe, and auto-send. Swallowed so AppKit
@@ -352,9 +382,10 @@ final class FocusCycleKeyMonitor {
             focusState.appFocus = target
         }
         switch target {
-        case .activityTrace, .voiceClipAction:
+        case .activityTrace, .voiceClipAction, .voiceClipDisclosure:
             // The live state owns these controls; clear the prior AppKit
-            // editor so clip activation can never fall through to Send.
+            // editor so clip and disclosure activation can never fall
+            // through to Send.
             window.makeFirstResponder(nil)
             setAppFocus(nil)
         case .voiceButton, .quickReplyButton:
@@ -427,6 +458,7 @@ final class FocusCycleKeyMonitor {
                 if rebirthDialog?.blocksMainWindow != true,
                    event.window === NSApp.mainWindow {
                     focusState.clearVoiceClipActionFocus()
+                    focusState.clearVoiceClipDisclosureFocus()
                     if focusState.activeTraceFocus != nil {
                         focusState.clearActivityTraceFocus()
                     }
@@ -450,6 +482,7 @@ final class FocusCycleKeyMonitor {
                 if resignedWindow === NSApp.mainWindow || resignedWindow == nil {
                     focusState.clearActivityTraceFocus()
                     focusState.clearVoiceClipActionFocus()
+                    focusState.clearVoiceClipDisclosureFocus()
                 }
             }
         }

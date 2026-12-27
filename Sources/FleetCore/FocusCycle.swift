@@ -8,6 +8,7 @@ public enum AppFocusTarget: Hashable, Sendable {
     case composer
     case voiceButton
     case quickReplyButton
+    case voiceClipDisclosure
     case voiceClipAction(VoiceClipAction)
     case activityTrace
     case subagentTree
@@ -23,6 +24,7 @@ public enum AppFocusCycle {
         hasSubagentTree: Bool,
         hasActivityTrace: Bool,
         hasQuickReply: Bool,
+        hasVoiceClipDisclosure: Bool,
         voiceClipActions: [VoiceClipAction]
     ) -> [AppFocusTarget] {
         var result: [AppFocusTarget] = []
@@ -31,6 +33,9 @@ public enum AppFocusCycle {
             result.append(.voiceButton)
             if hasQuickReply {
                 result.append(.quickReplyButton)
+            }
+            if hasVoiceClipDisclosure {
+                result.append(.voiceClipDisclosure)
             }
         }
         result += voiceClipActions.map(AppFocusTarget.voiceClipAction)
@@ -53,6 +58,7 @@ public enum AppFocusCycle {
         hasSubagentTree: Bool = false,
         hasActivityTrace: Bool = false,
         hasQuickReply: Bool = false,
+        hasVoiceClipDisclosure: Bool = false,
         voiceClipActions: [VoiceClipAction] = []
     ) -> AppFocusTarget? {
         let stops = Self.stops(
@@ -61,6 +67,7 @@ public enum AppFocusCycle {
             hasSubagentTree: hasSubagentTree,
             hasActivityTrace: hasActivityTrace,
             hasQuickReply: hasQuickReply,
+            hasVoiceClipDisclosure: hasVoiceClipDisclosure,
             voiceClipActions: voiceClipActions
         )
         guard !stops.isEmpty else { return nil }
@@ -77,6 +84,7 @@ public enum AppFocusCycle {
         hasSubagentTree: Bool = false,
         hasActivityTrace: Bool = false,
         hasQuickReply: Bool = false,
+        hasVoiceClipDisclosure: Bool = false,
         voiceClipActions: [VoiceClipAction] = []
     ) -> AppFocusTarget? {
         let stops = Self.stops(
@@ -85,6 +93,7 @@ public enum AppFocusCycle {
             hasSubagentTree: hasSubagentTree,
             hasActivityTrace: hasActivityTrace,
             hasQuickReply: hasQuickReply,
+            hasVoiceClipDisclosure: hasVoiceClipDisclosure,
             voiceClipActions: voiceClipActions
         )
         guard !stops.isEmpty else { return nil }
@@ -144,7 +153,7 @@ public enum FocusCycleEscape: Equatable, Sendable {
         if case .recording = voiceInputState { return .cancelRecording }
         switch current {
         case .voiceButton: return .leaveVoiceButton
-        case .voiceClipAction: return .leaveVoiceClipAction
+        case .voiceClipAction, .voiceClipDisclosure: return .leaveVoiceClipAction
         case .activityTrace: return .leaveActivityTrace
         case .subagentTree: return .leaveSubagentTree
         default: return nil

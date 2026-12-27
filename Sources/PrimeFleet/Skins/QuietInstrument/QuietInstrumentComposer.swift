@@ -739,6 +739,10 @@ private struct QuietUnsentVoiceClipsBar: View {
     let entry: SidebarEntry
     let clips: [VoiceClipItem]
     @State private var isExpanded = false
+    /// Per-mount identity for the disclosure registration (issue #311), so
+    /// an outgoing bar's `.onDisappear` never wipes an incoming bar's
+    /// registration (the activity-trace owner pattern).
+    @State private var mountID = UUID()
 
     private static let rowHeight: CGFloat = 34
     private var viewModel: FleetViewModel { context.viewModel }
@@ -792,11 +796,38 @@ private struct QuietUnsentVoiceClipsBar: View {
         )
         .padding(.bottom, 6)
         .preference(key: VoiceClipActionFocusPreference.self, value: .init(discards: discardActions))
+        .onAppear { registerDisclosure() }
         .onChange(of: clips.count) { _, total in
             if total <= UnsentVoiceClipsPresentation.collapsedLimit {
                 isExpanded = false
             }
+            registerDisclosure()
         }
+        .onDisappear {
+            context.focusState.unregisterVoiceClipDisclosure(owner: mountID)
+        }
+    }
+
+    /// Registers the Show-all disclosure with the window focus state
+    /// (issue #311): a Tab-cycle stop only while the batch is larger than
+    /// the collapsed limit, activated by the same toggle the click uses.
+    /// The captured `@State` storage is reference-backed, so the escaping
+    /// closure keeps writing this mount's `isExpanded`.
+    private func registerDisclosure() {
+        context.focusState.registerVoiceClipDisclosure(
+            owner: mountID,
+            available: clips.count > UnsentVoiceClipsPresentation.collapsedLimit
+        ) {
+            toggleExpanded()
+        }
+    }
+
+    /// One toggle for the click handler and keyboard activation (issue #311);
+    /// the rebirth guard matches the click rule (the key monitor is already
+    /// inert while the rebirth sheet blocks the main window).
+    private func toggleExpanded() {
+        guard !context.rebirthDialog.blocksMainWindow else { return }
+        isExpanded.toggle()
     }
 
     private func header(_ presentation: UnsentVoiceClipsPresentation) -> some View {
@@ -814,13 +845,17 @@ private struct QuietUnsentVoiceClipsBar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let title = presentation.disclosureTitle {
                 Button(title) {
-                    guard !context.rebirthDialog.blocksMainWindow else { return }
-                    isExpanded.toggle()
+                    toggleExpanded()
                 }
                 .buttonStyle(.borderless)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(QuietInstrumentPalette.accent)
                 .fixedSize()
+                .overlay {
+                    if context.focusState.isVoiceClipDisclosureFocused {
+                        VoiceClipActionFocusRing()
+                    }
+                }
             }
             Button {
                 guard !context.rebirthDialog.blocksMainWindow else { return }

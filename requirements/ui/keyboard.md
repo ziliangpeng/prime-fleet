@@ -11,7 +11,7 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 ## 1. Purpose and boundaries
 
 - Owns: global shortcut registry, menu items bound to global shortcuts, list-scoped shortcut rule, exact-match key monitoring for `Cmd+N` / `Cmd+Shift+N`, `F` / `Cmd+F`, and `Cmd+Shift+E`, window-wide `Tab` / `Shift+Tab` focus cycle, and `Esc` precedence order.
-- Does not own: component-local keys active only inside a focused control — quick search `Up`/`Down`/`Return`/`Tab` → [Quick search](sidebar/quick-search.md); composer Return/Shift+Return/Option+Return/Control+Return/Command+Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop and clip action activation → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
+- Does not own: component-local keys active only inside a focused control — quick search `Up`/`Down`/`Return`/`Tab` → [Quick search](sidebar/quick-search.md); composer Return/Shift+Return/Option+Return/Control+Return/Command+Return → [Composer](composer.md); popover `↑`/`↓`/`Tab`/`Enter`/`Esc` → [Popovers](composer/popovers.md); focused Mic/Stop, clip action, and unsent-clips disclosure activation → [Voice](voice.md); trace `Space`/`Return` → [Activity trace](conversation/activity-trace.md); tree `Up`/`Down`/`Return` → [Subagent tree](inspector/subagent-tree.md).
 
 ## 2. Model
 
@@ -59,14 +59,15 @@ reverses. Caps Lock does not change either direction.
 1. Composer
 2. Voice button
 3. OK quick reply button (when shown and enabled; see below)
-4. Enabled voice clip actions ([Voice](voice.md)): Discard in unsent row order, then Undo in the mounted transcript's order
-5. Visible activity trace controls (when the transcript has activity groups: steps through each group header and each open group's expandable rows before exiting)
-6. Subagent tree (when visible with subagents)
-7. Sidebar (skipped when hidden)
+4. Unsent-clips **Show all N / Show less** disclosure (when the bar shows more than three unsent clips; see [Voice](voice.md))
+5. Enabled voice clip actions ([Voice](voice.md)): Discard in unsent row order, then Undo in the mounted transcript's order
+6. Visible activity trace controls (when the transcript has activity groups: steps through each group header and each open group's expandable rows before exiting)
+7. Subagent tree (when visible with subagents)
+8. Sidebar (skipped when hidden)
 
 Only present targets participate. The OK quick reply button participates only while it is shown and enabled ([Composer](composer.md)): a root session is selected, no recording is running, inline Side Question mode is off, and the target is not waking or sending. Otherwise the stop is skipped in both directions and the remaining order is unchanged. There is no Tab trap. Moving focus onto the OK button never sends anything; it activates only on click (or a native button press when Full Keyboard Access is on). Slash and mention popovers keep their own `Tab` completion behavior ([Popovers](composer/popovers.md)).
 
-Focusing a voice clip action reveals its row and does not activate it. The cycle skips disabled and collapsed rows and never expands the transcript window. If a focused action disappears or becomes disabled, an activation key does nothing; the next `Tab` or `Shift+Tab` re-enters at the first or last available stop, respectively.
+Focusing a voice clip action reveals its row and does not activate it. Focusing the unsent-clips disclosure does not toggle it; `Space` / `Return` (keypad `Enter`) on the focused disclosure expands or collapses the bar list ([Voice](voice.md)). The cycle skips disabled and collapsed rows and never expands the transcript window. If a focused action or the focused disclosure disappears or becomes disabled, an activation key does nothing; the next `Tab` or `Shift+Tab` re-enters at the first or last available stop, respectively.
 
 ## 3. States and transitions
 
@@ -81,7 +82,7 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 | 3 | Slash or bot-mention popover is open | Closes popover (keeping typed text; mention dismisses for current token without unfocusing composer) |
 | 4 | Voice recording is active | Cancels and discards recording without transcribing, from anywhere in the main window |
 | 5 | Inline Side Question (BTW) mode is active | Exits Side Question mode |
-| 6 | Voice clip action has keyboard focus | Leaves the action and returns to the sidebar when visible, or the composer otherwise |
+| 6 | Voice clip action or the unsent-clips disclosure has keyboard focus | Leaves the action and returns to the sidebar when visible, or the composer otherwise |
 | 7 | Activity trace control has keyboard focus | Leaves trace focus without altering composer, voice, subagent tree, or sidebar shortcuts |
 | 8 | Subagent tree has keyboard focus | Leaves tree focus without closing the inspector panel |
 | 9 | Composer has focus (popovers closed) | Unfocuses composer and returns focus to the sidebar when visible, so arrow keys navigate the list again |
