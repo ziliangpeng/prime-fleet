@@ -53,23 +53,34 @@ public enum BotLinkFocusTargets {
                 linkable: true,
                 sourceGuards: message.botLinkGuards
             )
-            var occurrences: [InlineLocation: [String: Int]] = [:]
-            for mention in index.mentions {
-                var counters = occurrences[mention.location] ?? [:]
-                let occurrence = counters[mention.name, default: 0]
-                counters[mention.name] = occurrence + 1
-                occurrences[mention.location] = counters
-                targets.append(
-                    BotLinkFocusID(
-                        messageID: message.id,
-                        location: mention.location,
-                        name: mention.name,
-                        occurrence: occurrence
-                    )
-                )
-            }
+            targets.append(contentsOf: index.linkIDs(messageID: message.id))
         }
         return targets
+    }
+}
+
+public extension MarkdownMentionIndex {
+    /// The ordered per-slot link IDs for one message (issue #414): one
+    /// `BotLinkFocusID` per mention, in `mentions` order (transcript order),
+    /// with the occurrence counted per inline slot and name so two mentions
+    /// of the same bot in one slot stay distinct and a roster change never
+    /// shifts a surviving link's ID. Both the Tab cycle's stop list
+    /// (`BotLinkFocusTargets`) and the view's scroll anchors derive their
+    /// IDs from here; the result stays parallel to `mentions`.
+    func linkIDs(messageID: String) -> [BotLinkFocusID] {
+        var occurrences: [InlineLocation: [String: Int]] = [:]
+        return mentions.map { mention in
+            var counters = occurrences[mention.location] ?? [:]
+            let occurrence = counters[mention.name, default: 0]
+            counters[mention.name] = occurrence + 1
+            occurrences[mention.location] = counters
+            return BotLinkFocusID(
+                messageID: messageID,
+                location: mention.location,
+                name: mention.name,
+                occurrence: occurrence
+            )
+        }
     }
 }
 

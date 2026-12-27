@@ -126,10 +126,12 @@ private struct InlineSlotText: View {
     }
 
     /// Pair each mention's character range with the same ID used by the
-    /// focus cycle. The index lists each slot's mentions in text order, so
-    /// one scan can convert their scalar offsets to character boundaries.
+    /// focus cycle. The IDs come from the shared derivation
+    /// (`MarkdownMentionIndex.linkIDs`), one per index mention in order, so
+    /// pairing by position keeps the anchors on the identities the Tab
+    /// cycle steps through; one scan converts the slot's scalar offsets to
+    /// character boundaries.
     private func mentionRanges(in value: AttributedString) -> [MentionRange] {
-        var counters: [String: Int] = [:]
         var offset = 0
         var cursor = value.startIndex
         func advance(to target: Int) -> AttributedString.Index? {
@@ -139,13 +141,11 @@ private struct InlineSlotText: View {
             }
             return offset == target ? cursor : nil
         }
-        return index.mentions.compactMap { mention in
+        let ids = index.linkIDs(messageID: messageID)
+        return zip(index.mentions, ids).compactMap { mention, id in
             guard mention.location == location else { return nil }
-            let occurrence = counters[mention.name, default: 0]
-            counters[mention.name] = occurrence + 1
             guard let start = advance(to: mention.scalarRange.lowerBound),
                   let end = advance(to: mention.scalarRange.upperBound), start < end else { return nil }
-            let id = BotLinkFocusID(messageID: messageID, location: location, name: mention.name, occurrence: occurrence)
             return (id, start..<end)
         }
     }

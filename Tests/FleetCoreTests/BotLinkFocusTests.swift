@@ -139,3 +139,57 @@ private func link(_ messageID: String, _ path: [Int], _ slot: InlineLocation.Slo
     #expect(BotLinkReveal.target(for: first, liveLinks: [first]) == .link(first))
     #expect(BotLinkReveal.target(for: second, liveLinks: [first]) == .message("m1"))
 }
+
+@Test func viewSideAndFocusSideDeriveIdenticalLinkIDsAcrossSlotKinds() {
+    // Issue #414: the Tab cycle's stop IDs and the view's scroll-anchor IDs
+    // must come out of one shared derivation. Build a message exercising
+    // every inline slot kind — paragraph, heading, list items, table
+    // headers and cells, nested blockquote — including duplicate mentions
+    // of one bot in a slot, then compare the focus-target enumeration with
+    // the IDs derived the way the view derives them (from the built index).
+    let text = """
+    Para @bot-alpha and @bot-beta.
+
+    ## Heading @bot-beta
+
+    - item @bot-alpha
+    - item @bot-alpha twice: @bot-alpha
+
+    | Col @bot-beta | Col @bot-alpha |
+    |---|---|
+    | cell @bot-alpha | cell @bot-beta |
+
+    > quoted @bot-alpha
+    > > nested @bot-beta
+    """
+    let items: [ConversationItem] = [
+        .assistant(AssistantMessageItem(id: "m1", text: text, isFinal: true)),
+    ]
+    let focusSide = BotLinkFocusTargets.targets(in: items, roster: roster)
+
+    // The view-side path: build the mention index exactly as the renderer
+    // does for that message, then derive the IDs from the index.
+    let message = AssistantMessageItem(id: "m1", text: text, isFinal: true)
+    let index = MarkdownMentionIndex.build(
+        blocks: message.blocks,
+        roster: roster,
+        linkable: true,
+        sourceGuards: message.botLinkGuards
+    )
+    let viewSide = index.linkIDs(messageID: "m1")
+
+    #expect(focusSide == viewSide)
+    #expect(!focusSide.isEmpty)
+    // Every slot kind contributed, and duplicates in one slot stay distinct.
+    let slots = Set(focusSide.map(\.location))
+    #expect(slots.contains { if case .text = $0.slot { return true } else { return false } })
+    #expect(slots.contains { if case .heading = $0.slot { return true } else { return false } })
+    #expect(slots.contains { if case .item = $0.slot { return true } else { return false } })
+    #expect(slots.contains { if case .header = $0.slot { return true } else { return false } })
+    #expect(slots.contains { if case .cell = $0.slot { return true } else { return false } })
+    // Blockquote slots live under the quote's block path (nested quotes go
+    // deeper), so some locations carry a multi-element path.
+    #expect(slots.contains { $0.path.count > 1 })
+    let duplicateSlot = focusSide.filter { $0.name == "bot-alpha" && $0.location.slot == .item(1) }
+    #expect(duplicateSlot.map(\.occurrence) == [0, 1])
+}
