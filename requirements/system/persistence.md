@@ -87,8 +87,8 @@ after a roster rename. It is used only while there is no [staff roster](staff-ro
 | File state on load | Behaviour |
 |---|---|
 | Missing `state.json` | Load empty default state without making a backup or showing an error. |
-| `state.json` is readable but corrupt: it has a version below 1, or cannot be decoded as app state and is not recognized as a newer schema | Back up the original bytes in a sibling file and load empty default state. Show a dismissible error once per app run. The error identifies the backup, or says the original is still in place if the backup failed. |
-| Opening or reading `state.json` fails for a reason other than absence, or its final path component is a symbolic link or another non-regular file | Load empty default state and use the same backup-failure alert. Do not treat these cases as a missing file. |
+| `state.json` is readable but corrupt: it has a version below 1, or cannot be decoded as app state and is not recognized as a newer schema | Back up the original bytes in a sibling file and load empty default state. Show a dismissible error once per distinct outcome per app run. The error identifies the backup, or says the original is still in place if the backup failed. |
+| Opening or reading `state.json` still fails after the [retry](#5-edge-cases-and-invariants) for a reason other than absence, or its final path component is a symbolic link or another non-regular file | Load empty default state and use the same backup-failure alert. Do not treat these cases as a missing file. |
 | Version 1 (flat top-level `pinned`, `lastSentAt`, `lastSeenAt`, `selected`) | Read into the `bots` list without losing data and use the [tab default](#tab-object) for its lock mode; the usual first save rewrites in the unified version 2 object form. |
 | Version 2 with missing optional fields | Apply safe defaults. Older version 2 files, including files without `longRunning` or `cron`, keep their existing state and use the [tab default](#tab-object) wherever the lock key is absent. No migration write is needed just to add the lock mode. |
 
@@ -112,14 +112,15 @@ Earlier schemas are not covered even if they also use version 2. A Bots/Sessions
 - All writes to `state.json` are atomic.
 - Activity-only changes to the displayed order add no state-file writes; existing writes for other state are unchanged.
 - A save may replace corrupt state only after making a recovery backup or verifying an existing
-  copy. A read or backup failure blocks the save without changing the original. After a failed
-  read, the store requires a backup before saving over that path even if the file becomes readable
-  and valid, because the app may have loaded defaults. A successful read alone does not clear
-  this requirement; verified absence or successful recovery does. If recovery reveals a newer
-  version, move it to its versioned backup. An existing same-version backup is reused as the
-  verified copy if it is a regular file with the live file's exact bytes and access settings;
-  otherwise it is stale and is replaced when it can be removed, because the live file is the
-  newest. An ordinary newer-version save also moves the file aside, always replacing a
+  copy. A read or backup failure blocks the save without changing the original. A failed open or
+  read, on load or save, is retried once immediately; only a second failure counts as a failed read.
+  After a failed read, the store requires a backup before saving over that path even if the file
+  becomes readable and valid, because the app may have loaded defaults. A successful read alone
+  does not clear this requirement; verified absence or successful recovery does. If recovery
+  reveals a newer version, move it to its versioned backup. An existing same-version backup is
+  reused as the verified copy if it is a regular file with the live file's exact bytes and access
+  settings; otherwise it is stale and is replaced when it can be removed, because the live file
+  is the newest. An ordinary newer-version save also moves the file aside, always replacing a
   same-version backup when it can be removed. A failed move blocks the save on both paths
   and reports the same backup failure.
 - A recovery copy keeps the source file's mode, owner, group, and extended ACL. During backup,
