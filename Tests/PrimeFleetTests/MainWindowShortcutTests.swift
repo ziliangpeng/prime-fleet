@@ -60,6 +60,17 @@ import Testing
         )
         #expect(!gate.isAppDialogBlocking)
 
+        // Fake only the window state; the app-dialog blocker comes from the
+        // staged confirmation. Rebirth's native Return and Escape controls
+        // are exercised separately by RebirthDialogTests.sheetKeysCancelWithoutSending.
+        let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: QuickSearchFlow()) { _ in }
+        let initialSidebarVisibility = viewModel.isSidebarVisible
+        func tryToggleSidebar() {
+            var state = Self.unblocked
+            state.isAppDialogBlocking = gate.isAppDialogBlocking
+            menu.perform(.toggleSidebar, state: state)
+        }
+
         switch confirmation {
         case .rebirth:
             dialog.present(for: viewModel)
@@ -67,12 +78,16 @@ import Testing
             #expect(gate.isAppDialogBlocking)
             dialog.isPresented = false
             #expect(gate.isAppDialogBlocking) // The native dismissal is not yet complete.
+            tryToggleSidebar()
+            #expect(viewModel.isSidebarVisible == initialSidebarVisibility)
             dialog.dismiss(on: viewModel)
         case .retire:
             let selected = try #require(viewModel.selectedEntry)
             viewModel.requestRetireBot(selected.key)
             try #require(viewModel.pendingRetireBot != nil)
             #expect(gate.isAppDialogBlocking)
+            tryToggleSidebar()
+            #expect(viewModel.isSidebarVisible == initialSidebarVisibility)
             viewModel.cancelRetireBot()
         case .modelSwitch:
             await viewModel.loadContextStats()
@@ -84,10 +99,85 @@ import Testing
             await viewModel.switchModel(to: model)
             try #require(viewModel.pendingModelSwitch != nil)
             #expect(gate.isAppDialogBlocking)
+            tryToggleSidebar()
+            #expect(viewModel.isSidebarVisible == initialSidebarVisibility)
             viewModel.cancelModelSwitch()
         }
         #expect(!gate.isAppDialogBlocking)
+        tryToggleSidebar()
+        #expect(viewModel.isSidebarVisible != initialSidebarVisibility)
         #expect(fixture.demo.server.recordedSends().isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) @MainActor
+    func viewAndSidebarMenuActionsRunOnlyWithAnUnblockedMainWindow() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pf-menu-actions-\(UUID())")
+        let sessions = DemoFixtures.defaultSessions() + (1...9).map {
+            DemoSession(activeSessionId: "fake-slot-\($0)", sessionName: "Fake Slot \($0)")
+        }
+        let demo = try DemoEnvironment(agentDirectory: root, stateURL: root.appendingPathComponent("state.json"),
+                                       sessions: sessions, enablePeriodicDemoEvents: false, includeRebirthFixture: true)
+        let viewModel = demo.makeViewModel()
+        defer {
+            viewModel.stop()
+            demo.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+        try #require(await viewModel.refreshNow().failure == nil)
+        let newSession = NewSessionFlow()
+        let quickSearch = QuickSearchFlow()
+        let gate = MainWindowShortcutGate(viewModel: viewModel, newSessionFlow: newSession,
+                                          rebirthDialog: RebirthDialog(), stateRecoveryAlert: StateRecoveryAlert())
+        var quickCreates = 0
+        let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: quickSearch) { _ in quickCreates += 1 }
+
+        func check<Value: Equatable>(
+            _ command: MainWindowMenuActions.Command, changesTo expected: Value, _ value: () -> Value,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) {
+            let before = value()
+            #expect(before != expected, "The unblocked action must make an observable change", sourceLocation: sourceLocation)
+            for blocker in Blocker.allCases {
+                menu.perform(command, state: blocker.state)
+                #expect(value() == before, "Blocked by \(blocker)", sourceLocation: sourceLocation)
+            }
+            menu.perform(command, state: Self.unblocked)
+            #expect(value() == expected, sourceLocation: sourceLocation)
+        }
+
+        viewModel.setVisibleList(.sessions)
+        for list in [SidebarListKind.bots, .sessions, .longRunning, .cron] {
+            check(.showList(list), changesTo: list) { viewModel.visibleList }
+        }
+        check(.switchListBackward, changesTo: .longRunning) { viewModel.visibleList }
+        check(.findBotOrSession, changesTo: 1) { quickSearch.openRequestCount }
+        check(.quickCreateSession, changesTo: 1) { quickCreates }
+        check(.presentNewSessionOptions, changesTo: true) { newSession.isPresented }
+        newSession.isPresented = false
+
+        viewModel.setVisibleList(.sessions)
+        for position in 1...9 {
+            let entry = try #require(viewModel.entry(atSidebarIndex: position - 1))
+            viewModel.select(nil)
+            check(.selectSidebarSlot(position), changesTo: entry.key) { viewModel.selectedKey }
+        }
+        try #require(viewModel.canPinSelectedEntry)
+        let wasPinned = viewModel.isSelectedEntryPinned
+        check(.togglePin, changesTo: !wasPinned) { viewModel.isSelectedEntryPinned }
+        check(.togglePin, changesTo: wasPinned) { viewModel.isSelectedEntryPinned }
+
+        viewModel.setVisibleList(.bots)
+        viewModel.select("bot-alpha")
+        let wasVisible = viewModel.isSidebarVisible
+        check(.toggleSidebar, changesTo: !wasVisible) { viewModel.isSidebarVisible }
+        check(.toggleSideQuestion, changesTo: true) { viewModel.isSideQuestionModeActive }
+        viewModel.exitSideQuestionMode()
+        let wasShowingSubagents = viewModel.isSubagentPanelVisible
+        check(.toggleSubagentPanel, changesTo: !wasShowingSubagents) { viewModel.isSubagentPanelVisible }
+        let rootNode = try #require(viewModel.selectedSubagentTree)
+        let child = try #require(rootNode.childNodes.first)
+        viewModel.selectSubagentNode(child.id)
+        check(.goToParentSubagent, changesTo: rootNode.id) { viewModel.selectedSubagentNode?.id }
     }
 
     @Test(arguments: Blocker.allCases) @MainActor
