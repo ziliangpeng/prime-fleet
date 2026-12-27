@@ -428,7 +428,11 @@ struct QuietInstrumentTranscriptView: View {
     @FocusState private var focusedTraceControl: ActivityTraceControlID?
     /// Ownership token so an outgoing transcript's `.onDisappear` never clears
     /// an incoming root/child transcript's focus registration (issue #242).
+    /// Also owns the bot-link registration (issue #302): same view lifetime.
     @State private var traceOwnerID = UUID()
+    /// The sidebar's current roster (issue #302): mentions become Tab stops
+    /// only while their bot is in the sidebar, exactly like rendered links.
+    @Environment(\.botLinkRoster) private var botLinkRoster
     /// Tail snapshot of the previously observed revision (issue #71).
     @State private var previousTailItem: ConversationItem?
     @State private var previousItemCount = 0
@@ -504,6 +508,7 @@ struct QuietInstrumentTranscriptView: View {
                                 onRetryVoiceClip: onRetryVoiceClip,
                                 onUndoDiscardVoiceClip: onUndoDiscardVoiceClip,
                                 focusedVoiceClipAction: focusState?.focusedVoiceClipAction,
+                                focusedBotLink: focusState?.focusedBotLink,
                                 onOpenSpawnLine: onOpenSpawnLine,
                                 bubbleMaxWidth: bubbleMaxWidth,
                                 traceDisclosure: $traceDisclosure,
@@ -611,6 +616,17 @@ struct QuietInstrumentTranscriptView: View {
                 .onChange(of: traceDisclosure) { _, _ in
                     syncTraceFocusState()
                 }
+                .onChange(of: botLinkRoster) { _, _ in
+                    registerBotLinks()
+                }
+                .onChange(of: focusState?.focusedBotLink) { _, link in
+                    // A deliberate keyboard focus move reveals the link's
+                    // message without fighting bottom-follow or expanding
+                    // the transcript's render window (issue #302).
+                    if let link {
+                        scrollToKeyboardControl(link.messageID, proxy: proxy)
+                    }
+                }
                 .preference(key: VoiceClipActionFocusPreference.self, value: .init(undos: undoActions))
                 .onChange(of: focusState?.focusedVoiceClipAction) { _, action in
                     if let action, undoActions.contains(action) {
@@ -691,10 +707,23 @@ struct QuietInstrumentTranscriptView: View {
         ) { control in
             activateTraceControl(control)
         }
+        registerBotLinks()
+    }
+
+    /// Registers the transcript's ordered bot links as Tab-cycle stops
+    /// (issue #302), derived from the same mention data the renderer builds.
+    private func registerBotLinks() {
+        guard let focusState else { return }
+        focusState.registerBotLinks(
+            ownerID: traceOwnerID,
+            sessionID: sessionId,
+            links: BotLinkFocusTargets.targets(in: windowedItems, roster: botLinkRoster)
+        )
     }
 
     private func clearTraceFocusState() {
         focusState?.unregisterActivityTrace(ownerID: traceOwnerID)
+        focusState?.unregisterBotLinks(ownerID: traceOwnerID)
     }
 
     private func activateTraceControl(_ control: ActivityTraceControlID) {
@@ -815,6 +844,9 @@ private struct QuietTranscriptRow: View {
     var onRetryVoiceClip: (VoiceClipItem) -> Void
     let onUndoDiscardVoiceClip: ((VoiceClipItem) -> Void)?
     let focusedVoiceClipAction: VoiceClipAction?
+    /// The keyboard-focused bot link in the active transcript (issue #302);
+    /// `nil` in standalone fixtures and when no link owns the Tab cycle.
+    var focusedBotLink: BotLinkFocusID? = nil
     let onOpenSpawnLine: (SpawnLineItem) -> Void
     let bubbleMaxWidth: CGFloat
     @Binding var traceDisclosure: ActivityTraceDisclosureState
@@ -842,6 +874,7 @@ private struct QuietTranscriptRow: View {
                 blocks: message.blocks,
                 linkable: message.isFinal && !message.isElided,
                 sourceGuards: message.botLinkGuards,
+                focusedBotLink: focusedBotLink.flatMap { $0.messageID == message.id ? $0 : nil },
                 proseMaxWidth: 760,
                 baseDirectory: transcriptWorkingDirectory
             )

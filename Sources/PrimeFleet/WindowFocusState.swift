@@ -12,6 +12,16 @@ struct ActivityTraceFocus: Equatable {
     let control: ActivityTraceControlID
 }
 
+/// Owner- and session-scoped keyboard focus on one bot link in the active
+/// transcript (issue #302), mirroring `ActivityTraceFocus`: a root/child
+/// swap or session change never inherits stale focus even when message IDs
+/// coincide.
+struct BotLinkFocus: Equatable {
+    let ownerID: UUID
+    let sessionID: String
+    let id: BotLinkFocusID
+}
+
 /// Reference-backed, observable keyboard-focus state for the main window
 /// (issue #123). The `NSEvent` local monitor for the Tab/Space/Return cycle
 /// cannot read the mic-button focus from a captured `FocusState.Binding`:
@@ -206,5 +216,75 @@ final class WindowFocusState {
         activityTraceControls = []
         activateActivityTraceControl = nil
         clearActivityTraceFocus()
+    }
+
+    // MARK: - Bot links (issue #302)
+
+    /// Ordered list of keyboard-focusable bot links in the active
+    /// transcript, kept live by `QuietInstrumentTranscriptView`.
+    private(set) var botLinks: [BotLinkFocusID] = []
+
+    /// Owner- and session-scoped link focus state (issue #302).
+    private(set) var activeBotLinkFocus: BotLinkFocus? = nil
+    private(set) var botLinkOwnerID: UUID? = nil
+    private(set) var botLinkSessionID: String? = nil
+
+    /// The currently focused bot link, only while it belongs to the active
+    /// transcript owner and session. List membership is deliberately NOT
+    /// required: a focused link that disappeared (roster or transcript
+    /// change) keeps owning Return as a no-op until the next Tab or
+    /// Shift+Tab re-enters the cycle — the same rule as clip actions.
+    var focusedBotLink: BotLinkFocusID? {
+        guard let focus = activeBotLinkFocus,
+              focus.ownerID == botLinkOwnerID,
+              focus.sessionID == botLinkSessionID
+        else { return nil }
+        return focus.id
+    }
+
+    /// Transfers keyboard focus to one bot link in the active transcript.
+    /// Clears link focus if no transcript view is registered.
+    func focusBotLink(_ id: BotLinkFocusID) {
+        guard let ownerID = botLinkOwnerID, let sessionID = botLinkSessionID else {
+            clearBotLinkFocus()
+            return
+        }
+        clearVoiceButtonFocus()
+        activeBotLinkFocus = BotLinkFocus(ownerID: ownerID, sessionID: sessionID, id: id)
+        appFocus = .botLink(id)
+    }
+
+    /// Atomically clears bot-link focus and any `.botLink` `appFocus`
+    /// ownership in one operation.
+    func clearBotLinkFocus() {
+        activeBotLinkFocus = nil
+        if case .botLink = appFocus {
+            appFocus = nil
+        }
+    }
+
+    /// Registers the active transcript view's ordered bot links. Any owner
+    /// change (root/child swap) or session switch clears old link focus
+    /// even when message IDs coincide. A link list change alone keeps the
+    /// current focus (a stale link stays a swallowed no-op, issue #302).
+    func registerBotLinks(ownerID: UUID, sessionID: String, links: [BotLinkFocusID]) {
+        let ownerOrSessionChanged = botLinkOwnerID != ownerID || botLinkSessionID != sessionID
+        botLinkOwnerID = ownerID
+        botLinkSessionID = sessionID
+        botLinks = links
+        if ownerOrSessionChanged {
+            clearBotLinkFocus()
+        }
+    }
+
+    /// Unregisters the transcript view's links only if it is still the
+    /// active owner, so an outgoing view's `.onDisappear` never wipes an
+    /// incoming view's registration.
+    func unregisterBotLinks(ownerID: UUID) {
+        guard botLinkOwnerID == ownerID else { return }
+        botLinkOwnerID = nil
+        botLinkSessionID = nil
+        botLinks = []
+        clearBotLinkFocus()
     }
 }

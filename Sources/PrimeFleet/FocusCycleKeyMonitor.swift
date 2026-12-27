@@ -109,7 +109,8 @@ final class FocusCycleKeyMonitor {
         cancelVoiceRecordingIfActive: () -> Bool,
         exitSideQuestionIfActive: () -> Bool,
         canActivateVoiceClipAction: (VoiceClipAction) -> Bool,
-        activateVoiceClipAction: (VoiceClipAction) -> Void
+        activateVoiceClipAction: (VoiceClipAction) -> Void,
+        activateBotLink: (String) -> Void
     ) -> Bool {
         // Quick search owns Tab, Esc, Up, Down, and Return while open.
         guard windowState.allowsShortcuts, !focusState.isQuickSearchOpen else { return false }
@@ -136,6 +137,7 @@ final class FocusCycleKeyMonitor {
             focusState.clearActivityTraceFocus()
             focusState.clearVoiceClipActionFocus()
             focusState.clearVoiceClipDisclosureFocus()
+            focusState.clearBotLinkFocus()
         } else if isOtherActiveTextResponder {
             // Another editable field (subagent filter, BTW draft, etc.) or an
             // active transcript text selection owns focus: clear stale
@@ -145,16 +147,22 @@ final class FocusCycleKeyMonitor {
             focusState.clearActivityTraceFocus()
             focusState.clearVoiceClipActionFocus()
             focusState.clearVoiceClipDisclosureFocus()
+            focusState.clearBotLinkFocus()
             current = focusState.appFocus
         } else if focusState.isVoiceButtonFocused {
             current = .voiceButton
         } else if focusState.focusedActivityTraceControl != nil {
             current = .activityTrace
+        } else if let botLink = focusState.focusedBotLink {
+            current = .botLink(botLink)
         } else {
             // If `appFocus` still holds a transient stop without its active
             // owner, clear it atomically so later keys never see a stale stop.
             if focusState.appFocus == .activityTrace {
                 focusState.clearActivityTraceFocus()
+            }
+            if case .botLink = focusState.appFocus, focusState.focusedBotLink == nil {
+                focusState.clearBotLinkFocus()
             }
             if focusState.appFocus == .voiceButton {
                 focusState.clearVoiceButtonFocus()
@@ -191,6 +199,7 @@ final class FocusCycleKeyMonitor {
                 focusState.clearActivityTraceFocus()
                 focusState.clearVoiceClipActionFocus()
                 focusState.clearVoiceClipDisclosureFocus()
+                focusState.clearBotLinkFocus()
                 guard composerTextView != nil else { return false }
                 if tab == .plain {
                     window.selectNextKeyView(nil)
@@ -207,6 +216,7 @@ final class FocusCycleKeyMonitor {
             let quickReply = composer && hasQuickReply()
             let voiceClipDisclosure = composer && focusState.isVoiceClipDisclosureAvailable
             let voiceClipActions = composer ? focusState.voiceClipActions.filter(canActivateVoiceClipAction) : []
+            let botLinks = focusState.botLinks
             let isForward = tab == .plain
 
             // While focus is inside the transcript's activity trace, Tab /
@@ -232,7 +242,8 @@ final class FocusCycleKeyMonitor {
                     hasActivityTrace: activityTrace,
                     hasQuickReply: quickReply,
                     hasVoiceClipDisclosure: voiceClipDisclosure,
-                    voiceClipActions: voiceClipActions
+                    voiceClipActions: voiceClipActions,
+                    botLinks: botLinks
                 )
                 : AppFocusCycle.previous(
                     from: current,
@@ -242,7 +253,8 @@ final class FocusCycleKeyMonitor {
                     hasActivityTrace: activityTrace,
                     hasQuickReply: quickReply,
                     hasVoiceClipDisclosure: voiceClipDisclosure,
-                    voiceClipActions: voiceClipActions
+                    voiceClipActions: voiceClipActions,
+                    botLinks: botLinks
                 )
             guard let target else { return false }
             if target == .activityTrace,
@@ -255,6 +267,13 @@ final class FocusCycleKeyMonitor {
                 focusState.focusActivityTrace(entryControl)
             } else {
                 focusState.clearActivityTraceFocus()
+            }
+            // Entering a bot link stop transfers focus to that link's live
+            // owner; any other target clears link focus (issue #302).
+            if case let .botLink(linkID) = target {
+                focusState.focusBotLink(linkID)
+            } else {
+                focusState.clearBotLinkFocus()
             }
             moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
             // Swallow the event so AppKit neither inserts a tab nor runs
@@ -291,6 +310,17 @@ final class FocusCycleKeyMonitor {
                 if exitSideQuestionIfActive() { return true }
                 focusState.clearActivityTraceFocus()
                 if let target: AppFocusTarget = hasSidebar() ? .sidebar : (hasComposer() ? .composer : nil) {
+                    moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
+                } else {
+                    focusState.clearVoiceButtonFocus()
+                    window.makeFirstResponder(nil)
+                    setAppFocus(nil)
+                }
+                return true
+            case .leaveBotLink:
+                if exitSideQuestionIfActive() { return true }
+                focusState.clearBotLinkFocus()
+                if let target: AppFocusTarget = hasComposer() ? .composer : (hasSidebar() ? .sidebar : nil) {
                     moveFocus(to: target, in: window, focusState: focusState, setAppFocus: setAppFocus)
                 } else {
                     focusState.clearVoiceButtonFocus()
@@ -341,6 +371,20 @@ final class FocusCycleKeyMonitor {
             }
             return true
         }
+        // Return (36) or keypad Enter (76) on a focused bot link: open the
+        // named bot with the same VM selection operation as a click
+        // (issue #302). Space (49) is not bound for links. Swallowed even
+        // when the focused link disappeared before SwiftUI reconciled the
+        // transcript, so the key never falls through to the composer — the
+        // same rule as clip actions.
+        if focusMode == .custom, let link = focusState.focusedBotLink,
+           keyCode == 36 || keyCode == 76
+        {
+            if flags.isEmpty, !hasMarkedText, focusState.botLinks.contains(link) {
+                activateBotLink(link.name)
+            }
+            return true
+        }
         guard flags.isEmpty else { return false }
         // Space (49) or Return (36) on the mic button: start a recording, or
         // stop the running one, transcribe, and auto-send. Swallowed so AppKit
@@ -378,12 +422,18 @@ final class FocusCycleKeyMonitor {
         setAppFocus: (AppFocusTarget?) -> Void
     ) {
         focusState.isVoiceButtonFocused = target == .voiceButton
+        if case .botLink = target {
+            // The live focus state owns the link stop; `focusBotLink` already
+            // set it, and the AppKit editor must not keep activation keys.
+        } else {
+            focusState.clearBotLinkFocus()
+        }
         if target != .activityTrace {
             focusState.clearActivityTraceFocus()
             focusState.appFocus = target
         }
         switch target {
-        case .activityTrace, .voiceClipAction, .voiceClipDisclosure:
+        case .activityTrace, .botLink, .voiceClipAction, .voiceClipDisclosure:
             // The live state owns these controls; clear the prior AppKit
             // editor so clip and disclosure activation can never fall
             // through to Send.
@@ -411,7 +461,8 @@ final class FocusCycleKeyMonitor {
         cancelVoiceRecordingIfActive: @escaping () -> Bool,
         exitSideQuestionIfActive: @escaping () -> Bool = { false },
         canActivateVoiceClipAction: @escaping (VoiceClipAction) -> Bool,
-        activateVoiceClipAction: @escaping (VoiceClipAction) -> Void
+        activateVoiceClipAction: @escaping (VoiceClipAction) -> Void,
+        activateBotLink: @escaping (String) -> Void
     ) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             // `NSEvent` is not Sendable: extract values before entering the main actor.
@@ -441,7 +492,8 @@ final class FocusCycleKeyMonitor {
                     cancelVoiceRecordingIfActive: cancelVoiceRecordingIfActive,
                     exitSideQuestionIfActive: exitSideQuestionIfActive,
                     canActivateVoiceClipAction: canActivateVoiceClipAction,
-                    activateVoiceClipAction: activateVoiceClipAction
+                    activateVoiceClipAction: activateVoiceClipAction,
+                    activateBotLink: activateBotLink
                 )
             }
             return swallow ? nil : event
@@ -460,6 +512,9 @@ final class FocusCycleKeyMonitor {
                     focusState.clearVoiceClipDisclosureFocus()
                     if focusState.activeTraceFocus != nil {
                         focusState.clearActivityTraceFocus()
+                    }
+                    if focusState.activeBotLinkFocus != nil {
+                        focusState.clearBotLinkFocus()
                     }
                     if focusState.isVoiceButtonFocused || focusState.appFocus == .voiceButton {
                         focusState.clearVoiceButtonFocus()
@@ -482,6 +537,7 @@ final class FocusCycleKeyMonitor {
                     focusState.clearActivityTraceFocus()
                     focusState.clearVoiceClipActionFocus()
                     focusState.clearVoiceClipDisclosureFocus()
+                    focusState.clearBotLinkFocus()
                 }
             }
         }

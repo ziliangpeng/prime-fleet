@@ -135,9 +135,13 @@ struct MainWindowView: View {
                 if newValue != .activityTrace {
                     focusState.clearActivityTraceFocus()
                 }
+                if case .botLink = newValue {} else {
+                    focusState.clearBotLinkFocus()
+                }
                 focusState.appFocus = newValue
             } else if !focusState.isVoiceButtonFocused && focusState.focusedActivityTraceControl == nil
                         && focusState.focusedVoiceClipAction == nil
+                        && focusState.focusedBotLink == nil
                         && !focusState.isVoiceClipDisclosureFocused {
                 // The disclosure stop lives on the focus state like a clip
                 // action (issue #311): moving onto it drops the `@FocusState`
@@ -293,6 +297,11 @@ struct MainWindowView: View {
                 case let .discard(id): viewModel.discardVoiceClip(id)
                 case let .undoDiscard(id): viewModel.restoreDiscardedVoiceClip(id)
                 }
+            },
+            activateBotLink: { name in
+                // Return on a focused bot link (issue #302): the same VM
+                // selection operation the click route uses.
+                _ = viewModel.openBotLink(named: name)
             }
         )
     }
@@ -381,6 +390,7 @@ struct MainWindowView: View {
         // lit while quick search is open or leak if confirmation lands on nil.
         focusState.clearVoiceButtonFocus()
         focusState.clearActivityTraceFocus()
+        focusState.clearBotLinkFocus()
         focusState.appFocus = nil
         appFocus = nil
         focusState.isQuickSearchOpen = true

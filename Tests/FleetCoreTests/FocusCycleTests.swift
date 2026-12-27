@@ -470,3 +470,137 @@ func escapeWhileIdleOnlyHandlesLeavingTheVoiceButton(current: AppFocusTarget?) {
         hasVoiceClipDisclosure: true
     ) == .clear)
 }
+
+// MARK: - Bot link stops in Tab cycle and Escape (issue #302)
+
+private func botLink(_ name: String) -> BotLinkFocusID {
+    BotLinkFocusID(
+        messageID: "fake-message",
+        location: InlineLocation([0], .text),
+        name: name,
+        occurrence: 0
+    )
+}
+
+@Test func botLinksSitBetweenActivityTraceAndSubagentTree() {
+    let alpha = botLink("bot-alpha")
+    let beta = botLink("bot-beta")
+    #expect(AppFocusCycle.next(
+        from: .activityTrace, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, botLinks: [alpha, beta]
+    ) == .botLink(alpha))
+    #expect(AppFocusCycle.next(
+        from: .botLink(alpha), hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, botLinks: [alpha, beta]
+    ) == .botLink(beta))
+    #expect(AppFocusCycle.next(
+        from: .botLink(beta), hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, botLinks: [alpha, beta]
+    ) == .subagentTree)
+    #expect(AppFocusCycle.previous(
+        from: .subagentTree, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, botLinks: [alpha, beta]
+    ) == .botLink(beta))
+    #expect(AppFocusCycle.previous(
+        from: .botLink(alpha), hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, botLinks: [alpha, beta]
+    ) == .activityTrace)
+}
+
+@Test func botLinkFamilyIsSkippedWhenEmpty() {
+    #expect(AppFocusCycle.next(
+        from: .activityTrace, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, botLinks: []
+    ) == .subagentTree)
+    #expect(AppFocusCycle.previous(
+        from: .subagentTree, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+        hasActivityTrace: true, botLinks: []
+    ) == .activityTrace)
+}
+
+@Test func botLinksWorkWithoutATraceOrComposer() {
+    let alpha = botLink("bot-alpha")
+    // A read-only child transcript: links between the trace-less transcript
+    // and the tree, and cycling without a composer still reaches them.
+    #expect(AppFocusCycle.next(
+        from: .sidebar, hasComposer: false, hasSidebar: true, hasSubagentTree: true,
+        botLinks: [alpha]
+    ) == .botLink(alpha))
+    #expect(AppFocusCycle.next(
+        from: nil, hasComposer: false, hasSidebar: false, hasSubagentTree: false,
+        botLinks: [alpha]
+    ) == .botLink(alpha))
+}
+
+@Test func staleFocusedBotLinkReEntersAtTheCycleEdges() {
+    let alpha = botLink("bot-alpha")
+    let gone = BotLinkFocusID(
+        messageID: "fake-message", location: InlineLocation([9], .text), name: "bot-gone", occurrence: 0
+    )
+    // The focused link disappeared (roster or transcript change): the stop
+    // list no longer contains it, so Tab re-enters at the first stop and
+    // Shift+Tab at the last (the clip-action rule).
+    #expect(AppFocusCycle.next(
+        from: .botLink(gone), hasComposer: true, hasSidebar: true, botLinks: [alpha]
+    ) == .composer)
+    #expect(AppFocusCycle.previous(
+        from: .botLink(gone), hasComposer: true, hasSidebar: true, botLinks: [alpha]
+    ) == .sidebar)
+}
+
+@Test func botLinksKeepTheCycleInverseAmongAllStops() {
+    let first = VoiceClipAction.discard("fake-first-clip")
+    let alpha = botLink("bot-alpha")
+    let beta = botLink("bot-beta")
+    let stops: [AppFocusTarget] = [
+        .composer, .voiceButton, .quickReplyButton, .voiceClipDisclosure,
+        .voiceClipAction(first), .activityTrace, .botLink(alpha), .botLink(beta),
+        .subagentTree, .sidebar
+    ]
+    for stop in stops {
+        #expect(
+            AppFocusCycle.previous(
+                from: AppFocusCycle.next(
+                    from: stop, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                    hasActivityTrace: true, hasQuickReply: true,
+                    hasVoiceClipDisclosure: true, voiceClipActions: [first],
+                    botLinks: [alpha, beta]
+                ),
+                hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                hasActivityTrace: true, hasQuickReply: true,
+                hasVoiceClipDisclosure: true, voiceClipActions: [first],
+                botLinks: [alpha, beta]
+            ) == stop
+        )
+        #expect(
+            AppFocusCycle.next(
+                from: AppFocusCycle.previous(
+                    from: stop, hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                    hasActivityTrace: true, hasQuickReply: true,
+                    hasVoiceClipDisclosure: true, voiceClipActions: [first],
+                    botLinks: [alpha, beta]
+                ),
+                hasComposer: true, hasSidebar: true, hasSubagentTree: true,
+                hasActivityTrace: true, hasQuickReply: true,
+                hasVoiceClipDisclosure: true, voiceClipActions: [first],
+                botLinks: [alpha, beta]
+            ) == stop
+        )
+    }
+}
+
+@Test func escapeLeavesBotLinkWhenIdleAndCancelsRecordingWhenActive() {
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, hasActiveComposerPopover: false,
+        voiceInputState: .idle, current: .botLink(botLink("bot-alpha"))
+    ) == .leaveBotLink)
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: false, hasActiveComposerPopover: false,
+        voiceInputState: .recording(targetKey: "bot-alpha", startedAt: Date()),
+        current: .botLink(botLink("bot-alpha"))
+    ) == .cancelRecording)
+    #expect(FocusCycleEscape.action(
+        keyCode: 53, hasModifiers: false, hasMarkedText: true, hasActiveComposerPopover: false,
+        voiceInputState: .idle, current: .botLink(botLink("bot-alpha"))
+    ) == nil)
+}

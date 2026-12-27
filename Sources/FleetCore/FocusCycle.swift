@@ -11,6 +11,7 @@ public enum AppFocusTarget: Hashable, Sendable {
     case voiceClipDisclosure
     case voiceClipAction(VoiceClipAction)
     case activityTrace
+    case botLink(BotLinkFocusID)
     case subagentTree
     case sidebar
 }
@@ -25,7 +26,8 @@ public enum AppFocusCycle {
         hasActivityTrace: Bool,
         hasQuickReply: Bool,
         hasVoiceClipDisclosure: Bool,
-        voiceClipActions: [VoiceClipAction]
+        voiceClipActions: [VoiceClipAction],
+        botLinks: [BotLinkFocusID]
     ) -> [AppFocusTarget] {
         var result: [AppFocusTarget] = []
         if hasComposer {
@@ -42,6 +44,7 @@ public enum AppFocusCycle {
         if hasActivityTrace {
             result.append(.activityTrace)
         }
+        result += botLinks.map(AppFocusTarget.botLink)
         if hasSubagentTree {
             result.append(.subagentTree)
         }
@@ -59,7 +62,8 @@ public enum AppFocusCycle {
         hasActivityTrace: Bool = false,
         hasQuickReply: Bool = false,
         hasVoiceClipDisclosure: Bool = false,
-        voiceClipActions: [VoiceClipAction] = []
+        voiceClipActions: [VoiceClipAction] = [],
+        botLinks: [BotLinkFocusID] = []
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
@@ -68,7 +72,8 @@ public enum AppFocusCycle {
             hasActivityTrace: hasActivityTrace,
             hasQuickReply: hasQuickReply,
             hasVoiceClipDisclosure: hasVoiceClipDisclosure,
-            voiceClipActions: voiceClipActions
+            voiceClipActions: voiceClipActions,
+            botLinks: botLinks
         )
         guard !stops.isEmpty else { return nil }
         guard let current, let index = stops.firstIndex(of: current) else {
@@ -85,7 +90,8 @@ public enum AppFocusCycle {
         hasActivityTrace: Bool = false,
         hasQuickReply: Bool = false,
         hasVoiceClipDisclosure: Bool = false,
-        voiceClipActions: [VoiceClipAction] = []
+        voiceClipActions: [VoiceClipAction] = [],
+        botLinks: [BotLinkFocusID] = []
     ) -> AppFocusTarget? {
         let stops = Self.stops(
             hasComposer: hasComposer,
@@ -94,7 +100,8 @@ public enum AppFocusCycle {
             hasActivityTrace: hasActivityTrace,
             hasQuickReply: hasQuickReply,
             hasVoiceClipDisclosure: hasVoiceClipDisclosure,
-            voiceClipActions: voiceClipActions
+            voiceClipActions: voiceClipActions,
+            botLinks: botLinks
         )
         guard !stops.isEmpty else { return nil }
         guard let current, let index = stops.firstIndex(of: current) else {
@@ -132,6 +139,7 @@ public enum FocusCycleEscape: Equatable, Sendable {
     case leaveVoiceButton
     case leaveVoiceClipAction
     case leaveActivityTrace
+    case leaveBotLink
     case leaveSubagentTree
 
     /// Only a focused composer editor can consume Escape for its popover.
@@ -155,6 +163,7 @@ public enum FocusCycleEscape: Equatable, Sendable {
         case .voiceButton: return .leaveVoiceButton
         case .voiceClipAction, .voiceClipDisclosure: return .leaveVoiceClipAction
         case .activityTrace: return .leaveActivityTrace
+        case .botLink: return .leaveBotLink
         case .subagentTree: return .leaveSubagentTree
         default: return nil
         }

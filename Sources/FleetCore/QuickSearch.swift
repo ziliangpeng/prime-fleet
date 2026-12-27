@@ -253,7 +253,7 @@ public enum QuickSearchFocusLogic {
             case .quickReplyButton: available = hasQuickReply
             case let .voiceClipAction(action): available = availableVoiceClipActions.contains(action)
             case .voiceClipDisclosure: available = hasComposer && hasVoiceClipDisclosure
-            case .activityTrace: available = false
+            case .activityTrace, .botLink: available = false
             }
             if available {
                 return .appFocus(target)
