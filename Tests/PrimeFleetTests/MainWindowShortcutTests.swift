@@ -25,12 +25,10 @@ import Testing
 
     @Test @MainActor func livePresentationStateBlocksBeforeAnAppKitSheetAttaches() {
         let newSession = NewSessionFlow()
-        let recoveryAlert = StateRecoveryAlert()
-        let voiceAlert = VoiceIndexRecoveryAlert()
+        let recoveryAlerts = RecoveryAlerts()
         let gate = MainWindowShortcutGate(
             viewModel: nil, newSessionFlow: newSession,
-            rebirthDialog: RebirthDialog(), stateRecoveryAlert: recoveryAlert,
-            voiceIndexRecoveryAlert: voiceAlert
+            rebirthDialog: RebirthDialog(), recoveryAlerts: recoveryAlerts
         )
 
         #expect(!gate.isAppDialogBlocking)
@@ -39,17 +37,24 @@ import Testing
         newSession.isPresented = false
         #expect(!gate.isAppDialogBlocking)
 
-        let fakeSource = FileManager.default.temporaryDirectory.appendingPathComponent("fake-state.json")
-        recoveryAlert.report(.backedUp(fakeSource))
+        let fakeSource: StateStore.CorruptStateRecovery = .backedUp(
+            FileManager.default.temporaryDirectory.appendingPathComponent("fake-state.json")
+        )
+        recoveryAlerts.report(fakeSource)
         #expect(gate.isAppDialogBlocking)
-        recoveryAlert.dismiss()
+        recoveryAlerts.presentNext(hasAttachedSheet: false)
+        recoveryAlerts.dismiss(recoveryAlerts.current)
         #expect(!gate.isAppDialogBlocking)
 
-        let fakeClips = FileManager.default.temporaryDirectory
-            .appendingPathComponent("voice-clips", isDirectory: true)
-        voiceAlert.report(.backedUp(fakeClips.appendingPathComponent("index.json.corrupt-fake")))
+        let fakeClips: VoiceClipStore.CorruptIndexRecovery = .backedUp(
+            FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-clips", isDirectory: true)
+                .appendingPathComponent("index.json.corrupt-fake")
+        )
+        recoveryAlerts.report(fakeClips)
         #expect(gate.isAppDialogBlocking)
-        voiceAlert.dismiss()
+        recoveryAlerts.presentNext(hasAttachedSheet: false)
+        recoveryAlerts.dismiss(recoveryAlerts.current)
         #expect(!gate.isAppDialogBlocking)
     }
 
@@ -65,8 +70,7 @@ import Testing
         let dialog = RebirthDialog()
         let gate = MainWindowShortcutGate(
             viewModel: viewModel, newSessionFlow: NewSessionFlow(),
-            rebirthDialog: dialog, stateRecoveryAlert: StateRecoveryAlert(),
-            voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert()
+            rebirthDialog: dialog, recoveryAlerts: RecoveryAlerts()
         )
         #expect(!gate.isAppDialogBlocking)
 
@@ -138,8 +142,7 @@ import Testing
         let newSession = NewSessionFlow()
         let quickSearch = QuickSearchFlow()
         let gate = MainWindowShortcutGate(viewModel: viewModel, newSessionFlow: newSession,
-                                          rebirthDialog: RebirthDialog(), stateRecoveryAlert: StateRecoveryAlert(),
-                                          voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert())
+                                          rebirthDialog: RebirthDialog(), recoveryAlerts: RecoveryAlerts())
         var quickCreates = 0
         var quotes = 0
         let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: quickSearch,
