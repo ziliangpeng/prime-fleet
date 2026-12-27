@@ -9,6 +9,15 @@ import Observation
 /// (`AVAudioPlayer` is not Sendable); the delegate callback hops back to
 /// the main actor cleanly under Swift 6 strict concurrency, and progress
 /// polling runs as a cancellable task on the main actor.
+///
+/// Playback is scoped to the surface that hosts the playing clip's
+/// controls (issue #428, requirements/ui/voice.md): the player is app-level
+/// and shared, but each playing surface calls `stop()` when it goes away or
+/// is replaced — the root transcript is replaced by another session's (bot
+/// switch), the main pane is replaced by the subagent child view, or the
+/// unsent-clips bar sends and clears — so audio never keeps playing without
+/// a visible control. Ordinary transcript content changes, epoch bumps, and
+/// reconnects within the same surface never stop playback.
 @MainActor
 @Observable
 public final class VoiceClipPlayer: NSObject, AVAudioPlayerDelegate {

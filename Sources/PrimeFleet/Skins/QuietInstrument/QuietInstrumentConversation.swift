@@ -608,9 +608,15 @@ struct QuietInstrumentTranscriptView: View {
                     syncTraceFocusState()
                 }
                 .onDisappear {
+                    // The surface hosting the playing clip's controls is
+                    // gone (issue #428): stop playback with it.
+                    voiceClipPlayer.stop()
                     clearTraceFocusState()
                 }
                 .onChange(of: sessionId) { _, _ in
+                    // Another session's transcript replaced this surface
+                    // (issue #428): the playing clip's controls are gone.
+                    voiceClipPlayer.stop()
                     window.reset()
                     traceDisclosure.reset()
                     if focusState == nil {
