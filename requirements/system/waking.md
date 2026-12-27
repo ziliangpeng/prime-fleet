@@ -62,9 +62,10 @@ Outputs:
 - **Fast scanning wakes nothing**: selecting another row, switching sidebar tabs, or the row coming
   online cancels the pending dwell immediately. A tab change, including via
   [Quick search](../ui/sidebar/quick-search.md), starts a fresh dwell for the selected offline row
-  if no wake is in flight, even when both tabs show the same session. Switching presentations of
-  that session does not cancel its in-flight wake.
-- **No auto-retry on failure**: a failed wake never retries automatically, and a roster refresh must not restart the dwell. Reselecting the row later (selecting another row, then back) starts a fresh `1 s` dwell; Retry wakes immediately.
+  if no wake is in flight, even when both tabs show the same session or bot (a session projected
+  into Bots, a Long Running bot projected into Bots). Switching presentations of
+  that row does not cancel its in-flight wake.
+- **No auto-retry on failure**: a failed wake never retries automatically, and a roster refresh must not restart the dwell. Reselecting the row later (selecting another row, then back) starts a fresh `1 s` dwell; Retry wakes immediately. A tab reclassification that changes the selected row's canonical list also cancels its pending dwell: the row stays selected but asleep until it is reselected, sent to, or recorded for.
 - **One wake per row**: a second wake request for a row is ignored while its wake is in flight. If a
   tab move or a rename brings two in-flight wakes to one row, the wake for the row's current session
   keeps the row: only its end leaves Waking, and voice delivery waits for it. The other wake keeps

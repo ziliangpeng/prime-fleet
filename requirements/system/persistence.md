@@ -50,7 +50,7 @@ Example version 2 document:
 | Key | Type | Default | Owner |
 |---|---|---|---|
 | `version` | integer | `2` | This page |
-| `bots` | [Tab object](#tab-object) | Empty lists/maps, `selected: null` | This page; pins and timestamps use bot names. `selected` is a bot name or the durable ID of a session shown in Bots ([identity](identity.md), [Sidebar](../ui/sidebar.md)). |
+| `bots` | [Tab object](#tab-object) | Empty lists/maps, `selected: null` | This page; pins and timestamps use bot names. `selected` is a bot name (a plain or a Long Running bot shown in Bots), or the durable ID of a session shown in Bots ([identity](identity.md), [Sidebar](../ui/sidebar.md)). |
 | `sessions` | [Tab object](#tab-object) | Empty lists/maps, `selected: null` | This page; keyed by durable session ID ([identity](identity.md)) |
 | `longRunning` | [Tab object](#tab-object) (optional) | Empty lists/maps, `selected: null` | This page; keyed by bot name ([identity](identity.md)) |
 | `cron` | [Tab object](#tab-object) (optional) | Empty lists/maps, `selected: null` | This page; keyed by bot name ([identity](identity.md)) |
