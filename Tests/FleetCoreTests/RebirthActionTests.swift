@@ -1202,6 +1202,67 @@ import Testing
         #expect(old.detachCount == 1 && newer.detachCount == 1 && revisit.detachCount == 1)
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func runningBehindUnknownWorkerGenerationVetoesAfterEmptyReattach() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        await rig.attacher.setSnapshotCursor(generation: "fake-before-replacement", sequence: 10)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let old = try #require(await rig.attacher.handles.last)
+        let frames = try #require(rig.vm.rootFrameCoalescer)
+        let runID = "fake-run-during-replacement"
+        frames.flushBudget = 60 // Keep these two fixture frames in one actor turn.
+        let rounds = frames.flushRounds
+        await rig.attacher.holdNextAttach()
+        try await deliverBTW([
+            .init(type: "session_event", value: .object([
+                "activeSessionId": .string("live-alpha"), "event": .object(["type": .string("fixture_event_barrier")]),
+                "meta": .object(["cursor": .object([
+                    "generation": .string("fake-after-replacement"), "sequence": .int(1),
+                ])]),
+            ])),
+            sideQuestionFrame("running", runID: runID, liveID: "live-alpha"),
+        ], to: old.event, through: frames)
+        #expect(frames.flushRounds == rounds + 1)
+        await rig.attacher.heldAttachArrived.wait()
+        #expect(old.detachCount == 1)
+        await rig.attacher.setSnapshotCursor(generation: "fake-after-replacement", sequence: 1)
+        await rig.attacher.releaseHeldAttach.open()
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        #expect(rig.vm.conversation.items.isEmpty)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: runID)
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func runningAfterTopologyNoticeVetoesAfterNavigation() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let old = try #require(await rig.attacher.handles.last)
+        let frames = try #require(rig.vm.rootFrameCoalescer)
+        let runID = "fake-run-after-topology-notice"
+        try await deliverBTW([
+            .init(type: "session_binding", value: .object([
+                "previousActiveSessionId": .string("live-alpha"), "activeSessionId": .string("live-new"),
+            ])),
+            sideQuestionFrame("running", runID: runID, liveID: "live-alpha"),
+            sideQuestionFrame("complete", runID: runID, liveID: "live-alpha"),
+        ], to: old.event, through: frames)
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.conversation.activeSessionId == "live-beta" && old.detachCount == 1 }
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: runID)
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
     @Test(arguments: ["session_binding", "session_replaced", "session_resynced", "session_attached", "session_detached"],
                      [false, true])
     func topologyNoticeRevokesRouteInEitherNavigationOrder(_ type: String, navigateFirst: Bool) async throws {

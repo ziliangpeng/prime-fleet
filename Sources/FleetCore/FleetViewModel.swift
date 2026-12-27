@@ -692,6 +692,9 @@ public final class FleetViewModel {
         let eventGenerations: [String]
     }
     private var rootAttachment: RootAttachment?
+    // The current generation may still report work after losing its handle or
+    // settlement authority. Keep its observation identity until it is superseded.
+    @ObservationIgnored private var rootSideQuestionObservationRoute: LocalWorkIdentity?
     @ObservationIgnored private var retainedSideQuestionAttachments: [UInt64: RetainedSideQuestionAttachment] = [:]
     private var activeHandle: (any AttachedSessionHandle)? { rootAttachment?.handle }
     var rootFrameCoalescer: DaemonFrameCoalescer? { rootAttachment?.coalescer }
@@ -2701,12 +2704,16 @@ public final class FleetViewModel {
 
     private var tracksSideQuestionWork: Bool { rebirthEnabled || sender is any ContinueSessionSender }
 
-    private func observeAttachedSideQuestion(_ frame: DaemonEventFrame, attachment: RootAttachment) {
-        guard tracksSideQuestionWork, let route = attachment.sideQuestionRoute,
-              let (event, evidence) = Self.attachedSideQuestionEvent(frame, route: route) else { return }
+    private func observeAttachedSideQuestion(_ frame: DaemonEventFrame, generation: UInt64) {
+        guard tracksSideQuestionWork, let event = frame.sideQuestionTurn, !event.id.isEmpty else { return }
         if event.status == .running {
-            observeRunningSideQuestion(event.id, identity: evidence, generation: attachment.generation)
+            guard let route = rootSideQuestionObservationRoute,
+                  let evidence = Self.sideQuestionEvidence(frame, route: route) else { return }
+            observeRunningSideQuestion(event.id, identity: evidence, generation: generation)
         } else {
+            guard let attachment = rootAttachment, attachment.generation == generation,
+                  let route = attachment.sideQuestionRoute,
+                  let evidence = Self.sideQuestionEvidence(frame, route: route) else { return }
             settleSideQuestionWork(runID: event.id, identity: evidence)
         }
     }
@@ -2732,15 +2739,13 @@ public final class FleetViewModel {
         pruneRetainedSideQuestionAttachments()
     }
 
-    private static func attachedSideQuestionEvent(_ frame: DaemonEventFrame, route: LocalWorkIdentity)
-        -> (SideQuestionTurn, LocalWorkIdentity)? {
+    private static func sideQuestionEvidence(_ frame: DaemonEventFrame, route: LocalWorkIdentity) -> LocalWorkIdentity? {
         let frameRoute = LocalWorkIdentity(durableID: frame.value["sessionId"]?.stringValue,
                                            liveID: frame.activeSessionId)
-        guard sameSideQuestionRoute(frameRoute, route), let event = frame.sideQuestionTurn,
-              !event.id.isEmpty else { return nil }
+        guard sameSideQuestionRoute(frameRoute, route) else { return nil }
         // Preserve explicit frame evidence when the listener did not know the
         // store. Settlement then checks this union against each recorded route.
-        return (event, LocalWorkIdentity(durableID: route.durableID ?? frameRoute.durableID, liveID: route.liveID))
+        return LocalWorkIdentity(durableID: route.durableID ?? frameRoute.durableID, liveID: route.liveID)
     }
 
     private func handleRetainedSideQuestionEvent(
@@ -2760,8 +2765,8 @@ public final class FleetViewModel {
             closeRetainedSideQuestionAttachment(generation)
             return
         }
-        guard let (event, evidence) = Self.attachedSideQuestionEvent(frame, route: retained.route),
-              event.status != .running else { return }
+        guard let event = frame.sideQuestionTurn, !event.id.isEmpty, event.status != .running,
+              let evidence = Self.sideQuestionEvidence(frame, route: retained.route) else { return }
         settleSideQuestionWork(runID: event.id, identity: evidence, retained: retained)
     }
 
@@ -6221,6 +6226,8 @@ public final class FleetViewModel {
         attachmentChanged()
         attachGeneration += 1
         let generation = attachGeneration
+        rootSideQuestionObservationRoute = LocalWorkIdentity(durableID: request.durableSessionId,
+                                                              liveID: target.activeSessionId)
         // Any new attach supersedes a pending worker replacement.
         workerReplacementScheduledGeneration = nil
         attachTask?.cancel()
@@ -6322,8 +6329,10 @@ public final class FleetViewModel {
 
         trace?.beginLoad()
         let replacedHandle = activeHandle
+        let settlementRoute = Self.sideQuestionRoute(request, snapshot: result.snapshot)
+        if let settlementRoute { rootSideQuestionObservationRoute = settlementRoute }
         rootAttachment = RootAttachment(generation: generation, handle: result.handle, coalescer: eventCoalescer,
-                                        sideQuestionRoute: Self.sideQuestionRoute(request, snapshot: result.snapshot))
+                                        sideQuestionRoute: settlementRoute)
         workerReplacementScheduledGeneration = nil
         // Every root install goes through the replacement planner: identical
         // content keeps the published revision, append/diverged bump it, an
@@ -6474,9 +6483,7 @@ public final class FleetViewModel {
         }
         // Read activity broadcasts without projecting another client's thread.
         if frame.type == "side_question_event" {
-            if let attachment = rootAttachment, attachment.generation == generation {
-                observeAttachedSideQuestion(frame, attachment: attachment)
-            }
+            observeAttachedSideQuestion(frame, generation: generation)
             return
         }
 
@@ -6979,6 +6986,7 @@ public final class FleetViewModel {
         let retained = retainSideQuestionListener && retainSideQuestionAttachment()
         let handle = activeHandle
         rootAttachment = nil
+        rootSideQuestionObservationRoute = nil
         cancelAttachTiming()
         attachmentChanged()
         attachGeneration += 1
@@ -7067,6 +7075,8 @@ public final class FleetViewModel {
         let selection = selectionTiming
         attachGeneration += 1
         let generation = attachGeneration
+        rootSideQuestionObservationRoute = LocalWorkIdentity(durableID: request.durableSessionId,
+                                                              liveID: target.activeSessionId)
         // Any new attach supersedes a pending worker replacement.
         workerReplacementScheduledGeneration = nil
         connectionState = .attaching
