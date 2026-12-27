@@ -1576,7 +1576,7 @@ func conversationMetricExportsOnItsOwn(_ name: String) async throws {
     #expect(transport.requests.count == 1)
 }
 
-@Test(arguments: [false, true]) func stoppingInvalidatesTickWhileItPreparesSnapshot(quit: Bool) async throws {
+@Test(.serialized, arguments: [false, true]) func stoppingInvalidatesTickWhileItPreparesSnapshot(quit: Bool) async throws {
     let endpoint = try #require(OTLPMetricsEndpoint.parse("http://127.0.0.1:4318/v1/metrics"))
     let transport = StubOTLPTransport { _, _ in OTLPHTTPResponse(statusCode: 200) }
     let metrics = DaemonRPCMetrics()

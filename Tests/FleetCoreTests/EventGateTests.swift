@@ -112,13 +112,14 @@ private final class GateBox: @unchecked Sendable {
 
     gate.receiveEvent(numberedFrame(1))
     gate.receiveEvent(numberedFrame(2))
-    let drain = Task.detached { gate.start() }
+    let drained = TestSignal()
+    Thread.detachNewThread { gate.start(); drained.signal() }
     await drainEntered.wait()
     // Arrives while frame 1 is still being delivered: it must wait behind 1
     // and 2 and be delivered exactly once.
     gate.receiveEvent(numberedFrame(3))
     release.signal()
-    _ = await drain.value
+    await drained.wait()
 
     #expect(recorder.entries == ["e1", "e2", "e3"])
 }
@@ -236,11 +237,13 @@ private final class GateBox: @unchecked Sendable {
     #expect(result.snapshot.messages.count == 1)
     #expect(recorder.entries.isEmpty)
 
-    let drain = Task.detached { result.handle.startDeliveringEvents() }
+    let drained = TestSignal()
+    let handle = result.handle
+    Thread.detachNewThread { handle.startDeliveringEvents(); drained.signal() }
     await deliveryEntered.wait()
     server.push(#"{"type":"session_event","activeSessionId":"fake-1","n":102,"event":{"type":"turn_end"},"meta":{"sequence":102,"cursor":{"generation":"g1","sequence":102}}}"#)
     release.signal()
-    _ = await drain.value
+    await drained.wait()
 
     // 102 may be drained from the queue or delivered live after the drain;
     // either way the order is 101 then 102, each exactly once (#409).
