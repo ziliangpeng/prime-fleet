@@ -22,96 +22,132 @@ private struct InlineSlotText: View {
     let location: InlineLocation
     var focusedBotLink: BotLinkFocusID? = nil
 
-    /// The mention the focused link refers to, when it still exists in this
-    /// slot (same location, name, and occurrence); a stale link renders
-    /// unhighlighted.
-    private var focusedMention: MarkdownMentionIndex.Mention? {
-        guard let link = focusedBotLink, link.location == location else { return nil }
-        return link.mention(in: index.mentions)
-    }
-
-    private var text: Text {
-        var value = index.inline(at: location)
-        if let mention = focusedMention,
-           let range = Self.characterRange(for: mention.scalarRange, in: value)
-        {
-            value[range].backgroundColor = Color.accentColor.opacity(0.22)
-            value[range].underlineStyle = .single
-        }
-        return Text(value)
-    }
-
     var body: some View {
-        if let link = focusedBotLink, focusedMention != nil {
-            text
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Bot link @\(link.name)")
-                .background(botLinkScrollAnchors)
+        let value = index.inline(at: location)
+        let mentions = mentionRanges(in: value)
+        if mentions.isEmpty {
+            Text(value)
         } else {
-            text
-                .background(botLinkScrollAnchors)
+            let text = markedText(value, mentions: mentions)
+            Group {
+                if let link = focusedBotLink, mentions.contains(where: { $0.id == link }) {
+                    text
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Bot link @\(link.name)")
+                } else {
+                    text
+                }
+            }
+            .overlayPreferenceValue(Text.LayoutKey.self) { layouts in
+                GeometryReader { proxy in
+                    let points = anchorPoints(in: layouts, proxy: proxy)
+                    let ids = mentions.map(\.id).filter { points[$0] != nil }
+                    LinkAnchorLayout(points: ids.compactMap { points[$0] }) {
+                        ForEach(ids, id: \.self) { id in
+                            Color.clear
+                                .frame(width: 0, height: 0)
+                                .id(id)
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
         }
     }
 
-    /// Zero-size scroll anchors for this slot's linkable mentions (issue
-    /// #402): one per link, carrying the exact identity the Tab cycle
-    /// focuses, so the keyboard reveal can scroll to the link's own inline
-    /// run instead of centering the whole message row. Always rendered —
-    /// the reveal scroll runs synchronously on focus change, like the
-    /// activity-trace and clip-action stops — and invisible to layout and
-    /// accessibility.
-    private var botLinkScrollAnchors: some View {
-        ForEach(botLinkIDs, id: \.self) { id in
-            Color.clear
-                .frame(width: 0, height: 0)
-                .id(id)
+    /// Place the ID-bearing child itself: a visual offset is not the frame
+    /// ScrollViewProxy uses. The overlay leaves the Text's size unchanged.
+    private struct LinkAnchorLayout: Layout {
+        let points: [CGPoint]
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            proposal.replacingUnspecifiedDimensions()
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            for (subview, point) in zip(subviews, points) {
+                subview.place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .zero)
+            }
         }
     }
 
-    /// The linkable mentions in this slot as focus-cycle link IDs, with the
-    /// same per-slot, per-name occurrence counting `BotLinkFocusTargets`
-    /// uses, so each anchor's identity matches its Tab-cycle stop exactly.
-    private var botLinkIDs: [BotLinkFocusID] {
+    private struct LinkAttribute: TextAttribute {
+        let id: BotLinkFocusID
+    }
+
+    private typealias MentionRange = (id: BotLinkFocusID, range: Range<AttributedString.Index>)
+
+    /// Join the attributed fragments into one selectable Text. Marking the
+    /// mention (not its URL) keeps repeated links to the same bot distinct.
+    private func markedText(_ value: AttributedString, mentions: [MentionRange]) -> Text {
+        var text = Text(verbatim: "")
+        var start = value.startIndex
+        for (id, range) in mentions {
+            if start < range.lowerBound {
+                let prefix = Text(AttributedString(value[start..<range.lowerBound]))
+                text = Text("\(text)\(prefix)")
+            }
+            var mention = AttributedString(value[range])
+            if id == focusedBotLink {
+                mention.backgroundColor = Color.accentColor.opacity(0.22)
+                mention.underlineStyle = .single
+            }
+            let link = Text(mention).customAttribute(LinkAttribute(id: id))
+            text = Text("\(text)\(link)")
+            start = range.upperBound
+        }
+        if start < value.endIndex {
+            let tail = Text(AttributedString(value[start..<value.endIndex]))
+            text = Text("\(text)\(tail)")
+        }
+        return text
+    }
+
+    /// Position zero-size scroll targets on SwiftUI's actual laid-out runs
+    /// (issue #402). Use the first rendered fragment of each mention if it
+    /// wraps. Targets exist before focus changes and don't affect the Text's
+    /// layout or selection.
+    private func anchorPoints(
+        in layouts: [Text.LayoutKey.AnchoredLayout], proxy: GeometryProxy
+    ) -> [BotLinkFocusID: CGPoint] {
+        var points: [BotLinkFocusID: CGPoint] = [:]
+        for entry in layouts {
+            let origin = proxy[entry.origin]
+            for line in entry.layout {
+                for run in line {
+                    guard let id = run[LinkAttribute.self]?.id, points[id] == nil else { continue }
+                    let rect = run.typographicBounds.rect
+                    points[id] = CGPoint(x: origin.x + rect.midX, y: origin.y + rect.midY)
+                }
+            }
+        }
+        return points
+    }
+
+    /// Pair each mention's character range with the same ID used by the
+    /// focus cycle. The index lists each slot's mentions in text order, so
+    /// one scan can convert their scalar offsets to character boundaries.
+    private func mentionRanges(in value: AttributedString) -> [MentionRange] {
         var counters: [String: Int] = [:]
-        var ids: [BotLinkFocusID] = []
-        for mention in index.mentions where mention.location == location {
+        var offset = 0
+        var cursor = value.startIndex
+        func advance(to target: Int) -> AttributedString.Index? {
+            while offset < target, cursor < value.endIndex {
+                offset += value.characters[cursor].unicodeScalars.count
+                value.characters.formIndex(after: &cursor)
+            }
+            return offset == target ? cursor : nil
+        }
+        return index.mentions.compactMap { mention in
+            guard mention.location == location else { return nil }
             let occurrence = counters[mention.name, default: 0]
             counters[mention.name] = occurrence + 1
-            ids.append(
-                BotLinkFocusID(
-                    messageID: messageID,
-                    location: location,
-                    name: mention.name,
-                    occurrence: occurrence
-                )
-            )
+            guard let start = advance(to: mention.scalarRange.lowerBound),
+                  let end = advance(to: mention.scalarRange.upperBound), start < end else { return nil }
+            let id = BotLinkFocusID(messageID: messageID, location: location, name: mention.name, occurrence: occurrence)
+            return (id, start..<end)
         }
-        return ids
-    }
-
-    /// Converts a unicode-scalar offset range into the attributed string's
-    /// character indices. Mentions carry scalar ranges (they must survive
-    /// cache round-trips); rendering needs `AttributedString` indices.
-    private static func characterRange(
-        for scalarRange: Range<Int>, in value: AttributedString
-    ) -> Range<AttributedString.Index>? {
-        guard scalarRange.lowerBound < scalarRange.upperBound else { return nil }
-        var start: AttributedString.Index?
-        var end: AttributedString.Index?
-        var offset = 0
-        var index = value.startIndex
-        while index < value.endIndex {
-            if offset == scalarRange.lowerBound { start = index }
-            offset += value.characters[index].unicodeScalars.count
-            value.characters.formIndex(after: &index)
-            if offset == scalarRange.upperBound {
-                end = index
-                break
-            }
-            if offset > scalarRange.upperBound { return nil }
-        }
-        guard let start, let end, start < end else { return nil }
-        return start..<end
     }
 }
 

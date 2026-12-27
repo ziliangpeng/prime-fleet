@@ -83,8 +83,7 @@ public enum BotLinkFocusTargets {
 /// transcript's render window in either case.
 public enum BotLinkReveal {
     public enum Target: Hashable {
-        /// The focused link's own scroll anchor: centers the link's inline
-        /// slot within the message.
+        /// The scroll anchor positioned on the focused mention's rendered text.
         case link(BotLinkFocusID)
         /// The link's message row (the pre-#402 reveal, kept for stale
         /// links whose own anchor no longer renders).

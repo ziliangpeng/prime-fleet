@@ -681,12 +681,10 @@ struct QuietInstrumentTranscriptView: View {
                     registerBotLinks()
                 }
                 .onChange(of: focusState?.focusedBotLink) { _, link in
-                    // A deliberate keyboard focus move reveals the link's
-                    // own inline run — the per-link scroll anchor its slot
-                    // renders — so a reply taller than the viewport brings
-                    // the link itself into view; a stale link falls back to
-                    // its message row. Never fights bottom-follow or expands
-                    // the transcript's render window (issues #302, #402).
+                    // Reveal the anchor at the focused mention's laid-out
+                    // text, or the message row when the link goes stale.
+                    // Neither path expands the render window or fights
+                    // bottom-follow (issues #302, #402).
                     guard let link, let focusState else { return }
                     switch BotLinkReveal.target(for: link, liveLinks: focusState.botLinks) {
                     case let .link(link):
