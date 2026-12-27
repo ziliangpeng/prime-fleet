@@ -673,6 +673,29 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
         ) == (available ? .appFocus(.voiceClipAction(undoAction)) : .clear))
     }
 
+    // A focused bot link (issue #302) restores while the live link list
+    // still contains it, and clears once it disappeared.
+    let link = BotLinkFocusID(
+        messageID: "fake-message",
+        location: InlineLocation([0], .text),
+        name: "bot-alpha",
+        occurrence: 0
+    )
+    for available in [true, false] {
+        #expect(QuickSearchFocusLogic.dismissTarget(
+            priorAppFocus: .botLink(link),
+            wasVoiceButtonFocused: false,
+            priorTraceControl: nil,
+            hasRestorableFirstResponder: false,
+            hasComposer: true,
+            hasSidebar: true,
+            hasSubagentTree: false,
+            hasQuickReply: true,
+            availableTraceControls: [],
+            availableBotLinks: available ? [link] : []
+        ) == (available ? .appFocus(.botLink(link)) : .clear))
+    }
+
     // Non-composer TextField (BTW / subagent filter) restores via firstResponder fallback.
     #expect(QuickSearchFocusLogic.dismissTarget(
         priorAppFocus: nil,

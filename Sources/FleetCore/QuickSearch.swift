@@ -235,7 +235,8 @@ public enum QuickSearchFocusLogic {
         hasQuickReply: Bool,
         availableTraceControls: [ActivityTraceControlID],
         availableVoiceClipActions: [VoiceClipAction] = [],
-        hasVoiceClipDisclosure: Bool = false
+        hasVoiceClipDisclosure: Bool = false,
+        availableBotLinks: [BotLinkFocusID] = []
     ) -> QuickSearchDismissFocus {
         if let control = priorTraceControl, availableTraceControls.contains(control) {
             return .activityTrace(control)
@@ -253,7 +254,12 @@ public enum QuickSearchFocusLogic {
             case .quickReplyButton: available = hasQuickReply
             case let .voiceClipAction(action): available = availableVoiceClipActions.contains(action)
             case .voiceClipDisclosure: available = hasComposer && hasVoiceClipDisclosure
-            case .activityTrace, .botLink: available = false
+            // A bot link restores only while the live link list still
+            // contains it; a stale link clears like a stale trace control
+            // (issue #302). Activity trace never restores through this
+            // switch: it restores via `priorTraceControl` above.
+            case let .botLink(id): available = availableBotLinks.contains(id)
+            case .activityTrace: available = false
             }
             if available {
                 return .appFocus(target)

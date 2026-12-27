@@ -192,7 +192,10 @@ private func linkID(_ name: String, messageID: String = "fake-message") -> BotLi
                 hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false },
                 hasQuickReply: { false },
                 activateVoiceButton: {}, voiceInputState: { .idle },
-                cancelVoiceRecordingIfActive: { false }, exitSideQuestionIfActive: { false },
+                cancelVoiceRecordingIfActive: {
+                    cancelCount += 1
+                    return true
+                }, exitSideQuestionIfActive: { false },
                 canActivateVoiceClipAction: { _ in false },
                 activateVoiceClipAction: { _ in },
                 activateBotLink: { _ in }
@@ -295,6 +298,79 @@ private func linkID(_ name: String, messageID: String = "fake-message") -> BotLi
         #expect(!press(36))
         #expect(!press(53))
         #expect(activatedNames.isEmpty)
+    }
+
+    @Test func quickSearchDismissRestoresTheFocusedLink() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 200, height: 100),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        let editor = ComposerTextView(frame: .init(x: 0, y: 0, width: 200, height: 100))
+        window.contentView = editor
+        try #require(window.makeFirstResponder(editor))
+        defer { window.orderOut(nil) }
+
+        let focus = WindowFocusState()
+        let owner = UUID()
+        let alpha = linkID("bot-alpha")
+        focus.registerBotLinks(ownerID: owner, sessionID: "fake-session", links: [alpha])
+        focus.focusBotLink(alpha)
+        var activatedNames: [String] = []
+
+        func press(_ key: Int) -> Bool {
+            FocusCycleKeyMonitor.intercept(
+                in: window, keyCode: key, flags: [],
+                windowState: .init(isMainWindowKey: true, hasAttachedSheet: false,
+                                   hasAppKitModalWindow: false, isAppDialogBlocking: false),
+                focusMode: .custom,
+                setAppFocus: { _ in }, focusState: focus,
+                hasComposer: { true }, hasSidebar: { true }, hasSubagentTree: { false },
+                hasQuickReply: { false },
+                activateVoiceButton: {}, voiceInputState: { .idle },
+                cancelVoiceRecordingIfActive: { false }, exitSideQuestionIfActive: { false },
+                canActivateVoiceClipAction: { _ in false },
+                activateVoiceClipAction: { _ in },
+                activateBotLink: { activatedNames.append($0) }
+            )
+        }
+
+        // Opening quick search mirrors `MainWindowView.openQuickSearch`: the
+        // `.botLink` app focus is snapshotted, then link focus is cleared
+        // behind the overlay.
+        let priorAppFocus = focus.appFocus
+        try #require(priorAppFocus == .botLink(alpha))
+        focus.clearBotLinkFocus()
+        focus.appFocus = nil
+        #expect(focus.focusedBotLink == nil)
+
+        // Esc dismisses through the same pure logic the window uses; the
+        // link is still in the live list, so it resolves back to the link.
+        let resolution = QuickSearchFocusLogic.dismissTarget(
+            priorAppFocus: priorAppFocus,
+            wasVoiceButtonFocused: false,
+            priorTraceControl: nil,
+            hasRestorableFirstResponder: false,
+            hasComposer: true,
+            hasSidebar: true,
+            hasSubagentTree: false,
+            hasQuickReply: false,
+            availableTraceControls: [],
+            availableBotLinks: focus.botLinks
+        )
+        #expect(resolution == .appFocus(.botLink(alpha)))
+
+        // The restore choreography from `restoreFocusAfterDismiss`: release
+        // the overlay's AppKit editor, re-arm the live link focus (not just
+        // `appFocus`, which the monitor clears as stale), and leave the
+        // SwiftUI focus state alone.
+        window.makeFirstResponder(nil)
+        guard case let .appFocus(.botLink(linkID)) = resolution else { return }
+        focus.focusBotLink(linkID)
+        #expect(focus.focusedBotLink == alpha)
+        #expect(focus.appFocus == .botLink(alpha))
+
+        // The restored link owns Return again instead of swallowing it.
+        #expect(press(36))
+        #expect(activatedNames == ["bot-alpha"])
     }
 }
 

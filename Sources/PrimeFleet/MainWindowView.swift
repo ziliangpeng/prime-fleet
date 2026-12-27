@@ -464,7 +464,8 @@ struct MainWindowView: View {
             hasQuickReply: hasQuickReply,
             availableTraceControls: focusState.activityTraceControls,
             availableVoiceClipActions: focusState.voiceClipActions.filter(canActivateVoiceClipAction),
-            hasVoiceClipDisclosure: focusState.isVoiceClipDisclosureAvailable
+            hasVoiceClipDisclosure: focusState.isVoiceClipDisclosureAvailable,
+            availableBotLinks: focusState.botLinks
         )
         switch resolution {
         case .activityTrace(let control):
@@ -485,6 +486,15 @@ struct MainWindowView: View {
                 // The live focus state owns these stops: drop the AppKit
                 // editor so activation never falls through to Send.
                 window?.makeFirstResponder(nil)
+                appFocus = nil
+            case let .botLink(linkID):
+                // The live focus state owns the link stop too (issue #302):
+                // re-arm `activeBotLinkFocus` (not just `focusState.appFocus`,
+                // which the monitor would clear as stale) so the Tab cycle
+                // and Return land on the link again, and keep the overlay's
+                // AppKit editor released.
+                window?.makeFirstResponder(nil)
+                focusState.focusBotLink(linkID)
                 appFocus = nil
             default:
                 appFocus = target
