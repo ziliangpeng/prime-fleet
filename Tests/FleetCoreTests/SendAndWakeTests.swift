@@ -1444,8 +1444,13 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     await attacher.waitHeldAttachArrived()
 
     // The open returns the same live id: the wake reuses the running attach
-    // and waits for it. Releasing the attach commits the loaded history.
+    // and waits for it. The wake's main-actor turn from the open's return
+    // into the reuse await has no suspension in between, so yielding the
+    // test's turn (plus a short settle) puts the wake at the await before
+    // the attach may commit — the .attached branch must not be taken here.
     sender.releaseHeldOpen()
+    await Task.yield()
+    try? await Task.sleep(nanoseconds: 50_000_000)
     attacher.releaseHeldAttach()
     await sendTask.value
 
@@ -1470,6 +1475,109 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     ))
     let cleared = await waitUntil { vm.currentPendingMessages.isEmpty }
     #expect(cleared)
+}
+
+@Test @MainActor func aWakeSuspendedOnAReusedAttachDoesNotTakeOverAnotherSelection() async throws {
+    // #331 review: while the wake waits for the row's running attach, the
+    // user selects another row — the settled attach must not install the
+    // wake's row over the new selection.
+    let dir = makeTempDir("pf-wake-reselect")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}, {"name": "bot-gamma", "sessionId": "fake-session-gamma", "status": "active"}"#)
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+        ),
+    ])
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(
+            sessionId: "live-alpha",
+            messages: [.object(["role": .string("user"), "content": .string("Alpha history")])]
+        ),
+        "woken-gamma-9": fakeSnapshot(
+            sessionId: "woken-gamma-9",
+            messages: [.object(["role": .string("user"), "content": .string("Gamma history")])]
+        ),
+    ])
+    let sender = FakeSender()
+    sender.setWokenId("woken-gamma-9")
+
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        sender: sender,
+        sessionPath: { AgentPaths.transcriptURL(sessionId: $0, agentDirectory: dir).path }
+    )
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached }) // bot-alpha
+
+    vm.select("bot-gamma")
+    #expect(vm.connectionState == .offline)
+
+    // The wake's open is held; the roster attach for the woken live id is
+    // held running; the wake waits on it.
+    sender.holdNextOpen()
+    attacher.holdNextAttach()
+    vm.currentDraft = "Hello there"
+    let sendTask = Task { await vm.sendMessage() }
+    await sender.waitOpenArrived()
+
+    lister.setSessions([
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-02T00:00:00Z")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "woken-gamma-9",
+            sessionId: "fake-session-gamma",
+            activity: "working",
+            hasLiveWorker: true,
+            lastActivityAt: isoDate("2026-01-03T00:00:00Z")
+        ),
+    ])
+    await vm.refreshNow()
+    await attacher.waitHeldAttachArrived()
+
+    // The open returns while bot-gamma is still selected: the wake enters
+    // the reuse await. Yield so that turn completes before the reselection.
+    sender.releaseHeldOpen()
+    await Task.yield()
+    try? await Task.sleep(nanoseconds: 50_000_000)
+
+    // The user switches to bot-alpha, which attaches on its own.
+    vm.select("bot-alpha")
+    let alphaAttached = await waitUntil {
+        vm.connectionState == .attached && vm.conversation.items.count == 1
+    }
+    #expect(alphaAttached)
+
+    // The woken row's attach settles: its result is stale (the selection
+    // moved on), and the suspended wake must return without taking over
+    // the view or attaching the woken row a second time.
+    attacher.releaseHeldAttach()
+    await sendTask.value
+    try? await Task.sleep(nanoseconds: 50_000_000)
+
+    #expect(vm.selectedKey == "bot-alpha")
+    #expect(vm.connectionState == .attached)
+    switch vm.conversation.items.first {
+    case let .startPrompt(item), let .user(item):
+        #expect(item.text == "Alpha history")
+    default:
+        Issue.record("expected bot-alpha's transcript to stay installed")
+    }
+    #expect(attacher.recordedAttachedIds().filter { $0 == "woken-gamma-9" } == ["woken-gamma-9"])
+    // The queued prompt still went to the woken session it was sent to.
+    #expect(sender.recordedSends() == [
+        FakeSender.SendCall(activeSessionId: "woken-gamma-9", message: "[agent-effort: balanced]\nHello there", mode: .steer),
+    ])
 }
 
 @Test @MainActor func offlineWakeFailureRestoresDraftAndShowsError() async throws {

@@ -217,7 +217,8 @@ private func fakeSnapshot(
     sessionId: String,
     messages: [JSONValue] = [],
     working: Bool = false,
-    sequence: UInt64 = 1
+    sequence: UInt64 = 1,
+    generation: String = "g1"
 ) -> DaemonSnapshot {
     DaemonSnapshot(
         activeSessionId: sessionId,
@@ -230,7 +231,7 @@ private func fakeSnapshot(
         ]),
         messages: messages,
         lastEventSequence: sequence,
-        lastEventGeneration: "g1",
+        lastEventGeneration: generation,
         chunkCount: 1
     )
 }
@@ -1944,6 +1945,80 @@ private final class MutableClock: @unchecked Sendable {
     } else {
         Issue.record("expected the kept assistant row only")
     }
+}
+
+@Test @MainActor func theGenerationRingResetsWhenTheRowsLiveIdChanges() async throws {
+    // The ring belongs to the live id (#331): a new live id for the same
+    // row starts an empty ring, so its daemon's generations (which start
+    // over) are not mistaken for the old worker's.
+    let dir = makeTempDir("pf-ring-liveid")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}"#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-1", sessionId: "fake-session-alpha",
+                          activity: "idle", hasLiveWorker: true),
+    ])
+    func user(_ text: String) -> JSONValue {
+        .object(["role": .string("user"), "content": .string(text)])
+    }
+    let attacher = FakeSessionAttacher(snapshots: [
+        "live-1": fakeSnapshot(sessionId: "live-1", messages: [user("One")],
+                               sequence: 10, generation: "g1"),
+    ])
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: attacher,
+        reconnectDelay: 0.02
+    )
+    defer { vm.stop() }
+    await vm.refreshNow()
+    try #require(await waitUntil { vm.connectionState == .attached })
+
+    // A reconnect commits a second generation for live-1: ring [g1, g2].
+    attacher.setSnapshot(
+        fakeSnapshot(sessionId: "live-1", messages: [user("One")],
+                     sequence: 20, generation: "g2"),
+        for: "live-1"
+    )
+    try #require(attacher.latestHandle(for: "live-1")).triggerDisconnect()
+    try #require(await waitUntil { vm.conversation.lastEventGeneration == "g2" })
+
+    // The row comes back under a NEW live id (worker replaced while
+    // offline); its daemon's generations start over at g1.
+    lister.setSessions([
+        DaemonSessionInfo(activeSessionId: "live-2", sessionId: "fake-session-alpha",
+                          activity: "idle", hasLiveWorker: true),
+    ])
+    attacher.setSnapshot(
+        fakeSnapshot(sessionId: "live-2", messages: [user("One")],
+                     sequence: 5, generation: "g1"),
+        for: "live-2"
+    )
+    await vm.refreshNow()
+    try #require(await waitUntil {
+        vm.connectionState == .attached && vm.conversation.lastEventSequence == 5
+    })
+
+    // A frame of the NEW live id's g2 is unknown — the old ring's g2 must
+    // not apply — so exactly one immediate fresh full attach follows.
+    let handle = try #require(attacher.latestHandle(for: "live-2"))
+    handle.sendEvent(DaemonEventFrame(
+        type: "session_event",
+        value: .object([
+            "type": .string("session_event"),
+            "activeSessionId": .string("live-2"),
+            "event": .object(["type": .string("agent_start")]),
+            "meta": .object([
+                "sequence": .int(6),
+                "cursor": .object(["generation": .string("g2"), "sequence": .int(6)]),
+            ]),
+        ])
+    ))
+    let attachesBefore = attacher.calls().filter { $0.activeSessionId == "live-2" }.count
+    try #require(await waitUntil {
+        attacher.calls().filter { $0.activeSessionId == "live-2" }.count == attachesBefore + 1
+    })
+    try #require(await waitUntil { vm.connectionState == .attached })
 }
 
 @Test @MainActor func rootAttachCarriesTheRowsCapturedDurableId() async throws {

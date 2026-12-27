@@ -420,11 +420,15 @@ private func liveUserEventFrame(sequence: UInt64) -> DaemonEventFrame {
     #expect(model.replacementRevision == 0)
 
     // A replacement installs through the planner and signals it, even when
-    // the content is identical.
+    // the content is identical (which publishes no new items revision).
     model.replace(snapshot: replaceSnapshot(messages: [
         userMessage("one", timestamp: "2026-01-01T00:00:01Z"),
         assistantMessage("two", timestamp: "2026-01-01T00:00:02Z"),
     ]))
+    #expect(model.replacementRevision == 1)
+    // The live output that follows an identical replacement is not itself a
+    // replacement: the signal must not leak into the next re-projection.
+    _ = model.apply(liveUserEventFrame(sequence: 13))
     #expect(model.replacementRevision == 1)
     model.replace(snapshot: replaceSnapshot(messages: [
         userMessage("one edited", timestamp: "2026-01-01T00:00:01Z"),

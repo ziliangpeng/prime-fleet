@@ -531,6 +531,10 @@ public final class FleetViewModel {
     /// ignored outright; a generation outside the ring is a worker
     /// replacement.
     @ObservationIgnored private var rootGenerationRing: [String] = []
+    /// The live id the generation ring belongs to: a new live id for the
+    /// same row starts an empty ring (its daemon's generations are
+    /// unrelated to the previous worker's).
+    @ObservationIgnored private var rootGenerationRingLiveID: String?
     /// The attach generation a worker-replacement reconnect was scheduled
     /// for (#331): redelivered unknown-generation frames during the detach
     /// window must not restart the pending replacement.
@@ -1630,8 +1634,11 @@ public final class FleetViewModel {
                     let dispatchedAt = now()
                     guard rootFrameCoalescer?.handoffIfDrained(dispatch) == true else { return false }
                     continueOperation?.phase = .handedOff
+                    // The prompt went out with the handoff above, so its
+                    // echo can arrive before the RPC result: mark it
+                    // dispatched or the echo is kept as a duplicate bubble.
                     inFlightSends[operation.token] = InFlightSend(row: rowID, sessionId: current.sessionId,
-                        identity: LocalWorkIdentity(current), isRebirth: false)
+                        identity: LocalWorkIdentity(current), isRebirth: false, dispatched: true)
                     trackContinueDelivery(operation.token, liveID: root.liveID, wireText: wireMessage)
                     if rebirthEnabled {
                         pendingSendEvidence.append(PendingSendEvidence(
@@ -5876,6 +5883,7 @@ public final class FleetViewModel {
             loadedTarget = nil
             loadedSessionId = nil
             rootGenerationRing = []
+            rootGenerationRingLiveID = nil
             connectionState = .none
             return
         }
@@ -5887,6 +5895,7 @@ public final class FleetViewModel {
             // it, staying on it keeps the committed generations (#331).
             if !sameLoadedSession {
                 rootGenerationRing = []
+                rootGenerationRingLiveID = nil
             }
             loadedTarget = entry.listID
             loadedSessionId = entry.sessionId
@@ -5935,6 +5944,7 @@ public final class FleetViewModel {
         teardownAttachment(resetConversation: isNewSession)
         if isNewSession {
             rootGenerationRing = []
+            rootGenerationRingLiveID = nil
         }
         loadedTarget = entry.listID
         loadedSessionId = entry.sessionId
@@ -6073,7 +6083,8 @@ public final class FleetViewModel {
         // first install. The new snapshot's header decides the working
         // state (#331).
         conversation.replace(snapshot: result.snapshot)
-        Self.commitGenerationRing(&rootGenerationRing, snapshot: result.snapshot)
+        Self.commitGenerationRing(&rootGenerationRing, owner: &rootGenerationRingLiveID,
+                                  liveID: target.activeSessionId, snapshot: result.snapshot)
         // Children that finished before this attach left their
         // terminal notices in the history: harvest their answer
         // previews for the child summary pages (issue #51), keyed by
@@ -6135,7 +6146,13 @@ public final class FleetViewModel {
     /// for the current live id; the newest entry is the current one. A
     /// snapshot without a generation clears it: nothing is called proven
     /// and frames display as today (#331).
-    private static func commitGenerationRing(_ ring: inout [String], snapshot: DaemonSnapshot) {
+    private static func commitGenerationRing(
+        _ ring: inout [String], owner: inout String?, liveID: String?, snapshot: DaemonSnapshot
+    ) {
+        if owner != liveID {
+            ring = []
+            owner = liveID
+        }
         guard let generation = snapshot.lastEventGeneration, !generation.isEmpty else {
             ring = []
             return
@@ -6710,11 +6727,18 @@ public final class FleetViewModel {
         // follows must compute its pending baseline on the loaded history,
         // not on an empty transcript — otherwise the snapshot's copy of the
         // sent text reconciles the pending bubble away before its own echo
-        // exists (issue #331 review). If the attach failed or the target
-        // moved on, the normal wake path below attaches as before.
+        // exists (issue #331 review).
         if currentTarget == target, connectionState == .attaching, let running = attachTask {
             await running.value
-            if currentTarget == target, connectionState == .attached {
+            // Retry through the normal path below only when this row's own
+            // attach failed or dropped while the wake was suspended. If the
+            // user moved to another row (or another session or live id
+            // replaced this one), the selection drives the attachment: the
+            // wake's row must not take over the view.
+            guard currentTarget == target,
+                selectedEntry?.listID == id,
+                selectedEntry?.sessionId == sessionId else { return }
+            if connectionState == .attached {
                 return
             }
         }
@@ -6724,6 +6748,7 @@ public final class FleetViewModel {
         teardownAttachment(resetConversation: isNewSession)
         if isNewSession {
             rootGenerationRing = []
+            rootGenerationRingLiveID = nil
         }
         loadedTarget = id
         loadedSessionId = sessionId

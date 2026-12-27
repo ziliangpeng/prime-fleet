@@ -652,16 +652,19 @@ struct QuietInstrumentTranscriptView: View {
                     focusState?.clearActivityTraceFocus()
                     syncTraceFocusState()
                 }
-                .onChange(of: itemsRevision) { _, _ in
-                    let tailChanged = items.count != previousItemCount || items.last != previousTailItem
-                    // While the user reads history, only a transcript
-                    // replacement re-anchors the pinned window —
-                    // `replacementRevision` rises on `replace` alone, so
-                    // ordinary live output never moves the pin (issue #331).
-                    if window.pinnedStartIndex != nil,
-                       replacementRevision != previousReplacementRevision {
+                .onChange(of: replacementRevision) { _, _ in
+                    // A transcript replacement re-anchors the pinned window
+                    // exactly once — `replacementRevision` rises on `replace`
+                    // alone, so ordinary live output never moves the pin
+                    // (issue #331). This handler runs before the items
+                    // revision handler below records the new tail baseline.
+                    if window.pinnedStartIndex != nil {
                         reanchorPinnedWindowAfterReplacement()
                     }
+                    recordTailBaseline()
+                }
+                .onChange(of: itemsRevision) { _, _ in
+                    let tailChanged = items.count != previousItemCount || items.last != previousTailItem
                     recordTailBaseline()
                     syncTraceFocusState()
                     if tailChanged || follow.isFollowing {
