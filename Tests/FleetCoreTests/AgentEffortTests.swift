@@ -845,23 +845,62 @@ private enum LegacyAliasConversion: CaseIterable {
 }
 
 @Test @MainActor func newSessionDoesNotWriteInteractiveFromBeforeModelSwitch() async throws {
+    enum CatalogArrival {
+        case request(String)
+        case creationFinished
+        case timedOut
+    }
+
     let catalogGate = AsyncStream<Void>.makeStream()
-    defer { catalogGate.continuation.finish() }
+    let catalogArrival = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let fixture = try EffortFixture(levels: ["off", "medium"], initialThinkingLevel: "medium")
     defer { fixture.cleanUp() }
     await fixture.daemon.setAttachLevels(nil)
-    await fixture.daemon.gateNextCatalogLookup(catalogGate.stream)
+    await fixture.daemon.gateNextCatalogLookup(catalogGate.stream, onArrival: catalogArrival.continuation)
     let vm = fixture.viewModel()
     defer { vm.stop() }
-    let creating = Task { await vm.createSession(cwd: "/tmp", modelSpec: nil) }
-    try #require(await effortWaitUntil { await fixture.daemon.catalogRequests == 1 })
+    async let creating = { @MainActor in
+        defer { catalogArrival.continuation.finish() }
+        return await vm.createSession(cwd: "/tmp", modelSpec: nil)
+    }()
+    // Open the fake gate before the implicit join if a requirement throws.
+    defer { catalogGate.continuation.finish() }
+
+    let arrival = await withTaskGroup(of: CatalogArrival.self) { group in
+        group.addTask {
+            var requests = catalogArrival.stream.makeAsyncIterator()
+            if let activeID = await requests.next() { return .request(activeID) }
+            return .creationFinished
+        }
+        // Only a hang guard. The daemon's event (not elapsed time) orders the switch.
+        group.addTask {
+            try? await Task.sleep(for: .seconds(30))
+            return .timedOut
+        }
+        let first = await group.next() ?? .timedOut
+        group.cancelAll()
+        return first
+    }
+    switch arrival {
+    case .request(let activeID):
+        try #require(activeID == "live-alpha")
+    case .creationFinished:
+        Issue.record("Session creation finished without a catalog request")
+        return
+    case .timedOut:
+        Issue.record("Timed out waiting for the new session's catalog request")
+        return
+    }
+
     await fixture.daemon.setCatalogLevels(["low", "medium"])
     await vm.switchModel(to: AvailableModel(provider: "fake-provider", id: "other-fake-model"))
-    #expect(vm.selectedEntry?.status?.modelId == "other-fake-model")
+    try #require(vm.selectedEntry?.status?.modelId == "other-fake-model")
     catalogGate.continuation.finish()
-    #expect(await creating.value)
+    let created = await creating
+    #expect(created)
     #expect(vm.selectedAgentEffort == .interactive)
-    #expect(await fixture.daemon.thinkingWrites.isEmpty)
+    let writes = await fixture.daemon.thinkingWrites
+    #expect(writes.isEmpty)
 }
 
 @Test @MainActor func convertedBotWritesThinkingBeforePromptOnTheWire() async throws {
@@ -961,7 +1000,7 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     private let createReportsDurableID: Bool
     private var refuseThinkingWrite: Bool
     private var writeGate: AsyncStream<Void>?
-    private var catalogGate: AsyncStream<Void>?
+    private var catalogGate: (response: AsyncStream<Void>, onArrival: AsyncStream<String>.Continuation?)?
     private var rosterGate: AsyncStream<Void>?
     private(set) var hasCapturedRoster = false
     private(set) var catalogRequests = 0
@@ -1007,7 +1046,9 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
     func setExtraCatalogModels(_ models: [AvailableModel]) { extraCatalogModels = models }
     func allowThinkingWrite() { refuseThinkingWrite = false }
     func gateNextWrite(_ gate: AsyncStream<Void>) { writeGate = gate }
-    func gateNextCatalogLookup(_ gate: AsyncStream<Void>) { catalogGate = gate }
+    func gateNextCatalogLookup(_ gate: AsyncStream<Void>, onArrival: AsyncStream<String>.Continuation? = nil) {
+        catalogGate = (gate, onArrival)
+    }
     func gateNextRoster(_ gate: AsyncStream<Void>) { rosterGate = gate }
     func setRosterFailure(_ fail: Bool) { rosterFailure = fail }
     func setExtraRosterRows(_ rows: [DaemonSessionInfo]) { extraRosterRows = rows }
@@ -1063,7 +1104,8 @@ private actor EffortDaemon: SessionLister, SessionAttacher, SessionSender, Sessi
         let extraModels = extraCatalogModels
         if let gate = catalogGate {
             catalogGate = nil
-            for await _ in gate {}
+            gate.onArrival?.yield(activeSessionId)
+            for await _ in gate.response {}
         }
         if duplicateCatalogModel {
             return [
