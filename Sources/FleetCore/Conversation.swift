@@ -591,11 +591,16 @@ public struct ConversationModel: Equatable, Sendable {
     /// row cannot be proven the same. Over a fresh model it degenerates to a
     /// first install; `load` remains the direct install for other callers.
     public mutating func replace(snapshot: DaemonSnapshot) {
+        var replacement = self
+        replacement.load(snapshot: snapshot)
+        replace(with: replacement)
+    }
+
+    /// Install an already loaded model through the same replacement planner.
+    mutating func replace(with replacement: ConversationModel) {
         let oldRevision = itemsRevision
         let oldEpoch = transcriptEpoch
         let oldReplacementRevision = replacementRevision
-        var replacement = self
-        replacement.load(snapshot: snapshot)
         let plan = TranscriptWindow.replacementPlan(
             oldItems: items,
             newItems: replacement.items,

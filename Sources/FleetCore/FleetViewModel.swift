@@ -115,6 +115,10 @@ public enum ConversationConnectionState: Equatable, Sendable {
     case error(String)
 }
 
+public enum TranscriptSource: Equatable, Sendable {
+    case none, saved, live
+}
+
 /// Which form the loaded child pane shows for a connection state (#344): a
 /// pure mapping so tests can assert the presentation without a render
 /// harness (the `QuietContinueTail.showsButton` pattern); the child view
@@ -165,6 +169,12 @@ public final class FleetViewModel {
     public private(set) var botLinkNotice: String?
     public private(set) var hasLoadedRoster: Bool = false
     public private(set) var conversation: ConversationModel = ConversationModel()
+    public private(set) var transcriptSource: TranscriptSource = .none
+    public private(set) var savedTranscriptRefreshError: String?
+    public private(set) var showsSavedTranscriptUpdatingTag = false
+    @ObservationIgnored private var presentedSavedTranscript: TranscriptCacheEntry?
+    @ObservationIgnored private var rejectedSavedTranscript = false
+    @ObservationIgnored private var savedTagTask: Task<Void, Never>?
     public private(set) var connectionState: ConversationConnectionState = .none
     public private(set) var state: AppState
     public private(set) var draftsByEntry: [SidebarEntryID: String] = [:]
@@ -514,6 +524,8 @@ public final class FleetViewModel {
     private let store: StateStore
     private let rosterService: RosterService
     private let attacher: any SessionAttacher
+    private let transcriptCache: TranscriptCache?
+    private let sleep: @Sendable (TimeInterval) async throws -> Void
     private let sender: any SessionSender
     private let creator: any SessionCreator
     private let statusController: (any SessionStatusController)?
@@ -699,8 +711,9 @@ public final class FleetViewModel {
     private var unsavedVoiceTranscriptIDs: Set<String> = []
     private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
+    private var loadedDurableSessionId: String?
     private var attachGeneration: UInt64 = 0
-    private var attachTask: Task<Void, Never>?
+    private(set) var attachTask: Task<Void, Never>?
     @ObservationIgnored private var switchingModels: Set<String> = []
     private struct ModelSwitchEvidence {
         let revision = UUID()
@@ -777,12 +790,15 @@ public final class FleetViewModel {
         },
         turnLatencyTracer: TurnLatencyTracer? = nil,
         rpcMetrics: DaemonRPCMetrics? = nil,
-        fixedBotNames: [String] = []
+        fixedBotNames: [String] = [],
+        transcriptCache: TranscriptCache? = nil
     ) {
         self.fixedBotNames = fixedBotNames
         self.store = store
         self.rosterService = rosterService
         self.attacher = attacher
+        self.transcriptCache = isDemoMode ? nil : transcriptCache
+        self.sleep = sleep
         self.sender = sender
         self.turnLatencyTracer = turnLatencyTracer
         self.rpcMetrics = isDemoMode ? nil : rpcMetrics
@@ -1526,6 +1542,7 @@ public final class FleetViewModel {
 
     /// Retry attaching to the selected online row.
     public func retryAttach() {
+        if rejectedSavedTranscript { clearSavedTranscript() }
         syncAttachmentForSelection(forceReconnect: true, trigger: .userRetry)
     }
 
@@ -3759,6 +3776,7 @@ public final class FleetViewModel {
             return nil
         }
         retiringBotSessionIDs.insert(sessionId)
+        transcriptCache?.noteArchiveOrRetireStarted(durableSessionId: sessionId)
         noteContinueRootStop(durableID: sessionId, liveID: bot.activeSessionId)
         if let rebirth = rebirthOperations[sessionId], rebirth.phase == .requesting {
             rebirthOperations[sessionId]?.phase = .notSent
@@ -3766,12 +3784,16 @@ public final class FleetViewModel {
         }
         return Task { [weak self] in
             guard let self else { return }
-            defer { self.retiringBotSessionIDs.remove(sessionId) }
+            defer {
+                self.retiringBotSessionIDs.remove(sessionId)
+                self.transcriptCache?.noteArchiveOrRetireFinished(durableSessionId: sessionId)
+            }
             let target = await self.rosterService.retireWorkerTarget(sessionId: sessionId)
             do {
                 try fleetStore.verifyRetireTarget(named: bot.key, sessionId: sessionId)
                 let stopVerified = await self.stopRetiringBot(target)
                 try fleetStore.retireBot(named: bot.key, sessionId: sessionId, at: self.now())
+                self.removeSavedTranscript(durableID: sessionId)
                 if !stopVerified {
                     self.lifecycleNotice = .unverifiedRetireStop(sessionId: sessionId, botName: bot.displayName)
                 } else if case .unverifiedRetireStop(sessionId: sessionId, botName: _) = self.lifecycleNotice {
@@ -3820,11 +3842,17 @@ public final class FleetViewModel {
         let liveID = entry.isOnline ? entry.activeSessionId : nil
         if let durableID, archivingSessionIDs.contains(durableID) { return }
         if let liveID, archivingLiveIDs.contains(liveID) { return }
-        if let durableID { archivingSessionIDs.insert(durableID) }
+        if let durableID {
+            archivingSessionIDs.insert(durableID)
+            transcriptCache?.noteArchiveOrRetireStarted(durableSessionId: durableID)
+        }
         if let liveID { archivingLiveIDs.insert(liveID) }
         noteContinueRootStop(durableID: durableID, liveID: liveID)
         defer {
-            if let durableID { archivingSessionIDs.remove(durableID) }
+            if let durableID {
+                archivingSessionIDs.remove(durableID)
+                transcriptCache?.noteArchiveOrRetireFinished(durableSessionId: durableID)
+            }
             if let liveID { archivingLiveIDs.remove(liveID) }
         }
         await stopWorkerIfOnline(entry)
@@ -3833,6 +3861,7 @@ public final class FleetViewModel {
         }
         // The row leaves the active list now; its draft and pending bubbles
         // die with it (a Restore starts fresh).
+        if let durableID { removeSavedTranscript(durableID: durableID) }
         let previousSelection = selectedEntry?.listID
         archivedEntries[key] = entry
         entriesByList[.sessions]?.removeValue(forKey: key)
@@ -5868,6 +5897,12 @@ public final class FleetViewModel {
         for list in SidebarListKind.allCases {
             recomputeSections(list)
         }
+        if snapshot.failure == nil, let transcriptCache {
+            let visible = Set(SidebarListKind.allCases.flatMap {
+                presentedEntries(in: $0).compactMap(\.durableSessionId)
+            })
+            transcriptCache.retainOnly(visibleDurableSessionIds: visible)
+        }
         // Pending bubbles of rows the user switched away from have no
         // attached transcript to reconcile against, so the roster's row
         // state stands in (#62). Runs before `updateUnread` refreshes
@@ -6297,12 +6332,64 @@ public final class FleetViewModel {
 
     // MARK: - Attachment & streaming
 
+    private func isLoadedSession(_ entry: SidebarEntry) -> Bool {
+        if let durable = entry.durableSessionId, let loaded = loadedDurableSessionId {
+            return durable == loaded
+        }
+        return loadedTarget == entry.listID && loadedSessionId == entry.sessionId
+    }
+
+    private func publishSavedTranscript(for entry: SidebarEntry) {
+        guard let durableID = entry.durableSessionId,
+              !archivingSessionIDs.contains(durableID), !retiringBotSessionIDs.contains(durableID),
+              let saved = transcriptCache?.entry(durableSessionId: durableID) else { return }
+        conversation.replace(with: saved.conversation)
+        presentedSavedTranscript = saved
+        transcriptSource = .saved
+    }
+
+    private func clearSavedTranscript() {
+        guard transcriptSource == .saved else { return }
+        resetSavedTranscriptPresentation()
+        conversation.replace(with: ConversationModel())
+        transcriptSource = .none
+    }
+
+    private func resetSavedTranscriptPresentation() {
+        savedTagTask?.cancel()
+        savedTagTask = nil
+        presentedSavedTranscript = nil
+        savedTranscriptRefreshError = nil
+        showsSavedTranscriptUpdatingTag = false
+        rejectedSavedTranscript = false
+    }
+
+    private func removeSavedTranscript(durableID: String) {
+        transcriptCache?.remove(durableSessionId: durableID)
+        if loadedDurableSessionId == durableID { clearSavedTranscript() }
+    }
+
+    private func delaySavedTranscriptUpdatingTag() {
+        guard transcriptSource == .saved, savedTagTask == nil else { return }
+        let sleep = self.sleep
+        savedTagTask = Task { [weak self] in
+            do { try await sleep(0.3) } catch { return }
+            guard !Task.isCancelled, let self, self.transcriptSource == .saved else { return }
+            self.showsSavedTranscriptUpdatingTag = true
+        }
+    }
+
+    private func recordSavedTranscriptRefreshFailure(_ reason: String) {
+        if transcriptSource == .saved { savedTranscriptRefreshError = reason }
+    }
+
     private func syncAttachmentForSelection(forceReconnect: Bool, refreshContextOnAttach: Bool = true,
                                             trigger: AttachTrigger = .selection, sidebarNavigation: Bool = false) {
         guard let entry = selectedEntry else {
             teardownAttachment(resetConversation: true, retainSideQuestionListener: sidebarNavigation && !forceReconnect)
             loadedTarget = nil
             loadedSessionId = nil
+            loadedDurableSessionId = nil
             rootGenerationRing = []
             rootGenerationRingLiveID = nil
             connectionState = .none
@@ -6310,7 +6397,7 @@ public final class FleetViewModel {
         }
 
         guard let activeSessionId = entry.activeSessionId, entry.isOnline else {
-            let sameLoadedSession = loadedTarget == entry.listID && loadedSessionId == entry.sessionId
+            let sameLoadedSession = isLoadedSession(entry)
             teardownAttachment(resetConversation: !sameLoadedSession,
                                retainSideQuestionListener: sidebarNavigation && !forceReconnect && !sameLoadedSession)
             // The generation ring belongs to the row: leaving the row clears
@@ -6318,9 +6405,14 @@ public final class FleetViewModel {
             if !sameLoadedSession {
                 rootGenerationRing = []
                 rootGenerationRingLiveID = nil
+                publishSavedTranscript(for: entry)
             }
+            savedTagTask?.cancel()
+            savedTagTask = nil
+            showsSavedTranscriptUpdatingTag = false
             loadedTarget = entry.listID
             loadedSessionId = entry.sessionId
+            loadedDurableSessionId = entry.durableSessionId
             connectionState = .offline
             contextStatsGeneration &+= 1
             contextStats = nil
@@ -6362,15 +6454,17 @@ public final class FleetViewModel {
             attachRetryAttempts = 0
             attachRetryFailedAt = nil
         }
-        let isNewSession = loadedTarget != entry.listID || loadedSessionId != entry.sessionId
+        let isNewSession = !isLoadedSession(entry)
         teardownAttachment(resetConversation: isNewSession,
                            retainSideQuestionListener: sidebarNavigation && !forceReconnect && isNewSession)
         if isNewSession {
             rootGenerationRing = []
             rootGenerationRingLiveID = nil
+            publishSavedTranscript(for: entry)
         }
         loadedTarget = entry.listID
         loadedSessionId = entry.sessionId
+        loadedDurableSessionId = entry.durableSessionId
         currentTarget = target
 
         // The first attach belongs to the selection, even when its row was
@@ -6400,6 +6494,7 @@ public final class FleetViewModel {
             connectionState = .attaching
         }
 
+        delaySavedTranscriptUpdatingTag()
         let attacher = self.attacher
 
         // Issue #71: frames hop to the main actor through the coalescer, not
@@ -6449,6 +6544,7 @@ public final class FleetViewModel {
                     return
                 }
                 self.recordAttachFailure(error, trace: trace, selection: selection)
+                self.recordSavedTranscriptRefreshFailure(String(describing: error))
                 if isReconnect {
                     self.scheduleReconnect(
                         generation: generation,
@@ -6491,6 +6587,27 @@ public final class FleetViewModel {
             return
         }
 
+        if let saved = presentedSavedTranscript {
+            let snapshot = result.snapshot
+            let worker = snapshot.snapshot["summary"]?["workerInstanceId"]?.stringValue
+            let regressed = snapshot.activeSessionId == saved.liveSessionId
+                && worker == saved.workerInstanceId
+                && snapshot.lastEventGeneration == saved.lastEventGeneration
+                && (snapshot.lastEventSequence ?? 0) < (saved.lastEventSequence ?? 0)
+            if snapshot.proof?.proven != true || regressed {
+                if let id = request.durableSessionId { transcriptCache?.remove(durableSessionId: id) }
+                let reason = regressed ? "The snapshot is older than the saved copy." : "The snapshot could not be verified."
+                rejectedSavedTranscript = true
+                recordSavedTranscriptRefreshFailure(reason)
+                recordAttachFailure(DaemonClient.ClientError.snapshotFailed(reason), trace: trace, selection: selection)
+                attachRetryAttempts += 1
+                attachRetryFailedAt = now()
+                connectionState = .error(reason)
+                await result.handle.detach()
+                return
+            }
+        }
+
         trace?.beginLoad()
         let replacedHandle = activeHandle
         let settlementRoute = Self.sideQuestionRoute(request, snapshot: result.snapshot)
@@ -6507,7 +6624,17 @@ public final class FleetViewModel {
         // transcript, and over a fresh model the planner degenerates to a
         // first install. The child path keeps `load`. The new snapshot's
         // header decides the working state (#331).
-        conversation.replace(snapshot: result.snapshot)
+        if let transcriptCache, let id = request.durableSessionId {
+            let loaded = ConversationModel(snapshot: result.snapshot)
+            conversation.replace(with: loaded)
+            if !archivingSessionIDs.contains(id), !retiringBotSessionIDs.contains(id) {
+                transcriptCache.store(durableSessionId: id, snapshot: result.snapshot, conversation: loaded)
+            }
+        } else {
+            conversation.replace(snapshot: result.snapshot)
+        }
+        resetSavedTranscriptPresentation()
+        transcriptSource = .live
         Self.commitGenerationRing(&rootGenerationRing, owner: &rootGenerationRingLiveID,
                                   liveID: target.activeSessionId, snapshot: result.snapshot)
         // Children that finished before this attach left their
@@ -7181,6 +7308,8 @@ public final class FleetViewModel {
             }
         }
         if resetConversation {
+            resetSavedTranscriptPresentation()
+            transcriptSource = .none
             conversation = ConversationModel()
             reportedThinkingLevels = nil
         }
@@ -7230,7 +7359,11 @@ public final class FleetViewModel {
         }
         // The durable id was captured before the open call (#331).
         let request = AttachRequest(target: target, durableSessionId: durableSessionId, trigger: .wake)
-        let isNewSession = loadedTarget != id || loadedSessionId != sessionId
+        let isNewSession = if let durableSessionId, let loadedDurableSessionId {
+            durableSessionId != loadedDurableSessionId
+        } else {
+            loadedTarget != id || loadedSessionId != sessionId
+        }
         teardownAttachment(resetConversation: isNewSession)
         if isNewSession {
             rootGenerationRing = []
@@ -7238,6 +7371,7 @@ public final class FleetViewModel {
         }
         loadedTarget = id
         loadedSessionId = sessionId
+        loadedDurableSessionId = durableSessionId
         currentTarget = target
         let trace = beginAttachTiming(.wake)
         let selection = selectionTiming
@@ -7248,6 +7382,7 @@ public final class FleetViewModel {
         // Any new attach supersedes a pending worker replacement.
         workerReplacementScheduledGeneration = nil
         connectionState = .attaching
+        delaySavedTranscriptUpdatingTag()
 
         // Issue #71: batched main-actor hops, like the root attachment.
         let eventCoalescer = DaemonFrameCoalescer(
@@ -7287,6 +7422,7 @@ public final class FleetViewModel {
             // refresh or user retry will attach cleanly.
             if attachGeneration == generation, currentTarget == target {
                 recordAttachFailure(error, trace: trace, selection: selection)
+                recordSavedTranscriptRefreshFailure(String(describing: error))
                 attachRetryAttempts += 1
                 attachRetryFailedAt = now()
                 connectionState = .error(String(describing: error))

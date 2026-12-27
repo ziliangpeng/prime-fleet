@@ -112,6 +112,8 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 
 ## 7. Related components
 
+- [Transcript cache](transcript-cache.md) — removal and lifetime of in-memory copies.
+
 - [New session](../ui/sidebar/new-session.md) — UI triggers, options sheet, in-flight guard, and inline error display.
 - [Lifecycle actions](../ui/sidebar/lifecycle-actions.md) — row action buttons, retire dialog, Undo banner, and recovery footers.
 - [Identity](identity.md) — provisional-to-durable rekeying for newly created sessions.

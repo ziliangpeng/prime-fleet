@@ -1,3 +1,4 @@
+import AppKit
 import FleetCore
 import SwiftUI
 
@@ -50,6 +51,11 @@ struct QuietInstrumentMainPaneView: View {
                     DispatchQueue.main.async { viewModel.finishConversationPresentation(token) }
                 }
             }
+            .onChange(of: savedTranscriptFailure(for: entry)) { _, message in
+                guard let message else { return }
+                NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                                     userInfo: [.announcement: message])
+            }
             .onDisappear { viewModel.observeConversationPresentation(nil) }
         } else {
             VStack(spacing: 0) {
@@ -100,11 +106,40 @@ struct QuietInstrumentMainPaneView: View {
                     wakeRetry(entry)
                 }
             } else {
-                statusBanner
                 if let wakeError {
                     wakeFailureBanner(wakeError, entry: entry)
+                } else if viewModel.transcriptSource == .saved,
+                          let failure = viewModel.savedTranscriptRefreshError {
+                    connectionFailureBanner("Showing a saved copy. Could not refresh: \(failure)")
+                } else if viewModel.transcriptSource != .saved {
+                    statusBanner
                 }
                 transcript(entry, items: items, pending: pending)
+                    .overlay(alignment: .topTrailing) { savedTranscriptTag(entry) }
+            }
+        }
+    }
+
+    private func savedTranscriptFailure(for entry: SidebarEntry) -> String? {
+        guard viewModel.transcriptSource == .saved else { return nil }
+        if let error = visibleWakeError(for: entry) { return "Showing a saved copy. Wake failed: \(error)" }
+        return viewModel.savedTranscriptRefreshError.map { "Showing a saved copy. Could not refresh: \($0)" }
+    }
+
+    @ViewBuilder
+    private func savedTranscriptTag(_ entry: SidebarEntry) -> some View {
+        if viewModel.transcriptSource == .saved, savedTranscriptFailure(for: entry) == nil {
+            let offline = !entry.isOnline || viewModel.isWaking(entry.key)
+            if offline || viewModel.showsSavedTranscriptUpdatingTag {
+                Text(offline ? "Saved copy" : "Saved copy · updating…")
+                    .font(.caption)
+                    .foregroundStyle(QuietInstrumentPalette.ink2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(QuietInstrumentPalette.window, in: Capsule())
+                    .padding(8)
+                    .allowsHitTesting(false)
+                    .accessibilityLabel(offline ? "Showing a saved copy." : "Showing a saved copy. Updating.")
             }
         }
     }
@@ -175,6 +210,7 @@ struct QuietInstrumentMainPaneView: View {
             continueAction: viewModel.selectedContinueAction,
             onContinue: { viewModel.activateContinue($0) }
         )
+        .id(entry.sessionId)
     }
 
     /// The reconnecting / connection-error banner over a non-empty
@@ -196,6 +232,15 @@ struct QuietInstrumentMainPaneView: View {
             QuietHairline()
 
         case let .error(reason):
+            connectionFailureBanner(reason)
+
+        default:
+            EmptyView()
+        }
+    }
+
+    private func connectionFailureBanner(_ reason: String) -> some View {
+        VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
@@ -216,9 +261,6 @@ struct QuietInstrumentMainPaneView: View {
             .padding(.vertical, 6)
             .background(QuietInstrumentPalette.amberSoft)
             QuietHairline()
-
-        default:
-            EmptyView()
         }
     }
 
