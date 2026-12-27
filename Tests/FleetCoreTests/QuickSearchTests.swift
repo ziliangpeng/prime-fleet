@@ -54,7 +54,10 @@ private final class RecordingWakeSender: SessionSender, @unchecked Sendable {
                 return await events.next() != nil
             }
             group.addTask {
-                try? await Task.sleep(for: .seconds(5))
+                // Stall guard, not a timing budget (#500): the open event is
+                // already event-driven; only this racing bound can false-fail
+                // under hosted scheduling starvation. 55 s absorbs that tier.
+                try? await Task.sleep(for: .seconds(55))
                 return false
             }
             let opened = await group.next() == true

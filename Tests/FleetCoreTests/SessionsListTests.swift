@@ -28,7 +28,10 @@ private func isoDate(_ raw: String) -> Date {
 }
 
 private func waitUntil(
-    timeout: TimeInterval = 5,
+    // Stall guard, not a timing budget (#500): hosted scheduling starvation
+    // has expired 5 s dwell-attach waits three times (dwell sighting #3 on
+    // run of #496). 55 s absorbs that tier; a false condition still fails.
+    timeout: TimeInterval = 55,
     _ condition: @MainActor () -> Bool
 ) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
