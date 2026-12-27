@@ -55,12 +55,14 @@ Never commit with a work or company email address. Check with `git log --format=
    `requirements/` that the PR accurately updates every affected golden requirement and does not
    regress any existing golden requirement. If either check fails, **BLOCK**. Other demonstrated
    problems also block a merge (unmet acceptance criterion, reproducible bug, missing tests,
-   hygiene leak). Style preferences are non-blocking; record follow-ups as new Issues.
+   hygiene leak). Style preferences are non-blocking. Fix small findings about the changed code, tests or
+   text in the same PR. Open a new Issue only for a real problem that is outside this change or needs
+   its own design.
    The reviewer also checks that each change is in the owning page, follows the page template,
    and is not restated in a second page.
 6. Every PR must have green CI (`.github/workflows/ci.yml`: hygiene, commit identity, macOS build + tests).
    The orchestrator merges only after review passes and CI is green, then closes the Issue.
-7. No drive-by changes outside the Issue scope.
+7. No unrelated changes. Small fixes that review finds in the code, tests or pages this PR already touches are in scope.
 
 This is a prototype: favour simple, working code over completeness. It is expected to be rewritten.
 
