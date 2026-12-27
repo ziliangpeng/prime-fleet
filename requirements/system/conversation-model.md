@@ -52,7 +52,10 @@ Outputs:
 - Transcript projection strips one recognized leading `[agent-effort: <tier>]` line (LF or CRLF)
   from user messages and retains its tier as message metadata.
 - Both pending bubbles and transcript bubbles hide that one leading line.
-- Pending bubbles reconcile against the stripped clean text and the wire tier.
+- Pending bubbles reconcile against the stripped clean text and the wire tier. A send whose prompt
+  has not gone out on the wire does not reconcile against a snapshot copy of its text — that copy is
+  an earlier one (history), not this send's echo; reconciliation resumes once the prompt is
+  dispatched.
 - Unknown tags and tags appearing later in the message are left intact.
 
 ### Timing in loaded history
