@@ -46,6 +46,8 @@ public final class DaemonClient: @unchecked Sendable {
         }
     }
 
+    typealias SocketWrite = @Sendable (Int32, UnsafeRawPointer, Int) -> Int
+
     private struct WriteFailed: Error {}
 
     private enum ReadError: Error {
@@ -61,6 +63,7 @@ public final class DaemonClient: @unchecked Sendable {
 
     private let clientId: String
     private let metrics: DaemonRPCMetrics?
+    private let socketWrite: SocketWrite
     private var nextRequestId = 0
     private let queue = DispatchQueue(label: "fleet.daemon-client")
     /// Serializes `writeAll` calls only. The main queue must never host a
@@ -89,14 +92,20 @@ public final class DaemonClient: @unchecked Sendable {
     /// Default per-request timeout, mirroring the official clients.
     public static let requestTimeout: TimeInterval = 30
 
-    public init(
+    public convenience init(
         socketPath: String,
         clientId: String = "prime-fleet",
         metrics: DaemonRPCMetrics? = nil
     ) {
+        self.init(socketPath: socketPath, clientId: clientId, metrics: metrics, socketWrite: Darwin.write)
+    }
+
+    // Tests inject the syscall to observe attempted writes after a disconnect.
+    init(socketPath: String, clientId: String, metrics: DaemonRPCMetrics?, socketWrite: @escaping SocketWrite) {
         self.socketPath = socketPath
         self.clientId = clientId + ":" + UUID().uuidString
         self.metrics = metrics
+        self.socketWrite = socketWrite
     }
 
     deinit {
@@ -614,7 +623,11 @@ public final class DaemonClient: @unchecked Sendable {
         let request = try register(command, trace: trace, onResponse: onResponse)
         if !writeQueue.sync(execute: {
             trace?.begin(.attachResponse)
-            return writeAll(fd: request.fd, data: request.frame)
+            // Keep the descriptor valid until the write finishes, even if the original is closed.
+            let fd = queue.sync { closed ? -1 : dup(socketFD) }
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            return writeAll(fd: fd, data: request.frame)
         }) {
             failWrite(request)
             metrics?.record(operation: request.operation, phase: .rpc, outcome: .writeFailed, started: request.started)
@@ -652,7 +665,6 @@ public final class DaemonClient: @unchecked Sendable {
         fileprivate let operation: DaemonRPCMetrics.Operation
         fileprivate let started: ContinuousClock.Instant
         fileprivate let frame: Data
-        fileprivate let fd: Int32
         fileprivate let slot: PendingSlot
     }
 
@@ -688,7 +700,7 @@ public final class DaemonClient: @unchecked Sendable {
             let slot = PendingSlot(trace: trace, onResponse: onResponse)
             pending[envelope.id] = slot
             return RequestReceipt(id: envelope.id, command: command.type, operation: operation,
-                                  started: started, frame: frame, fd: socketFD, slot: slot)
+                                  started: started, frame: frame, slot: slot)
         }
     }
 
@@ -765,10 +777,9 @@ public final class DaemonClient: @unchecked Sendable {
     /// Close the socket. The daemon keeps running; attached sessions keep
     /// running (closing a client detaches it, it does not stop the worker).
     ///
-    /// Accepted tradeoff (issue #63): this closes the fd while a `writeAll`
-    /// on the write queue may still be blocked on it. That write then fails
-    /// and its caller surfaces `connectionClosed`; no caller waits for writes
-    /// to drain before disconnecting.
+    /// Accepted tradeoff (issue #63): shut down the shared socket to unblock
+    /// writes, then close the original fd without waiting for writes to drain.
+    /// Each writer keeps and closes its own duplicate fd.
     public func disconnect() {
         queue.sync {
             if closed { return }
@@ -877,7 +888,7 @@ public final class DaemonClient: @unchecked Sendable {
             guard let base = rawBuffer.baseAddress else { return true }
             var offset = 0
             while offset < rawBuffer.count {
-                let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                let written = socketWrite(fd, base.advanced(by: offset), rawBuffer.count - offset)
                 if written > 0 {
                     offset += written
                 } else if written < 0 && errno == EINTR {
