@@ -351,7 +351,7 @@ final class StalledReadDaemon: FakeSocketDaemon, @unchecked Sendable {
 
     let metrics = DaemonRPCMetrics()
     let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
-    let attacher: any SessionAttacher = DaemonSessionAttacher(socketPath: server.socketPath)
+    let attacher: any SessionAttacher = DaemonSessionAttacher(socketPath: server.socketPath, metrics: metrics)
     let result = try await attacher.attach(
         activeSessionId: "fake-1",
         resumeCursor: nil,
@@ -365,23 +365,29 @@ final class StalledReadDaemon: FakeSocketDaemon, @unchecked Sendable {
     #expect(measurements.attachDataPoint(phase: .snapshotStream, trigger: .selection, outcome: .ok)?.count == 1)
     result.handle.startDeliveringEvents()
 
-    let started = Date()
-    result.handle.detachBlocking(timeout: 2)
-    // Completed within the bound (not abandoned to the timeout).
-    #expect(Date().timeIntervalSince(started) < 2)
-
-    // The `detach` command reached the daemon before the socket closed.
-    let detachCommands = server.commands().filter {
-        $0["command"]?["type"]?.stringValue == "detach"
+    let hangGuard: TimeInterval = 30
+    func detachSessionIDs() -> [String?] {
+        server.commands().filter {
+            $0["command"]?["type"]?.stringValue == "detach"
+        }.map { $0["command"]?["activeSessionId"]?.stringValue }
     }
-    #expect(detachCommands.count == 1)
-    #expect(detachCommands.first?["command"]?["activeSessionId"]?.stringValue == "fake-1")
 
-    // A second blocking detach is a no-op: no duplicate command.
-    result.handle.detachBlocking(timeout: 2)
-    #expect(server.commands().filter {
-        $0["command"]?["type"]?.stringValue == "detach"
-    }.count == 1)
+    // Match the quit path: a Task queued on the main actor cannot run before
+    // these synchronous checks, even on a fast runner.
+    try await MainActor.run {
+        result.handle.detachBlocking(timeout: hangGuard)
+        // The fake daemon records the command before replying. Check that
+        // the RPC has processed the reply when the call returns.
+        let acknowledged = metrics.snapshot().dataPoint(operation: .detach, phase: .rpc, outcome: .ok)?.count
+        try #require(acknowledged == 1, "detach must receive the daemon reply before returning")
+        #expect(detachSessionIDs() == ["fake-1"])
+
+        result.handle.detachBlocking(timeout: hangGuard)
+    }
+
+    // Drain the peer before ruling out a second command still in the socket.
+    try #require(server.waitForServeExit(timeout: hangGuard), "detach must close the socket")
+    #expect(detachSessionIDs() == ["fake-1"])
 }
 
 @Test func discoveryReadsFakeCliStatusReport() throws {
