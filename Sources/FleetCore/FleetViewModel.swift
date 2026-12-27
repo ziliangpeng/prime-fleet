@@ -410,8 +410,8 @@ public final class FleetViewModel {
     /// The viewed child's active heartbeat jobs (`cron_list` for its session
     /// id, issue #421); empty hides the child status row's ⏱ item.
     public private(set) var childHeartbeatJobs: [HeartbeatJob] = []
-    /// Notice shown after the viewed child disappeared from the roster
-    /// (issue #51); dismissed by the user.
+    /// Notice shown in the pane a missing child fell back to (issue #51).
+    /// Dismissed explicitly or cleared when the user leaves that pane.
     public private(set) var childViewNotice: String?
     /// Keys a captured final-answer preview by the verified parent's
     /// durable session id and the child id within that parent (issue #323):
@@ -4150,7 +4150,12 @@ public final class FleetViewModel {
     public func selectSubagentNode(_ id: String?) {
         let wasViewingChild = isViewingSubagentChild
         let childID = id == selectedSubagentTree?.id ? nil : id
-        if childID != selectedSubagentNodeID { invalidateUndispatchedRebirths() }
+        if childID != selectedSubagentNodeID {
+            // Clear on user navigation, not on every ID change: roster
+            // reconciliation can keep the same child or set a new fallback notice.
+            clearChildViewNotice()
+            invalidateUndispatchedRebirths()
+        }
         selectedSubagentNodeID = childID
         if wasViewingChild != isViewingSubagentChild { invalidateContinueEpisode() }
         markSubagentFailuresSeenIfViewingFailedChild()
@@ -4943,7 +4948,8 @@ public final class FleetViewModel {
         // An old root selection or an unknown node does not name a missing child.
         selectedSubagentNodeID = fallbackID == tree.id ? nil : fallbackID
         if let childName {
-            childViewNotice = "\(childName) is no longer listed — showing its parent."
+            let destination = fallbackID == nil ? "the root" : "its parent"
+            childViewNotice = "\(childName) is no longer listed — showing \(destination)."
         }
     }
 
