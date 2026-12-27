@@ -258,9 +258,10 @@ struct DaemonSocketCacheTests {
         let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
         trace.end(.queueWait)
 
-        // The CLI keeps reporting the same dead path: re-discovery cannot
-        // help, so the original connect error surfaces instead of a second
-        // doomed connect.
+        // The CLI keeps reporting the same dead path: the same-path retry
+        // round still runs (a daemon restart re-creates its fixed socket)
+        // and also fails, so the connect error surfaces with the retry
+        // observable in metrics.
         let stale = try makeStaleSocketFile()
         try reportSocketPath(stale, to: fixture.socketFile)
         _ = try DaemonDiscovery.cachedSocketPath(
@@ -285,10 +286,117 @@ struct DaemonSocketCacheTests {
         // One discovery for the cache seed, one for the invalidation retry.
         #expect(cliInvocationCount(fixture.countFile) == 2)
         let points = metrics.snapshot().attachDataPoints
-        #expect(points.count == 4)
+        #expect(points.count == 5)
         expectTrace(metrics, .socketConnect, .first, .connectFailed)
         expectTrace(metrics, .discovery, .second)
+        // The retry round attempted the same path again and failed too.
+        expectTrace(metrics, .socketConnect, .second, .connectFailed)
         expectTrace(metrics, .total, nil, .connectFailed)
+        removeFile(atPath: stale)
+    }
+
+    /// A fake `prime-agent` whose second invocation simulates a daemon
+    /// restart at a fixed socket path: it flags the restart, waits until a
+    /// real socket is bound at `socketPath` (the test-side listener), and
+    /// only then reports that path. The first invocation reports the path
+    /// immediately, while only a stale plain file sits there.
+    private func makeRestartingCLI(
+        home: URL, countFile: URL, socketPath: String, restartFlag: URL
+    ) throws -> URL {
+        let bin = home.appendingPathComponent(".local/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let cli = bin.appendingPathComponent("prime-agent")
+        let script = """
+        #!/bin/bash
+        count=$(cat "\(countFile.path)" 2>/dev/null || echo 0)
+        echo $((count + 1)) > "\(countFile.path)"
+        if [ "$((count + 1))" -ge 2 ]; then
+            touch "\(restartFlag.path)"
+            for _ in $(seq 1 200); do
+                [ -S "\(socketPath)" ] && break
+                sleep 0.05
+            done
+        fi
+        echo '[{"isDefault": true, "socketPath": "\(socketPath)"}]'
+        """
+        try Data(script.utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        return cli
+    }
+
+    /// Thread-safe holder for the test-side restarted daemon, so the test
+    /// thread can stop what the restart thread bound.
+    private final class RestartedDaemonHolder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var daemon: FakeSocketDaemon?
+
+        func set(_ daemon: FakeSocketDaemon) {
+            lock.withLock { self.daemon = daemon }
+        }
+
+        func stop() {
+            lock.withLock {
+                daemon?.stop()
+                daemon = nil
+            }
+        }
+    }
+
+    @Test func connectRetriesSamePathWhenDaemonRestartsAtFixedSocket() throws {
+        DaemonDiscovery.clearSocketPathCache()
+        let home = makeTempHome()
+        let countFile = home.appendingPathComponent("calls.txt")
+        let restartFlag = home.appendingPathComponent("restart.flag")
+        let stale = try makeStaleSocketFile()
+        let cli = try makeRestartingCLI(
+            home: home, countFile: countFile, socketPath: stale, restartFlag: restartFlag
+        )
+        let environment = guiEnvironment(home: home)
+        let metrics = DaemonRPCMetrics()
+        let trace = AttachTrace(metrics: metrics, trigger: .selection, clock: .init())
+        trace.end(.queueWait)
+
+        // A daemon restart mid-session, observed from the client as a dead
+        // fixed socket path: the first attempt fails, and the CLI's second
+        // invocation — the restart window — brings a live listener up at the
+        // SAME fixed path before reporting it, so the same-path retry
+        // connects instead of surfacing the first failure.
+        let holder = RestartedDaemonHolder()
+        defer { holder.stop() }
+        let restartThread = Thread {
+            let deadline = Date().addingTimeInterval(10)
+            while !FileManager.default.fileExists(atPath: restartFlag.path), Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            // The restarted daemon unlinks the stale file and re-creates its
+            // fixed per-user socket.
+            if let restarted = try? FakeSocketDaemon(pathPrefix: "pf-sockcache", path: stale) {
+                holder.set(restarted)
+            }
+        }
+        restartThread.name = "pf-sockcache-restart"
+        restartThread.start()
+
+        let client = try DaemonDiscovery.connect(
+            cliPath: cli.path,
+            clientId: "test-cache-restart",
+            timeout: 5,
+            homeDirectory: home,
+            environment: environment,
+            trace: trace
+        )
+        defer { client.disconnect() }
+        #expect(client.socketPath == stale)
+        #expect(cliInvocationCount(countFile) == 2)
+        let points = metrics.snapshot().attachDataPoints
+        // Unlike the seeded-cache retry test, the first discovery also runs
+        // the CLI here, so its round-one point is present too.
+        #expect(points.count == 6)
+        expectTrace(metrics, .discovery, .first)
+        expectTrace(metrics, .socketConnect, .first, .connectFailed)
+        expectTrace(metrics, .discovery, .second)
+        expectTrace(metrics, .socketConnect, .second)
+        expectTrace(metrics, .hello, .second)
         removeFile(atPath: stale)
     }
 

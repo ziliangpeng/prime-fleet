@@ -35,10 +35,12 @@ class FakeSocketDaemon: @unchecked Sendable {
     /// Tracks the serve thread until it has stopped accepting and reading.
     private let serveLifetime = DispatchGroup()
 
-    init(pathPrefix: String) throws {
+    /// `path` pins the server to a caller-chosen socket path (a daemon's
+    /// fixed per-user socket); without it a unique path is generated.
+    init(pathPrefix: String, path: String? = nil) throws {
         // Full UUID (still far below the sockaddr_un sun_path limit of 104
         // bytes on macOS) so parallel tests can never collide on one path.
-        self.socketPath = "/tmp/\(pathPrefix)-\(UUID().uuidString).sock"
+        self.socketPath = path ?? "/tmp/\(pathPrefix)-\(UUID().uuidString).sock"
         unlink(socketPath)
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
