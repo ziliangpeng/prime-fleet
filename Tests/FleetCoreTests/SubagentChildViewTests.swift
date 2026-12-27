@@ -1389,19 +1389,28 @@ private enum ChildReloadPath: CaseIterable {
 
     #expect(vm.selectedSubagentNode?.id == "sub-1")
     #expect(vm.isViewingSubagentChild)
-    #expect(vm.childViewNotice != nil)
-    vm.clearChildViewNotice()
+    let notice = "sub-1-1-worker is no longer listed — showing its parent."
+    #expect(vm.childViewNotice == notice)
+    vm.selectSubagentNode("sub-1")
+    #expect(vm.childViewNotice == notice)
+
+    vm.goToParentSubagentNode()
+    #expect(!vm.isViewingSubagentChild)
+    #expect(vm.childViewNotice == nil)
+    vm.selectSubagentNode("sub-1")
     #expect(vm.childViewNotice == nil)
 
-    // The child row disappears too: the root takes over WITH a notice naming
-    // the child (requirements/system/subagents.md: the fallback is never silent when the child is known;
-    // issue #61 fixed the comment that claimed otherwise).
+    // If the grandchild and its parent disappear together, the notice names the root destination.
+    lister.setSessions(initialRows)
+    await vm.refreshNow()
+    vm.selectSubagentNode("sub-1-1")
+    try #require(vm.viewedSubagentChild?.id == "sub-1-1")
     rows.removeAll { $0.activeSessionId == "sub-1" }
     lister.setSessions(rows)
     await vm.refreshNow()
     #expect(!vm.isViewingSubagentChild)
     #expect(vm.selectedSubagentNode?.id == "root-1")
-    #expect(vm.childViewNotice != nil)
+    #expect(vm.childViewNotice == "sub-1-1-worker is no longer listed — showing the root.")
 
     try #require(vm.select(key: "root-2", in: .sessions))
     #expect(vm.selectedSubagentNode?.id == "root-2")

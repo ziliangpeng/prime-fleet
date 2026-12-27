@@ -23,6 +23,10 @@ struct QuietInstrumentChildPaneView: View {
                     ChildFallbackNoticeView(notice: notice, onDismiss: viewModel.clearBotLinkNotice)
                     QuietHairline()
                 }
+                if let notice = viewModel.childViewNotice {
+                    ChildFallbackNoticeView(notice: notice, onDismiss: viewModel.clearChildViewNotice)
+                    QuietHairline()
+                }
                 QuietChildHeaderStrip(context: context, node: node, path: path)
                 body(node: node)
                 QuietChildFooterBar(context: context, node: node)

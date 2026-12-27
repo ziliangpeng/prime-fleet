@@ -10,11 +10,11 @@ Read-only child conversation or summary view that replaces the main pane when a 
 
 ## 1. Purpose and boundaries
 
-- Owns: child tinted header strip and clickable breadcrumb, collapsible task card, read-only live transcript footer, unloaded child summary page, and missing-child fallback notice display.
+- Owns: child tinted header strip and clickable breadcrumb, collapsible task card, read-only live transcript footer, and unloaded child summary page.
 - Does not own: subagent tree panel, row disclosure, filter, and tree keyboard navigation → [Subagent tree](../inspector/subagent-tree.md).
 - Does not own: `Cmd+[` (`Go to Parent Subagent`) shortcut binding → [Keyboard](../keyboard.md).
 - Does not own: selection rule linking sidebar root and tree view target → [UI architecture](../../ui.md).
-- Does not own: child attach/detach lifecycle, read-only rules, missing-child fallback algorithm, selection stability, tree construction, status axes, duration calculation, and failure dot clearing → [Subagents](../../system/subagents.md).
+- Does not own: child attach/detach lifecycle, read-only rules, missing-child fallback and its notice, selection stability, tree construction, status axes, duration calculation, and failure dot clearing → [Subagents](../../system/subagents.md).
 
 ## 2. Model
 
@@ -46,7 +46,6 @@ Read-only child conversation or summary view that replaces the main pane when a 
 |---|---|---|---|
 | Loaded child view | Selected child has a live worker | Tinted header, collapsible task card, live read-only transcript (uses [Activity trace](activity-trace.md)) with the reconnecting banner above it while reconnecting (items stay), read-only footer (`Read-only — talk to the parent`, `⑂`, model/`ctx`, and the child's `⏱` heartbeats when active); a failed attach shows the standalone `Unable to attach` state with **Retry**, or the banner with **Retry** when items are already rendered | User navigates away, child unloads, or sidebar row changes |
 | Unloaded child summary | Selected child has no live worker | Tinted header, full task card, final answer preview; no wake, no load button | User navigates away, child loads, or sidebar row changes |
-| Missing-child fallback | Viewed descendant disappears from the roster ([Subagents](../../system/subagents.md)) | Navigates to the fallback target and displays the missing-child notice when falling back to the root | User continues navigating |
 
 ## 4. Interactions and contracts
 
