@@ -4444,6 +4444,7 @@ public final class FleetViewModel {
     private var childAttachGeneration: UInt64 = 0
     private var childAttachTask: Task<Void, Never>?
     private var childActiveHandle: (any AttachedSessionHandle)?
+    private let childReplacementDetaches = DispatchGroup()
     @ObservationIgnored private var childGenerationRing: [String] = []
     @ObservationIgnored private var childGenerationRingLiveID: String?
     private var childContextStatsGeneration: UInt64 = 0
@@ -4701,9 +4702,20 @@ public final class FleetViewModel {
         childAttachTask?.cancel()
         childContextStatsRefreshTask?.cancel()
         childContextStatsGeneration &+= 1
+
+        // Register before dispatch so quit can wait even before detach starts.
+        // The detach must finish independently of the cancelled attach task
+        // and of the main actor, which may be blocked in stopBlocking().
+        let detachTask = handle.map { handle in
+            let pending = childReplacementDetaches
+            pending.enter()
+            return Task.detached {
+                defer { pending.leave() }
+                await handle.detach()
+            }
+        }
         childAttachTask = Task { @MainActor [weak self] in
-            // This task owns the detach even if its replacement is cancelled.
-            if let handle { await handle.detach() }
+            await detachTask?.value
             guard let self, self.childAttachGeneration == replacementGeneration,
                   self.childTarget == target, !Task.isCancelled else { return }
             self.beginChildAttach(target: target, mode: .workerReplacement)
@@ -4714,8 +4726,8 @@ public final class FleetViewModel {
     /// conversation, its last finalized assistant text is kept as the
     /// child's answer preview, so the summary page of a child that finished
     /// while viewed shows what it last said.
-    /// `detachTimeout` switches the handle detach from a scheduled async task
-    /// to a synchronous bounded `detachBlocking` (the app-quit path, #170).
+    /// On quit (#170), use one bounded wait budget for the active handle and
+    /// any pending worker-replacement detaches.
     private func teardownChildAttachment(
         resetConversation: Bool = true,
         detachTimeout: TimeInterval? = nil
@@ -4739,12 +4751,12 @@ public final class FleetViewModel {
         childTarget = nil
         childGenerationRing = []
         childGenerationRingLiveID = nil
-        if let handle {
-            if let detachTimeout {
-                handle.detachBlocking(timeout: detachTimeout)
-            } else {
-                Task { await handle.detach() }
-            }
+        if let detachTimeout {
+            let deadline = DispatchTime.now() + detachTimeout
+            handle?.detachBlocking(timeout: detachTimeout)
+            _ = childReplacementDetaches.wait(timeout: deadline)
+        } else if let handle {
+            Task { await handle.detach() }
         }
         if resetConversation {
             childConversation = ConversationModel()

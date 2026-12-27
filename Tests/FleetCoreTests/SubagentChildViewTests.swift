@@ -71,6 +71,7 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
     private var started = false
     private var detached = false
     private var detachCount = 0
+    private var detachFinished = false
     private var detachGate: AsyncStream<Void>?
 
     init(onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
@@ -98,6 +99,11 @@ private final class FakeChildHandle: AttachedSessionHandle, @unchecked Sendable 
         if let gate {
             for await _ in gate {}
         }
+        lock.withLock { detachFinished = true }
+    }
+
+    func hasFinishedDetaching() -> Bool {
+        lock.withLock { detachFinished }
     }
 
     /// Records the synchronous quit-path detach (#170) instead of running the
@@ -700,6 +706,50 @@ private final class MutableClock: @unchecked Sendable {
     // A second call is a safe no-op (no double detach).
     vm.stopBlocking(detachTimeout: 0.5)
     #expect(attacher.latestHandle(for: "root-1")?.blockingDetaches() == 1)
+}
+
+@Test @MainActor func stopBlockingWaitsForInFlightChildReplacementDetach() async throws {
+    let dir = makeTempDir()
+    let attacher = FakeChildAttacher(snapshots: [
+        "root-1": fakeSnapshot(sessionId: "root-1"),
+        "sub-1": fakeSnapshot(sessionId: "sub-1"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: FakeChildLister(sessions: defaultRows()), attacher: attacher, reconnectDelay: 0)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    try #require(await waitUntil { vm.connectionState == .attached })
+    let rootHandle = try #require(attacher.latestHandle(for: "root-1"))
+    vm.selectSubagentNode("sub-1")
+    try #require(await waitUntil { vm.childConnectionState == .attached })
+    let childHandle = try #require(attacher.latestHandle(for: "sub-1"))
+    let releaseDetach = childHandle.holdDetach()
+    defer { releaseDetach.finish() }
+    childHandle.push(sessionEventFrame(
+        sessionId: "sub-1", sequence: 1, generation: "g2", event: childMessageEnd("Fake foreign worker frame.")
+    ))
+    try #require(await waitUntil { childHandle.detaches() == 1 })
+    try #require(vm.childConnectionState == .reconnecting("Reconnecting to daemon…"))
+
+    // The detach cannot finish while held. Quit must wait for its budget,
+    // then return even though the transport has not finished. A second call
+    // to detachBlocking on the same handle would not wait for that flush.
+    let clock = ContinuousClock()
+    let started = clock.now
+    vm.stopBlocking(detachTimeout: 0.1)
+    #expect(started.duration(to: clock.now) >= .milliseconds(90))
+    #expect(rootHandle.blockingDetaches() == 1)
+    #expect(childHandle.detaches() == 1)
+    #expect(childHandle.blockingDetaches() == 0)
+    #expect(!childHandle.hasFinishedDetaching())
+    #expect(vm.childConnectionState == .none)
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1"])
+
+    releaseDetach.finish()
+    try #require(await waitUntil { childHandle.hasFinishedDetaching() })
+    #expect(childHandle.detaches() == 1)
+    #expect(vm.childConnectionState == .none)
+    #expect(attacher.recordedAttachedIds() == ["root-1", "sub-1"])
 }
 
 // MARK: - Read-only guard
