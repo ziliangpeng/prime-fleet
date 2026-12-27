@@ -32,7 +32,12 @@ private func date(_ offset: TimeInterval, from base: Date = Date(timeIntervalSin
 }
 
 private func waitUntil(
-    timeout: TimeInterval = 5,
+    // Stall guard, not a timing budget (#501): scheduling starvation
+    // expires short-bounded waiters together — the deliberate load-50 run of
+    // #500's full suite failed the child-replacement attach wait here while
+    // the same tree passed standalone. 55 s absorbs that tier (matches the
+    // #500/#507 hardened helpers).
+    timeout: TimeInterval = 55,
     _ condition: @MainActor () -> Bool
 ) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
@@ -2684,8 +2689,13 @@ private func sessionClosedWithWrongOrMissingIDLeavesAttachmentIntact(
     }
 
     // A manual Retry attaches at once and succeeds; the counter resets.
+    // The synchronous .attaching check proves "at once" (golden rule
+    // requirements/ui/conversation/subagent-view.md): the 55 s stall guard
+    // on the wait below can no longer catch a Retry that waits out the
+    // backoff before attaching.
     attacher.setFailure(nil)
     vm.retryChildAttach()
+    #expect(vm.childConnectionState == .attaching)
     try #require(await waitUntil { vm.childConnectionState == .attached })
     count = childAttachCount()
     #expect(count == 2)
@@ -2828,6 +2838,7 @@ private func sessionClosedWithWrongOrMissingIDLeavesAttachmentIntact(
     // A manual Retry still attaches at once, and the root is undisturbed.
     attacher.setFailure(nil)
     vm.retryChildAttach()
+    #expect(vm.childConnectionState == .attaching) // still immediate
     try #require(await waitUntil { vm.childConnectionState == .attached })
     #expect(childAttachCount() == 4)
     #expect(vm.connectionState == .attached)
