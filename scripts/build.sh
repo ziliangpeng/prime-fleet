@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build a release PrimeFleet.app (code-signed). --install copies it to ~/Applications.
+# Build a release PrimeFleet.app (code-signed). Installing it is scripts/deploy.sh's
+# job; this script only builds.
 #
 # Signing identity resolution (stable across rebuilds when possible):
 #   1. $PRIMEFLEET_CODESIGN_IDENTITY, if set.
@@ -21,12 +22,9 @@
 set -euo pipefail
 cd -P "$(dirname "$0")/.."
 for arg in "$@"; do
-    if [[ "$arg" != "--install" ]]; then
-        echo "usage: $0 [--install]   (unknown argument: $arg)" >&2
-        exit 2
-    fi
+    echo "usage: $0   (unknown argument: $arg)" >&2
+    exit 2
 done
-DEST="${1:-}"
 SOURCE_ROOT="$PWD"
 
 source_git() (
@@ -87,12 +85,4 @@ fi
 /usr/bin/plutil -insert PrimeFleetBuildDate -date "$BUILD_DATE" "$PLIST"
 codesign --force --sign "$SIGN_IDENTITY" "$APP"
 echo "Signed with: $SIGN_IDENTITY"
-
-if [[ "$DEST" == "--install" ]]; then
-    INSTALL_DIR="${HOME}/Applications"
-    rm -rf "$INSTALL_DIR/PrimeFleet.app"
-    cp -R "$APP" "$INSTALL_DIR/PrimeFleet.app"
-    echo "Installed: $INSTALL_DIR/PrimeFleet.app"
-else
-    echo "Built: $APP"
-fi
+echo "Built: $APP"

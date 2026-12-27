@@ -1,21 +1,22 @@
 # Platform, build, and runtime paths
 
 Defines the macOS target, Swift Package structure, build and test scripts, code signing selection,
-and runtime path resolution.
+and runtime path resolution. App deployment (install, swap, rollback) lives in its subpage
+[deployment](platform/deployment.md).
 
 | | |
 |---|---|
 | Parent | [system](../system.md) |
-| Subpages | None |
+| Subpages | [deployment](platform/deployment.md) |
 | Code | `Package.swift`, `scripts/`, `FleetCore`: `Paths`, `PrimeFleet`: `AppRuntime`, `BuildStamp` |
 
 ## 1. Purpose and boundaries
 
 - Owns: platform target, Swift Package targets, build and test commands, code-signing identity
   selection, build stamp generation and validation, and runtime path resolution with environment overrides.
-- Does not own: permission and hard-coded path invariants → [invariants](../invariants.md); daemon
-  socket discovery → [daemon-client](daemon-client.md); `state.json` schema →
-  [persistence](persistence.md).
+- Does not own: install, swap, and rollback → [deployment](platform/deployment.md); permission and
+  hard-coded path invariants → [invariants](../invariants.md); daemon socket discovery →
+  [daemon-client](daemon-client.md); `state.json` schema → [persistence](persistence.md).
 
 ## 2. Model
 
@@ -41,8 +42,8 @@ None.
 - `scripts/test.sh` adds the flags needed for Swift Testing under Command Line Tools; on machines
   with Xcode it runs plain `swift test`.
 - Tests use Swift Testing (`import Testing`).
-- `scripts/build.sh [--install]` builds release, assembles and signs `PrimeFleet.app`, and with
-  `--install` copies it to `~/Applications/`.
+- `scripts/build.sh` builds release, assembles and signs `PrimeFleet.app`. It only builds;
+  installing or upgrading an installed app is [deployment](platform/deployment.md)'s job.
 - Write the build stamp only to the assembled bundle's `Info.plist` before signing. Do not change
   the source plist, `CFBundleShortVersionString`, or `CFBundleVersion`.
 
@@ -98,4 +99,5 @@ None.
 - [invariants](../invariants.md) — permissions, path, and fake-data invariants.
 - [daemon-client](daemon-client.md) — uses the resolved `prime-agent` CLI path and `fleet-daemon-probe`.
 - [persistence](persistence.md) — owns the `state.json` schema stored at the app state path.
+- [deployment](platform/deployment.md) — installs, swaps, and rolls back the built app.
 - [sidebar](../ui/sidebar.md) — displays the running build stamp.

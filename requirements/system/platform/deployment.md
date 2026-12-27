@@ -1,0 +1,158 @@
+# Deployment
+
+Safe install, swap, status, and rollback of `PrimeFleet.app` on a machine, through `scripts/deploy.sh`.
+
+| | |
+|---|---|
+| Parent | [Platform](../platform.md) |
+| Subpages | None |
+| Code | `scripts/deploy.sh` |
+
+## 1. Purpose and boundaries
+
+- Owns: the deploy sequence (build and test gate, stamp capture, recording check, draft-loss
+  confirmation, polite quit, designated-requirement comparison, backups, move-back swap, relaunch
+  verification, automatic rollback), `--status` provenance reporting, `--rollback` scope, backup
+  names and replacement policy, and the deploy environment overrides.
+- Does not own: building, stamping, and signing → [platform](../platform.md); the `state.json`
+  schema → [persistence](../persistence.md); the clip index schema and its downgrade compatibility →
+  [voice](../voice.md).
+- Non-goals: no in-app update check and no standing update heartbeat; deploying happens only when
+  `scripts/deploy.sh` is run.
+
+## 2. Model
+
+### Modes
+
+| Command | Behaviour |
+|---|---|
+| `scripts/deploy.sh` | Build, run the unit tests, swap, relaunch; asks for confirmation first |
+| `scripts/deploy.sh --yes` | Same, without the interactive confirmation |
+| `scripts/deploy.sh --status` | Read-only: the installed build stamp vs main; never builds or quits |
+| `scripts/deploy.sh --rollback` | Restore the previous bundle only |
+
+Unknown or combined mode arguments exit with usage and code 2.
+
+### Environment overrides
+
+| Variable | Default | Role |
+|---|---|---|
+| `PRIME_FLEET_STATE` | `~/Library/Application Support/PrimeFleet/state.json` | State file to back up (the same override the app reads) |
+| `PRIMEFLEET_DEPLOY_DEST` | `~/Applications` | Install directory |
+| `PRIMEFLEET_DEPLOY_APP` | `<repo>/.build/PrimeFleet.app` | New bundle to deploy |
+| `PRIMEFLEET_DEPLOY_REPO` | The script's own checkout | Git tree `--status` compares against |
+| `PRIMEFLEET_DEPLOY_SKIP_BUILD` | Unset | When nonempty, skip the build and unit-test gate (hermetic tests, or redeploying an already-built bundle) |
+| `PRIMEFLEET_DEPLOY_OPEN` | `open` | Command used to relaunch the installed app |
+| `TMPDIR` | System default | Where leftover in-progress voice captures are looked for |
+
+### Backups
+
+| Artifact | Backup name | Policy |
+|---|---|---|
+| Installed bundle | `PrimeFleet.app.bak` (never a launchable `*.app` name) | Moved aside by the swap; each deploy replaces the previous backup |
+| `state.json` | `state.json.deploy-backup` | Copied before the swap; the live file stays in place; each deploy replaces the previous backup |
+| Clip `index.json` | `index.json.deploy-backup` | Copied before the swap; the live file stays in place; each deploy replaces the previous backup |
+
+The clip directory is resolved the way the app resolves it: `voiceClipsDirectory` from `state.json`
+(leading `~` expanded), else `voice-clips/` next to `state.json`.
+
+## 3. States and transitions
+
+Deploy runs these phases in order; every abort before the swap leaves the machine unchanged:
+
+| Phase | Aborts when |
+|---|---|
+| Build and test | `scripts/build.sh` or `scripts/test.sh` fails (whole phase skipped when `PRIMEFLEET_DEPLOY_SKIP_BUILD` is set) |
+| Stamp capture | The new bundle has no `PrimeFleetBuildCommit`, or the stamp is `local build` |
+| Recording check | The running app holds an open `primefleet-voice-*.wav` file |
+| Confirmation | No `--yes` and no interactive terminal, or the user declines |
+| Polite quit | The app does not exit within 30 s |
+| Designated-requirement comparison | The signing identity changed (see below for the both-ad-hoc exception) |
+| Data backups | Never aborts; a missing state file or clip index is skipped with a note |
+| Swap | The copy fails or the copied bundle fails verification → the previous bundle is moved back and the deploy exits nonzero |
+| Relaunch and verify | The app is not running or the installed stamp differs → automatic rollback: the previous bundle returns and is relaunched |
+
+Rollback runs: recording check → confirmation → polite quit → move the current bundle to a staging
+name → move `PrimeFleet.app.bak` into place (on failure the staged bundle returns) → relaunch and
+verify the backup's stamp. A missing backup exits nonzero before anything changes.
+
+## 4. Interactions and contracts
+
+### Recording check
+
+- The app records in-process, so the check looks at the running app's own process, never at external
+  recorder processes: find the app's PID(s) by exact executable path, then list its open files and
+  abort when one matches `primefleet-voice-` + `.wav` (the in-progress capture and the post-stop
+  normalized temp file while it is still open).
+- When the app is not running, the check is skipped.
+- `primefleet-voice-float-*.wav` files in `$TMPDIR` are a logged secondary signal only, never an
+  abort condition by themselves: a stale temp file from a crashed app must not block every deploy.
+
+### Confirmation and polite quit
+
+- Every swap prints that typed composer drafts are memory-only and lost, then requires `--yes` or an
+  interactive `y/N`.
+- The app is asked to quit by bundle id (falling back to its name); it is never killed or signaled.
+  A killed app leaks daemon `attachedClients`; a graceful quit runs the app's own termination path.
+- Quit waits up to 30 s for the exact executable path to exit; a timeout aborts the deploy.
+
+### Designated-requirement comparison
+
+Before the swap, compare the designated requirements of the installed and new bundles:
+
+| Case | Result |
+|---|---|
+| Equal | Proceed |
+| Both ad-hoc (cdhash-anchored, no certificate anchor) | Warn (the microphone permission re-prompts after every ad-hoc rebuild anyway) and proceed |
+| Any other mismatch (identity ↔ ad-hoc, or two identities) | Abort, printing both requirements and how to rebuild with the same identity |
+| No installed bundle | Skip (first deploy) |
+
+### Swap and relaunch verification
+
+- The swap never deletes the old bundle before the new one is in place: the old bundle is moved to
+  `PrimeFleet.app.bak`, the new bundle is copied in, then verified (`codesign --verify`, the
+  designated requirement unchanged, and the installed stamp equal to the built stamp). On any
+  failure the partial copy is removed and the backup moves back.
+- After the swap the app is relaunched and must be running within 20 s with the built stamp. On
+  failure the previous bundle is restored and relaunched automatically: the daily swap runs
+  unattended, and a stopped app is worse than an old app.
+
+### Status
+
+- `--status` prints the installed path, commit, dirty flag, and build date; it exits 0 with a plain
+  statement when no app is installed or the installed bundle predates stamping.
+- A stamp of `local build`, a stamp that is not a commit in the reference checkout, or a stamp that
+  is not an ancestor of the reference is reported as `local build`.
+- The reference is `origin/main` when it exists, else `main`, without any network fetch; the report
+  is against the locally known main.
+- Otherwise the report counts commits after the stamp up to the reference that touch `Sources`,
+  `Package.swift`, `Info.plist`, or `Resources` ("N app-source commits behind main"; 0 is up to date).
+
+### Rollback scope
+
+- `--rollback` restores only the bundle. The `state.json` and clip-index backups are never restored:
+  restoring them would lose state and recordings saved after the deploy. Deploy says so when it
+  leaves them in place.
+
+## 5. Edge cases and invariants
+
+- An unstamped or `local build` bundle never replaces a tracked install (deploy aborts; `--status`
+  still reports it).
+- A deploy never kills the app and never `rm -rf`s the only copy of the installed bundle before the
+  new one is verified in place.
+- Backup names never use a launchable `*.app` suffix and never collide with the app's own
+  `state.json.corrupt-*` / `state.json.vN*` names.
+- A failed relaunch after a rollback restore reports the manual steps; rollback never falls back
+  further (there is a single backup step by design).
+
+## 6. Unshipped approved targets
+
+None.
+
+## 7. Related components
+
+- [platform](../platform.md) — build, stamp, and signing identity selection that deploy consumes.
+- [persistence](../persistence.md) — owns the `state.json` schema stored at the app state path.
+- [voice](../voice.md) — owns the clip index schema and the downgrade-compatibility notes the README
+  deployment section carries.
+- [README](../../../README.md#deployment-and-rollback) — the user-facing deploy and rollback walkthrough.
