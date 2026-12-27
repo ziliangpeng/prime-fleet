@@ -38,27 +38,30 @@ struct MainWindowShortcutGate {
     }
 }
 
-/// Shared action path for the View and Sidebar menu items.
+/// Shared action path for main-window menu items.
 @MainActor
 struct MainWindowMenuActions {
     enum Command {
         case toggleSidebar, toggleSideQuestion, toggleSubagentPanel, goToParentSubagent
-        case findBotOrSession, showList(SidebarListKind), switchListBackward
+        case findBotOrSession, showList(SidebarListKind), switchList, switchListBackward
         case quickCreateSession, presentNewSessionOptions, togglePin, selectSidebarSlot(Int)
+        case quoteSelection, toggleVoice
     }
 
     let shortcutGate: MainWindowShortcutGate
     let quickSearchFlow: QuickSearchFlow
     let quickCreate: (FleetViewModel) -> Void
+    let quoteSelection: (FleetViewModel) -> Void
 
     func perform(_ command: Command) {
-        perform(command, state: shortcutGate.state)
+        perform(command) { shortcutGate.state }
     }
 
-    func perform(_ command: Command, state: MainWindowShortcutState) {
+    @discardableResult
+    func perform(_ command: Command, state: @escaping @MainActor () -> MainWindowShortcutState) -> Task<Void, Never>? {
         // An enabled NSMenu item can dispatch its key equivalent even when
         // the event is for an attached sheet. Check again at action time.
-        guard state.allowsShortcuts else { return }
+        guard state().allowsShortcuts else { return nil }
 
         let viewModel = shortcutGate.viewModel
         switch command {
@@ -68,12 +71,22 @@ struct MainWindowMenuActions {
         case .goToParentSubagent: viewModel?.goToParentSubagentNode()
         case .findBotOrSession: quickSearchFlow.requestOpen()
         case let .showList(list): viewModel?.setVisibleList(list)
+        case .switchList: viewModel?.toggleVisibleList()
         case .switchListBackward: viewModel?.toggleVisibleListBackward()
         case .quickCreateSession:
             if let viewModel { quickCreate(viewModel) }
         case .presentNewSessionOptions: shortcutGate.newSessionFlow.present()
         case .togglePin: viewModel?.togglePinSelected()
         case let .selectSidebarSlot(position): viewModel?.select(atSidebarIndex: position - 1)
+        case .quoteSelection:
+            if let viewModel { quoteSelection(viewModel) }
+        case .toggleVoice:
+            return Task {
+                // A modal can open before this task starts.
+                guard state().allowsShortcuts else { return }
+                await viewModel?.toggleVoiceRecording()
+            }
         }
+        return nil
     }
 }

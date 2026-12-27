@@ -20,17 +20,19 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 New Session, list cycling (`Ctrl+Tab`, `Cmd+E`, `Cmd+Shift+E`), composer focus, quick search,
 and voice recording shortcuts act only while the main window is key and no sheet, confirmation
 dialog, or modal panel is open. Local keyboard monitors share this check and leave keys to the modal
-UI. The recording menu shortcut and main-window commands in the View and Sidebar menus use the
-same gate at action time, whether invoked by a menu click or a key equivalent. The gate also blocks
-these commands for a native AppKit sheet or modal window, and while an app dialog is pending even
-before its sheet attaches. The modal UI's own shortcuts remain available.
+UI. Quote Selection, the recording menu shortcut, and main-window commands in the View and Sidebar
+menus use the same gate at action time, whether invoked by a menu click or a key equivalent. The
+gate also blocks these commands for a native AppKit sheet or modal window, and while an app dialog
+is pending even before its sheet attaches. Switch List, Quote Selection, and the recording item
+do not disable their menu key equivalents when an app dialog opens; the action-time gate blocks
+their actions. The modal UI's own shortcuts remain available.
 
 | Shortcut | Menu item | Scope / condition | Action | Owning component |
 |---|---|---|---|---|
 | `F` | — | Main window, exact bare `F` (no Command/Shift/Option/Control), only when focus is not inside an editable text control (including a temporarily disabled composer) | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
 | `Cmd+F` | `Sidebar › Find Bot or Session…` | Main window, exact `Cmd+F` (including while composer or another editable field is focused) | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
 | `Ctrl+Tab` | — | Main window, including while composer focused (inserts no tab, focus does not move) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
-| `Cmd+E` | `Sidebar › Switch List` | Main window, including while composer focused (Edit menu has no Find items) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
+| `Cmd+E` | `Sidebar › Switch List` | Main-window action-time gate, including while composer focused (Edit menu has no Find items) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
 | `Cmd+Shift+E` | `Sidebar › Switch List Backward` | Main window, including while composer focused; exact match only (intercepted ahead of menu matching so it never fires `Cmd+E`); inert while quick search is open | Cycle sidebar tabs in reverse `B → C → L → S → B` | [Sidebar](sidebar.md) |
 | `Cmd+Shift+[` | `Sidebar › Show Bots` | Main window (no modal), including while composer focused; no-op if already on Bots | Switch to Bots (`B`) tab | [Sidebar](sidebar.md) |
 | `Cmd+Shift+]` | `Sidebar › Show Sessions` | Main window (no modal), including while composer focused; no-op if already on Sessions | Switch to Sessions (`S`) tab | [Sidebar](sidebar.md) |
@@ -42,8 +44,8 @@ before its sheet attaches. The modal UI's own shortcuts remain available.
 | `Cmd+N` | `Sidebar › New Session` | Exact match only; no `File › New Window` | Quick-create new session (home dir, default model) | [New session](sidebar/new-session.md) |
 | `Cmd+Shift+N` | `Sidebar › New Session with Options…` | Exact match only | Open New Session options sheet | [New session](sidebar/new-session.md) |
 | `Cmd+K` | — | Main window | Focus composer; if draft is empty, insert `/` to open slash popover (never overwrites an existing draft) | [Composer](composer.md), [Popovers](composer/popovers.md) |
-| `Cmd+'` | `Edit › Quote Selection` | Transcript text selected (never editable fields) | Append selection as Markdown blockquote and move focus to end of draft | [Composer](composer.md) |
-| `Cmd+S` | `File › Start Voice Recording` / `Stop & Send Voice Recording` / `Stop & Save Voice Clip` (when `Multi` is active on a main recording; replaces Save) | Anywhere in main window when voice input is enabled | Toggle voice recording | [Voice](voice.md) |
+| `Cmd+'` | `Edit › Quote Selection` | Main-window action-time gate; transcript text selected (never editable fields) | Append selection as Markdown blockquote and move focus to end of draft | [Composer](composer.md) |
+| `Cmd+S` | `File › Start Voice Recording` / `Stop & Send Voice Recording` / `Stop & Save Voice Clip` (when `Multi` is active on a main recording; replaces Save) | Main-window action-time gate, when voice recording can be toggled | Toggle voice recording | [Voice](voice.md) |
 | `Cmd+B` | `View › Toggle Side Question (/btw)` | Main window (also works before or during `Cmd+S` recording) | Toggle Side Question (BTW) mode, or re-route active voice recording to/from BTW | [Side questions](side-questions.md), [Voice](voice.md) |
 | `Cmd+Option+I` | `View › Show Subagents` | Anywhere in main window | Toggle inspector without stealing composer focus | [Inspector](inspector.md) |
 | `Cmd+[` | `Go to Parent Subagent` | Viewing a descendant in subagent view | Move up one level per press | [Subagent view](conversation/subagent-view.md) |

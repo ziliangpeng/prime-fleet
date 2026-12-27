@@ -73,12 +73,13 @@ import Testing
         // Fake only the window state; the app-dialog blocker comes from the
         // staged confirmation. Rebirth's native Return and Escape controls
         // are exercised separately by RebirthDialogTests.sheetKeysCancelWithoutSending.
-        let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: QuickSearchFlow()) { _ in }
+        let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: QuickSearchFlow(),
+                                         quickCreate: { _ in }, quoteSelection: { _ in })
         let initialSidebarVisibility = viewModel.isSidebarVisible
         func tryToggleSidebar() {
             var state = Self.unblocked
             state.isAppDialogBlocking = gate.isAppDialogBlocking
-            menu.perform(.toggleSidebar, state: state)
+            menu.perform(.toggleSidebar) { state }
         }
 
         switch confirmation {
@@ -120,7 +121,7 @@ import Testing
     }
 
     @Test(.timeLimit(.minutes(1))) @MainActor
-    func viewAndSidebarMenuActionsRunOnlyWithAnUnblockedMainWindow() async throws {
+    func menuActionsRunOnlyWithAnUnblockedMainWindow() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("pf-menu-actions-\(UUID())")
         let sessions = DemoFixtures.defaultSessions() + (1...9).map {
             DemoSession(activeSessionId: "fake-slot-\($0)", sessionName: "Fake Slot \($0)")
@@ -140,7 +141,10 @@ import Testing
                                           rebirthDialog: RebirthDialog(), stateRecoveryAlert: StateRecoveryAlert(),
                                           voiceIndexRecoveryAlert: VoiceIndexRecoveryAlert())
         var quickCreates = 0
-        let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: quickSearch) { _ in quickCreates += 1 }
+        var quotes = 0
+        let menu = MainWindowMenuActions(shortcutGate: gate, quickSearchFlow: quickSearch,
+                                         quickCreate: { _ in quickCreates += 1 },
+                                         quoteSelection: { _ in quotes += 1 })
 
         func check<Value: Equatable>(
             _ command: MainWindowMenuActions.Command, changesTo expected: Value, _ value: () -> Value,
@@ -149,10 +153,10 @@ import Testing
             let before = value()
             #expect(before != expected, "The unblocked action must make an observable change", sourceLocation: sourceLocation)
             for blocker in Blocker.allCases {
-                menu.perform(command, state: blocker.state)
+                menu.perform(command) { blocker.state }
                 #expect(value() == before, "Blocked by \(blocker)", sourceLocation: sourceLocation)
             }
-            menu.perform(command, state: Self.unblocked)
+            menu.perform(command) { Self.unblocked }
             #expect(value() == expected, sourceLocation: sourceLocation)
         }
 
@@ -161,8 +165,10 @@ import Testing
             check(.showList(list), changesTo: list) { viewModel.visibleList }
         }
         check(.switchListBackward, changesTo: .longRunning) { viewModel.visibleList }
+        check(.switchList, changesTo: .cron) { viewModel.visibleList }
         check(.findBotOrSession, changesTo: 1) { quickSearch.openRequestCount }
         check(.quickCreateSession, changesTo: 1) { quickCreates }
+        check(.quoteSelection, changesTo: 1) { quotes }
         check(.presentNewSessionOptions, changesTo: true) { newSession.isPresented }
         newSession.isPresented = false
 
@@ -189,6 +195,26 @@ import Testing
         let child = try #require(rootNode.childNodes.first)
         viewModel.selectSubagentNode(child.id)
         check(.goToParentSubagent, changesTo: rootNode.id) { viewModel.selectedSubagentNode?.id }
+
+        // A selected fixture row permits the toggle. No voice configuration
+        // means the allowed action fails before it can reach the recorder.
+        try #require(viewModel.canToggleVoiceRecording)
+        try #require(viewModel.state.voiceInput == nil)
+        #expect(viewModel.voiceInputError == nil)
+        for blocker in Blocker.allCases {
+            await menu.perform(.toggleVoice, state: { blocker.state })?.value
+            #expect(viewModel.voiceInputError == nil, "Blocked by \(blocker)")
+        }
+        var stateReads = 0
+        await menu.perform(.toggleVoice, state: {
+            stateReads += 1
+            return stateReads == 1 ? Self.unblocked : Blocker.appDialog.state
+        })?.value
+        #expect(stateReads == 2)
+        #expect(viewModel.voiceInputError == nil)
+
+        await menu.perform(.toggleVoice, state: { Self.unblocked })?.value
+        #expect(viewModel.voiceInputError == VoiceInputError.notConfigured.errorDescription)
     }
 
     @Test(arguments: Blocker.allCases) @MainActor
