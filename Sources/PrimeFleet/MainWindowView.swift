@@ -151,7 +151,10 @@ struct MainWindowView: View {
         }
         .onChange(of: viewModel.isSidebarVisible) { _, visible in
             guard !visible, appFocus == .sidebar || focusState.appFocus == .sidebar else { return }
-            let target: AppFocusTarget? = hasComposer ? .composer : (hasSubagentTree ? .subagentTree : nil)
+            // The composer editor is unmounted while a recording runs
+            // (#429, #436): its stop is skipped then, so the fallback never
+            // targets the absent editor.
+            let target: AppFocusTarget? = hasComposerEditor ? .composer : (hasSubagentTree ? .subagentTree : nil)
             appFocus = target
             focusState.appFocus = target
         }
@@ -159,7 +162,7 @@ struct MainWindowView: View {
             // Let the BTW draft take focus when the tree unmounts.
             guard !available, !viewModel.isShowingBTWInspectorTab,
                   appFocus == .subagentTree || focusState.appFocus == .subagentTree else { return }
-            let target: AppFocusTarget? = hasComposer ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil)
+            let target: AppFocusTarget? = hasComposerEditor ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil)
             appFocus = target
             focusState.appFocus = target
         }
@@ -216,6 +219,16 @@ struct MainWindowView: View {
         !viewModel.isViewingSubagentChild && viewModel.selectedEntry != nil
     }
 
+    /// Whether the composer's text editor is mounted and can take focus:
+    /// the recording strip replaces the editor while a recording runs
+    /// (issue #429), so the composer is not a Tab-cycle stop then. The mic /
+    /// Stop slot and the rest of the composer card stay mounted, so
+    /// `hasComposer` keeps covering them.
+    private var hasComposerEditor: Bool {
+        if case .recording = viewModel.voiceInputState { return false }
+        return hasComposer
+    }
+
     /// Whether the composer's OK quick-reply button is a Tab-cycle stop
     /// (issue #268): shown and enabled only while a root session is
     /// selected, not recording, not in inline Side Question mode, and the
@@ -253,6 +266,7 @@ struct MainWindowView: View {
             setAppFocus: { focus.wrappedValue = $0 },
             focusState: focusState,
             hasComposer: { hasComposer },
+            hasComposerEditor: { hasComposerEditor },
             hasSidebar: { viewModel.isSidebarVisible },
             hasSubagentTree: { hasSubagentTree },
             hasQuickReply: { hasQuickReply },
@@ -425,6 +439,7 @@ struct MainWindowView: View {
         let target = QuickSearchFocusLogic.confirmTarget(
             priorAppFocus: prior?.appFocus,
             hasComposer: hasComposer,
+            hasComposerEditor: hasComposerEditor,
             hasSidebar: viewModel.isSidebarVisible
         )
         switch target {
@@ -459,6 +474,7 @@ struct MainWindowView: View {
             priorTraceControl: prior?.activityTraceControl,
             hasRestorableFirstResponder: restorableView != nil,
             hasComposer: hasComposer,
+            hasComposerEditor: hasComposerEditor,
             hasSidebar: viewModel.isSidebarVisible,
             hasSubagentTree: hasSubagentTree,
             hasQuickReply: hasQuickReply,

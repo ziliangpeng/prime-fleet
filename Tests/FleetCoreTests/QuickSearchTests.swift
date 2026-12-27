@@ -717,6 +717,37 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
     #expect(QuickSearchFocusLogic.confirmTarget(priorAppFocus: .voiceButton, hasComposer: false, hasSidebar: false) == nil)
 }
 
+@Test func focusLogicSkipsTheUnmountedComposerEditorWhileRecording() {
+    // The recording strip replaces the composer editor (issue #429): the
+    // mic / Stop slot stays mounted and still restores; the composer stop
+    // does not restore or take confirm focus while recording.
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .voiceButton,
+        wasVoiceButtonFocused: true,
+        priorTraceControl: nil,
+        hasRestorableFirstResponder: false,
+        hasComposer: true,
+        hasComposerEditor: false,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: false,
+        availableTraceControls: []
+    ) == .appFocus(.voiceButton))
+    #expect(QuickSearchFocusLogic.dismissTarget(
+        priorAppFocus: .composer,
+        wasVoiceButtonFocused: false,
+        priorTraceControl: nil,
+        hasRestorableFirstResponder: false,
+        hasComposer: true,
+        hasComposerEditor: false,
+        hasSidebar: true,
+        hasSubagentTree: false,
+        hasQuickReply: false,
+        availableTraceControls: []
+    ) == .clear)
+    #expect(QuickSearchFocusLogic.confirmTarget(priorAppFocus: .composer, hasComposer: true, hasComposerEditor: false, hasSidebar: true) == .sidebar)
+}
+
 @MainActor
 @Test func searchableEntriesExcludeSubagentsAndCrossTabJumpMarksOutgoingSeenAndResetsChildView() async throws {
     let dir = makeTempDir("pf-qs-vm-cross-subagent")
