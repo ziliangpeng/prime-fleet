@@ -188,6 +188,7 @@ public final class FleetViewModel {
     public let isDemoMode: Bool
 
     private static let rebirthRequestsEnabledDefaultsKey = "rebirthRequestsEnabled"
+    private static let transcriptCacheEnabledDefaultsKey = "transcriptCacheEnabled"
     private var rebirthEnabled = false
     private var rebirthEvidence: RebirthEvidence?
     private var rebirthHasMatchingAttach = false
@@ -929,6 +930,8 @@ public final class FleetViewModel {
         let resolveSessionPath: @Sendable (String) -> String = { sessionId in
             AgentPaths.transcriptURL(sessionId: sessionId, agentDirectory: agentDirectory).path
         }
+        let cacheEnabled = !isDemoMode && (userDefaults.object(forKey: transcriptCacheEnabledDefaultsKey) == nil
+            || userDefaults.bool(forKey: transcriptCacheEnabledDefaultsKey))
         let viewModel = FleetViewModel(
             store: stateStore,
             rosterService: rosterService,
@@ -943,7 +946,8 @@ public final class FleetViewModel {
             isDemoMode: isDemoMode,
             turnLatencyTracer: isDemoMode ? nil : TurnLatencyTracer(),
             rpcMetrics: resolvedRPCMetrics,
-            fixedBotNames: isDemoMode ? [] : loadFixedBotNames(from: userDefaults)
+            fixedBotNames: isDemoMode ? [] : loadFixedBotNames(from: userDefaults),
+            transcriptCache: cacheEnabled ? TranscriptCache() : nil
         )
         if !isDemoMode, userDefaults.bool(forKey: rebirthRequestsEnabledDefaultsKey) {
             viewModel.enableRebirth()
