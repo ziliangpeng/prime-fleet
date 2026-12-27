@@ -124,6 +124,9 @@ One check runs before every other use of a `session_event` frame for the attache
 - After a failed first attach, automatic retries (roster ticks) wait for the existing reconnect
   backoff, tracked by their own consecutive-failure counter; any attach success resets it.
 - A manual **Retry**, selecting another row, or a new live ID retries at once.
+- The same rule covers the viewed child's attachment: roster-tick retries of a failed child attach
+  wait on the same backoff with the child's own counter; the child view's **Retry**, selecting
+  another node, or a new live ID attaches at once.
 
 ## 5. Edge cases and invariants
 

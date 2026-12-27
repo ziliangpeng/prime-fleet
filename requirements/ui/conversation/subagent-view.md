@@ -6,7 +6,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
 |---|---|
 | Parent | [Conversation pane](../conversation.md) |
 | Subpages | None |
-| Code | `PrimeFleet`: `QuietInstrumentChildView`, `SubagentLinePresentation`; `FleetCore`: `SubagentTree` |
+| Code | `PrimeFleet`: `QuietInstrumentChildView`, `SubagentLinePresentation`; `FleetCore`: `SubagentTree`, `ChildConnectionPresentation` |
 
 ## 1. Purpose and boundaries
 
@@ -36,6 +36,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
   - Clickable breadcrumb (`root › child › grandchild`): clicking the root breadcrumb returns directly to the root (there is no separate return-to-root button); clicking an intermediate ancestor navigates to that node.
   - Metadata: status (matching help and VoiceOver descriptions with the tree row; see [Subagent tree](../inspector/subagent-tree.md)), model, duration (same [format and help/accessibility labels as the tree](../inspector/subagent-tree.md)), `ctx`, and a `sidebar.right` tree-panel toggle.
 - **Collapsible task card**: shown above the live transcript when loaded, or shown in full on the summary page when unloaded (task text prepared by [Subagents](../../system/subagents.md)).
+- **Status banner** (loaded child): a slim amber connection strip above the live transcript while the child attachment reconnects, or after a failed attach when items are already rendered (the standalone error state covers the empty case; see §3).
 - **Read-only footer** (loaded child): replaces the composer with `Read-only — talk to the parent` and the counted `⑂` button.
 - **Summary page** (unloaded child): full task card plus the final answer preview from [Subagents](../../system/subagents.md); no wake and no load button.
 
@@ -43,7 +44,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Loaded child view | Selected child has a live worker | Tinted header, collapsible task card, live read-only transcript (uses [Activity trace](activity-trace.md)), read-only footer (`Read-only — talk to the parent` + `⑂`) | User navigates away, child unloads, or sidebar row changes |
+| Loaded child view | Selected child has a live worker | Tinted header, collapsible task card, live read-only transcript (uses [Activity trace](activity-trace.md)) with the reconnecting banner above it while reconnecting (items stay), read-only footer (`Read-only — talk to the parent` + `⑂`); a failed attach shows the standalone `Unable to attach` state with **Retry**, or the banner with **Retry** when items are already rendered | User navigates away, child unloads, or sidebar row changes |
 | Unloaded child summary | Selected child has no live worker | Tinted header, full task card, final answer preview; no wake, no load button | User navigates away, child loads, or sidebar row changes |
 | Missing-child fallback | Viewed descendant disappears from the roster ([Subagents](../../system/subagents.md)) | Navigates to the fallback target and displays the missing-child notice when falling back to the root | User continues navigating |
 
@@ -55,11 +56,13 @@ Read-only child conversation or summary view that replaces the main pane when a 
 | Click ancestor breadcrumb | Viewing grandchild or deeper | Navigates to that ancestor |
 | `Cmd+[` (`Go to Parent Subagent`) | Viewing a descendant | Moves up one level per press ([Keyboard](../keyboard.md)) |
 | Click `sidebar.right` in child header or `⑂` in read-only footer | Child view active | Toggles the inspector panel ([Inspector](../inspector.md)) |
+| Click **Retry** in the loaded child view | Child attach failed | Re-attaches at once (bypassing the roster backoff, [Daemon client](../../system/daemon-client.md)) without waking or loading the child |
 | Open a failed child | Child has unopened failure | Clears the red dot ([Subagents](../../system/subagents.md)) |
 
 ## 5. Edge cases and invariants
 
 - **No composer or wake controls**: child view never renders a composer, wake button, or load button; read-only child attachment, missing-child fallback, and selection stability are owned by [Subagents](../../system/subagents.md).
+- **Status display is presentational only**: the reconnecting and failed-attach banners only reflect the child attachment state; attach, backoff, and retry behavior is owned by [Daemon client](../../system/daemon-client.md) and [Subagents](../../system/subagents.md).
 - **Sidebar switch resets target**: switching the sidebar row resets the tree selection to the new root ([UI architecture](../../ui.md)).
 
 ## 6. Unshipped approved targets

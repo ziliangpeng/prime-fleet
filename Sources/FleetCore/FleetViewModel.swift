@@ -93,6 +93,36 @@ public enum ConversationConnectionState: Equatable, Sendable {
     case error(String)
 }
 
+/// Which form the loaded child pane shows for a connection state (#344): a
+/// pure mapping so tests can assert the presentation without a render
+/// harness (the `QuietContinueTail.showsButton` pattern); the child view
+/// switches on it.
+public enum ChildConnectionPresentation: Equatable, Sendable {
+    /// The transcript alone (attached, or nothing in flight).
+    case transcript
+    /// The centered attaching spinner.
+    case attaching
+    /// The standalone error state with a Retry button (empty transcript —
+    /// the normal case, a first attach that failed before anything loaded).
+    case errorEmpty(String)
+    /// The error banner with a Retry button above the kept transcript.
+    case errorBanner(String)
+    /// The reconnecting banner above the kept transcript.
+    case reconnectingBanner(String)
+
+    public static func presenting(
+        state: ConversationConnectionState,
+        itemsEmpty: Bool
+    ) -> ChildConnectionPresentation {
+        switch state {
+        case .none, .offline, .attached: .transcript
+        case .attaching: .attaching
+        case let .error(reason): itemsEmpty ? .errorEmpty(reason) : .errorBanner(reason)
+        case let .reconnecting(reason): .reconnectingBanner(reason)
+        }
+    }
+}
+
 /// Shared composer submission action for the Send button, its tooltip, and
 /// Return / Option+Return key submission.
 public enum ComposerSubmitAction: Equatable, Sendable {
@@ -521,6 +551,12 @@ public final class FleetViewModel {
     private var reconnectAttempts: Int = 0
     /// Consecutive failed reconnect attempts of the child attachment (backoff).
     private var childReconnectAttempts: Int = 0
+    /// Consecutive failed first attaches of the viewed child (error-state
+    /// backoff, mirroring the root's #331 rule): roster ticks retry no
+    /// earlier than `ReconnectBackoff` allows, while a manual Retry,
+    /// another node, or a new live id attaches at once.
+    private var childAttachRetryAttempts: Int = 0
+    private var childAttachRetryFailedAt: Date?
     /// Consecutive failed first attaches of the root (error-state backoff,
     /// #331): roster ticks retry no earlier than `ReconnectBackoff` allows,
     /// while a manual Retry, another row, or a new live id attaches at once.
@@ -4006,7 +4042,7 @@ public final class FleetViewModel {
         selectedSubagentNodeID = id
         if wasViewingChild != isViewingSubagentChild { invalidateContinueEpisode() }
         markSubagentFailuresSeenIfViewingFailedChild()
-        syncChildAttachment()
+        syncChildAttachment(trigger: .selection)
     }
 
     /// Cmd+[ (issue #51): select the parent of the tree selection; a no-op
@@ -4250,7 +4286,7 @@ public final class FleetViewModel {
         resetStatusActionState()
         // The tree selection reset above leaves any child view, so the
         // child attachment detaches (issue #51).
-        syncChildAttachment()
+        syncChildAttachment(trigger: .selection)
         // Selecting an online entry fetches its context size right away
         // (issue #42); the attach that follows refetches after the snapshot.
         // Its heartbeats follow the same proactive fetch (issue #111).
@@ -4288,12 +4324,24 @@ public final class FleetViewModel {
     /// Debounced child context-stats fetch (issue #61), like the root's.
     private var childContextStatsRefreshTask: Task<Void, Never>?
 
+    /// Retry attaching to the viewed child after a failed first attach
+    /// (#344): immediate, at once — no wake, no load; a child without a
+    /// live worker never attaches (fm-031).
+    public func retryChildAttach() {
+        guard let child = viewedSubagentChild, child.workerLoaded else { return }
+        guard case .error = childConnectionState else { return }
+        syncChildAttachment(trigger: .userRetry)
+    }
+
     /// Issue #51: attach to the viewed child while — and only while — it is
     /// viewed and its worker is loaded (same protocol as a root; the root's
     /// own attachment stays as it is). An unloaded or finished child never
     /// attaches: it shows the summary page (fm-031 — no wake, no load
-    /// button). Leaving the child view detaches.
-    private func syncChildAttachment() {
+    /// button). Leaving the child view detaches. `trigger` feeds the
+    /// error-state backoff: a roster tick retries a failed attach only once
+    /// the backoff allows, everything else (selection change, manual Retry,
+    /// fallback) attaches at once (#344, mirroring the root's #331 rule).
+    private func syncChildAttachment(trigger: AttachTrigger) {
         guard let child = viewedSubagentChild, child.workerLoaded else {
             teardownChildAttachment()
             return
@@ -4312,8 +4360,20 @@ public final class FleetViewModel {
             case .attaching, .attached, .reconnecting:
                 return
             case .none, .offline, .error:
-                break
+                // A roster tick retries a failed child attach only once the
+                // error-state backoff allows it; a manual Retry, another
+                // node, or a new live id attaches at once (#331, #344).
+                if case .error = childConnectionState, trigger == .roster,
+                   let failedAt = childAttachRetryFailedAt,
+                   now().timeIntervalSince(failedAt)
+                       < ReconnectBackoff.delay(base: reconnectDelay, attempt: childAttachRetryAttempts) {
+                    return
+                }
             }
+        }
+        if childTarget != target {
+            childAttachRetryAttempts = 0
+            childAttachRetryFailedAt = nil
         }
         teardownChildAttachment(resetConversation: childTarget?.nodeID != target.nodeID)
         childTarget = target
@@ -4373,6 +4433,8 @@ public final class FleetViewModel {
                 }
                 self.childConnectionState = .attached
                 self.childReconnectAttempts = 0
+                self.childAttachRetryAttempts = 0
+                self.childAttachRetryFailedAt = nil
                 result.handle.startDeliveringEvents()
                 await self.loadChildContextStats(for: target)
             } catch {
@@ -4387,6 +4449,8 @@ public final class FleetViewModel {
                     )
                 } else {
                     self.childConnectionState = .error(String(describing: error))
+                    self.childAttachRetryFailedAt = self.now()
+                    self.childAttachRetryAttempts += 1
                 }
             }
         }
@@ -4672,7 +4736,7 @@ public final class FleetViewModel {
         if let childName {
             childViewNotice = "\(childName) is no longer listed — showing its parent."
         }
-        syncChildAttachment()
+        syncChildAttachment(trigger: .selection)
     }
 
     // MARK: - Creating a new session (issue #27, requirements/system/session-lifecycle.md; #36)
@@ -5245,7 +5309,7 @@ public final class FleetViewModel {
         // falls back to its parent, a finished one switches to the summary
         // page, and the child attachment follows the worker axis (issue #51).
         reconcileViewedChildAfterRoster(previousForest: previousForest)
-        syncChildAttachment()
+        syncChildAttachment(trigger: .roster)
 
         // A dwell of a row that came online (or vanished) ends here; a row
         // still offline keeps counting (the timer is not restarted, and a
