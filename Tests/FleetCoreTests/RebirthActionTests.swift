@@ -225,7 +225,7 @@ import Testing
         #expect(rig.vm.selectedRebirthItem != .requesting)
     }
 
-    @Test func reconnectReplayCapturesNewBusyHeaderWithoutReplacingTranscript() async throws {
+    @Test func reconnectSnapshotKeepsTheTranscriptAndReportsHeaderWork() async throws {
         let rig = try RebirthRig(reconnectReplay: true)
         defer { rig.close() }
         let alreadyStartedIdleList = RebirthRig.snapshot()
@@ -243,9 +243,13 @@ import Testing
         #expect(rig.vm.stageRebirth() == nil)
         await rig.attacher.releaseReplay.open()
         await rig.waitForAttachment()
+        // The reconnect installs a fresh full snapshot (#331): the identical
+        // transcript keeps the published revision, and the new header's
+        // queued/compacting work gates rebirth even though the streaming bit
+        // stays false (the header carries no working status).
         #expect(rig.vm.conversation.items == transcript)
-        #expect(!rig.vm.conversation.isWorking) // The projection still has the previous idle bit.
-        #expect(rig.vm.stageRebirth() == nil) // Fresh replay header reports work.
+        #expect(!rig.vm.conversation.isWorking)
+        #expect(rig.vm.stageRebirth() == nil) // Fresh snapshot header reports work.
         rig.vm.applyRosterSnapshot(alreadyStartedIdleList) // An overlapping idle poll began before it.
         #expect(rig.vm.stageRebirth() == nil)
         await rig.sender.admit.open()
@@ -255,6 +259,87 @@ import Testing
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
         #expect(rig.vm.stageRebirth() != nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func rootReconnectAdmitsOnlyCurrentGenerationFramesAndReplacesUnknownOnes() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        // Attach 1 commits generation g1 at sequence 10.
+        await rig.attacher.setSnapshotCursor(generation: "g1", sequence: 10)
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        await rig.waitForAttachment()
+        try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 10 }
+
+        // Explicit sequences drive the admission table; the applied cursor is
+        // the observable (an admitted frame moves the watermark, an ignored
+        // one does not). The barrier type is opaque: cursor-only, no UI side
+        // effect, and it proves the earlier frame was already delivered.
+        func push(_ generation: String, _ sequence: UInt64, _ type: String) async -> UInt64 {
+            await rig.attacher.push(type, activeID: "live-alpha", details: [:],
+                                    cursorGeneration: generation, sequence: sequence)
+        }
+        func barrier(_ sequence: UInt64) async throws {
+            _ = await push("g2", sequence, "fixture_event_barrier")
+            try await waitForRebirthState { rig.vm.conversation.lastEventSequence == sequence }
+        }
+
+        // The current generation above the watermark is used: g1:11 moves it.
+        _ = await push("g1", 11, "agent_start")
+        try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 11 }
+
+        // Reconnect: hold the second attach, commit generation g2 at 20.
+        await rig.attacher.holdNextAttach()
+        await rig.attacher.disconnect()
+        await rig.attacher.heldAttachArrived.wait()
+        await rig.attacher.setSnapshotCursor(generation: "g2", sequence: 20)
+        await rig.attacher.releaseHeldAttach.open()
+        await rig.waitForAttachment()
+        try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 20 }
+
+        // A late g1 frame (sequence above the old watermark) is ignored
+        // outright: no projection, no watermark move.
+        _ = await push("g1", 12, "agent_start")
+        try await barrier(21)
+        #expect(rig.vm.conversation.lastEventSequence == 21)
+
+        // An old-socket callback at the committed watermark is ignored.
+        _ = await push("g2", 20, "agent_start")
+        try await barrier(22)
+        #expect(rig.vm.conversation.lastEventSequence == 22)
+
+        // A foreign generation must not move the watermark even above it.
+        _ = await push("g1", 30, "agent_start")
+        try await barrier(23)
+        #expect(rig.vm.conversation.lastEventSequence == 23) // not 30
+
+        // The current generation above the watermark is used once; a
+        // duplicate at the new watermark is ignored.
+        _ = await push("g2", 24, "agent_start")
+        try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 24 }
+        _ = await push("g2", 24, "agent_start")
+        try await barrier(25)
+        #expect(rig.vm.conversation.lastEventSequence == 25)
+
+        // An unknown generation means the worker was replaced (#331): the
+        // frame itself is never used, and exactly one immediate fresh full
+        // attach starts through the reconnect path.
+        let attachesBefore = await rig.attacher.attachCount
+        await rig.attacher.holdNextAttach()
+        _ = await push("g3", 40, "agent_start")
+        try await waitForRebirthState {
+            if case .reconnecting = rig.vm.connectionState { return true }
+            return false
+        }
+        await rig.attacher.heldAttachArrived.wait()
+        #expect(rig.vm.conversation.lastEventSequence == 25) // g3:40 was not used
+        await rig.attacher.setSnapshotCursor(generation: "g3", sequence: 50)
+        await rig.attacher.releaseHeldAttach.open()
+        await rig.waitForAttachment()
+        try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 50 }
+        #expect(await rig.attacher.attachCount == attachesBefore + 1) // one fresh attach
+        _ = await push("g3", 51, "agent_start")
+        try await waitForRebirthState { rig.vm.conversation.lastEventSequence == 51 }
     }
 
     enum UnverifiedAttach: CaseIterable, Sendable {
@@ -2172,6 +2257,8 @@ private actor RebirthAttacher: SessionAttacher {
     private var preloadedWireSnapshot: AttachResult?
     private let initiallyBusy: Bool
     private let reconnectReplay: Bool
+    private var snapshotCursorGeneration: String?
+    private var snapshotCursorSequence: UInt64?
 
     init(initiallyBusy: Bool, reconnectReplay: Bool) {
         self.initiallyBusy = initiallyBusy
@@ -2183,6 +2270,11 @@ private actor RebirthAttacher: SessionAttacher {
     func setSnapshotName(_ name: String?) { snapshotName = name }
     func setInstanceID(_ id: String?) { instanceID = id }
     func preload(_ result: AttachResult) { preloadedWireSnapshot = result }
+    /// Explicit snapshot cursor for the generation-admission tests (#331).
+    func setSnapshotCursor(generation: String?, sequence: UInt64?) {
+        snapshotCursorGeneration = generation
+        snapshotCursorSequence = sequence
+    }
 
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
@@ -2199,8 +2291,10 @@ private actor RebirthAttacher: SessionAttacher {
             preloadedWireSnapshot = nil
             return result
         }
-        let isReplay = reconnectReplay && resumeCursor != nil
-        if isReplay {
+        // #331: the root never sends a resume cursor, so the reconnect attach
+        // is simply the second attach for the same live id.
+        let isReconnect = reconnectReplay && attachCount >= 2
+        if isReconnect {
             await replayArrived.open()
             await releaseReplay.wait()
         }
@@ -2208,13 +2302,16 @@ private actor RebirthAttacher: SessionAttacher {
             : (activeSessionId == "live-new" && !reconnectReplay ? "fixture-new" : "fixture-alpha")
         let name = activeSessionId == "live-beta" ? "bot-beta" : snapshotName
         let header = realRebirthAttachHeader(activeID: activeSessionId, durableID: durableID,
-                                             name: name, working: initiallyBusy, replayBusy: isReplay,
+                                             name: name, working: initiallyBusy, replayBusy: isReconnect,
             instanceID: activeSessionId == "live-beta" ? "fake-instance-beta" : instanceID)
-        let messages: [JSONValue] = reconnectReplay && !isReplay
+        // The reconnect snapshot repeats the fixture history (an identical
+        // transcript keeps the published revision) and reports work.
+        let messages: [JSONValue] = reconnectReplay
             ? [.object(["role": .string("user"), "content": .string("Fixture history")])] : snapshotMessages
         var snapshot = DaemonSnapshot(activeSessionId: activeSessionId, sessionFile: nil,
             snapshot: header, messages: messages,
-            lastEventSequence: reconnectReplay ? 1 : nil, lastEventGeneration: nil, chunkCount: 0)
+            lastEventSequence: snapshotCursorSequence ?? (reconnectReplay ? 1 : nil),
+            lastEventGeneration: snapshotCursorGeneration, chunkCount: 0)
         snapshot.hasVerifiedAttachIdentity = true
         return AttachResult(snapshot: snapshot, handle: RebirthAttachHandle())
     }
@@ -2241,19 +2338,27 @@ private actor RebirthAttacher: SessionAttacher {
         ])))
     }
 
-    func push(_ type: String, activeID: String, details: [String: JSONValue], cursorGeneration: String?) -> UInt64 {
-        sequence += 1
+    func push(_ type: String, activeID: String, details: [String: JSONValue],
+              cursorGeneration: String?, sequence: UInt64? = nil) -> UInt64 {
+        let seq: UInt64
+        if let sequence {
+            seq = sequence
+            self.sequence = max(self.sequence, sequence)
+        } else {
+            self.sequence += 1
+            seq = self.sequence
+        }
         var event = details
         event["type"] = .string(type)
-        var meta: [String: JSONValue] = ["sequence": .int(Int64(sequence))]
+        var meta: [String: JSONValue] = ["sequence": .int(Int64(seq))]
         if let cursorGeneration {
-            meta["cursor"] = .object(["generation": .string(cursorGeneration), "sequence": .int(Int64(sequence))])
+            meta["cursor"] = .object(["generation": .string(cursorGeneration), "sequence": .int(Int64(seq))])
         }
         deliver?(DaemonEventFrame(type: "session_event", value: .object([
             "type": .string("session_event"), "activeSessionId": .string(activeID),
             "event": .object(event), "meta": .object(meta),
         ])))
-        return sequence
+        return seq
     }
 }
 

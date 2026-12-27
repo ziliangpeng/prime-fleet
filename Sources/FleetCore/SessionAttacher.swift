@@ -50,20 +50,39 @@ public protocol SessionAttacher: Sendable {
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult
 
+    /// The durable session id is captured before the request (never taken
+    /// from the response) and feeds the full-snapshot proof (#331).
     func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
         trace: AttachTrace?,
+        durableSessionId: String?,
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult
 }
 
 extension SessionAttacher {
+    /// Traced attach without a captured durable id (pre-#331 shape).
     public func attach(
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
         trace: AttachTrace?,
+        onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> AttachResult {
+        try await attach(
+            activeSessionId: activeSessionId, resumeCursor: resumeCursor, trace: trace,
+            durableSessionId: nil, onEvent: onEvent, onDisconnect: onDisconnect
+        )
+    }
+
+    /// Default: test fakes ignore the trace and the captured durable id.
+    public func attach(
+        activeSessionId: String,
+        resumeCursor: ResumeCursor?,
+        trace: AttachTrace?,
+        durableSessionId: String?,
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
@@ -107,7 +126,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
     ) async throws -> AttachResult {
         try await attach(
             activeSessionId: activeSessionId, resumeCursor: resumeCursor, trace: nil,
-            onEvent: onEvent, onDisconnect: onDisconnect
+            durableSessionId: nil, onEvent: onEvent, onDisconnect: onDisconnect
         )
     }
 
@@ -115,6 +134,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
         activeSessionId: String,
         resumeCursor: ResumeCursor?,
         trace: AttachTrace?,
+        durableSessionId: String?,
         onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async throws -> AttachResult {
@@ -156,6 +176,7 @@ public struct DaemonSessionAttacher: SessionAttacher {
             let snapshot = try await client.attach(
                 activeSessionId: activeSessionId,
                 resumeCursor: resumeCursor,
+                durableSessionId: durableSessionId,
                 timeout: attachTimeout,
                 trace: trace
             )
