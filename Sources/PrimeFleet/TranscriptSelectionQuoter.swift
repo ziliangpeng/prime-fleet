@@ -113,7 +113,13 @@ struct TranscriptQuoteOverlay: View {
             if let pill = controller.pill {
                 Button {
                     controller.dismiss()
-                    guard !rebirthDialog.blocksMainWindow, !viewModel.isViewingSubagentChild else { return }
+                    // A click with old values never quotes (issue #331): the
+                    // pill is valid only for the session and row epoch it
+                    // captured.
+                    guard !rebirthDialog.blocksMainWindow, !viewModel.isViewingSubagentChild,
+                        pill.sessionID == (viewModel.conversation.activeSessionId ?? ""),
+                        pill.epoch == viewModel.conversation.transcriptEpoch
+                    else { return }
                     viewModel.quoteSelection(pill.text)
                 } label: {
                     HStack(spacing: 6) {
@@ -143,6 +149,14 @@ struct TranscriptQuoteOverlay: View {
         }
         .onChange(of: viewModel.selectedEntry?.id) { _, _ in controller.dismiss() }
         .onChange(of: viewModel.isViewingSubagentChild) { _, _ in controller.dismiss() }
+        // The pill dies with the session or row epoch it was captured under
+        // (issue #331); a plain revision change only closes it when the
+        // selection no longer reads the same.
+        .onChange(of: viewModel.conversation.activeSessionId) { _, _ in controller.dismiss() }
+        .onChange(of: viewModel.conversation.transcriptEpoch) { _, _ in controller.dismiss() }
+        .onChange(of: viewModel.conversation.itemsRevision) { _, _ in
+            controller.dismissIfSelectionNoLongerMatches()
+        }
         .onDisappear { controller.stop() }
     }
 }
@@ -156,9 +170,17 @@ private struct TranscriptQuoteMonitorAnchor: NSViewRepresentable {
     func makeNSView(context: Context) -> AnchorView {
         let anchor = AnchorView()
         anchor.onWindowChange = { [weak controller, weak viewModel] view in
-            controller?.start(at: view, rebirthDialog: rebirthDialog) {
-                viewModel?.selectedEntry != nil && viewModel?.isViewingSubagentChild == false
-            }
+            controller?.start(
+                at: view,
+                rebirthDialog: rebirthDialog,
+                canQuote: {
+                    viewModel?.selectedEntry != nil && viewModel?.isViewingSubagentChild == false
+                },
+                quoteContext: {
+                    (sessionID: viewModel?.conversation.activeSessionId ?? "",
+                     epoch: viewModel?.conversation.transcriptEpoch ?? 0)
+                }
+            )
         }
         anchor.onDetach = { [weak controller] in controller?.stop() }
         return anchor
@@ -188,6 +210,10 @@ private final class TranscriptQuoteFloatingController {
     struct Pill {
         let text: String
         let point: CGPoint
+        /// Session and row-epoch the pill was captured under (issue #331):
+        /// a click with old values never quotes.
+        let sessionID: String
+        let epoch: UInt64
     }
 
     private(set) var pill: Pill?
@@ -200,12 +226,19 @@ private final class TranscriptQuoteFloatingController {
     private var selectionStart: CGPoint?
     private var isMultiClick = false
     private var canQuote: () -> Bool = { false }
+    private var quoteContext: () -> (sessionID: String, epoch: UInt64) = { ("", 0) }
 
-    func start(at anchor: NSView, rebirthDialog: RebirthDialog, canQuote: @escaping () -> Bool) {
+    func start(
+        at anchor: NSView,
+        rebirthDialog: RebirthDialog,
+        canQuote: @escaping () -> Bool,
+        quoteContext: @escaping () -> (sessionID: String, epoch: UInt64)
+    ) {
         stop()
         guard let window = anchor.window else { return }
         self.anchor = anchor
         self.canQuote = canQuote
+        self.quoteContext = quoteContext
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .scrollWheel, .keyDown]) { [weak self] event in
             MainActor.assumeIsolated {
                 if !rebirthDialog.blocksMainWindow { self?.handle(event) }
@@ -311,7 +344,18 @@ private final class TranscriptQuoteFloatingController {
             guard canQuote(), let anchor, let window = anchor.window, window.isKeyWindow,
                 let text = TranscriptSelectionQuoter.passiveSelection(in: window)
             else { return }
-            pill = Pill(text: text, point: point)
+            let context = quoteContext()
+            pill = Pill(text: text, point: point, sessionID: context.sessionID, epoch: context.epoch)
+        }
+    }
+
+    /// Decision 12 (issue #331): after a re-projection, keep the pill only
+    /// while the selection still reads the captured text; the pill holds its
+    /// own captured text and a rebuilt text view is never the source.
+    func dismissIfSelectionNoLongerMatches() {
+        guard let pill, let window = anchor?.window else { return }
+        if TranscriptSelectionQuoter.passiveSelection(in: window) != pill.text {
+            dismiss()
         }
     }
 }

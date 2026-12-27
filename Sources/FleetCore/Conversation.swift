@@ -452,6 +452,11 @@ public struct ConversationModel: Equatable, Sendable {
     /// arrays, which costs a full item-by-item diff of a multi-thousand-item
     /// transcript per change. Excluded from `==`: it is history, not content.
     public private(set) var itemsRevision: UInt64 = 0
+    /// Identity epoch of the projected rows (issue #331): rises when a
+    /// replacement cannot prove that a shared row is the same row, so views
+    /// rebuild row identity instead of moving expanded state to another
+    /// row. Monotonic for the model's lifetime; excluded from `==`.
+    public private(set) var transcriptEpoch: UInt64 = 0
     public private(set) var isWorking: Bool = false
     public private(set) var lastEventSequence: UInt64?
     public private(set) var lastEventGeneration: String?
@@ -540,6 +545,40 @@ public struct ConversationModel: Equatable, Sendable {
         self.maxActivityDetailLength = max(1, maxActivityDetailLength)
         self.clock = clock
         load(snapshot: snapshot)
+    }
+
+    /// Install a replacement snapshot over an already-loaded transcript
+    /// (issue #331): a reconnect's fresh full snapshot replaces the projected
+    /// content while keeping the published revision when the rows did not
+    /// move, and raising the row epoch when a shared row cannot be proven
+    /// the same. The first install of a session still goes through `load`,
+    /// which resets everything.
+    public mutating func replace(snapshot: DaemonSnapshot) {
+        let oldRevision = itemsRevision
+        let oldEpoch = transcriptEpoch
+        var replacement = self
+        replacement.load(snapshot: snapshot)
+        let plan = TranscriptWindow.replacementPlan(
+            oldItems: items,
+            newItems: replacement.items,
+            pinnedStartIndex: nil
+        )
+        self = replacement
+        // Decision 10: identical content keeps the published revision (the
+        // first install still publishes); append and diverged raise it. A
+        // diverged replacement with an unprovable shared row raises the
+        // epoch so the view rebuilds row identity.
+        switch plan.replacementClass {
+        case .identical:
+            itemsRevision = oldRevision == 0 ? oldRevision &+ 1 : oldRevision
+        case .append, .diverged:
+            itemsRevision = oldRevision &+ 1
+        }
+        if plan.replacementClass == .diverged, !plan.sharedRowsProvable {
+            transcriptEpoch = oldEpoch &+ 1
+        } else {
+            transcriptEpoch = oldEpoch
+        }
     }
 
     /// Replace the conversation state with an attach snapshot.
