@@ -493,6 +493,44 @@ private func row(
     #expect(SessionDisplayName.from(firstMessage: long) == String(repeating: "a", count: 48) + "…")
 }
 
+@Test func sessionDisplayNameSkipsRetiredEffortTagLine() {
+    // The removed effort feature (#399) wrote a leading tag line into the
+    // first message; the derived title uses the next non-empty line so such
+    // sessions stay distinguishable (#413).
+    #expect(
+        SessionDisplayName.from(firstMessage: "[agent-effort: deep]\n\nHello from a fake bot.")
+            == "Hello from a fake bot."
+    )
+    #expect(
+        SessionDisplayName.from(
+            firstMessage: "  [agent-effort: balanced]  \nSecond line    continues"
+        ) == "Second line continues"
+    )
+    // CRLF after the tag behaves like a plain newline.
+    #expect(
+        SessionDisplayName.from(firstMessage: "[agent-effort: deep]\r\nHello from a fake bot.")
+            == "Hello from a fake bot."
+    )
+    // A tag-only message, or one with just blank lines after the tag, keeps
+    // the tag as its title.
+    #expect(
+        SessionDisplayName.from(firstMessage: "[agent-effort: interactive]")
+            == "[agent-effort: interactive]"
+    )
+    #expect(
+        SessionDisplayName.from(firstMessage: "[agent-effort: interactive]\n  \n")
+            == "[agent-effort: interactive]"
+    )
+    // Anything else in brackets is a normal first line, not a retired tag.
+    #expect(
+        SessionDisplayName.from(firstMessage: "[not-a-tag]\nSecond line") == "[not-a-tag]"
+    )
+    #expect(
+        SessionDisplayName.from(firstMessage: "[agent-effort: other]\nSecond line")
+            == "[agent-effort: other]"
+    )
+}
+
 @Test func serviceMergesBothListsAndExcludesBotsFromSessions() async throws {
     let dir = tempDir()
     let url = writeFleetFile(dir, fleetJSON(#"""
