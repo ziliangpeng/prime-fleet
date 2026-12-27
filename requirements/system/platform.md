@@ -56,9 +56,11 @@ None.
   diagnostics. Do not use `--raw` for a test gate. The `list` and `last` subcommands and single
   SwiftPM information flags (help, version, list, coverage path) pass through without validation.
 - Tests use Swift Testing (`import Testing`). In-process test signals (`RebirthTestSignal`) honour
-  task cancellation: in a suite with a time limit, a wedged wait records an issue naming the wait
-  and returns instead of hanging the run; suites using the signal must set a time limit. Run
-  `python3 scripts/test_test_rig.py` to check the test wrapper with a fake SwiftPM runner.
+  task cancellation: when a suite or test time limit cancels the task that is waiting, the wait
+  records an issue naming the wait and returns instead of hanging the run. A wait inside an
+  unstructured `Task` is not cancelled by the limit. Every suite or test using the signal must set
+  a time limit. Run `python3 scripts/test_test_rig.py` to check the test wrapper with a fake
+  SwiftPM runner.
 - `scripts/build.sh` builds release, assembles and signs `PrimeFleet.app`. It only builds;
   installing or upgrading an installed app is [deployment](platform/deployment.md)'s job.
 - Write the build stamp only to the assembled bundle's `Info.plist` before signing. Do not change

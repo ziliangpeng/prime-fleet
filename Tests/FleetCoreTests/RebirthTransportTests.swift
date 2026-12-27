@@ -403,13 +403,15 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
 
 /// A one-shot test signal: `signal()` releases every current and later
 /// `wait()`, which returns true. The wait also honours task cancellation:
-/// a wedged wait fails the test at its suite's `.timeLimit` by recording an
-/// issue that points at the wait, instead of parking a continuation the
-/// time limit cannot break until the outer wrapper watchdog aborts the
-/// whole run (#494). It stays wall-clock-unbounded on purpose: under
-/// machine load a stalled runner delivers the signal late, and a private
-/// deadline would false-fail it. The suite time limit is the bound, so
-/// suites using this signal must set one.
+/// when a suite or test time limit cancels the waiting task, the wait
+/// records an issue that points at it and returns false, instead of parking
+/// a continuation the limit cannot break until the outer wrapper watchdog
+/// aborts the whole run (#494). A wait inside an unstructured `Task` is not
+/// cancelled by the limit; those still rely on the fixture releasing them.
+/// It stays wall-clock-unbounded on purpose: under machine load a stalled
+/// runner delivers the signal late, and a private deadline would false-fail
+/// it. The suite time limit is the bound, so every suite or test using this
+/// signal must set one.
 final class RebirthTestSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var signalled = false

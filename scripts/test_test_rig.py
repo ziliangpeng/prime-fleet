@@ -131,19 +131,26 @@ if mode in {"helper-signal", "test-failure", "wrong-status"}:
 # The child half of the orphan rig cases. It takes an exclusive lock the
 # wrapper never depends on (the TEST uses it as a zombie-proof,
 # pid-reuse-proof liveness check), ignores TERM, leaves the process group
-# on request, self-destructs after 30 s, and then waits to be killed.
-# Everything is arranged BEFORE the pid file appears, so the test never
-# signals into a half-configured child and passes for the wrong reason.
+# on request, self-destructs eventually, and then waits to be killed.
+# Everything is arranged BEFORE the pid file appears (atomically), so the
+# test never signals into a half-configured child and passes for the wrong
+# reason.
 ORPHAN_CHILD = """import fcntl, os, signal, sys
 lock_path, pid_path, new_group = sys.argv[1], sys.argv[2], sys.argv[3]
 if new_group == "1":
     os.setpgid(0, 0)
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-signal.alarm(30)
-with open(lock_path, "w") as lock, open(pid_path, "w") as pid_file:
+# Last-resort self-destruct: long enough that a slow but valid run cannot
+# hit it and blame the reap, short enough that a broken rig cannot leak us.
+signal.alarm(120)
+with open(lock_path, "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    pid_file.write(str(os.getpid()))
-    pid_file.flush()
+    # The pid file appears atomically and only once fully written, so the
+    # test can never read a half-configured child.
+    staged = pid_path + ".tmp"
+    with open(staged, "w") as pid_file:
+        pid_file.write(str(os.getpid()))
+    os.replace(staged, pid_path)
     signal.pause()
 """
 
@@ -315,6 +322,15 @@ class TestRigTests(unittest.TestCase):
                     os.kill(int(runner_pid_file.read_text()), signal.SIGTERM)
                 output, _ = process.communicate(timeout=30)
                 returncode = process.returncode
+                # Record survival BEFORE the finally arm cleans up: the
+                # wrapper has exited, so whatever holds the lock now is what
+                # the run itself left behind. A short grace absorbs the
+                # teardown lag of a killed child without masking a survivor
+                # (a missed reap leaves the child alive indefinitely).
+                deadline = time.monotonic() + 2.0
+                while orphan_alive(lock) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                orphan_survived = orphan_alive(lock)
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -324,15 +340,10 @@ class TestRigTests(unittest.TestCase):
                         os.kill(orphan_pid, signal.SIGKILL)
                     except OSError:
                         pass
-        return returncode, output, orphan_pid
-
-    def _assert_orphan_reaped(self, output):
-        lock = Path(self.env["FAKE_ORPHAN_LOCK"])
-        deadline = time.monotonic() + 15
-        while orphan_alive(lock) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertFalse(orphan_alive(lock), f"orphan survived the run: {output}")
+        # Proof of the reap, not of our own cleanup.
+        self.assertFalse(orphan_survived, f"orphan survived the run: {output}")
         self.assertEqual(list(self.spool.iterdir()), [], output)
+        return returncode, output, orphan_pid
 
     def test_script_interrupt_reaps_term_ignoring_helpers(self):
         for mode in ("orphan-in-group", "orphan-in-own-group"):
@@ -342,7 +353,6 @@ class TestRigTests(unittest.TestCase):
                 self.assertIn("TEST RUN ABORTED (signal 15) — results incomplete", output)
                 self.assertNotIn("Swift Testing verdict:", output)
                 self.assertIn("wrapper: stopping", output)
-                self._assert_orphan_reaped(output)
 
     def test_directly_killed_runner_still_completes_and_reaps_helpers(self):
         # The Issue's literal scenario: the runner is killed, the wrapper
@@ -351,7 +361,6 @@ class TestRigTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertIn("Swift Testing verdict:", output)
         self.assertIn("wrapper: stopping", output)
-        self._assert_orphan_reaped(output)
 
     def test_the_reap_never_leaves_the_runners_session(self):
         # A TERM-ignoring process in an unrelated session (this test's own)

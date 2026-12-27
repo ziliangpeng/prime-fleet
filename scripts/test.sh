@@ -121,7 +121,6 @@ def abort(reason):
 
 received = None
 runner = None
-reaped = False
 
 
 def interrupted(signum, _frame):
@@ -178,11 +177,13 @@ def reap_session():
     """Stop everything left in the runner's session: TERM, a grace period,
     then KILL. Processes in other sessions (other lanes' runs, callers) are
     never touched; only a descendant that started its own session escapes.
+    Naturally idempotent: an empty (or no longer discoverable) session
+    returns at once, and a failed scan simply tries again on the next call —
+    a one-shot flag would let a single failed `ps` disable the reap for the
+    whole run.
     """
-    global reaped
-    if reaped or runner is None:
+    if runner is None:
         return
-    reaped = True
     members = session_members()
     if not members:
         return
@@ -258,7 +259,14 @@ def run(work):
                             break  # Something outside the runner's session holds the pipe.
                     elif received is not None:
                         reap_session()
-            status = runner.wait()
+            # EOF does not prove the runner exited: a runner that closed its
+            # output but ignores TERM must not strand an interrupt in an
+            # unbounded wait. Keep the interrupt able to escalate.
+            while runner.poll() is None:
+                if received is not None:
+                    reap_session()
+                time.sleep(0.05)
+            status = runner.returncode
             # Anything still alive in the runner's session after the run is a
             # leftover by definition: TERM, then KILL, so no test helper
             # outlives the run. Harmless (and instant) when the session is
