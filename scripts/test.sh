@@ -105,11 +105,13 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def abort(reason):
@@ -119,6 +121,7 @@ def abort(reason):
 
 received = None
 runner = None
+reaped = False
 
 
 def interrupted(signum, _frame):
@@ -127,7 +130,75 @@ def interrupted(signum, _frame):
     if runner is not None and runner.returncode is None:
         try:
             os.killpg(runner.pid, signum)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # A group of zombies can refuse the signal; the session reap
+            # below still handles any live member.
+            pass
+
+
+def session_members():
+    """Live pids still in the runner's session.
+
+    The runner started with its own session, so members are exactly its
+    descendants that did not start a session of their own — including
+    ones already reparented after the runner died, which a parent-pointer
+    walk can no longer find (#494). The scan is live and only ever used
+    within seconds of the runner's death, before its pid can be reused as
+    a new session leader.
+    """
+    if runner is None:
+        return []
+    try:
+        listing = subprocess.run(
+            ["ps", "-ax", "-o", "pid=,state="], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=5, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    members = []
+    for line in listing.decode("ascii", "replace").splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid, state = int(parts[0]), parts[1]
+        except ValueError:
+            continue
+        if state.startswith("Z"):
+            continue  # A zombie holds no pipe or lock and is about to be reaped.
+        try:
+            if os.getsid(pid) == runner.pid:
+                members.append(pid)
+        except OSError:
+            pass
+    return members
+
+
+def reap_session():
+    """Stop everything left in the runner's session: TERM, a grace period,
+    then KILL. Processes in other sessions (other lanes' runs, callers) are
+    never touched; only a descendant that started its own session escapes.
+    """
+    global reaped
+    if reaped or runner is None:
+        return
+    reaped = True
+    members = session_members()
+    if not members:
+        return
+    print(f"wrapper: stopping {len(members)} leftover test process(es) in the runner's session", file=sys.stderr)
+    for pid in members:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and session_members():
+        time.sleep(0.1)
+    for pid in session_members():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
             pass
 
 
@@ -156,15 +227,43 @@ def run(work):
                 interrupted(received, None)
             # Keep draining even after a local write failure. The caller never
             # owns this read end, and a full disk cannot strand SwiftPM in it.
+            # The wait between reads is bounded so the run can also be torn
+            # down mid-drain: a descendant that inherited this pipe and
+            # ignores TERM would otherwise hold it open forever and the reap
+            # below would never run (#494).
             with runner.stdout as stream:
-                while chunk := stream.read1(64 * 1024):
-                    if capture_error is None:
-                        try:
-                            if output.write(chunk) != len(chunk):
-                                raise OSError("short write to console log")
-                        except OSError as exc:
-                            capture_error = exc
+                descriptor = stream.fileno()
+                runner_died = None
+                while True:
+                    readable, _, _ = select.select([descriptor], [], [], 0.2)
+                    if readable:
+                        chunk = stream.read1(64 * 1024)
+                        if not chunk:
+                            break
+                        if capture_error is None:
+                            try:
+                                if output.write(chunk) != len(chunk):
+                                    raise OSError("short write to console log")
+                            except OSError as exc:
+                                capture_error = exc
+                    if runner.poll() is not None and runner_died is None:
+                        runner_died = time.monotonic()
+                    if runner_died is not None:
+                        # EOF normally follows the runner's exit at once; a
+                        # pipe still held a second later means a descendant
+                        # (or an outside-session process) kept it.
+                        if time.monotonic() - runner_died > 1.0:
+                            reap_session()
+                        if time.monotonic() - runner_died > 5.0:
+                            break  # Something outside the runner's session holds the pipe.
+                    elif received is not None:
+                        reap_session()
             status = runner.wait()
+            # Anything still alive in the runner's session after the run is a
+            # leftover by definition: TERM, then KILL, so no test helper
+            # outlives the run. Harmless (and instant) when the session is
+            # already empty.
+            reap_session()
     except OSError as exc:
         abort(f"cannot capture SwiftPM console: {exc}")
     if capture_error is not None and received is None:

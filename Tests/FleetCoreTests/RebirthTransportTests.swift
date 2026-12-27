@@ -401,29 +401,72 @@ final class RebirthWireFixture: FakeSocketDaemon, @unchecked Sendable {
     }
 }
 
+/// A one-shot test signal: `signal()` releases every current and later
+/// `wait()`, which returns true. The wait also honours task cancellation:
+/// a wedged wait fails the test at its suite's `.timeLimit` by recording an
+/// issue that points at the wait, instead of parking a continuation the
+/// time limit cannot break until the outer wrapper watchdog aborts the
+/// whole run (#494). It stays wall-clock-unbounded on purpose: under
+/// machine load a stalled runner delivers the signal late, and a private
+/// deadline would false-fail it. The suite time limit is the bound, so
+/// suites using this signal must set one.
 final class RebirthTestSignal: @unchecked Sendable {
     private let lock = NSLock()
-    private var fired = false
-    private var waiter: CheckedContinuation<Void, Never>?
+    private var signalled = false
+    private var nextID = 0
+    private var cancelledBeforeWaiting: Set<Int> = []
+    private var waiters: [Int: CheckedContinuation<Bool, Never>] = [:]
 
-    func wait() async {
-        await withCheckedContinuation { continuation in
-            let resume = lock.withLock {
-                if fired { return true }
-                waiter = continuation
-                return false
+    /// Waits currently parked on `signal()` (used by tests that must prove
+    /// a wait actually parked before signalling or cancelling it).
+    var parkedWaiterCount: Int { lock.withLock { waiters.count } }
+
+    /// Returns true once the signal has fired (before or during the wait).
+    /// Returns false when the surrounding task is cancelled first, after
+    /// recording an issue at `sourceLocation`. A signal that fired before
+    /// the wait wins over a cancellation that preceded it.
+    @discardableResult
+    func wait(sourceLocation: SourceLocation = #_sourceLocation) async -> Bool {
+        let id = lock.withLock { nextID += 1; return nextID }
+        let fired = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                let outcome: Bool? = lock.withLock { () -> Bool? in
+                    if signalled {
+                        // A signal that fired first wins even over an earlier
+                        // cancellation; its cancelled-id is simply dead weight.
+                        cancelledBeforeWaiting.remove(id)
+                        return true
+                    }
+                    if cancelledBeforeWaiting.remove(id) != nil { return false }
+                    waiters[id] = continuation
+                    return nil
+                }
+                if let outcome { continuation.resume(returning: outcome) }
             }
-            if resume { continuation.resume() }
+        } onCancel: {
+            let waiter = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+                if let waiter = waiters.removeValue(forKey: id) { return waiter }
+                if !signalled { cancelledBeforeWaiting.insert(id) }
+                return nil
+            }
+            waiter?.resume(returning: false)
         }
+        if !fired {
+            Issue.record(
+                "Test signal wait was cancelled before the signal fired; the awaited code never reached it.",
+                sourceLocation: sourceLocation
+            )
+        }
+        return fired
     }
 
     func signal() {
-        let resume = lock.withLock {
-            fired = true
-            let result = waiter
-            waiter = nil
-            return result
+        let released = lock.withLock {
+            signalled = true
+            let released = waiters
+            waiters = [:]
+            return released
         }
-        resume?.resume()
+        for waiter in released.values { waiter.resume(returning: true) }
     }
 }

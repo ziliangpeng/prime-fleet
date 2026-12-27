@@ -47,12 +47,18 @@ None.
   The gate requires a final verdict consistent with SwiftPM's exit status, ordered and complete
   lifecycle events for tests, suites and parameterized cases, and at least one test run. An
   interrupt, failure to capture the console, missing or inconsistent events, or a filter that
-  runs no tests fails the gate. The log ends with counts for tests and suites.
+  runs no tests fails the gate. The log ends with counts for tests and suites. An interrupt, a
+  runner that dies while a helper still holds the output pipe, or helpers left over after the run
+  also stop every process remaining in the runner's session, with TERM and then KILL, so no test
+  helper outlives the run; processes outside that session (other runs, callers) are never touched,
+  and `--raw` runs and a force-killed wrapper are outside this guarantee.
 - `scripts/test.sh --raw` forwards arguments and streams unvalidated output for interactive
   diagnostics. Do not use `--raw` for a test gate. The `list` and `last` subcommands and single
   SwiftPM information flags (help, version, list, coverage path) pass through without validation.
-- Tests use Swift Testing (`import Testing`). Run `python3 scripts/test_test_rig.py` to check the
-  test wrapper with a fake SwiftPM runner.
+- Tests use Swift Testing (`import Testing`). In-process test signals (`RebirthTestSignal`) honour
+  task cancellation: in a suite with a time limit, a wedged wait records an issue naming the wait
+  and returns instead of hanging the run; suites using the signal must set a time limit. Run
+  `python3 scripts/test_test_rig.py` to check the test wrapper with a fake SwiftPM runner.
 - `scripts/build.sh` builds release, assembles and signs `PrimeFleet.app`. It only builds;
   installing or upgrading an installed app is [deployment](platform/deployment.md)'s job.
 - Write the build stamp only to the assembled bundle's `Info.plist` before signing. Do not change
