@@ -382,7 +382,7 @@ public struct SubagentForest: Sendable {
             modelName: row.status?.modelName,
             thinkingLevel: row.status?.thinkingLevel.flatMap(ThinkingLevel.init(rawValue:)),
             workingDirectory: row.workingDirectory,
-            taskText: row.firstMessage.map { AgentEffortTag.strip(from: $0).text },
+            taskText: row.firstMessage,
             rlmChildId: row.rlmChildId,
             answerPreview: row.answerPreview,
             createdAt: row.createdAt,

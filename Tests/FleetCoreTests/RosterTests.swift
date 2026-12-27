@@ -455,11 +455,11 @@ private func row(
     #expect(unnamed.isDisplayNameDerived)
 }
 
-@Test func unnamedSessionTitlesIgnoreOnlyValidLeadingEffortTags() {
+@Test func unnamedSessionTitlesUseTheFirstMessageLine() {
     let rows = [
-        DaemonSessionInfo(activeSessionId: "fake-tagged", firstMessage: "[agent-effort: balanced]\nSummarize this report"),
+        DaemonSessionInfo(activeSessionId: "fake-plain", firstMessage: "Summarize this report"),
         DaemonSessionInfo(activeSessionId: "fake-bracketed", firstMessage: "[draft]\nSummarize this report"),
-        DaemonSessionInfo(activeSessionId: "fake-crlf", firstMessage: "[agent-effort: deep]\r\nFirst line\r\nSecond line"),
+        DaemonSessionInfo(activeSessionId: "fake-crlf", firstMessage: "First line\r\nSecond line"),
     ]
     let entries = mergeSessions(sessions: rows, excludingBotSessionIds: [])
     #expect(entries.map(\.displayName) == ["Summarize this report", "[draft]", "First line"])

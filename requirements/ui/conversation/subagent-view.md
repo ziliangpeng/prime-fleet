@@ -14,7 +14,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
 - Does not own: subagent tree panel, row disclosure, filter, and tree keyboard navigation → [Subagent tree](../inspector/subagent-tree.md).
 - Does not own: `Cmd+[` (`Go to Parent Subagent`) shortcut binding → [Keyboard](../keyboard.md).
 - Does not own: selection rule linking sidebar root and tree view target → [UI architecture](../../ui.md).
-- Does not own: child attach/detach lifecycle, read-only/effort-tag stripping rules, missing-child fallback algorithm, selection stability, tree construction, status axes, duration calculation, and failure dot clearing → [Subagents](../../system/subagents.md).
+- Does not own: child attach/detach lifecycle, read-only rules, missing-child fallback algorithm, selection stability, tree construction, status axes, duration calculation, and failure dot clearing → [Subagents](../../system/subagents.md).
 
 ## 2. Model
 
@@ -22,7 +22,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
 +--------------------------------------------------------------+
 | root › child › grandchild   [status] [model] [dur] [ctx] [◨] |  Tinted header strip
 +--------------------------------------------------------------+
-| ▾ Task card (omits valid leading Agent Effort tag)           |  Collapsible task card
+| ▾ Task card                                                  |  Collapsible task card
 +--------------------------------------------------------------+
 |                                                              |
 |  Live read-only transcript   OR   Summary page (unloaded)    |  Body
@@ -59,7 +59,7 @@ Read-only child conversation or summary view that replaces the main pane when a 
 
 ## 5. Edge cases and invariants
 
-- **No composer or wake controls**: child view never renders a composer, wake button, or load button; read-only child attachment, effort-tag stripping, missing-child fallback, and selection stability are owned by [Subagents](../../system/subagents.md).
+- **No composer or wake controls**: child view never renders a composer, wake button, or load button; read-only child attachment, missing-child fallback, and selection stability are owned by [Subagents](../../system/subagents.md).
 - **Sidebar switch resets target**: switching the sidebar row resets the tree selection to the new root ([UI architecture](../../ui.md)).
 
 ## 6. Unshipped approved targets

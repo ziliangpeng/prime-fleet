@@ -14,7 +14,7 @@ The chronological list of rendered conversation items, pending user bubbles, sub
 - Does not own: collapsed activity trace groups and detail cards → [Activity trace](activity-trace.md).
 - Does not own: Markdown elements, tables, SVG, and local images inside assistant text → [Markdown and media](markdown-and-media.md).
 - Does not own: voice clip bubble anatomy and playback controls → [Voice](../voice.md).
-- Does not own: snapshot/event projection, effort-line stripping, and spawn-line event sources → [Conversation model](../../system/conversation-model.md).
+- Does not own: snapshot/event projection and spawn-line event sources → [Conversation model](../../system/conversation-model.md).
 - Does not own: pending send lifecycle and delivery modes → [Sending](../../system/sending.md).
 
 ## 2. Model
@@ -36,7 +36,7 @@ The chronological list of rendered conversation items, pending user bubbles, sub
 | Item type | Rendering |
 |---|---|
 | Session start prompt | The first user message of a session (the bot's start prompt) collapses into `▸ session start prompt` |
-| User message | Right-aligned bubble, plain text (hides a valid leading `[agent-effort: <tier>]` line; see [Conversation model](../../system/conversation-model.md)) |
+| User message | Right-aligned bubble, plain text |
 | Pending user message | Pending right-aligned bubble shown from send until it appears in the transcript, carrying a small `steer` or `follow-up` tag until the daemon delivers it |
 | Voice clip bubble | Right-aligned playable clip bubble interleaved chronologically with its owning session's transcript ([Voice](../voice.md), [Voice system](../../system/voice.md)) |
 | Activity trace | Collapsed `▸ ran N tools` group for non-text events between visible messages ([Activity trace](activity-trace.md)) |

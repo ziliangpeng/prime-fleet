@@ -15,7 +15,7 @@ recovery, and atomic write guarantees. Also defines the local fixed-bot preferen
   corrupt-file recovery, atomic file persistence, and the local fixed-bot preference.
 - Does not own: `state.json` file path and `$PRIME_FLEET_STATE` override → [platform](platform.md);
   identity keys and rename migration semantics → [identity](identity.md); unread/seen semantics →
-  [roster](roster.md); Effort keys' business rules → [agent-effort](agent-effort.md); voice config
+  [roster](roster.md); voice config
   rules → [voice](voice.md); side-question layout rules → [side-questions](side-questions.md);
   pinned ordering and lock interactions → [Sidebar](../ui/sidebar.md).
 
@@ -41,8 +41,7 @@ Example version 2 document:
   },
   "botsSessions": ["session-42"],
   "sidebarList": "bots",
-  "sidebarVisible": true,
-  "agentEffortBySession": { "session-42": "deep" }
+  "sidebarVisible": true
 }
 ```
 
@@ -59,7 +58,6 @@ Example version 2 document:
 | `sidebarList` | `"bots"` \| `"sessions"` \| `"longRunning"` \| `"cron"` | `"bots"` | This page ([ui/sidebar.md](../ui/sidebar.md)) |
 | `sidebarVisible` | boolean | `true` | This page ([ui](../ui.md)) |
 | `archivedSessionKeys` | array of durable session IDs | `[]` | This page; newest first ([session-lifecycle](session-lifecycle.md)) |
-| `agentEffortBySession`, `agentEffortOrigins`, `pendingBalancedSessionIDs` | maps / arrays | Empty | [agent-effort](agent-effort.md) |
 | `sideQuestionLayoutMode` | `"inline"` \| `"panel"` | `"inline"` | [ui/side-questions.md](../ui/side-questions.md) |
 | `subagentPanelWidth` | number (optional) | Unset (default width in [ui/inspector.md](../ui/inspector.md)) | [ui/inspector.md](../ui/inspector.md) |
 | `subagentPanelOpenedAt` | map (root key → ISO 8601 timestamp) | `{}` | [subagents](subagents.md) |
@@ -128,6 +126,9 @@ Earlier schemas are not covered even if they also use version 2. A Bots/Sessions
   bytes and access settings. If a conflicting path occupies that name (for example, an older
   backup with broader access), it is left untouched; move it to a safe location before retrying.
 - Optional fields always have safe defaults.
+- Removed keys (for example the retired per-session tier maps from the removed effort feature)
+  are not in the reader's key set, so a state file that still carries them loads cleanly with
+  those keys ignored, and the next save drops them.
 
 ## 6. Unshipped approved targets
 
@@ -138,5 +139,4 @@ None.
 - [platform](platform.md) — defines the `state.json` path and `$PRIME_FLEET_STATE`.
 - [identity](identity.md) — owns bot-name and session-ID keys and `previousNames` migration.
 - [roster](roster.md) — consumes `archivedSessionKeys` and owns Target T2 seen semantics.
-- [agent-effort](agent-effort.md) — owns Effort persistence keys.
 - [voice](voice.md) — owns `voiceClipsDirectory`, `voiceInput`, and Target T3 clip retention.

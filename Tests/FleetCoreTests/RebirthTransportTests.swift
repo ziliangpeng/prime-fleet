@@ -62,7 +62,7 @@ enum HeldFrame: Sendable { case hello, list }
         defer { try? FileManager.default.removeItem(at: url) }
         let original = try Data(contentsOf: url)
         let gate = TestAdmission()
-        let message = "[agent-effort: balanced]\nFake request."
+        let message = "Fake request."
         let task = Task {
             await daemon.sender.sendRebirth(activeSessionId: wireLiveID, message: message, fleetFile: FleetFile(url: url)) {
                 proof, dispatch in

@@ -377,10 +377,9 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
         try #require(attached)
     }
     let mode: SendMode = offline ? .steer : .followUp
-    await vm.setAgentEffort(.deep)
     await vm.sendQuickReply(prompt, for: name, mode: mode)
     let wireText = try #require(sender.recordedSends().first?.message)
-    #expect(wireText == "[agent-effort: deep]\n\(prompt)")
+    #expect(wireText == prompt)
     let handle = try #require(attacher.latestHandle(for: liveId))
     let pending = try #require(vm.currentPendingMessages.first)
     var sequence: Int64 = 1
@@ -480,7 +479,6 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     #expect(doneMs >= max(thinkingMs, textMs))
     let json = try #require(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
     #expect(json["send_to_first_text_ms"] is Double && json["send_clicked"] is String)
-    #expect(row.agentEffort == .deep && json["agent_effort"] as? String == "deep")
     #expect(pending.text == prompt && vm.currentPendingMessages.isEmpty)
     #expect(!json.keys.contains("abort_clicked") && !json.keys.contains("abort_visual_stopped_ms"))
 }
@@ -515,7 +513,7 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     try #require(vm.currentPendingMessages.count == 2)
     let followUpID = vm.currentPendingMessages[0].id
     let steerID = vm.currentPendingMessages[1].id
-    let fields: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\n\(prompt)")])]
+    let fields: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("\(prompt)")])]
     handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 2, fields: fields))
     handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 3, fields: fields))
     handle.push(traceFrame("agent_end", liveId: "live-alpha", sequence: 4))
@@ -551,7 +549,7 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     let id = try #require(vm.currentPendingMessages.first?.id)
     handle.push(traceFrame("agent_start", liveId: "live-alpha", sequence: 2))
     if includeEcho {
-        let fields: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\n\(prompt)")])]
+        let fields: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("\(prompt)")])]
         handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 3, fields: fields))
         handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 4, fields: fields))
     }
@@ -585,7 +583,7 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     #expect(!FileManager.default.fileExists(atPath: log.path))
     handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 3))
     if includeEcho {
-        let fields: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\n\(prompt)")])]
+        let fields: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("\(prompt)")])]
         handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 4, fields: fields))
         handle.push(traceFrame("message_end", liveId: "live-alpha", sequence: 5, fields: fields))
     }
@@ -607,7 +605,7 @@ private func traceFrame(_ type: String, liveId: String, sequence: Int64,
     let prompt = "Fake first prompt"
     await vm.sendQuickReply(prompt)
     let firstID = try #require(vm.currentPendingMessages.first?.id)
-    let echo: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\n\(prompt)")])]
+    let echo: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("\(prompt)")])]
     handle.push(traceFrame("agent_start", liveId: "live-alpha", sequence: 2))
     handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 3, fields: echo))
     let started = await waitUntil { vm.conversation.resumeCursor?.sequence == 3 }
@@ -650,7 +648,7 @@ private enum SteerInterveningEvent: CaseIterable, Sendable {
     let original = "Fake first prompt"
     let steer = "Fake steer prompt"
     func user(_ text: String) -> [String: JSONValue] {
-        ["message": .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\n\(text)")])]
+        ["message": .object(["role": .string("user"), "content": .string("\(text)")])]
     }
     await vm.sendQuickReply(original)
     let firstID = try #require(vm.currentPendingMessages.first?.id)
@@ -703,7 +701,7 @@ private enum SteerInterveningEvent: CaseIterable, Sendable {
     await vm.sendQuickReply(prompt, mode: .steer)
     let id = try #require(vm.currentPendingMessages.first?.id)
     let assistant: [String: JSONValue] = ["message": .object(["role": .string("assistant"), "content": .string("Fake older continuation")])]
-    let echo: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\n\(prompt)")])]
+    let echo: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("\(prompt)")])]
     handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 2))
     handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 3, fields: assistant))
     handle.push(traceFrame("message_start", liveId: "live-alpha", sequence: 4, fields: echo))
@@ -727,7 +725,7 @@ private enum SteerInterveningEvent: CaseIterable, Sendable {
         handle.push(traceFrame(type, liveId: "live-alpha", sequence: sequence, fields: fields))
     }
     func user(_ text: String) -> [String: JSONValue] {
-        ["message": .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\n\(text)")])]
+        ["message": .object(["role": .string("user"), "content": .string("\(text)")])]
     }
     let first = "Fake first prompt"
     let steer = "Fake steer prompt"
@@ -818,7 +816,7 @@ private actor TraceSuspendedSender: SessionSender {
     await tracer.drain()
     #expect(!FileManager.default.fileExists(atPath: log.path))
 
-    let user: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\n\(prompt)")])]
+    let user: [String: JSONValue] = ["message": .object(["role": .string("user"), "content": .string("\(prompt)")])]
     let assistant: [String: JSONValue] = ["message": .object(["role": .string("assistant"), "content": .string("Fake reply")])]
     handle.push(traceFrame("agent_start", liveId: "live-alpha", sequence: 4))
     handle.push(traceFrame("turn_start", liveId: "live-alpha", sequence: 5))
@@ -1067,9 +1065,36 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     vm2.currentDraft = "Whenever you are done"
     await vm2.sendMessage(mode: .followUp)
     #expect(sender.recordedSends() == [
-        FakeSender.SendCall(activeSessionId: "live-alpha", message: "[agent-effort: balanced]\nSteady as she goes", mode: .steer),
-        FakeSender.SendCall(activeSessionId: "live-alpha", message: "[agent-effort: balanced]\nWhenever you are done", mode: .followUp),
+        FakeSender.SendCall(activeSessionId: "live-alpha", message: "Steady as she goes", mode: .steer),
+        FakeSender.SendCall(activeSessionId: "live-alpha", message: "Whenever you are done", mode: .followUp),
     ])
+}
+
+@Test @MainActor func sentPromptsCarryNoPrefixInjection() async throws {
+    // Issue #399 removed the Agent Effort prefix: the wire text is exactly the
+    // drafted message under every mode, with no prefixed metadata line.
+    let dir = makeTempDir("pf-no-prefix")
+    let fleetFile = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"}
+        """#)
+    let lister = FakeLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "live-alpha", sessionId: "fake-session-alpha", activity: "idle", hasLiveWorker: true),
+    ])
+    let sender = FakeSender()
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeAttacher(snapshots: ["live-alpha": fakeSnapshot(sessionId: "live-alpha")]),
+        sender: sender
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    for (draft, mode) in [("Plain typed prompt", SendMode.steer), ("Second prompt", SendMode.followUp)] {
+        vm.currentDraft = draft
+        await vm.sendMessage(mode: mode)
+    }
+    let messages = sender.recordedSends().map(\.message)
+    #expect(messages == ["Plain typed prompt", "Second prompt"])
 }
 
 // MARK: - Online send, pending bubble reconciliation, failure rollback
@@ -1139,7 +1164,7 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     await vm.sendMessage(mode: .followUp)
 
     #expect(sender.recordedSends() == [
-        FakeSender.SendCall(activeSessionId: "live-beta", message: "[agent-effort: balanced]\nPing", mode: .followUp),
+        FakeSender.SendCall(activeSessionId: "live-beta", message: "Ping", mode: .followUp),
     ])
     #expect(vm.currentDraft == "")
     #expect(vm.currentSendError == nil)
@@ -1160,7 +1185,7 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     await vm.sendMessage(mode: .steer)
     #expect(sender.recordedSends().last == FakeSender.SendCall(
         activeSessionId: "live-beta",
-        message: "[agent-effort: balanced]\nStop and answer",
+        message: "Stop and answer",
         mode: .steer
     ))
     #expect(vm.currentPendingMessages.count == 2)
@@ -1169,12 +1194,12 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
 
     // Once the daemon emits the live user message events, each pending bubble clears cleanly.
     let handle = try #require(attacher.latestHandle(for: "live-beta"))
-    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "[agent-effort: balanced]\nStop and answer", sequence: 3))
+    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "Stop and answer", sequence: 3))
     let steerCleared = await waitUntil { vm.currentPendingMessages.count == 1 }
     #expect(steerCleared)
     #expect(vm.currentPendingMessages.first?.text == "Ping")
 
-    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "[agent-effort: balanced]\nPing", sequence: 4))
+    handle.push(userMessageEventFrame(activeSessionId: "live-beta", text: "Ping", sequence: 4))
     let allCleared = await waitUntil { vm.currentPendingMessages.isEmpty }
     #expect(allCleared)
 
@@ -1358,7 +1383,7 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     let expectedPath = AgentPaths.transcriptURL(sessionId: "fake-session-gamma", agentDirectory: dir).path
     #expect(sender.recordedOpens() == [expectedPath])
     #expect(sender.recordedSends() == [
-        FakeSender.SendCall(activeSessionId: "woken-gamma-9", message: "[agent-effort: balanced]\nWake up!", mode: .followUp),
+        FakeSender.SendCall(activeSessionId: "woken-gamma-9", message: "Wake up!", mode: .followUp),
     ])
     #expect(!vm.isWaking("bot-gamma"))
     #expect(vm.connectionState == .attached)
@@ -1387,15 +1412,15 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
             lastActivityAt: isoDate("2026-01-02T00:00:00Z")
         ),
     ])
-    // The saved history already contains an earlier tagged copy of the text
-    // the user is about to send.
+    // The saved history already contains an earlier copy of the text the
+    // user is about to send.
     let attacher = FakeAttacher(snapshots: [
         "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
         "woken-gamma-9": fakeSnapshot(
             sessionId: "woken-gamma-9",
             messages: [
                 .object(["role": .string("user"), "content": .string("Old prompt")]),
-                .object(["role": .string("user"), "content": .string("[agent-effort: balanced]\nHello there")]),
+                .object(["role": .string("user"), "content": .string("Hello there")]),
             ],
             sequence: 2
         ),
@@ -1459,7 +1484,7 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     // counted into the baseline, so only the bubble's own echo clears it.
     #expect(attacher.recordedAttachedIds().filter { $0 == "woken-gamma-9" } == ["woken-gamma-9"])
     #expect(sender.recordedSends() == [
-        FakeSender.SendCall(activeSessionId: "woken-gamma-9", message: "[agent-effort: balanced]\nHello there", mode: .steer),
+        FakeSender.SendCall(activeSessionId: "woken-gamma-9", message: "Hello there", mode: .steer),
     ])
     #expect(vm.connectionState == .attached)
     #expect(vm.currentPendingMessages.count == 1)
@@ -1470,7 +1495,7 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     let handle = try #require(attacher.latestHandle(for: "woken-gamma-9"))
     handle.push(userMessageEventFrame(
         activeSessionId: "woken-gamma-9",
-        text: "[agent-effort: balanced]\nHello there",
+        text: "Hello there",
         sequence: 3
     ))
     let cleared = await waitUntil { vm.currentPendingMessages.isEmpty }
@@ -1576,7 +1601,7 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     #expect(attacher.recordedAttachedIds().filter { $0 == "woken-gamma-9" } == ["woken-gamma-9"])
     // The queued prompt still went to the woken session it was sent to.
     #expect(sender.recordedSends() == [
-        FakeSender.SendCall(activeSessionId: "woken-gamma-9", message: "[agent-effort: balanced]\nHello there", mode: .steer),
+        FakeSender.SendCall(activeSessionId: "woken-gamma-9", message: "Hello there", mode: .steer),
     ])
 }
 
@@ -1639,7 +1664,7 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     #expect(env.server.recordedSends().last == DemoDaemonServer.RecordedSend(
         command: "prompt",
         activeSessionId: "fake-session-alpha",
-        message: "[agent-effort: balanced]\nHello idle alpha",
+        message: "Hello idle alpha",
         streamingBehavior: "followUp",
         queueIfBusy: true
     ))
@@ -1669,14 +1694,14 @@ private func readTraceRecords(_ log: URL) throws -> [TurnLatencyTracer.Record] {
     #expect(sends.contains(DemoDaemonServer.RecordedSend(
         command: "prompt",
         activeSessionId: "fake-session-beta",
-        message: "[agent-effort: balanced]\nQueue after turn",
+        message: "Queue after turn",
         streamingBehavior: "followUp",
         queueIfBusy: true
     )))
     #expect(sends.contains(DemoDaemonServer.RecordedSend(
         command: "prompt",
         activeSessionId: "fake-session-beta",
-        message: "[agent-effort: balanced]\nSteer now",
+        message: "Steer now",
         streamingBehavior: "steer",
         queueIfBusy: true
     )))

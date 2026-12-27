@@ -16,7 +16,7 @@ UI for asking ephemeral side questions against live session context without inte
 - Does not own: `/btw` status-line button placement → [Status line](status-line.md).
 - Does not own: `BTW` tab hosting inside the inspector → [Inspector](inspector.md).
 - Does not own: `sideQuestionLayoutMode` persistence key → [Persistence](../system/persistence.md).
-- Does not own: wire protocol, thread state isolation, single in-flight submit guard, and omission of Agent Effort prefix → [Side questions system](../system/side-questions.md), [Agent Effort](../system/agent-effort.md).
+- Does not own: wire protocol, thread state isolation, and the single in-flight submit guard → [Side questions system](../system/side-questions.md).
 
 ## 2. Model
 
@@ -70,7 +70,7 @@ Panel layout (inspector BTW tab, trailing placement):
 ## 5. Edge cases and invariants
 
 - **Draft preservation**: in inline mode, editing a side draft never overwrites the main draft; moving between inline and panel layouts preserves both turns and the side draft.
-- **Isolation, concurrency, and Effort rules**: main-transcript isolation, the single in-flight question guard, and omission of Agent Effort prefixing / conversion updates are owned by [Side questions system](../system/side-questions.md) and [Agent Effort](../system/agent-effort.md).
+- **Isolation and concurrency**: main-transcript isolation and the single in-flight question guard are owned by [Side questions system](../system/side-questions.md).
 - **Voice integration**: `Cmd+B` can re-route an active voice recording to or from BTW without interrupting it ([Voice](voice.md)).
 
 ## 6. Unshipped approved targets

@@ -17,9 +17,8 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
   durable-ID lifetime of a captured Rebirth confirmation, request, and error, and the alias
   lifetime around that proof (saved-row aliases and the captured live alias), and Continue attachment identity.
 - Does not own: `state.json` serialization → [persistence](persistence.md); send-completion
-  tracking and provisional-to-durable send rekey mechanics → [sending](sending.md); Agent Effort
-  provenance and conversion mechanics → [agent-effort](agent-effort.md); voice clip rekey →
-  [voice](voice.md).
+  tracking and provisional-to-durable send rekey mechanics → [sending](sending.md); voice clip
+  rekey → [voice](voice.md).
 
 ## 2. Model
 
@@ -36,7 +35,6 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 | Plain-session pin, saved manual order, selections, Bots membership, and archive | Durable root session ID | Persist for the same session. |
 | Main composer draft | Sidebar row | In memory only while the app runs; a row-keyed draft is not a guarantee of session-scoped delivery. |
 | Pending send and wake completion | Original session identity | Rekey only when the roster confirms the same session; never complete against a replacement. |
-| Session Agent Effort and provenance | Durable session ID (verified live alias where needed) | Automatic defaults, legacy values with unknown provenance, and pending writes stay with that session; rebirth starts with the new-bot default (Balanced). |
 | Voice clips and transcription | Original durable session ID | Persist clips and follow proven provisional rekeys; no automatic move to a reborn session. |
 | Continue evidence, claim and action status | Verified root attachment (durable, live, worker, cursor and local attachment identity) | In memory only for that attachment. Never transferred to a successor. |
 | Side thread and draft | Sidebar row plus session identity | Run-time only; no cross-rebirth reuse. |
@@ -45,12 +43,12 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 | Event | Trigger | Effect |
 |---|---|---|
-| Bot rebirth | Roster keeps the same bot name with a new `sessionId` | Bot keeps its sidebar row identity, pin, and saved manual slot. Its displayed position follows [Sidebar](../ui/sidebar.md). The conversation pane switches to the new session; session-scoped work (pending sends, wake completion, side thread, voice clips, session Effort) does not carry over to the replacement. |
+| Bot rebirth | Roster keeps the same bot name with a new `sessionId` | Bot keeps its sidebar row identity, pin, and saved manual slot. Its displayed position follows [Sidebar](../ui/sidebar.md). The conversation pane switches to the new session; session-scoped work (pending sends, wake completion, side thread, voice clips) does not carry over to the replacement. |
 | Bot rename | Roster entry lists `previousNames` | Persisted records under an old name move to the new name across all bot tabs (`Bots`, `Long Running`, `Cron`). |
 | Bot tab reclassification | Roster labels change at runtime, moving an active bot across `Bots`, `Long Running`, and `Cron` | The in-memory composer draft follows the bot row; active session-scoped runtime work (in-flight sends, pending bubbles, send/wake state, active voice/side-question targets, unread state) follows only when `sessionId` matches (preserving rebirth isolation); persisted per-tab records stay independent per tab. |
 | Bot retirement | Roster marks bot retired | Persisted records of retired bots are kept (not deleted). |
 | Continue attachment boundary | Detach, reconnect, rebind, rekey, store or worker change, reopen, replacement, retirement, archive, or effective root/child navigation | Discard the existing evidence and any undispatched claim. Returning to the same row does not revive either. |
-| Provisional rekey | Roster confirms a newly created Sessions row under its durable session ID (or replaces a live-only row with a single durable row for the same live worker) | In-flight sends ([sending](sending.md)), Effort provenance ([agent-effort](agent-effort.md)), and voice clip metadata ([voice](voice.md)) move to the confirmed durable ID. |
+| Provisional rekey | Roster confirms a newly created Sessions row under its durable session ID (or replaces a live-only row with a single durable row for the same live worker) | In-flight sends ([sending](sending.md)) and voice clip metadata ([voice](voice.md)) move to the confirmed durable ID. |
 
 ## 4. Interactions and contracts
 
@@ -106,17 +104,12 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
 
 ## 6. Unshipped approved targets
 
-- **Target T4 (not shipped).** Persist an explicit bot Agent Effort preference under the Fleet bot
-  identity, carry it across verified rebirth and rename, and apply it using the replacement
-  session's supported levels (never carrying automatic defaults, legacy unprovenanced tiers, or old
-  thinking levels). Full rule in [agent-effort](agent-effort.md); listed in
-  [targets](../targets.md).
+None.
 
 ## 7. Related components
 
 - [persistence](persistence.md) — persists bot-keyed and session-keyed records in `state.json`.
 - [sending](sending.md) — enforces session-identity guards on pending sends and provisional rekeys.
-- [agent-effort](agent-effort.md) — owns session Effort provenance, conversion, and Target T4.
 - [voice](voice.md) — owns durable-session-ID clip storage and provisional rekey.
 - [side-questions](side-questions.md) — enforces run-time-only, no-cross-rebirth thread lifetime.
 - [ui/status-line.md](../ui/status-line.md) — Rebirth item visibility that consumes this proof.

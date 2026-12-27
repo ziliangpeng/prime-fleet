@@ -12,7 +12,7 @@ The `+` header button, quick-create flow, and options sheet for starting an ordi
 
 - Owns: `+` button placement and tooltip, quick-create trigger, options sheet fields and controls, post-create focus/selection transition, and error/double-trigger UI handling.
 - Does not own: `Cmd+N` / `Cmd+Shift+N` exact-match key monitoring and File menu rules → [Keyboard](../keyboard.md).
-- Does not own: daemon `create` command, provisional-row rekeying, non-bot guarantee, and initial Interactive Agent Effort default → [Session lifecycle](../../system/session-lifecycle.md), [Identity](../../system/identity.md), [Agent Effort](../../system/agent-effort.md).
+- Does not own: daemon `create` command, provisional-row rekeying, and non-bot guarantee → [Session lifecycle](../../system/session-lifecycle.md), [Identity](../../system/identity.md).
 
 ## 2. Model
 
@@ -75,4 +75,3 @@ None.
 - [Composer](../composer.md) — focused immediately after creation.
 - [Session lifecycle](../../system/session-lifecycle.md) — daemon `create` contract and non-bot guarantee.
 - [Identity](../../system/identity.md) — provisional-row confirmation and rekeying.
-- [Agent Effort](../../system/agent-effort.md) — Interactive default on new plain sessions.

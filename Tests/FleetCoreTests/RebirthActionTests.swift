@@ -176,7 +176,7 @@ import Testing
     }
 
     enum AdmissionChange: CaseIterable, Sendable {
-        case selectAwayAndBack, reconnect, localWork, attachedIdentityChange, serviceTier, finalListWork, effort, finalListModel, finalListInstance
+        case selectAwayAndBack, reconnect, localWork, attachedIdentityChange, serviceTier, finalListWork, thinkingLevel, finalListModel, finalListInstance
     }
 
     @Test(arguments: AdmissionChange.allCases)
@@ -212,8 +212,8 @@ import Testing
             final = RebirthRig.evidence(root: RebirthRig.edit(RebirthRig.root, "workerInstanceId", .string("fake-instance-2")))
         case .finalListWork:
             final = RebirthRig.evidence(root: RebirthRig.edit(RebirthRig.root, "isQuotaParked", .bool(true)))
-        case .effort:
-            await rig.vm.setAgentEffort(.deep)
+        case .thinkingLevel:
+            await rig.vm.setThinkingLevel(to: .high)
         case .finalListModel:
             final = RebirthRig.evidence(root: RebirthRig.edit(RebirthRig.root, "model", .object(["id": .string("new-model")])))
         }
@@ -996,46 +996,6 @@ import Testing
         try await waitUntil { rig.vm.sideQuestions.turns.last?.status == terminal }
         #expect(rig.vm.sideQuestions.turns.last?.answer == "Fixture terminal answer")
         #expect(rig.vm.sideQuestions.turns.last?.errorMessage == nil)
-    }
-
-    @Test(arguments: [false, true])
-    func lateEffortContinuationOnlySkipsStaleContextInitializationInFixture(fixtureEnabled: Bool) async throws {
-        let rig = try RebirthRig(fixtureEnabled: fixtureEnabled)
-        defer { rig.close() }
-        await rig.status.interleaveEffortAndContext()
-        let alpha = RebirthRig.snapshot()
-        let betaRoot = RebirthRig.edit(RebirthRig.edit(RebirthRig.root,
-            "sessionId", .string("fixture-beta")), "activeSessionId", .string("live-beta"))
-        let beta = RebirthRig.snapshot(name: "bot-beta", root: betaRoot)
-        let roster = RosterSnapshot(bots: alpha.bots + beta.bots, renames: [], fetchedAt: .now)
-        let header = realRebirthAttachHeader(activeID: "live-alpha", durableID: "fixture-alpha", name: "bot-alpha")
-        let state = try #require(header["state"])
-        let thinking = RebirthRig.edit(state, "availableThinkingLevels", .array([.string("low"), .string("high")]))
-        await rig.attacher.preload(AttachResult(snapshot: DaemonSnapshot(activeSessionId: "live-alpha", sessionFile: nil,
-            snapshot: RebirthRig.edit(header, "state", thinking), messages: [], lastEventSequence: nil,
-            lastEventGeneration: nil, chunkCount: 0), handle: RebirthAttachHandle()))
-        await rig.attacher.holdNextAttach()
-        rig.vm.applyRosterSnapshot(roster)
-        rig.vm.select("bot-alpha")
-        await rig.attacher.heldAttachArrived.wait()
-        await rig.vm.setAgentEffort(.interactive)
-        await rig.attacher.releaseHeldAttach.open()
-        await rig.status.deferredThinkingArrived.wait()
-        await rig.status.initialAlphaStatsArrived.wait()
-        let beforeSelection = await rig.status.interleavedContextRequests.count
-        rig.vm.select("bot-beta")
-        // Hold both of Beta's stats requests: proactive selection and attach.
-        await rig.status.betaStatsArrived.wait()
-        await rig.status.firstBetaHeartbeatsArrived.wait()
-        await rig.status.releaseDeferredThinking.open()
-        // Alpha looks up Beta's heartbeats only after deciding whether to
-        // request stale Alpha stats. Beta's attach still waits for stats.
-        await rig.status.secondBetaHeartbeatsArrived.wait()
-        let requests = await rig.status.interleavedContextRequests.dropFirst(beforeSelection)
-        #expect(Array(requests) == (fixtureEnabled ? ["live-beta", "live-beta"] : ["live-beta", "live-beta", "live-alpha"]))
-        await rig.status.releaseBetaStats.open()
-        await rig.status.thirdBetaHeartbeatsArrived.wait()
-        #expect(rig.vm.contextStats == (fixtureEnabled ? RebirthRig.newStats : nil))
     }
 
     @Test(arguments: [false, true])
@@ -1947,29 +1907,6 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
     }
 
-    @Test func effortPreflightRechecksAfterItsModelCatalogWait() async throws {
-        let rig = try RebirthRig(pendingAutomaticEffort: true)
-        defer { rig.close() }
-        let root = RebirthRig.edit(RebirthRig.root, "model", .object([
-            "id": .string("fake-model"), "provider": .string("fake-provider"),
-        ]))
-        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
-        await rig.waitForAttachment()
-        let confirmation = try #require(rig.vm.stageRebirth())
-        let request = try #require(rig.vm.confirmRebirth(confirmation))
-        await rig.status.catalogArrived.wait()
-        let effort = Task { await rig.vm.setAgentEffort(.deep) }
-        try await waitUntil { rig.vm.selectedAgentEffort == .deep }
-        await rig.status.releaseCatalog.open()
-        await effort.value
-        await request.value
-        #expect(await rig.sender.dispatchCount == 0)
-        #expect(await rig.sender.preflightCallCount == 0)
-        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: root))
-        await rig.waitForAttachment()
-        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
-    }
-
     @Test(arguments: [RebirthDeliveryOutcome.preHandshake, .preAdmission, .daemonRefusal, .postDispatchUnknown, .accepted])
     func rebirthDistinguishesRejectedFromUnknownDelivery(outcome: RebirthDeliveryOutcome) async throws {
         let rig = try RebirthRig()
@@ -2080,7 +2017,7 @@ import Testing
         #expect(sent.command == "prompt")
         #expect(sent.streamingBehavior == "followUp")
         #expect(sent.queueIfBusy == true)
-        #expect(AgentEffortTag.strip(from: sent.message).effort == .balanced)
+        #expect(sent.message.hasPrefix("Use the installed FleetOS"))
         #expect(sent.message.contains("active FleetOS roster entry"))
         #expect(sent.message.contains("take no action and report why"))
         #expect(vm.selectedRebirthItem == .requested)
@@ -2237,7 +2174,7 @@ private actor HeldRebirthSender: RebirthSessionSender {
     }
 
     func send(activeSessionId: String, message: String, mode: SendMode) async throws {
-        if AgentEffortTag.strip(from: message).text.hasPrefix("Use the installed FleetOS") {
+        if message.hasPrefix("Use the installed FleetOS") {
             Issue.record("A Rebirth request must not fall back to an ordinary send")
             return
         }
@@ -2462,36 +2399,9 @@ private actor ArchiveRebirthLister: RawSessionLister {
 private actor RebirthStatusFixture: SessionStatusController {
     let oldStatsArrived = RebirthLatch()
     let releaseOldStats = RebirthLatch()
-    let catalogArrived = RebirthLatch()
-    let releaseCatalog = RebirthLatch()
-    let deferredThinkingArrived = RebirthLatch()
-    let releaseDeferredThinking = RebirthLatch()
-    let initialAlphaStatsArrived = RebirthLatch()
-    let betaStatsArrived = RebirthLatch()
-    let releaseBetaStats = RebirthLatch()
-    let firstBetaHeartbeatsArrived = RebirthLatch()
-    let secondBetaHeartbeatsArrived = RebirthLatch()
-    let thirdBetaHeartbeatsArrived = RebirthLatch()
-    private(set) var interleavedContextRequests: [String] = []
-    private var shouldInterleaveEffortAndContext = false
-    private var betaStatsRequests = 0
-    private var betaHeartbeatRequests = 0
-    private let holdCatalog: Bool
     private var hold = false
-    init(holdCatalog: Bool) { self.holdCatalog = holdCatalog }
     func holdOldStats() { hold = true }
-    func interleaveEffortAndContext() { shouldInterleaveEffortAndContext = true }
     func contextStats(activeSessionId: String) async throws -> ContextStats? {
-        if shouldInterleaveEffortAndContext {
-            interleavedContextRequests.append(activeSessionId)
-            if activeSessionId == "live-beta" {
-                betaStatsRequests += 1
-                if betaStatsRequests == 2 { await betaStatsArrived.open() }
-                await releaseBetaStats.wait()
-                return RebirthRig.newStats
-            }
-            if activeSessionId == "live-alpha" { await initialAlphaStatsArrived.open() }
-        }
         if activeSessionId == "live-new" { return RebirthRig.newStats }
         if hold {
             await oldStatsArrived.open()
@@ -2499,34 +2409,12 @@ private actor RebirthStatusFixture: SessionStatusController {
         }
         return ContextStats(contextTokens: 99, contextWindow: 100)
     }
-    func availableModels(activeSessionId: String) async throws -> [AvailableModel] {
-        guard holdCatalog else { return [] }
-        await catalogArrived.open()
-        await releaseCatalog.wait()
-        return [AvailableModel(provider: "fake-provider", id: "fake-model", availableThinkingLevels: ["low", "high"])]
-    }
+    func availableModels(activeSessionId: String) async throws -> [AvailableModel] { [] }
     func setModel(activeSessionId: String, provider: String, modelId: String) async throws -> AvailableModel {
         throw DaemonClient.ClientError.connectionClosed
     }
-    func setThinkingLevel(activeSessionId: String, level: String) async throws {
-        if shouldInterleaveEffortAndContext && activeSessionId == "live-alpha" {
-            await deferredThinkingArrived.open()
-            await releaseDeferredThinking.wait()
-            // Return through the error path without an unrelated roster refresh.
-            throw DaemonClient.ClientError.connectionClosed
-        }
-    }
-    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] {
-        if shouldInterleaveEffortAndContext && activeSessionId == "live-beta" {
-            betaHeartbeatRequests += 1
-            switch betaHeartbeatRequests {
-            case 1: await firstBetaHeartbeatsArrived.open()
-            case 2: await secondBetaHeartbeatsArrived.open()
-            default: await thirdBetaHeartbeatsArrived.open()
-            }
-        }
-        return []
-    }
+    func setThinkingLevel(activeSessionId: String, level: String) async throws {}
+    func heartbeats(activeSessionId: String) async throws -> [HeartbeatJob] { [] }
     func subagents(activeSessionId: String) async throws -> [SubagentChild] { [] }
 }
 
@@ -2552,7 +2440,7 @@ private final class RebirthRig {
         "name": .string("bot-alpha"), "status": .string("active"), "sessionId": .string("fixture-alpha"),
     ])
 
-    init(fixtureEnabled: Bool = true, attachBusy: Bool = false, pendingAutomaticEffort: Bool = false,
+    init(fixtureEnabled: Bool = true, attachBusy: Bool = false,
          reconnectReplay: Bool = false, wireSender: DaemonSessionSender? = nil,
          voiceTranscriber: (any VoiceTranscribing)? = nil,
          killer: (any SessionKiller)? = nil, lister: any SessionLister = EmptyRebirthLister(),
@@ -2560,14 +2448,11 @@ private final class RebirthRig {
         folder = try Self.directory()
         sender = HeldRebirthSender(evidence: Self.evidence())
         attacher = RebirthAttacher(initiallyBusy: attachBusy, reconnectReplay: reconnectReplay)
-        status = RebirthStatusFixture(holdCatalog: pendingAutomaticEffort)
+        status = RebirthStatusFixture()
         let store = StateStore(url: folder.appendingPathComponent("state.json"))
-        if pendingAutomaticEffort || voiceTranscriber != nil {
+        if voiceTranscriber != nil {
             var state = AppState()
-            if pendingAutomaticEffort { state.pendingBalancedSessionIDs = ["fixture-alpha"] }
-            if voiceTranscriber != nil {
-                state.voiceInput = VoiceInputConfig(endpointURL: "https://example.invalid", model: "fake-stt")
-            }
+            state.voiceInput = VoiceInputConfig(endpointURL: "https://example.invalid", model: "fake-stt")
             try store.save(state)
         }
         let fleetFile = FleetFile(agentDirectory: folder)

@@ -17,9 +17,8 @@ tracking, session-identity guards, and wake-then-send for offline rows.
   predicate, post-handshake final admission, delivery-mode and online-only exceptions, duplicate
   admission, and outcome phases). The separate [Continue](sending/continue.md) action has its own admission contract.
 - Does not own: composer key bindings, draft input, and error-line UI →
-  [ui/composer.md](../ui/composer.md); dwell wake state machine → [waking](waking.md); Agent Effort
-  wire prefixing and pre-send thinking updates → [agent-effort](agent-effort.md); pending bubble
-  reconciliation → [conversation-model](conversation-model.md); Rebirth item placement, eligibility
+  [ui/composer.md](../ui/composer.md); dwell wake state machine → [waking](waking.md); pending
+  bubble reconciliation → [conversation-model](conversation-model.md); Rebirth item placement, eligibility
   visibility, dialog copy, and request status wording → [ui/status-line.md](../ui/status-line.md);
   strict Rebirth identity proof and request-state lifetime → [identity](identity.md).
 
@@ -36,9 +35,9 @@ identity plus its own single-request guard (see Interactions).
 |---|---|---|---|
 | Idle | No send in flight for the row | Accepts user-initiated sends | User submits text, quick reply, or voice transcript |
 | Waking | User sends to an offline row | Wakes the row automatically ([waking](waking.md)) and shows `waking…` | Row comes online (proceeds to Sending) or wake fails (enters Failed) |
-| Sending | Target session is online | Runs any required pre-send Effort update ([agent-effort](agent-effort.md)), then dispatches daemon `prompt` | Daemon accepts send (Reconciling) or rejects/errors (Failed) |
+| Sending | Target session is online | Dispatches daemon `prompt` | Daemon accepts send (Reconciling) or rejects/errors (Failed) |
 | Reconciling | `prompt` accepted | Keeps pending bubble until matched in transcript ([conversation-model](conversation-model.md)) | Echo matched or session replaced |
-| Failed | Wake, pre-send update, or `prompt` fails | Restores original typed draft if no new draft was entered and shows an error line on the sending row (only if still the same session) | User edits or retries |
+| Failed | Wake or `prompt` fails | Restores original typed draft if no new draft was entered and shows an error line on the sending row (only if still the same session) | User edits or retries |
 
 ## 4. Interactions and contracts
 
@@ -50,10 +49,8 @@ identity plus its own single-request guard (see Interactions).
   running turn). [Rebirth](#rebirth-requests) and [Continue](sending/continue.md) are the two
   explicit non-steering exceptions.
 - Messages arrive at the target as genuine user messages (`role: user` without an agent header),
-  never as agent-to-agent messages.
-- For non-slash prompts, Agent Effort prefixing (`[agent-effort: interactive|balanced|deep]`) and
-  pre-dispatch conversion thinking updates (`set_thinking_level` before `prompt`) are governed by
-  [agent-effort](agent-effort.md).
+  never as agent-to-agent messages. The wire text is exactly the drafted message — no prefixed
+  metadata line is added.
 
 ### Wake-then-send
 
@@ -63,8 +60,7 @@ identity plus its own single-request guard (see Interactions).
 
 - **One genuine user prompt on explicit confirmation.** Explicitly confirming the rebirth dialog
   counts as a user-initiated send. The request is one plain non-slash user prompt through the
-  ordinary `prompt` pipeline with the standard Agent Effort prefix and preflight
-  ([agent-effort](agent-effort.md)); never `prime-agent send`, `append_custom_message`, a seeded
+  ordinary `prompt` pipeline; never `prime-agent send`, `append_custom_message`, a seeded
   draft, or an automatic send. The prompt text is:
 
   > Use the installed FleetOS fleet-bot Rebirth procedure on this current active root session only.
@@ -131,8 +127,8 @@ identity plus its own single-request guard (see Interactions).
   client plus a fresh read-only roster identity read off the main actor, and no silent fallback to
   last-good evidence; missing or invalid status or queue information in that fresh evidence
   blocks. That fresh list is also the source for root, descendant, and queue work evidence at
-  admission. Run ordinary Effort preflight against the captured identity, then after all awaits
-  re-check canonical Effort and model, selected identity, latest attached, roster, queue and local
+  admission. Then after all awaits re-check the model, selected identity, latest attached,
+  roster, queue and local
   activity and the request token on the main actor. A cursor-accepted `service_tier_changed`
   invalidates a staged request as a settings change, not as a new turn. Ignore only this
   request's own pending bookkeeping, not competing sends. Match local work by its known durable ID or its exact live
@@ -167,7 +163,7 @@ identity plus its own single-request guard (see Interactions).
   callback is pending. There is no separate awaited call to start sending after validation.
   A change after the handoff can still race the socket write.
 - **Outcome phases and request guard.** The shared transport carries the request's phase, not an
-  error string: `preHandshake` (connection setup), `preAdmission` (Effort or final local admission
+  error string: `preHandshake` (connection setup), `preAdmission` (settings or final local admission
   before the prompt), `daemonRefusal` (a verified matching refusal that explicitly means not
   admitted), `postDispatchUnknown` (partial write, cancellation, timeout, or lost response once
   the `prompt` write is attempted), or `accepted`. Only proven non-dispatch or non-admission — a
@@ -204,16 +200,12 @@ identity plus its own single-request guard (see Interactions).
 
 ## 6. Unshipped approved targets
 
-- **Target T4 (not shipped).** If a bot's saved explicit Agent Effort preference has not yet been
-  applied when a main send starts, resolve and apply it on the confirmed live target and its current
-  model before `prompt` dispatch under the supported-level and identity checks in
-  [agent-effort](agent-effort.md). Listed in [targets](../targets.md).
+None.
 
 ## 7. Related components
 
 - [daemon-client](daemon-client.md) — transports `prompt` commands and preserves protocol baseline.
 - [waking](waking.md) — wakes offline rows before dispatch.
-- [agent-effort](agent-effort.md) — owns wire prefixing, conversion updates, and Target T4.
 - [conversation-model](conversation-model.md) — reconciles pending bubbles against transcript echoes.
 - [identity](identity.md) — defines session identity, rebirth, and provisional rekey lifetimes.
 - [session-lifecycle](session-lifecycle.md) — rebirth is requested, not performed by the app.

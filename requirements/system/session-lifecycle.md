@@ -15,7 +15,6 @@ Zero-token lifecycle operations for creating plain sessions, retiring and reinst
 - Does not own: sidebar row action buttons, confirmation dialogs, Undo banner UI, and recovery footers → [Lifecycle actions](../ui/sidebar/lifecycle-actions.md).
 - Does not own: provisional-to-durable row rekeying rules → [Identity](identity.md).
 - Does not own: `archivedSessionKeys` schema → [Persistence](persistence.md).
-- Does not own: new-session Agent Effort initialization → [Agent effort](agent-effort.md).
 - Does not own: voice clip retention → [Voice](voice.md).
 - Does not own: rebirth requests → [Sending](sending.md).
 
@@ -45,8 +44,7 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 
 - Sends the daemon `create` command without a `sessionPath` (see [daemon protocol](../../docs/daemon-protocol.md)).
 - On success, refreshes the roster immediately; if the roster lags, a provisional row stands in until confirmed ([Identity](identity.md)).
-- Selects and attaches the new session and focuses the composer; the user types the first message as usual ([Sending](sending.md)).
-- Initializes the new session with `Interactive` Agent Effort as an automatic default ([Agent effort](agent-effort.md)).
+- Selects and attaches the new session and focuses the composer; the user types the first message as usual ([Sending](sending.md)); the session starts with the daemon's default thinking level.
 
 ### Retiring and reinstating a bot
 
@@ -115,6 +113,5 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 - [Lifecycle actions](../ui/sidebar/lifecycle-actions.md) — row action buttons, retire dialog, Undo banner, and recovery footers.
 - [Identity](identity.md) — provisional-to-durable rekeying for newly created sessions.
 - [Persistence](persistence.md) — `archivedSessionKeys` storage in `state.json`.
-- [Agent effort](agent-effort.md) — automatic `Interactive` default on new plain sessions.
 - [Invariants](../invariants.md) — session-file non-mutation invariant.
 - [Sending](sending.md) — the user-prompt rebirth request path (not an app-owned lifecycle operation).

@@ -1672,7 +1672,7 @@ private struct FakeSendError: Error, CustomStringConvertible {
     #expect(vm.pendingMessages(for: "bot-offline").isEmpty)
 }
 
-// MARK: - Live tabCounts transitions, new session from L/C, and Agent Effort on L/C
+// MARK: - Live tabCounts transitions and new session from L/C
 
 @Test @MainActor func liveTabCountsClearAttentionOnTabSwitchAndReflectStreamingAndSubagents() async throws {
     let dir = makeTempDir("pf-bslc-live-counts")
@@ -1797,8 +1797,8 @@ private struct FakeSendError: Error, CustomStringConvertible {
     #expect(vm.visibleList == .sessions)
 }
 
-@Test @MainActor func agentEffortDefaultsToBalancedAndConvertsPlainSessionsIntoLongRunningAndCron() async throws {
-    let dir = makeTempDir("pf-bslc-effort")
+@Test @MainActor func plainSessionsConvertIntoLongRunningAndCronBots() async throws {
+    let dir = makeTempDir("pf-bslc-conversion")
     defer { try? FileManager.default.removeItem(at: dir) }
 
     let fleetFile = writeFleetJSON(dir, botsJSON: #"""
@@ -1821,16 +1821,10 @@ private struct FakeSendError: Error, CustomStringConvertible {
     defer { vm.stop() }
     await vm.refreshNow()
 
-    // Existing L and C bots default to Balanced; plain sessions default to Interactive.
-    vm.setVisibleList(.longRunning)
-    #expect(vm.selectedEntry.map { vm.agentEffort(for: $0) } == .balanced)
-    vm.setVisibleList(.cron)
-    #expect(vm.selectedEntry.map { vm.agentEffort(for: $0) } == .balanced)
+    // The plain sessions list in Sessions before any fleet.json entry claims them.
     vm.setVisibleList(.sessions)
-    let plainL = vm.visibleEntries.first { $0.key == "s-conv-l" }!
-    let plainC = vm.visibleEntries.first { $0.key == "s-conv-c" }!
-    #expect(vm.agentEffort(for: plainL) == .interactive)
-    #expect(vm.agentEffort(for: plainC) == .interactive)
+    #expect(vm.visibleEntries.contains { $0.key == "s-conv-l" })
+    #expect(vm.visibleEntries.contains { $0.key == "s-conv-c" })
 
     // Convert those two plain sessions directly into an L bot and a C bot in fleet.json.
     _ = writeFleetJSON(dir, botsJSON: #"""
@@ -1842,16 +1836,10 @@ private struct FakeSendError: Error, CustomStringConvertible {
     await vm.refreshNow()
 
     vm.setVisibleList(.longRunning)
-    let convertedL = vm.visibleEntries.first { $0.key == "bot-conv-l" }!
-    #expect(vm.agentEffort(for: convertedL) == .balanced)
+    #expect(vm.visibleEntries.contains { $0.key == "bot-conv-l" })
 
     vm.setVisibleList(.cron)
-    let convertedC = vm.visibleEntries.first { $0.key == "bot-conv-c" }!
-    #expect(vm.agentEffort(for: convertedC) == .balanced)
-
-    let persisted = store.load()
-    #expect(persisted.pendingBalancedSessionIDs.contains("s-conv-l"))
-    #expect(persisted.pendingBalancedSessionIDs.contains("s-conv-c"))
+    #expect(vm.visibleEntries.contains { $0.key == "bot-conv-c" })
 }
 
 // MARK: - Hidden-tab wake non-hijack, standalone wake, voice, and BTW runtime moves & rebirth

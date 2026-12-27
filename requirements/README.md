@@ -86,13 +86,12 @@ when behaviour, architecture, protocol, or persistence changes.
 | [system/roster.md](system/roster.md) | Bot and session classification, row state, row fields, refresh cadence, failure rule |
 | [system/identity.md](system/identity.md) | Keys per list, rebirth, rename, provisional rekey, identity and lifetime table, Continue attachment identity |
 | [system/persistence.md](system/persistence.md) | `state.json` schema, defaults, migration, atomic writes |
-| [system/conversation-model.md](system/conversation-model.md) | Snapshot and live events to transcript items, effort-line stripping, spawn line sources, Continue failure evidence |
+| [system/conversation-model.md](system/conversation-model.md) | Snapshot and live events to transcript items, spawn line sources, Continue failure evidence |
 | [system/sending.md](system/sending.md) | Wire command, send mode, pending tracking, identity rules, wake-then-send, rebirth request delivery |
 | [system/sending/continue.md](system/sending/continue.md) | Continue prompt, sampled-idle and local-work admission, outcomes |
 | [system/waking.md](system/waking.md) | Dwell wake state machine, wake path, failure rule |
 | [system/session-lifecycle.md](system/session-lifecycle.md) | Create, retire, reinstate, archive, restore; the single roster write |
 | [system/session-controls.md](system/session-controls.md) | Model and thinking switch policy, stats, heartbeats, command catalog |
-| [system/agent-effort.md](system/agent-effort.md) | Effort tiers, defaults, wire prefix, thinking sync, provenance, conversion |
 | [system/subagents.md](system/subagents.md) | Tree model, status axes, durations, attention rule, child attach |
 | [system/voice.md](system/voice.md) | Audio capture, clip store, transcription, delivery, retention, credentials |
 | [system/side-questions.md](system/side-questions.md) | Side-question wire protocol, thread state, isolation from main transcript |

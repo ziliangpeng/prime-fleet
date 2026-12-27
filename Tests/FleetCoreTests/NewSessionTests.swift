@@ -937,7 +937,7 @@ private enum FirstRosterListing: CaseIterable {
 
     func showEcho(on key: String) async throws {
         attacher.setSnapshot(fakeSnapshot(sessionId: liveID, messages: [
-            .object(["role": .string("user"), "content": .string("[agent-effort: interactive]\n\(text)")]),
+            .object(["role": .string("user"), "content": .string("\(text)")]),
         ]), for: liveID)
         vm.retryAttach()
         try #require(await waitUntil { vm.pendingMessages(for: key).isEmpty })

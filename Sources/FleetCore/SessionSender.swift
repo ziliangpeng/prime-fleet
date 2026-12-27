@@ -9,10 +9,8 @@ public struct PendingMessage: Equatable, Sendable, Identifiable {
     public let text: String
     public let mode: SendMode
     public let sentAt: Date
-    /// The actual tier on the wire; slash commands have none.
-    public let agentEffort: AgentEffort?
     /// Number of matching user messages already in the transcript (plus earlier
-    /// pending messages with the same text and tier) before this send. The bubble clears
+    /// pending messages with the same text) before this send. The bubble clears
     /// once the transcript count exceeds this baseline.
     public let baselineMatchingCount: Int
 
@@ -21,15 +19,13 @@ public struct PendingMessage: Equatable, Sendable, Identifiable {
         text: String,
         mode: SendMode,
         sentAt: Date = Date(),
-        baselineMatchingCount: Int = 0,
-        agentEffort: AgentEffort? = nil
+        baselineMatchingCount: Int = 0
     ) {
         self.id = id
         self.text = text
         self.mode = mode
         self.sentAt = sentAt
         self.baselineMatchingCount = baselineMatchingCount
-        self.agentEffort = agentEffort
     }
 }
 

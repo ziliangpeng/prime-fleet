@@ -752,7 +752,7 @@ private enum ProjectedSessionTabSwitch: CaseIterable {
     await vm.sendMessage()
 
     #expect(sender.recordedOpens().count == 1)
-    #expect(sender.recordedSends() == ["[agent-effort: balanced]\nHello there"])
+    #expect(sender.recordedSends() == ["Hello there"])
     #expect(!vm.isDwellingWake("bot-gamma"))
 
     clock.date = clock.date.addingTimeInterval(60)

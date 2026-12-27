@@ -1,7 +1,7 @@
 # Conversation model
 
-Projects daemon attach snapshots and live session events into transcript items, strips the wire
-Agent Effort prefix, reconciles pending bubbles, and anchors subagent spawn lines.
+Projects daemon attach snapshots and live session events into transcript items, reconciles
+pending bubbles, and anchors subagent spawn lines.
 
 | | |
 |---|---|
@@ -11,13 +11,11 @@ Agent Effort prefix, reconciles pending bubbles, and anchors subagent spawn line
 
 ## 1. Purpose and boundaries
 
-- Owns: snapshot and live-event projection into transcript items, leading Agent Effort line
-  stripping and metadata retention, pending-bubble reconciliation, subagent spawn line data
-  sources, transcript replacement classes and row identity across a replacement, plus live
-  terminal episode evidence for Continue.
+- Owns: snapshot and live-event projection into transcript items, pending-bubble reconciliation,
+  subagent spawn line data sources, transcript replacement classes and row identity across a
+  replacement, plus live terminal episode evidence for Continue.
 - Does not own: daemon attach/reconnect lifecycle → [daemon-client](daemon-client.md); prompt wire
-  dispatch and send-ID tracking → [sending](sending.md); Agent Effort prefix generation →
-  [agent-effort](agent-effort.md); transcript bubble and spawn line rendering →
+  dispatch and send-ID tracking → [sending](sending.md); transcript bubble and spawn line rendering →
   [ui/conversation/transcript.md](../ui/conversation/transcript.md); latency trace echo comparison →
   [diagnostics](diagnostics.md).
 
@@ -25,12 +23,11 @@ Agent Effort prefix, reconciles pending bubbles, and anchors subagent spawn line
 
 Inputs:
 - Daemon attach snapshot and live session events (`DaemonClient`).
-- Pending local sends (bubble ID, clean text, wire Agent Effort tier).
+- Pending local sends (bubble ID, clean text).
 - Subagent tree status model ([subagents](subagents.md)).
 
 Outputs:
-- Ordered transcript items for the viewed conversation, with stripped clean text and retained Agent
-  Effort tier metadata.
+- Ordered transcript items for the viewed conversation.
 - Assistant text segments set `isFinal` only on the assistant’s own `message_end` or a history
   load, independently of `isStreaming`. `isElided` marks segments shortened for streaming display.
 - At most one latest settled failure eligible for [Continue](sending/continue.md).
@@ -47,16 +44,11 @@ Outputs:
 
 ## 4. Interactions and contracts
 
-### Agent Effort line stripping and pending reconciliation
+### Pending reconciliation
 
-- Transcript projection strips one recognized leading `[agent-effort: <tier>]` line (LF or CRLF)
-  from user messages and retains its tier as message metadata.
-- Both pending bubbles and transcript bubbles hide that one leading line.
-- Pending bubbles reconcile against the stripped clean text and the wire tier. A send whose prompt
-  has not gone out on the wire does not reconcile against a snapshot copy of its text — that copy is
-  an earlier one (history), not this send's echo; reconciliation resumes once the prompt is
-  dispatched.
-- Unknown tags and tags appearing later in the message are left intact.
+- Pending bubbles reconcile against the sent text exactly as written. A send whose prompt has not
+  gone out on the wire does not reconcile against a snapshot copy of its text — that copy is an
+  earlier one (history), not this send's echo; reconciliation resumes once the prompt is dispatched.
 
 ### Timing in loaded history
 
@@ -134,8 +126,6 @@ current projected items:
 
 ## 5. Edge cases and invariants
 
-- Only one recognized leading Agent Effort line is stripped; unrecognized tags and non-leading tags
-  are never modified.
 - Spawn lines never duplicate for the same `rlmChildId`.
 
 ## 6. Unshipped approved targets
@@ -146,8 +136,7 @@ None.
 
 - [daemon-client](daemon-client.md) — supplies attach snapshots and live event streams.
 - [sending](sending.md) — creates pending sends that reconcile here.
-- [agent-effort](agent-effort.md) — defines valid `[agent-effort: <tier>]` wire lines.
 - [subagents](subagents.md) — supplies the single-source status for spawn lines.
-- [diagnostics](diagnostics.md) — compares turn latency against the unstripped wire echo.
+- [diagnostics](diagnostics.md) — compares turn latency against the wire echo.
 - [ui/conversation/transcript.md](../ui/conversation/transcript.md) — renders projected items and spawn lines.
 - [Activity trace](../ui/conversation/activity-trace.md) — displays row times and collapsed summaries.

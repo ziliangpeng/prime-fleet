@@ -19,7 +19,7 @@ Explicitly activating Continue may send one newly authored genuine user prompt:
 
 > Continue from where you left off.
 
-Use the standard non-slash [Agent Effort](../agent-effort.md) prefix and preflight. Send a daemon `prompt` with `streamingBehavior: followUp` and `queueIfBusy: true` to the captured online root. No failed input, output, error payload, attachment, quote, draft, or agent-to-agent metadata is sent or edited. This action never invokes wake-then-send.
+Send a daemon `prompt` with the exact prompt text above, `streamingBehavior: followUp` and `queueIfBusy: true` to the captured online root. No failed input, output, error payload, attachment, quote, draft, or agent-to-agent metadata is sent or edited. This action never invokes wake-then-send.
 
 ## 3. States and transitions
 

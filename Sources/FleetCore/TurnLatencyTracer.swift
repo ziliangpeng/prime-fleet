@@ -117,7 +117,6 @@ public final class TurnLatencyTracer: Sendable {
         let wasOffline: Bool
         let wasBusy: Bool
         let sendMode: SendMode
-        let agentEffort: AgentEffort?
         let sessionId: String?
         let model: String?
         let thinkingLevel: String?
@@ -139,7 +138,6 @@ public final class TurnLatencyTracer: Sendable {
             case turnTraceId, wasOffline, wasBusy, sendMode, eventKind, toolCount, coalescerDropCount, outcome
             case sessionId, model, thinkingLevel
             case sendClicked = "send_clicked"
-            case agentEffort = "agent_effort"
             case sendToPendingMs = "send_to_pending_ms"
             case sendToWakeMs = "send_to_wake_ms"
             case sendToAcceptedMs = "send_to_accepted_ms"
@@ -169,12 +167,11 @@ public final class TurnLatencyTracer: Sendable {
         var needsProjection: Bool { record.sendToFirstReasoningMs == nil || record.sendToFirstTextMs == nil }
 
         init(tracer: TurnLatencyTracer, wasOffline: Bool, wasBusy: Bool, mode: SendMode,
-             agentEffort: AgentEffort? = nil,
              sessionId: String? = nil, model: String? = nil, thinkingLevel: String? = nil) {
             self.tracer = tracer
             started = .now
             record = Record(turnTraceId: UUID(), sendClicked: Date(), wasOffline: wasOffline,
-                            wasBusy: wasBusy, sendMode: mode, agentEffort: agentEffort,
+                            wasBusy: wasBusy, sendMode: mode,
                             sessionId: sessionId, model: model, thinkingLevel: thinkingLevel)
         }
 

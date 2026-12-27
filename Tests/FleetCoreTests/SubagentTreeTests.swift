@@ -274,7 +274,7 @@ private func childRow(
             id: "sub-1",
             parentFile: "/tmp/pf-tree/root-1.jsonl",
             depth: 1,
-            firstMessage: "[agent-effort: balanced]\nSummarize the fake quarterly metrics report."
+            firstMessage: "Summarize the fake quarterly metrics report."
         ),
     ]
     let tree = SubagentForest.build(rows: rows).trees["root-1"]

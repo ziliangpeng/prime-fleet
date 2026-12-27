@@ -51,7 +51,7 @@ Clock skew (negative difference) clamps at zero. Duration formatting and accessi
 | Viewing state | Entered when | Does | Leaves when |
 |---|---|---|---|
 | Root view | Sidebar row selected (tree selection resets to root), or user selects root in tree / clicks root breadcrumb | Displays root conversation | User selects a child node in the tree |
-| Live child view | User selects a child whose worker is loaded | Attaches to the child session read-only only while viewed; omits any valid leading Agent Effort tag from the task view | User navigates away (detaches child); child unloads (→ Summary view); child disappears from roster (→ Fallback) |
+| Live child view | User selects a child whose worker is loaded | Attaches to the child session read-only only while viewed | User navigates away (detaches child); child unloads (→ Summary view); child disappears from roster (→ Fallback) |
 | Unloaded child summary | User selects an offline/unloaded child | Shows full task card plus final answer preview (from the parent's child-terminal notice data, the roster row, or the viewed child's own transcript captured when its worker stopped while viewed); never wakes or loads the child | User navigates away; child comes online |
 | Missing-child fallback | Viewed descendant disappears from the roster | Falls back to its parent if still listed, otherwise to the root; records a notice if the previous path identifies the missing child (notice shown only when falling back to the root) | Normal navigation |
 
@@ -61,7 +61,6 @@ Clock skew (negative difference) clamps at zero. Duration formatting and accessi
 
 - A loaded child is attached via [Daemon client](daemon-client.md) only while it is actively viewed in the main pane, and detached immediately on leaving.
 - Nothing is ever sent to a child session.
-- Both live and summary task views omit a valid leading Agent Effort tag ([Agent effort](agent-effort.md), [Conversation model](conversation-model.md)).
 - New children appearing in the roster never move the current selection.
 
 ### Failed-descendant attention

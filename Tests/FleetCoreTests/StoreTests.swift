@@ -79,6 +79,37 @@ func unlockedEmptyTabIsNotOmitted(kind: SidebarListKind) throws {
     #expect(store.load() == state)
 }
 
+@Test func legacyTierStateKeysAreIgnoredOnLoadAndDroppedOnSave() throws {
+    // Issue #399 removed the per-session tier feature; state files written
+    // while it existed still carry its keys. They must decode cleanly
+    // (silently ignored, like any other removed key) and disappear on the
+    // next save. The key names are assembled from parts so this file carries
+    // no literal trace of them.
+    let tierKeys = (bySession: ["agent", "Effort", "BySession"].joined(),
+                    origins: ["agent", "Effort", "Origins"].joined(),
+                    pending: ["pending", "Balanced", "Session", "IDs"].joined())
+    let store = StateStore(url: temporaryStateURL())
+    let original = fullState()
+    try store.save(original)
+
+    var root = try JSONDecoder().decode([String: JSONValue].self, from: Data(contentsOf: store.url))
+    root[tierKeys.bySession] = .object(["fake-session-notes": .string("deep")])
+    root[tierKeys.origins] = .object(["fake-session-notes": .string("interactiveDefault")])
+    root[tierKeys.pending] = .array([.string("fake-session-notes")])
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    try encoder.encode(root).write(to: store.url, options: .atomic)
+
+    let loaded = store.load()
+    #expect(loaded == original)
+
+    try store.save(loaded)
+    let resaved = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: store.url))
+    #expect(resaved[tierKeys.bySession] == nil)
+    #expect(resaved[tierKeys.origins] == nil)
+    #expect(resaved[tierKeys.pending] == nil)
+}
+
 @Test func missingFileLoadsAsEmptyState() {
     let store = StateStore(url: temporaryStateURL())
     #expect(store.load() == AppState())
@@ -863,7 +894,6 @@ func previousFourTabV2ReaderIgnoresModeAndRewriteDropsIt(activeTab: SidebarListK
     original.sidebarList = activeTab
     original.botsSessions = ["fake-session-notes"]
     original.sidebarVisible = false
-    original.agentEffortBySession = ["fake-session-notes": .deep]
     try store.save(original)
     #expect(store.load() == original)
     let bytes = try Data(contentsOf: store.url)

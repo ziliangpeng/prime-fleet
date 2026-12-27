@@ -280,8 +280,7 @@ public enum SessionDisplayName {
 
     public static func from(firstMessage: String?) -> String? {
         guard let firstMessage else { return nil }
-        let text = AgentEffortTag.strip(from: firstMessage).text
-        let firstLine = text.prefix { !$0.isNewline }
+        let firstLine = firstMessage.prefix { !$0.isNewline }
         let collapsed = firstLine.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !collapsed.isEmpty else { return nil }
         if collapsed.count <= maxLength { return collapsed }

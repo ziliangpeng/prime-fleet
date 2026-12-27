@@ -15,7 +15,6 @@ Isolated daemon wire protocol and in-memory thread state for `/btw` side questio
 - Does not own: the session-work guards that consume run evidence → [Rebirth](sending.md#rebirth-requests) and [Continue](sending/continue.md).
 - Does not own: `sideQuestionLayoutMode` persistence → [Persistence](persistence.md).
 - Does not own: temporary BTW voice recording audio cleanup → [Voice](voice.md).
-- Does not own: Agent Effort prefix exclusion rule → [Agent effort](agent-effort.md).
 
 ## 2. Model
 
@@ -35,7 +34,7 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 
 | Direction | Command / event | Key fields |
 |---|---|---|
-| Client → daemon | `start_side_question` | `activeSessionId`, client-generated `sideQuestionId`, raw `question` (no Agent Effort prefix), `previousTurns` (completed exchanges only) |
+| Client → daemon | `start_side_question` | `activeSessionId`, client-generated `sideQuestionId`, raw `question`, `previousTurns` (completed exchanges only) |
 | Client → daemon | `abort_side_question` | `activeSessionId`, `sideQuestionId` |
 | Daemon → client | `side_question_event` | outer `activeSessionId`, nested `event.id`; cumulative update with status `running`, `complete`, `cancelled`, or `error` |
 
@@ -104,7 +103,7 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
 - **No cross-rebirth reuse**: keying by both sidebar row and session identity ensures a reborn bot starts with a fresh side thread ([Identity](identity.md)).
 - **No replay on lost stream**: if the side attachment stream drops while a question is running, the turn fails without replaying `start_side_question`; the failure does not prove the daemon stopped the run, so the run evidence persists until a terminal event or proven stop (§4).
 - **Single in-flight question per thread**: while a question is running on a thread, that thread cannot submit another question until it finishes or is cancelled.
-- **No Agent Effort prefix and no tools**: `start_side_question` sends the raw `question` without an `[agent-effort: ...]` prefix ([Agent effort](agent-effort.md)), and the daemon runs it without tools.
+- **No prefix and no tools**: `start_side_question` sends the raw `question` unmodified, and the daemon runs it without tools.
 - **Failed stop keeps the run live**: a failed `abort_side_question` request does not end the run locally — the turn stays Running, later `side_question_event` updates still apply, Stop remains available, and the failure is shown as a stop-request error until the run settles or a later stop request succeeds.
 
 ## 6. Unshipped approved targets
@@ -117,5 +116,4 @@ None.
 - [Daemon client](daemon-client.md) — manages the dedicated side attachment and protocol transport.
 - [Identity](identity.md) — session identity keying that prevents cross-rebirth thread reuse.
 - [Voice](voice.md) — temporary-audio handling when recording into BTW mode.
-- [Agent effort](agent-effort.md) — excludes side questions from effort prefixing and conversion writes.
 - [Diagnostics](diagnostics.md) — confirms side questions never emit main turn latency records.

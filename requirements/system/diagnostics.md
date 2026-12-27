@@ -12,7 +12,6 @@ Headless, content-free diagnostics for production sends and app metrics. This pa
 
 - Owns: `TurnLatencyTracer` JSONL logging, file rotation, `ContinuousClock` span definitions, daemon user-echo attribution, `unobserved` fallback rules, and the strict content-free field allowlist.
 - Does not own: main send dispatch and pending bubble lifecycle → [Sending](sending.md).
-- Does not own: wire echo stripping for transcript display → [Conversation model](conversation-model.md).
 - Does not own: runtime path resolution conventions → [Platform](platform.md).
 
 ## 2. Model
@@ -33,7 +32,7 @@ Headless, content-free diagnostics for production sends and app metrics. This pa
 |---|---|---|
 | Identifiers & labels | Generated trace IDs, fixed event/mode/outcome labels, flags | Never session names or keys |
 | Timings | `ContinuousClock` spans: send-to-pending, offline wake, acceptance, first socket event, first projected non-empty reasoning and text, completion | Missing spans are omitted; projection spans measure model publishing to the UI, not screen paint |
-| Counts & tier | Tool/coalescer counts, selected `agent_effort` tier | — |
+| Counts | Tool/coalescer counts | — |
 | Optional `sessionId` | Durable session UUID | Omitted when unknown; included only when the sidebar row has a durable UUID distinct from its bot-name fallback — never a session or bot display name |
 | Optional `model` | `provider/id` when both are known, else bare `id` | Omitted when unknown |
 | Optional `thinkingLevel` | Effective thinking level at send time (for example `low`, `medium`, `high`, `off`) | Omitted when unknown |
