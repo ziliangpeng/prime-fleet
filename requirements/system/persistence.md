@@ -116,10 +116,12 @@ Earlier schemas are not covered even if they also use version 2. A Bots/Sessions
   read, the store requires a backup before saving over that path even if the file becomes readable
   and valid, because the app may have loaded defaults. A successful read alone does not clear
   this requirement; verified absence or successful recovery does. If recovery reveals a newer
-  version, move it to its versioned backup without replacing an existing path. An ordinary
-  newer-version save moves the file aside the same way, replacing a stale same-version backup
-  when it can be removed. A failed move blocks the save on both paths and reports the same
-  backup failure.
+  version, move it to its versioned backup. An existing same-version backup is reused as the
+  verified copy if it is a regular file with the live file's exact bytes and access settings;
+  otherwise it is stale and is replaced when it can be removed, because the live file is the
+  newest. An ordinary newer-version save also moves the file aside, always replacing a
+  same-version backup when it can be removed. A failed move blocks the save on both paths
+  and reports the same backup failure.
 - A recovery copy keeps the source file's mode, owner, group, and extended ACL. During backup,
   staged bytes are not accessible to other users. The backup is published without overwriting
   an existing path. A same-digest copy is reused only if it is a regular file with the same
