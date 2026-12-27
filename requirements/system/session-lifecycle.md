@@ -70,11 +70,19 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
 - The app never writes session files; all session changes go through the daemon ([Invariants](../invariants.md)). The one roster write is Retire / Reinstate: an atomic `fleet.json` edit that preserves unknown keys and touches only `status` and `retired` of the named bot:
   - Retire sets `status = "retired"` and `retired` to an ISO 8601 timestamp.
   - Reinstate sets `status = "active"` and removes `retired`.
-- The writer stages the replacement in the same directory and verifies it by reading back the
-  encoded bytes. It saves the original snapshot separately as `fleet.json.prev`, then atomically
-  renames the verified file over `fleet.json` without first unlinking or moving the original.
-  If staging, verification, backup, or replacement fails, the writer reports an error and leaves
+- The writer stages the roster and its separate `fleet.json.prev` backup in the same directory as
+  the live roster. At creation, both stages have at most owner read/write mode bits (`0600`) and
+  do not inherit an access control list (ACL). The writer reads the live roster's bytes and access
+  settings from the same open file. Before replacement, it applies the owner, group,
+  read/write/execute bits, and extended ACL together. An existing backup keeps its own settings;
+  a new backup uses the settings of the roster snapshot. The writer rejects a roster or backup
+  that is a symlink or other non-regular file. This does not copy unrelated file metadata.
+- The writer reads back the encoded roster bytes and calls `fsync` on the staged roster file.
+  It saves the original snapshot as `fleet.json.prev`, then atomically renames the synced file
+  over `fleet.json` without first unlinking or moving the original. If staging, verification,
+  permission handling, sync, backup, or replacement fails, the writer reports an error and leaves
   the original `fleet.json` readable at its normal path. The backup is not the live roster.
+  This sync does not cover the directory entry or guarantee survival of sudden power loss.
 - Both actions refresh the roster on completion.
 
 ### Archiving and restoring a session
