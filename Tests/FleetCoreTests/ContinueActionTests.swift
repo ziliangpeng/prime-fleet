@@ -1280,9 +1280,31 @@ actor ContinueTestLister: RawSessionLister {
 }
 
 final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
-    private struct Callbacks: Sendable {
+    final class Handle: AttachedSessionHandle, @unchecked Sendable {
         let event: @Sendable (DaemonEventFrame) -> Void
         let disconnect: @Sendable () -> Void
+        let start: @Sendable () -> Void
+        private let lock = NSLock()
+        private var detaches = 0
+        private var blockingTimeouts: [TimeInterval] = []
+        var detachCount: Int { lock.withLock { detaches } }
+        var quitTimeouts: [TimeInterval] { lock.withLock { blockingTimeouts } }
+
+        init(event: @escaping @Sendable (DaemonEventFrame) -> Void,
+             disconnect: @escaping @Sendable () -> Void, start: @escaping @Sendable () -> Void) {
+            self.event = event
+            self.disconnect = disconnect
+            self.start = start
+        }
+
+        func startDeliveringEvents() { start() }
+        func detach() async { lock.withLock { detaches += 1 } }
+        func detachBlocking(timeout: TimeInterval) {
+            lock.withLock {
+                detaches += 1
+                blockingTimeouts.append(timeout)
+            }
+        }
     }
     final class HeldRootAttachment: @unchecked Sendable {
         let entered = RebirthTestSignal()
@@ -1305,14 +1327,10 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
             }
         }
     }
-    private struct Handle: AttachedSessionHandle {
-        var start: @Sendable () -> Void = {}
-        func startDeliveringEvents() { start() }
-        func detach() async {}
-    }
     private let lock = NSLock()
-    private var root: Callbacks?
-    private var rootAttaches = 0
+    private var handles: [String: [Handle]] = [:]
+
+    func handle(_ liveID: String = wireLiveID) -> Handle? { lock.withLock { handles[liveID]?.last } }
     private var nextHeldRoot: HeldRootAttachment?
     private var rootInstanceID = "fake-instance-1"
     private var rootMessages: [JSONValue] = []
@@ -1324,7 +1342,7 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
         }
     }
 
-    var rootAttachmentCount: Int { lock.withLock { rootAttaches } }
+    var rootAttachmentCount: Int { lock.withLock { handles[wireLiveID]?.count ?? 0 } }
 
     func holdNextRootAttachment() -> HeldRootAttachment {
         lock.withLock {
@@ -1337,19 +1355,18 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
     func attach(activeSessionId: String, resumeCursor: ResumeCursor?,
                 onEvent: @escaping @Sendable (DaemonEventFrame) -> Void,
                 onDisconnect: @escaping @Sendable () -> Void) async throws -> AttachResult {
-        let held = lock.withLock { () -> HeldRootAttachment? in
-            guard activeSessionId == wireLiveID else { return nil }
-            rootAttaches += 1
-            let held = nextHeldRoot
-            nextHeldRoot = nil
+        let (held, handle) = lock.withLock { () -> (HeldRootAttachment?, Handle) in
+            let held = activeSessionId == wireLiveID ? nextHeldRoot : nil
+            if activeSessionId == wireLiveID { nextHeldRoot = nil }
             let event: @Sendable (DaemonEventFrame) -> Void
             if let held {
                 event = { held.push($0, onEvent: onEvent) }
             } else {
                 event = onEvent
             }
-            root = Callbacks(event: event, disconnect: onDisconnect)
-            return held
+            let handle = Handle(event: event, disconnect: onDisconnect, start: { held?.start(onEvent: onEvent) })
+            handles[activeSessionId, default: []].append(handle)
+            return (held, handle)
         }
         let isBeta = activeSessionId == ContinueRig.betaLiveID
         let fixture = lock.withLock { (rootInstanceID, rootMessages) }
@@ -1376,18 +1393,12 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
             held.entered.signal()
             await held.release.wait()
         }
-        return AttachResult(snapshot: snapshot, handle: Handle(start: { held?.start(onEvent: onEvent) }))
+        return AttachResult(snapshot: snapshot, handle: handle)
     }
 
-    func emit(_ frame: DaemonEventFrame) {
-        let callback = lock.withLock { root?.event }
-        callback?(frame)
-    }
+    func emit(_ frame: DaemonEventFrame) { handle()?.event(frame) }
 
-    func disconnect() {
-        let callback = lock.withLock { root?.disconnect }
-        callback?()
-    }
+    func disconnect() { handle()?.disconnect() }
 }
 
 private struct ContinueStatusFixture: SessionStatusController {

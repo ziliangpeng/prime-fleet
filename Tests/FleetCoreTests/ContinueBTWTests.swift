@@ -29,8 +29,8 @@ import Testing
         try await assertFreshFailureOnly(old, in: rig)
     }
 
-    @Test(arguments: [false, true])
-    func attachedRemoteBTWInvalidatesOfferOrClaim(claimed: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func attachedRemoteBTWInvalidatesOfferOrClaim(claimed: Bool, deliverTerminal: Bool) async throws {
         let sender = ContinueBTWSender()
         let rig = try ContinueRig(sender: sender)
         defer { rig.close() }
@@ -38,7 +38,9 @@ import Testing
         let old = try await offer(in: rig)
         let claim = try await holdClaimIfNeeded(claimed, action: old, rig: rig, sender: sender)
 
-        try await broadcast(.running, to: rig, liveID: wireLiveID)
+        let oldHandle = try #require(rig.attach.handle())
+        let oldFrames = try #require(rig.vm.rootFrameCoalescer)
+        try await broadcast(.running, to: oldHandle, through: oldFrames, liveID: wireLiveID)
         #expect(rig.vm.sideQuestions.turns.isEmpty) // Another client's BTW never becomes a local turn.
         #expect(rig.vm.selectedContinueAction == nil)
         // Release admission while the remote run is still outstanding.
@@ -46,13 +48,33 @@ import Testing
         await claim?.value
         #expect(await sender.promptTargets.isEmpty)
 
-        // An implementation that only invalidates at the original running frame
-        // would let this independent main failure arm another Continue.
-        try await rig.failRun(status: 502)
-        await rig.vm.refreshNow()
+        rig.vm.select(ContinueRig.betaID)
+        try await rig.waitForRoot(ContinueRig.betaLiveID)
+        #expect(oldHandle.detachCount == 0)
+        if deliverTerminal {
+            try await broadcast(.complete, to: oldHandle, through: oldFrames, liveID: wireLiveID)
+            try await waitForAttachmentFixture { oldHandle.detachCount == 1 }
+        }
+        #expect(await sender.promptTargets.isEmpty)
+        rig.vm.select(wireDurableID)
+        try await rig.waitForRoot(wireLiveID)
+        #expect(rig.attach.handle() !== oldHandle)
+        #expect(rig.vm.selectedRebirthItem == nil)
         #expect(rig.vm.selectedContinueAction == nil)
-        try await broadcast(.complete, to: rig, liveID: wireLiveID)
-        try await assertFreshFailureOnly(old, in: rig)
+        #expect(rig.vm.activateContinue(old) == nil)
+        if !deliverTerminal {
+            // Empty verified attach and a fresh eligible episode do not prove BTW ended.
+            try await rig.failRun(status: 502)
+            await rig.vm.refreshNow()
+            #expect(rig.vm.selectedContinueAction == nil)
+            #expect(await sender.promptTargets.isEmpty)
+            return
+        }
+        let fresh = try await offer(in: rig)
+        #expect(fresh.id != old.id)
+        let send = try #require(rig.vm.activateContinue(fresh))
+        await send.value
+        #expect(await sender.promptTargets == [wireLiveID])
     }
 
     @Test func otherRootBTWDoesNotBlockOfferOrHandoff() async throws {
@@ -66,13 +88,24 @@ import Testing
         await rig.vm.submitSideQuestion("Fixture side question on another root")
         #expect(await sender.sideQuestionLiveID == ContinueRig.betaLiveID)
         #expect(rig.vm.sideQuestions.isRunning)
+        let betaFrames = try #require(rig.vm.rootFrameCoalescer)
         rig.vm.select(wireDurableID)
         try await rig.waitForRoot(wireLiveID)
         let action = try await offer(in: rig)
         let claim = try #require(rig.vm.activateContinue(action))
         await sender.listEntered.wait()
-        try await broadcast(.running, to: rig, liveID: ContinueRig.betaLiveID)
+        let claimedID = try #require(rig.vm.selectedContinueAction?.id)
+        let betaHandle = try #require(rig.attach.handle(ContinueRig.betaLiveID))
+        let alphaHandle = try #require(rig.attach.handle())
+        let alphaFrames = try #require(rig.vm.rootFrameCoalescer)
+        try await broadcast(.running, to: alphaHandle, through: alphaFrames, liveID: ContinueRig.betaLiveID)
         #expect(rig.vm.selectedContinueAction?.status == .claiming)
+        try await broadcast(.complete, to: betaHandle, through: betaFrames, liveID: ContinueRig.betaLiveID,
+                            runID: try #require(await sender.sideQuestionRunID))
+        try await waitForAttachmentFixture { betaHandle.detachCount == 1 }
+        #expect(rig.vm.selectedContinueAction?.id == claimedID)
+        #expect(rig.vm.selectedContinueAction?.status == .claiming)
+        #expect(await sender.promptTargets.isEmpty)
         sender.releaseList.signal()
         await claim.value
         #expect(await sender.promptTargets == [wireLiveID])
@@ -105,13 +138,11 @@ import Testing
         #expect(rig.vm.activateContinue(old) == nil)
     }
 
-    private func broadcast(_ status: SideQuestionStatus, to rig: ContinueRig, liveID: String) async throws {
-        rig.attach.emit(.init(type: "side_question_event", value: .object([
-            "type": .string("side_question_event"), "activeSessionId": .string(liveID),
-            "event": .object(["id": .string("fake-external-side-question"), "status": .string(status.rawValue),
-                              "question": .string("Fixture remote side question"), "answer": .string("")]),
-        ])))
-        try await rig.synchronizeRootEvents()
+    private func broadcast(_ status: SideQuestionStatus, to handle: ContinueTestAttacher.Handle,
+                           through frames: DaemonFrameCoalescer, liveID: String,
+                           runID: String = "fake-external-side-question") async throws {
+        try await deliverBTW([sideQuestionFrame(status.rawValue, runID: runID, liveID: liveID)],
+                             to: handle.event, through: frames)
     }
 }
 
@@ -123,6 +154,7 @@ private actor ContinueBTWSender: ContinueSessionSender {
     private(set) var promptTargets: [String] = []
     private(set) var sideQuestionLiveID: String?
     private var sideQuestionRun: (id: String, question: String)?
+    var sideQuestionRunID: String? { sideQuestionRun?.id }
     private var stream: AsyncThrowingStream<SideQuestionTurn, Error>.Continuation?
 
     func send(activeSessionId: String, message: String, mode: SendMode) async throws {

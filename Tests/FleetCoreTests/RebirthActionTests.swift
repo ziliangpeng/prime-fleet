@@ -934,6 +934,242 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
+    @Test(arguments: [SideQuestionStatus.complete, .cancelled, .error])
+    func navigationKeepsExactTerminalFromOldRoot(_ status: SideQuestionStatus) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        let roster = try RebirthRig.twoRoots()
+        rig.vm.applyRosterSnapshot(roster)
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let alpha = try #require(await rig.attacher.handles.last)
+        let oldFrames = try #require(rig.vm.rootFrameCoalescer)
+        await rig.pushSideQuestion(.running, runID: "fake-side-run")
+        rig.vm.select("bot-beta")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let beta = try #require(await rig.attacher.handles.last)
+        try #require(alpha !== beta)
+        #expect(alpha.detachCount == 0)
+        let betaItems = rig.vm.conversation.items
+        let betaGate = rig.vm.selectedRebirthItem
+        try await deliverBTW([sideQuestionFrame(status.rawValue, runID: "fake-side-run", liveID: "live-alpha")],
+                             to: alpha.event, through: oldFrames)
+        try await waitForAttachmentFixture { alpha.detachCount == 1 }
+        #expect(beta.detachCount == 0)
+        #expect(rig.vm.conversation.items == betaItems)
+        #expect(rig.vm.selectedRebirthItem == betaGate)
+        #expect(await rig.sender.dispatchCount == 0)
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        #expect(rig.vm.selectedEntry?.activeSessionId == "live-alpha")
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        await rig.sender.configure(evidence: try RebirthRig.twoRoots().rebirthEvidence)
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await rig.sender.admit.open()
+        await rig.sender.reply.open()
+        await request.value
+        #expect(await rig.sender.dispatchCount == 1)
+    }
+
+    @Test func noTerminalEvenAfterEmptyAttachAndIdleListDoesNotClearGate() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        let alpha = try #require(await rig.attacher.handles.last)
+        await rig.pushSideQuestion(.running, runID: "fake-side-run")
+        rig.vm.select("bot-beta")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        rig.vm.select("bot-alpha")
+        try await waitUntil { rig.vm.connectionState == .attached }
+        for _ in 0..<2 {
+            rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+            #expect(rig.vm.stageRebirth() == nil)
+        }
+        #expect(alpha.detachCount == 0)
+        alpha.disconnect()
+        try await waitForAttachmentFixture { alpha.detachCount == 1 }
+        #expect(rig.vm.connectionState == .attached)
+        #expect(rig.vm.stageRebirth() == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func terminalQueuedWithNavigationSettlesInEitherOrder(navigateFirst: Bool) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let old = try #require(await rig.attacher.handles.last)
+        let frames = try #require(rig.vm.rootFrameCoalescer)
+        try await deliverBTW([sideQuestionFrame("running", runID: "fake-queued", liveID: "live-alpha")],
+                             to: old.event, through: frames)
+        let expected = frames.framesDelivered + 1
+        old.event(sideQuestionFrame("cancelled", runID: "fake-queued", liveID: "live-alpha"))
+        if !navigateFirst { try await waitForAttachmentFixture { frames.framesDelivered == expected } }
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { frames.framesDelivered == expected && old.detachCount == 1 }
+        try await waitForAttachmentFixture { rig.vm.conversation.activeSessionId == "live-beta" }
+        await rig.attacher.holdNextAttach()
+        rig.vm.select("bot-alpha")
+        await rig.attacher.heldAttachArrived.wait()
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.attacher.releaseHeldAttach.open()
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        #expect(old.detachCount == 1)
+    }
+
+    @Test func retainedTerminalRejectsInvalidRoutesRunsAndStatuses() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let old = try #require(await rig.attacher.handles.last)
+        let frames = try #require(rig.vm.rootFrameCoalescer)
+        let first = "fake-first-run", second = "fake-second-run"
+        try await deliverBTW([sideQuestionFrame("running", runID: first, liveID: "live-alpha"),
+                              sideQuestionFrame("running", runID: second, liveID: "live-alpha")],
+                             to: old.event, through: frames)
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.conversation.activeSessionId == "live-beta" }
+        try await deliverBTW([
+            sideQuestionFrame("complete", runID: first, liveID: "live-beta"),
+            sideQuestionFrame("complete", runID: first, liveID: "live-alpha", durableID: "fixture-beta"),
+            sideQuestionFrame("complete", runID: "fake-untracked", liveID: "live-alpha"),
+            sideQuestionFrame("complete", runID: "", liveID: "live-alpha"),
+            sideQuestionFrame("unknown", runID: first, liveID: "live-alpha"),
+            .init(type: "side_question_event", value: .object([
+                "activeSessionId": .string("live-alpha"), "event": .object(["id": .string(first)]),
+            ])),
+            sideQuestionFrame("running", runID: "fake-untracked", liveID: "live-alpha"),
+            sideQuestionFrame("complete", runID: second, liveID: "live-alpha"),
+        ], to: old.event, through: frames)
+        #expect(old.detachCount == 0)
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        try await deliverBTW([sideQuestionFrame("error", runID: first, liveID: "live-alpha")],
+                             to: old.event, through: frames)
+        try await waitForAttachmentFixture { old.detachCount == 1 }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
+    @Test func onlyNewestObserverCanSettleItsReusedKeyAndDistinctGenerationsStayHeld() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let old = try #require(await rig.attacher.handles.last)
+        let oldFrames = try #require(rig.vm.rootFrameCoalescer)
+        let shared = "fake-shared-run", unique = "fake-old-run"
+        try await deliverBTW([sideQuestionFrame("running", runID: shared, liveID: "live-alpha"),
+                              sideQuestionFrame("running", runID: unique, liveID: "live-alpha")],
+                             to: old.event, through: oldFrames)
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let newer = try #require(await rig.attacher.handles.last)
+        let newFrames = try #require(rig.vm.rootFrameCoalescer)
+        try #require(old !== newer)
+        try await deliverBTW([sideQuestionFrame("running", runID: shared, liveID: "live-alpha")],
+                             to: newer.event, through: newFrames)
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        #expect(old.detachCount == 0 && newer.detachCount == 0)
+        try await deliverBTW([sideQuestionFrame("complete", runID: shared, liveID: "live-alpha"),
+                              sideQuestionFrame("complete", runID: unique, liveID: "live-alpha")],
+                             to: old.event, through: oldFrames)
+        try await waitForAttachmentFixture { old.detachCount == 1 }
+        #expect(newer.detachCount == 0)
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let revisit = try #require(await rig.attacher.handles.last)
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached && revisit.detachCount == 1 }
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        // The detached token is inert. The newer generation still owns shared.
+        try await deliverBTW([sideQuestionFrame("complete", runID: shared, liveID: "live-alpha")],
+                             to: old.event, through: oldFrames)
+        #expect(rig.vm.stageRebirth() == nil)
+        try await deliverBTW([sideQuestionFrame("complete", runID: shared, liveID: "live-alpha")],
+                             to: newer.event, through: newFrames)
+        try await waitForAttachmentFixture { newer.detachCount == 1 }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        // The daemon may reuse an ID after termination: no tombstones.
+        await rig.pushSideQuestion(.running, runID: shared)
+        #expect(rig.vm.stageRebirth() == nil)
+        await rig.pushSideQuestion(.complete, runID: shared)
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        #expect(old.detachCount == 1 && newer.detachCount == 1 && revisit.detachCount == 1)
+    }
+
+    @Test(arguments: ["session_closed", "session_binding", "daemon_closing", "session_event"])
+    func retainedRootRouteLossDoesNotSettleItsRuns(_ type: String) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        await rig.attacher.setSnapshotCursor(generation: "fake-original-generation", sequence: 0)
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let old = try #require(await rig.attacher.handles.last)
+        let frames = try #require(rig.vm.rootFrameCoalescer)
+        await rig.pushSideQuestion(.running, runID: "fake-route-loss-run")
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.conversation.activeSessionId == "live-beta" }
+        let beta = try #require(await rig.attacher.handles.last)
+        #expect(old.detachCount == 0)
+        try await deliverBTW([.init(type: type, value: .object([
+            "activeSessionId": .string("live-alpha"), "reason": .string("killed"),
+            "previousActiveSessionId": .string("live-alpha"),
+            "meta": .object(["cursor": .object([
+                "generation": .string("fake-successor-generation"), "sequence": .int(1),
+            ])]),
+        ]))], to: old.event, through: frames)
+        try await waitForAttachmentFixture { old.detachCount == 1 }
+        #expect(beta.detachCount == 0)
+        #expect(rig.vm.connectionState == .attached)
+        #expect(rig.vm.conversation.activeSessionId == "live-beta")
+        try await deliverBTW([sideQuestionFrame("complete", runID: "fake-route-loss-run", liveID: "live-alpha")],
+                             to: old.event, through: frames)
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        #expect(rig.vm.stageRebirth() == nil)
+        #expect(old.detachCount == 1)
+    }
+
+    @Test func retainedTerminalCannotClearIndependentMainWork() async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let old = try #require(await rig.attacher.handles.last)
+        let frames = try #require(rig.vm.rootFrameCoalescer)
+        await rig.pushSideQuestion(.running, runID: "fake-busy-main-run")
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        await rig.push("turn_start")
+        try await deliverBTW([sideQuestionFrame("complete", runID: "fake-busy-main-run", liveID: "live-alpha")],
+                             to: old.event, through: frames)
+        try await waitForAttachmentFixture { old.detachCount == 1 }
+        #expect(rig.vm.stageRebirth() == nil)
+        #expect(await rig.sender.dispatchCount == 0)
+        await rig.push("turn_end")
+        rig.vm.applyRosterSnapshot(try RebirthRig.twoRoots())
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
     @Test(arguments: [false, true])
     func detachedExternalSideQuestionWaitsForTerminalOrWorkerReplacement(_ workerRestarted: Bool) async throws {
         let rig = try RebirthRig()
@@ -941,6 +1177,7 @@ import Testing
         let older = RebirthRig.snapshot()
         rig.vm.applyRosterSnapshot(older)
         try await waitUntil { rig.vm.connectionState == .attached }
+        let held = try #require(await rig.attacher.handles.last)
         try await rig.pushSideQuestion(.running, runID: "external-fixture-run")
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
         #expect(rig.vm.stageRebirth() == nil) // Same connected worker: list lacks BTW status.
@@ -955,9 +1192,11 @@ import Testing
         rig.vm.setVisibleList(.bots)
         try await waitUntil { rig.vm.connectionState == .attached }
         if !workerRestarted {
+            #expect(held.detachCount == 0)
             #expect(rig.vm.stageRebirth() == nil)
             try await rig.pushSideQuestion(.complete, runID: "external-fixture-run")
         }
+        try await waitForAttachmentFixture { held.detachCount == 1 }
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
@@ -2077,6 +2316,34 @@ private func waitUntil(
     guard predicate() else { throw WaitUntilTimedOut(timeout: timeout) }
 }
 
+@MainActor
+func waitForAttachmentFixture(_ predicate: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !predicate(), ContinuousClock.now < deadline { await Task.yield() }
+    try #require(predicate())
+}
+
+// BTW has no conversation cursor. The MainActor cannot read the delivery
+// count until the synchronous handler has returned (including ignored frames).
+@MainActor
+func deliverBTW(_ frames: [DaemonEventFrame], to event: (DaemonEventFrame) -> Void,
+                through coalescer: DaemonFrameCoalescer) async throws {
+    let expected = coalescer.framesDelivered + frames.count
+    frames.forEach(event)
+    try await waitForAttachmentFixture { coalescer.framesDelivered >= expected }
+}
+
+func sideQuestionFrame(_ status: String, runID: String, liveID: String,
+                       durableID: String? = nil) -> DaemonEventFrame {
+    var value: [String: JSONValue] = [
+        "type": .string("side_question_event"), "activeSessionId": .string(liveID),
+        "event": .object(["id": .string(runID), "status": .string(status),
+                         "question": .string("Fixture question"), "answer": .string("")]),
+    ]
+    value["sessionId"] = durableID.map(JSONValue.string)
+    return .init(type: "side_question_event", value: .object(value))
+}
+
 private actor RebirthLatch {
     private var opened = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -2238,16 +2505,31 @@ private actor HeldRebirthKiller: SessionKiller {
     }
 }
 
-private final class RebirthAttachHandle: AttachedSessionHandle, Sendable {
+private final class RebirthAttachHandle: AttachedSessionHandle, @unchecked Sendable {
+    let event: @Sendable (DaemonEventFrame) -> Void
+    let disconnect: @Sendable () -> Void
+    private let lock = NSLock()
+    private var detaches = 0
+    var detachCount: Int { lock.withLock { detaches } }
+
+    init(event: @escaping @Sendable (DaemonEventFrame) -> Void,
+         disconnect: @escaping @Sendable () -> Void) {
+        self.event = event
+        self.disconnect = disconnect
+    }
+
     func startDeliveringEvents() {}
-    func detach() async {}
+    func detach() async { recordDetach() }
+    func detachBlocking(timeout: TimeInterval) { recordDetach() }
+    private func recordDetach() { lock.withLock { detaches += 1 } }
 }
 
 private actor RebirthAttacher: SessionAttacher {
     let replayArrived = RebirthLatch()
     let releaseReplay = RebirthLatch()
-    private var deliver: (@Sendable (DaemonEventFrame) -> Void)?
-    private var notifyDisconnect: (@Sendable () -> Void)?
+    private(set) var handles: [RebirthAttachHandle] = []
+    private var deliver: (@Sendable (DaemonEventFrame) -> Void)? { handles.last?.event }
+    private var notifyDisconnect: (@Sendable () -> Void)? { handles.last?.disconnect }
     private var sequence: UInt64 = 0
     private var snapshotMessages: [JSONValue] = []
     private var snapshotName: String? = "bot-alpha"
@@ -2299,8 +2581,8 @@ private actor RebirthAttacher: SessionAttacher {
             await heldAttachArrived.open()
             await releaseHeldAttach.wait()
         }
-        deliver = onEvent
-        notifyDisconnect = onDisconnect
+        let handle = RebirthAttachHandle(event: onEvent, disconnect: onDisconnect)
+        handles.append(handle)
         if let result = preloadedWireSnapshot {
             preloadedWireSnapshot = nil
             return result
@@ -2327,7 +2609,7 @@ private actor RebirthAttacher: SessionAttacher {
             lastEventSequence: snapshotCursorSequence ?? (reconnectReplay ? 1 : nil),
             lastEventGeneration: snapshotCursorGeneration, chunkCount: 0)
         snapshot.hasVerifiedAttachIdentity = true
-        return AttachResult(snapshot: snapshot, handle: RebirthAttachHandle())
+        return AttachResult(snapshot: snapshot, handle: handle)
     }
 
     func pushClosed(activeID: String, reason: String) {
@@ -2565,6 +2847,22 @@ private final class RebirthRig {
     static func evidence(name: String = "bot-alpha", root: JSONValue = root) -> RebirthEvidence {
         RebirthEvidence(fleetRows: [.object(["name": .string(name), "status": .string("active"), "sessionId": root["sessionId"]!])],
             daemonRows: [edit(root, "sessionName", .string(name))])
+    }
+
+    static func twoRoots(alpha: JSONValue = root) throws -> RosterSnapshot {
+        let beta = edit(edit(edit(edit(root, "sessionId", .string("fixture-beta")),
+            "activeSessionId", .string("live-beta")), "sessionFile", .string("/tmp/fake-beta.jsonl")),
+            "workerInstanceId", .string("fake-instance-beta"))
+        let a = snapshot(root: alpha)
+        let b = snapshot(name: "bot-beta", root: beta)
+        let ap = try #require(a.rebirthEvidence)
+        let bp = try #require(b.rebirthEvidence)
+        var roster = RosterSnapshot(bots: a.bots + b.bots, rawSessions: a.rawSessions + b.rawSessions,
+                                    renames: [], fetchedAt: .now)
+        roster.rebirthEvidence = RebirthEvidence(fleetRows: ap.fleetRows + bp.fleetRows,
+                                                 daemonRows: ap.daemonRows + bp.daemonRows)
+        roster.rebirthListStartedAt = .now
+        return roster
     }
 
     static func snapshot(kind: SidebarListKind = .bots, name: String = "bot-alpha", root: JSONValue = root,

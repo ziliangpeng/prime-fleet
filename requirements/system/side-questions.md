@@ -86,6 +86,18 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   settled run cannot recreate guard work from stale dedicated running frames, but those frames
   still reach the ordinary side thread. A late dedicated terminal still settles the same run's
   unbound main-stream evidence, even after list proof already retired its local marker.
+- When sidebar navigation leaves a committed root with outstanding side-question evidence,
+  the app keeps that subscription only to witness terminal events for those recorded runs or
+  local starts. Returning to the row still uses a fresh full attachment. The held listener
+  accepts only `complete`, `cancelled`, or `error` for the same live ID and a nonempty recorded
+  run ID, with no conflicting durable ID. It settles only the captured local run or attached
+  evidence still owned by that subscription: a newer subscription's observation of the same
+  run takes precedence. The listener does not discover runs, project conversation or side-thread
+  content, or authorize a send. A terminal may remove a veto; normal send guards still apply.
+  The app detaches the held listener when it no longer covers unresolved evidence, on route or
+  socket loss, or when the app stops. Dropping the listener, an unqualified close on it, and an
+  idle roster or empty snapshot never establish settlement. A terminal lost on all eligible
+  streams cannot be recovered by reattaching.
 - The dedicated attachment filters incoming updates by `activeSessionId` and nested `event.id`.
   It ignores attach snapshots and ordinary transcript events, but handles `session_closed` and
   `session_detached` on that socket independently of the main attachment.
