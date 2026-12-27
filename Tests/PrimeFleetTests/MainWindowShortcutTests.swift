@@ -1,4 +1,5 @@
 import AppKit
+import FleetCore
 import Testing
 @testable import PrimeFleet
 
@@ -41,6 +42,52 @@ import Testing
         #expect(gate.isAppDialogBlocking)
         recoveryAlert.dismiss()
         #expect(!gate.isAppDialogBlocking)
+    }
+
+    enum Confirmation: CaseIterable {
+        case rebirth, retire, modelSwitch
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: Confirmation.allCases) @MainActor
+    func pendingConfirmationBlocksShortcutsUntilCancelled(_ confirmation: Confirmation) async throws {
+        let fixture = try await RebirthDialogTests.makeDialogFixture()
+        defer { fixture.close() }
+        let viewModel = fixture.viewModel
+        let dialog = RebirthDialog()
+        let gate = MainWindowShortcutGate(
+            viewModel: viewModel, newSessionFlow: NewSessionFlow(),
+            rebirthDialog: dialog, stateRecoveryAlert: StateRecoveryAlert()
+        )
+        #expect(!gate.isAppDialogBlocking)
+
+        switch confirmation {
+        case .rebirth:
+            dialog.present(for: viewModel)
+            try #require(dialog.isPresented)
+            #expect(gate.isAppDialogBlocking)
+            dialog.isPresented = false
+            #expect(gate.isAppDialogBlocking) // The native dismissal is not yet complete.
+            dialog.dismiss(on: viewModel)
+        case .retire:
+            let selected = try #require(viewModel.selectedEntry)
+            viewModel.requestRetireBot(selected.key)
+            try #require(viewModel.pendingRetireBot != nil)
+            #expect(gate.isAppDialogBlocking)
+            viewModel.cancelRetireBot()
+        case .modelSwitch:
+            await viewModel.loadContextStats()
+            let tokens = try #require(viewModel.contextStats?.contextTokens)
+            let modelWindow = 32_000
+            let model = AvailableModel(provider: "fake-provider", id: "fake-small-model",
+                                       name: "Fake Small Model", contextWindow: modelWindow)
+            try #require(tokens > modelWindow)
+            await viewModel.switchModel(to: model)
+            try #require(viewModel.pendingModelSwitch != nil)
+            #expect(gate.isAppDialogBlocking)
+            viewModel.cancelModelSwitch()
+        }
+        #expect(!gate.isAppDialogBlocking)
+        #expect(fixture.demo.server.recordedSends().isEmpty)
     }
 
     @Test(arguments: Blocker.allCases) @MainActor

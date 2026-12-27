@@ -12,7 +12,7 @@ import Testing
 
     @Test(.timeLimit(.minutes(1)), arguments: Invalidation.allCases)
     func dismissesWhenTheStagedTokenIsInvalidatedWithoutChangingTheSelectedRow(_ invalidation: Invalidation) async throws {
-        let fixture = try await makeDialogFixture()
+        let fixture = try await Self.makeDialogFixture()
         defer { fixture.close() }
         let (demo, viewModel) = (fixture.demo, fixture.viewModel)
         let before = try #require(viewModel.selectedEntry)
@@ -61,7 +61,7 @@ import Testing
 
     @Test(.serialized, .timeLimit(.minutes(1)), arguments: CancelKey.allCases)
     func sheetKeysCancelWithoutSending(_ key: CancelKey) async throws {
-        let fixture = try await makeDialogFixture()
+        let fixture = try await Self.makeDialogFixture()
         defer { fixture.close() }
         let viewModel = fixture.viewModel
         let dialog = RebirthDialog()
@@ -126,7 +126,7 @@ import Testing
         #expect(fixture.demo.server.recordedSends().isEmpty)
     }
 
-    private struct DialogFixture {
+    struct DialogFixture {
         let root: URL
         let demo: DemoEnvironment
         let viewModel: FleetViewModel
@@ -138,7 +138,7 @@ import Testing
         }
     }
 
-    private func makeDialogFixture() async throws -> DialogFixture {
+    static func makeDialogFixture() async throws -> DialogFixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("pf-rebirth-dialog-\(UUID())")
         let demo = try DemoEnvironment(agentDirectory: root, stateURL: root.appendingPathComponent("state.json"),
                                        enablePeriodicDemoEvents: false, includeRebirthFixture: true)
