@@ -2296,13 +2296,15 @@ private actor RebirthAttacher: SessionAttacher {
     let releaseHeldAttach = RebirthLatch()
 
     func holdNextAttach() async {
-        holdsNextAttach = true
         // Each hold dance needs fresh latches (#331): the previous dance
         // left them open, and a sticky-open `releaseHeldAttach` would not
         // hold the next attach — it would race the cursor setup and could
-        // commit a stale snapshot cursor.
+        // commit a stale snapshot cursor. The flag arms only after the
+        // resets so an attach arriving mid-reset cannot have its arrival
+        // signal erased.
         await heldAttachArrived.reset()
         await releaseHeldAttach.reset()
+        holdsNextAttach = true
     }
     private var preloadedWireSnapshot: AttachResult?
     private let initiallyBusy: Bool

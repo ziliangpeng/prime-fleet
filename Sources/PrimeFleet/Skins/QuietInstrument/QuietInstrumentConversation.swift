@@ -624,14 +624,15 @@ struct QuietInstrumentTranscriptView: View {
                 }
                 .onChange(of: transcriptEpoch) { _, _ in
                     // A bumped epoch rebuilds every row's identity: the
-                    // positional disclosure state and native trace focus die
-                    // with the rows instead of moving to another row
-                    // (issue #331).
+                    // positional disclosure state, native trace focus, and
+                    // bot-link focus die with the rows instead of moving to
+                    // another row (issues #331, #302).
                     traceDisclosure.reset()
                     if focusState == nil {
                         focusedTraceControl = nil
                     }
                     focusState?.clearActivityTraceFocus()
+                    focusState?.clearBotLinkFocus()
                     syncTraceFocusState()
                 }
                 .onChange(of: replacementRevision) { _, _ in
@@ -684,7 +685,13 @@ struct QuietInstrumentTranscriptView: View {
                     // message without fighting bottom-follow or expanding
                     // the transcript's render window (issue #302).
                     if let link {
-                        scrollToKeyboardControl(link.messageID, proxy: proxy)
+                        // The scroll target is the row's epoch-qualified id
+                        // (issue #331), built by the same function as the
+                        // row identity itself (issue #401).
+                        scrollToKeyboardControl(
+                            TranscriptRow.rowID(epoch: transcriptEpoch, itemID: link.messageID),
+                            proxy: proxy
+                        )
                     }
                 }
                 .preference(key: VoiceClipActionFocusPreference.self, value: .init(undos: undoActions))
@@ -894,11 +901,16 @@ private struct QuietShowEarlierButton: View {
 /// Identifiable transcript row for the main stack (issue #331): identity is
 /// the epoch-qualified item id, so a bumped epoch rebuilds the row and its
 /// ephemeral state.
-private struct TranscriptRow: Identifiable {
+struct TranscriptRow: Identifiable {
     let epoch: UInt64
     let index: Int
     let item: ConversationItem
-    var id: String { "\(epoch)#\(item.id)" }
+
+    /// The row identity in one place (issues #331, #401): `ForEach` identity
+    /// and keyboard scroll targets both go through it, so they cannot drift
+    /// apart when the qualification changes.
+    static func rowID(epoch: UInt64, itemID: String) -> String { "\(epoch)#\(itemID)" }
+    var id: String { Self.rowID(epoch: epoch, itemID: item.id) }
 }
 
 /// One transcript row (issue #149): the gutter time on a fixed 64 pt column,

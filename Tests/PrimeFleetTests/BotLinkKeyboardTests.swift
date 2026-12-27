@@ -442,4 +442,20 @@ private func linkID(_ name: String, messageID: String = "fake-message") -> BotLi
         #expect(focus.focusedBotLink == nil)
         #expect(focus.appFocus == nil)
     }
+
+    @Test func keyboardScrollTargetSharesTheRowIdentity() {
+        // Issue #401 scrolls to the focused link's row; issue #331 qualifies
+        // row identity with the transcript epoch. Both the ForEach identity
+        // and the scroll target go through `TranscriptRow.rowID`, so this
+        // pins them to each other: the scroll must land on the row the list
+        // actually built, never the bare message id.
+        let message = AssistantMessageItem(id: "fake-message", text: "Hi", isFinal: true)
+        let row = TranscriptRow(epoch: 7, index: 3, item: .assistant(message))
+        let link = linkID("bot-alpha", messageID: message.id)
+
+        #expect(row.id == TranscriptRow.rowID(epoch: 7, itemID: message.id))
+        #expect(TranscriptRow.rowID(epoch: 7, itemID: link.messageID) == row.id)
+        // The qualification is real: another epoch is another row.
+        #expect(TranscriptRow.rowID(epoch: 8, itemID: link.messageID) != row.id)
+    }
 }
