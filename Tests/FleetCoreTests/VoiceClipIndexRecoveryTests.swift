@@ -298,6 +298,33 @@ func corruptIndexIsBackedUpAndAFreshIndexKeepsSavingRecordings(name: String, byt
     #expect(store.clips(forKey: "bot-alpha").map(\.id) == [clip.id])
 }
 
+@Test func junkTimestampTakesTheCorruptIndexBackupPath() throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let indexURL = dir.appendingPathComponent("index.json")
+    // Valid JSON, but a timestamp no ISO 8601 form parses (issue #446's
+    // custom decoding): the whole index rejects like any other invalid
+    // shape and takes the corrupt-index backup path.
+    let junk = Data(#"""
+    {"version":1,"clips":[
+      {"id":"fake-clip","targetKey":"bot-alpha",
+       "timestamp":"junk","duration":1,"waveform":[0.5]}
+    ]}
+    """#.utf8)
+    try junk.write(to: indexURL, options: .atomic)
+
+    let reports = CorruptIndexReports()
+    let store = VoiceClipStore(clipsDirectory: dir) { reports.record($0) }
+    #expect(store.clips(forKey: "bot-alpha").isEmpty)
+
+    // The exact corrupt bytes are backed up beside the index and reported;
+    // the unreadable file itself is left in place.
+    let backup = corruptBackupURL(dir: dir, bytes: junk)
+    #expect(try Data(contentsOf: backup) == junk)
+    #expect(try Data(contentsOf: indexURL) == junk)
+    #expect(reports.all == [.backedUp(backup)])
+}
+
 @Test func mutatingClipOperationsFailOnACorruptIndexWithoutTouchingIt() throws {
     let dir = makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }

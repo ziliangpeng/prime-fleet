@@ -1254,7 +1254,7 @@ private func makeMultiClipFixture(
     clip1Gate.release()
     await f1.vm.awaitPendingVoiceTranscriptions()
 
-    // Reload from whole-second ISO 8601 `index.json` into a fresh ViewModel.
+    // Reload from the millisecond-fractional `index.json` (issue #446) into a fresh ViewModel.
     let sender2 = GatedVoiceSender()
     let f2 = await makeMultiClipFixture(dir: dir, clock: clock, sender: sender2)
     defer { f2.vm.stop() }

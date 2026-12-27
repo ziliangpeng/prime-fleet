@@ -61,11 +61,15 @@ and `--rollback` restores the previous bundle only. The full contract — record
 status semantics, rollback scope — is owned by
 [Deployment](requirements/system/platform/deployment.md).
 
-Rolling back to a build that predates Discard in the unsent voice-clips bar is the one risky
-direction: if the `index.json` in the [configured voice clips
-directory](requirements/system/voice.md#configuration-and-storage) contains a `discarded` clip, a
-build without Discard cannot read the entire index — all saved clips are hidden and saving new
-recordings fails. `--rollback` relaunches the app, so quit the app before restoring an index copy
+Rolling back is the risky direction, in two ways. A build that predates Discard in the unsent
+voice-clips bar cannot read an `index.json` that contains a `discarded` clip, and after this
+build has rewritten `index.json`, an older build's decoder may reject it the same way: all
+saved clips are hidden. Builds with corrupt-index recovery still save new recordings after a
+successful backup; sufficiently old builds without it fail to save until the index is repaired.
+The timestamp format and, for a fractional-timestamp rejection, the choice of repair source
+are owned by [Voice](requirements/system/voice.md#5-edge-cases-and-invariants); the common
+repair steps below apply as usual. `--rollback` relaunches the
+app, so quit the app before restoring an index copy
 manually. Then save a separate copy of the current `index.json` first (the `index.json.deploy-backup`
 that every deploy writes is a snapshot from before that deploy, not the current index; without your
 own copy, clip metadata saved since the deploy would be overwritten with no copy kept), and only
@@ -79,14 +83,18 @@ clips directory](requirements/system/voice.md#configuration-and-storage) as
 `index.json.corrupt-<digest>`, and saving a new recording starts a fresh
 index. When saved clips disappear and such a backup has appeared, the index
 could not be read, not necessarily that it was damaged. To attempt a repair: quit the app, copy
-the current `index.json` aside, repair a *copy* of the matching
-`index.json.corrupt-<digest>` file (editing it in place breaks the digest
-check), and put the repaired copy at `index.json`, leaving the WAV files in
-place. Clips recorded after the recovery are absent from the restored index
+the current `index.json` aside, repair a *copy* of whichever file still holds the unreadable
+entries — the live `index.json` while the rejected bytes are still in place, or the matching
+`index.json.corrupt-<digest>` once a new recording has replaced it (editing a corrupt backup in
+place breaks the digest check) — and put the repaired copy at `index.json`, leaving the WAV
+files in place. Alternatively, restore a copy of an available pre-deploy snapshot
+(`index.json.deploy-backup`, a snapshot from before that deploy; copy it aside before each
+deploy) when repair is not possible or preferred. Clips
+recorded after the recovery are absent from the restored index
 unless merged by hand. Check what was already sent before sending any clips
-that reappear as unsent. An empty or badly truncated backup cannot be
-repaired; the practical fallback is the `index.json.deploy-backup` from the
-last deploy (copy it aside before each deploy). The rule itself is owned by
+that reappear as unsent. An empty or badly truncated source cannot be
+repaired; restore a copy of the pre-deploy snapshot instead. The app's corrupt-index recovery
+behavior is owned by
 [Voice](requirements/system/voice.md#5-edge-cases-and-invariants).
 
 ## Optional app metrics

@@ -142,7 +142,8 @@ public struct DaemonSessionInfo: Equatable, Sendable {
 }
 
 /// ISO-8601 timestamps as the daemon writes them, with or without
-/// fractional seconds. Shared with `StateStore` (state.json dates).
+/// fractional seconds. Shared with `StateStore` (state.json dates) and
+/// `VoiceClipStore` (voice-clips/index.json timestamps, issue #446).
 enum RosterDates {
     /// Issue #71: a fresh formatter pair was created per timestamp — two ICU
     /// formatters per roster row per refresh — which showed up as constant
@@ -157,6 +158,14 @@ enum RosterDates {
             if let date = formatters.fractional.date(from: string) { return date }
             return formatters.plain.date(from: string)
         }
+    }
+
+    /// Formats a date with millisecond-fractional ISO 8601 (issue #446):
+    /// the exact inverse of `parse`'s fractional form, so a timestamp that
+    /// round-trips keeps its milliseconds. Takes the lock itself and is
+    /// never called from inside `parse`'s lock.
+    static func format(_ date: Date) -> String {
+        lock.withLock { formatters.fractional.string(from: date) }
     }
 }
 
