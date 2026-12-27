@@ -682,7 +682,7 @@ public final class FleetViewModel {
         let generation: UInt64
         let handle: any AttachedSessionHandle
         let coalescer: DaemonFrameCoalescer
-        let sideQuestionRoute: LocalWorkIdentity?
+        var sideQuestionRoute: LocalWorkIdentity?
     }
     private struct RetainedSideQuestionAttachment {
         let attachment: RootAttachment
@@ -2703,28 +2703,44 @@ public final class FleetViewModel {
 
     private func observeAttachedSideQuestion(_ frame: DaemonEventFrame, attachment: RootAttachment) {
         guard tracksSideQuestionWork, let route = attachment.sideQuestionRoute,
-              let event = Self.attachedSideQuestionEvent(frame, route: route) else { return }
-        // The broadcast is instance-unbound even on a subscriber attached
-        // before a transparent same-live-ID worker replacement.
-        let key = AttachedSideQuestionKey(identity: route, runID: event.id)
+              let (event, evidence) = Self.attachedSideQuestionEvent(frame, route: route) else { return }
         if event.status == .running {
-            if attachedSideQuestionRuns[key] == nil { noteContinueWork(route) }
-            attachedSideQuestionRuns[key] = AttachedSideQuestionObservation(
-                worker: ObservedWorker(route, instanceID: nil), generation: attachment.generation
-            )
-            pruneRetainedSideQuestionAttachments()
+            observeRunningSideQuestion(event.id, identity: evidence, generation: attachment.generation)
         } else {
-            settleSideQuestionWork(runID: event.id, identity: route)
+            settleSideQuestionWork(runID: event.id, identity: evidence)
         }
     }
 
+    private func observeRunningSideQuestion(_ runID: String, identity: LocalWorkIdentity, generation: UInt64) {
+        let compatible = attachedSideQuestionRuns.keys.filter {
+            $0.runID == runID && Self.sameSideQuestionRoute($0.identity, identity)
+        }
+        let stores = Set(compatible.compactMap(\.identity.durableID))
+        // Preserve a known store on an unidentified echo, but do not join
+        // observations from two conflicting known stores via an unknown ID.
+        let store = identity.durableID ?? (stores.count == 1 ? stores.first : nil)
+        let route = LocalWorkIdentity(durableID: store, liveID: identity.liveID)
+        let key = AttachedSideQuestionKey(identity: route, runID: runID)
+        let predecessors = stores.count > 1 ? compatible.filter { $0 == key } : compatible
+        if predecessors.isEmpty { noteContinueWork(route) }
+        for predecessor in predecessors { attachedSideQuestionRuns.removeValue(forKey: predecessor) }
+        // The broadcast remains instance-unbound even across a transparent
+        // same-live-ID replacement. Only observation ownership transfers.
+        attachedSideQuestionRuns[key] = AttachedSideQuestionObservation(
+            worker: ObservedWorker(route, instanceID: nil), generation: generation
+        )
+        pruneRetainedSideQuestionAttachments()
+    }
+
     private static func attachedSideQuestionEvent(_ frame: DaemonEventFrame, route: LocalWorkIdentity)
-        -> SideQuestionTurn? {
+        -> (SideQuestionTurn, LocalWorkIdentity)? {
         let frameRoute = LocalWorkIdentity(durableID: frame.value["sessionId"]?.stringValue,
                                            liveID: frame.activeSessionId)
         guard sameSideQuestionRoute(frameRoute, route), let event = frame.sideQuestionTurn,
               !event.id.isEmpty else { return nil }
-        return event
+        // Preserve explicit frame evidence when the listener did not know the
+        // store. Settlement then checks this union against each recorded route.
+        return (event, LocalWorkIdentity(durableID: route.durableID ?? frameRoute.durableID, liveID: route.liveID))
     }
 
     private func handleRetainedSideQuestionEvent(
@@ -2744,9 +2760,9 @@ public final class FleetViewModel {
             closeRetainedSideQuestionAttachment(generation)
             return
         }
-        guard let event = Self.attachedSideQuestionEvent(frame, route: retained.route),
+        guard let (event, evidence) = Self.attachedSideQuestionEvent(frame, route: retained.route),
               event.status != .running else { return }
-        settleSideQuestionWork(runID: event.id, identity: retained.route, retained: retained)
+        settleSideQuestionWork(runID: event.id, identity: evidence, retained: retained)
     }
 
     // A run's terminal settles all stamps of the same route; process stamps
@@ -6238,8 +6254,7 @@ public final class FleetViewModel {
                         eventCoalescer.enqueue(frame)
                     },
                     onDisconnect: { [weak self] in
-                        eventCoalescer.noteDisconnect()
-                        Task { @MainActor [weak self] in
+                        eventCoalescer.noteDisconnect { [weak self] in
                             self?.handleUnexpectedDisconnect(generation: generation, target: target)
                         }
                     }
@@ -6447,6 +6462,7 @@ public final class FleetViewModel {
         }
         guard attachGeneration == generation, currentTarget == target else { return }
         if Self.rootAttachmentTopologyChanged(frame, liveID: target.activeSessionId) {
+            rootAttachment?.sideQuestionRoute = nil
             resetContinueAttachment()
             if rebirthEnabled {
                 // The replacement notice cannot establish a new attachment.
@@ -7074,8 +7090,7 @@ public final class FleetViewModel {
                     eventCoalescer.enqueue(frame)
                 },
                 onDisconnect: { [weak self] in
-                    eventCoalescer.noteDisconnect()
-                    Task { @MainActor [weak self] in
+                    eventCoalescer.noteDisconnect { [weak self] in
                         self?.handleUnexpectedDisconnect(generation: generation, target: target)
                     }
                 }

@@ -32,11 +32,13 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
     private var flushScheduled = false
     private var isFlushing = false
     private var disconnectNoted = false
+    private var pendingDisconnect: (@MainActor @Sendable () -> Void)?
     private var strictCollapse: (@Sendable (DaemonEventFrame, DaemonEventFrame) -> Bool)?
     private var flushCount = 0
     private var deliveredFrameCount = 0
     private let deliver: @MainActor @Sendable (DaemonEventFrame, ContinuousClock.Instant, Int) -> Void
     private let collapsible: @Sendable (DaemonEventFrame, DaemonEventFrame) -> Bool
+    @MainActor var flushBudget = flushTimeBudget
 
     convenience init(
         deliver: @escaping @MainActor @Sendable (DaemonEventFrame) -> Void,
@@ -58,9 +60,18 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
         lock.withLock { strictCollapse = rule }
     }
 
-    // Record a callback before its MainActor disconnect handler is queued.
-    func noteDisconnect() {
-        lock.withLock { disconnectNoted = true }
+    /// Fence write handoff at receipt, but do not revoke the attachment until
+    /// all frames received before EOF have reached the main actor.
+    func noteDisconnect(_ afterDraining: @escaping @MainActor @Sendable () -> Void) {
+        let scheduleFlush = lock.withLock {
+            guard !disconnectNoted else { return false }
+            disconnectNoted = true
+            pendingDisconnect = afterDraining
+            if flushScheduled || isFlushing { return false }
+            flushScheduled = true
+            return true
+        }
+        if scheduleFlush { scheduleDrain() }
     }
 
     /// One synchronous, nonblocking write handoff may run while delivered
@@ -88,6 +99,7 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
     /// buffered one, it replaces it (order kept, older equivalent dropped).
     func enqueue(_ frame: DaemonEventFrame) {
         let scheduleFlush = lock.withLock {
+            guard !disconnectNoted else { return false }
             if let last = bufferedFrames.indices.last,
                (strictCollapse ?? collapsible)(bufferedFrames[last].frame, frame) {
                 var newest = frame
@@ -102,7 +114,10 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
             flushScheduled = true
             return true
         }
-        guard scheduleFlush else { return }
+        if scheduleFlush { scheduleDrain() }
+    }
+
+    private func scheduleDrain() {
         Task { @MainActor [weak self] in
             self?.runFlush()
         }
@@ -119,24 +134,23 @@ final class DaemonFrameCoalescer: @unchecked Sendable {
             // (picked up below while the budget lasted) or arrived after the
             // buffer ran dry; in the latter case schedule one more flush so
             // nothing ever sits in the buffer without a pending flush.
-            let scheduleAgain = lock.withLock {
+            let (scheduleAgain, disconnect) = lock.withLock { () -> (Bool, (@MainActor @Sendable () -> Void)?) in
                 isFlushing = false
-                if !bufferedFrames.isEmpty && !flushScheduled {
+                if !bufferedFrames.isEmpty {
                     flushScheduled = true
-                    return true
+                    return (true, nil)
                 }
-                return false
+                let disconnect = pendingDisconnect
+                pendingDisconnect = nil
+                return (false, disconnect)
             }
-            if scheduleAgain {
-                Task { @MainActor [weak self] in
-                    self?.runFlush()
-                }
-            }
+            if scheduleAgain { scheduleDrain() }
+            disconnect?()
         }
 
         lock.withLock { flushCount += 1 }
         let deadline = DispatchTime.now().uptimeNanoseconds
-            + UInt64(Self.flushTimeBudget * 1_000_000_000)
+            + UInt64(flushBudget * 1_000_000_000)
         while true {
             let frame: BufferedFrame? = lock.withLock {
                 guard !bufferedFrames.isEmpty else { return nil }
