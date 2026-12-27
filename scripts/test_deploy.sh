@@ -7,16 +7,27 @@
 # ad-hoc codesigned (codesign -d -r- then yields a cdhash-anchored
 # designated requirement, so the both-ad-hoc DR path is exercised).
 #
-# Not covered here (needs a real machine, documented in the plan): the real
-# polite quit and relaunch through AppleScript/LaunchServices, a real
-# identity-signed DR mismatch, and the full build + unit-test gate.
+# Not covered here (needs a real machine, documented in the plan): a real
+# AppleScript quit of the real app, a real relaunch through LaunchServices,
+# and the full build + unit-test gate. The quit path runs through the
+# PRIMEFLEET_DEPLOY_QUIT override (a fake-quit stand-in that kills the
+# stand-in processes on demand), except one test (5d) that exercises the
+# default path's wait-for-natural-exit fallback with a short-lived stand-in.
+# A real identity-signed DR mismatch is approximated by re-signing the
+# installed fixture with a custom designated requirement.
 set -euo pipefail
 cd -P "$(dirname "$0")/.."
 
 DEPLOY="$PWD/scripts/deploy.sh"
-BASE="$PWD/.build/deploy-tests"
-rm -rf "$BASE"
-mkdir -p "$BASE"
+# Each run gets its own base directory. A shared, wiped base let two
+# concurrent suite runs in one worktree corrupt each other (fixtures and
+# plists deleted mid-run, stamps reading empty, cascading failures); with a
+# per-run base the cleanup trap touches only this run's files and processes.
+# Stale bases from crashed runs older than a day are swept at startup.
+TESTROOT="$PWD/.build/deploy-tests"
+mkdir -p "$TESTROOT"
+find "$TESTROOT" -maxdepth 1 -name 'run.*' -mtime +1 -exec rm -rf {} + 2>/dev/null || true
+BASE="$(mktemp -d "$TESTROOT/run.XXXXXX")"
 SANDBOX="$(mktemp -d "$BASE/sandbox.XXXXXX")"
 cleanup() {
     pkill -f "$SANDBOX" >/dev/null 2>&1 || true
@@ -27,7 +38,26 @@ trap cleanup EXIT
 PASS=0
 FAIL=0
 pass() { PASS=$((PASS + 1)); echo "  ok   $1"; }
-fail() { FAIL=$((FAIL + 1)); echo "  FAIL $1${2:+ — $2}"; }
+fail() {
+    FAIL=$((FAIL + 1))
+    echo "  FAIL $1${2:+ — $2}"
+    # Enough state to explain a future flake from the log alone: the tail of
+    # the last deploy's captured output, plus what the sandbox looks like
+    # now (installed/backup stamps, anything still running at the exe path).
+    if [[ -n "${OUT:-}" ]]; then
+        echo "    | last deploy output (tail):"
+        printf '%s\n' "$OUT" | tail -n 12 | sed 's/^/    |   /'
+    fi
+    if [[ -n "${D_DEST:-}" && -d "$D_DEST" ]]; then
+        local exe="$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+        echo "    | sandbox: installed=[$(installed_commit "$D_DEST/PrimeFleet.app")] backup=[$(installed_commit "$D_DEST/PrimeFleet.app.bak")]"
+        if pgrep -f "$exe" >/dev/null 2>&1; then
+            echo "    | sandbox: process at $exe: pid(s) $(pgrep -f "$exe" | tr '\n' ' ')"
+        else
+            echo "    | sandbox: no process at $exe"
+        fi
+    fi
+}
 assert_eq() { # name expected actual
     if [[ "$2" == "$3" ]]; then pass "$1"; else fail "$1" "expected [$2], got [$3]"; fi
 }
@@ -42,10 +72,30 @@ assert_missing() { if [[ ! -e "$2" ]]; then pass "$1"; else fail "$1" "unexpecte
 
 # --- fixtures ---------------------------------------------------------------
 
+# plutil has been seen to fail transiently under heavy machine load (one
+# flaky run read a bundle's stamp back as empty); retry so a fixture is
+# never silently built wrong or read wrong.
+plutil_retry() { # plutil args...
+    local i out
+    for i in 1 2 3 4 5; do
+        if out="$(/usr/bin/plutil "$@" 2>/dev/null)"; then
+            printf '%s\n' "$out"
+            return 0
+        fi
+        sleep 0.3
+    done
+    return 1
+}
+
 # A minimal ad-hoc-signed .app whose executable is `sleep $secs`.
 # Stamp keys are inserted before signing, like scripts/build.sh does.
+# Stand-ins are long-lived by default: a test must never depend on a
+# stand-in dying on its own (that races machine load); stand-ins are cleaned
+# up per-test (kill_installed) and by the harness trap. plutil and codesign
+# can fail transiently under heavy load, so both are retried, and the
+# fixture verifies its own stamp before any test can act on it.
 make_fake_app() { # dir commit [secs] [dirty]
-    local dir="$1" commit="$2" secs="${3:-30}" dirty="${4:-}"
+    local dir="$1" commit="$2" secs="${3:-300}" dirty="${4:-}"
     mkdir -p "$dir/Contents/MacOS" "$dir/Contents/Resources"
     cat > "$dir/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -58,12 +108,20 @@ make_fake_app() { # dir commit [secs] [dirty]
 EOF
     printf '#!/bin/bash\nsleep %s\n' "$secs" > "$dir/Contents/MacOS/PrimeFleet"
     chmod +x "$dir/Contents/MacOS/PrimeFleet"
-    /usr/bin/plutil -insert PrimeFleetBuildCommit -string "$commit" "$dir/Contents/Info.plist"
+    plutil_retry -insert PrimeFleetBuildCommit -string "$commit" "$dir/Contents/Info.plist"
     if [[ -n "$dirty" ]]; then
-        /usr/bin/plutil -insert PrimeFleetBuildDirty -bool "$dirty" "$dir/Contents/Info.plist"
+        plutil_retry -insert PrimeFleetBuildDirty -bool "$dirty" "$dir/Contents/Info.plist"
     fi
-    /usr/bin/plutil -insert PrimeFleetBuildDate -date "2026-01-02T03:04:05Z" "$dir/Contents/Info.plist"
-    codesign --force --sign - "$dir" >/dev/null 2>&1
+    plutil_retry -insert PrimeFleetBuildDate -date "2026-01-02T03:04:05Z" "$dir/Contents/Info.plist"
+    local i
+    for i in 1 2 3; do
+        codesign --force --sign - "$dir" >/dev/null 2>&1 && break
+        sleep 0.5
+    done
+    if [[ "$(plutil_retry -extract PrimeFleetBuildCommit raw -o - "$dir/Contents/Info.plist")" != "$commit" ]]; then
+        echo "fixture error: $dir has a wrong or unreadable build stamp" >&2
+        exit 3
+    fi
 }
 
 # An unsigned plist-only bundle (no recording/quit/launch machinery).
@@ -78,7 +136,7 @@ make_stamp_only_app() { # dir commit
 <key>CFBundleIdentifier</key><string>local.prime-fleet-test</string>
 </dict></plist>
 EOF
-    /usr/bin/plutil -insert PrimeFleetBuildCommit -string "$commit" "$dir/Contents/Info.plist"
+    plutil_retry -insert PrimeFleetBuildCommit -string "$commit" "$dir/Contents/Info.plist"
 }
 
 # A synthetic git checkout: A (Sources) -> B (docs only) -> C (Sources) on
@@ -114,12 +172,46 @@ EOF
 chmod +x "$SANDBOX/fake-open"
 rm -f "$SANDBOX/open.log"
 
+# A relaunch stand-in whose first call fails; later calls behave like
+# fake-open. Exercises the automatic rollback after a failed launch.
+cat > "$SANDBOX/fail-first-open" <<EOF
+#!/bin/bash
+if [[ ! -e "$SANDBOX/open-failed-once" ]]; then
+    touch "$SANDBOX/open-failed-once"
+    exit 1
+fi
+echo "\$1" >> "$SANDBOX/open.log"
+"\$1/Contents/MacOS/PrimeFleet" &
+exit 0
+EOF
+chmod +x "$SANDBOX/fail-first-open"
+
+# The quit stand-in for PRIMEFLEET_DEPLOY_QUIT: kills exactly the processes
+# whose command line runs the given executable path, then exits 0, so
+# deploy.sh's wait-for-exit poll sees them gone immediately — no AppleScript
+# latency, no race against a stand-in's natural death. The path is
+# regex-escaped and its first character bracketed so pkill can never match
+# this script's own command line (which carries the plain path as $1).
+cat > "$SANDBOX/fake-quit" <<'EOF'
+#!/bin/bash
+exe="$1"
+pat="$(printf '%s' "$exe" | sed -e 's/[][\.*^$(){}|+?]/\\&/g')"
+pat="[${pat:0:1}]${pat:1}"
+echo "$exe" >> "$(dirname "$0")/quit.log"
+pkill -f "$pat" 2>/dev/null
+exit 0
+EOF
+chmod +x "$SANDBOX/fake-quit"
+rm -f "$SANDBOX/quit.log"
+
 # Per-test env, applied through deploy.sh's documented overrides.
 D_DEST=""
 D_APP=""
 D_REPO="$SANDBOX/repo"
 D_STATE=""
 D_TMP="$SANDBOX/tmp"
+D_OPEN="$SANDBOX/fake-open"
+D_QUIT="$SANDBOX/fake-quit"
 OUT=""
 RC=0
 run_deploy() { # args...
@@ -131,7 +223,8 @@ run_deploy() { # args...
         PRIMEFLEET_DEPLOY_APP="$D_APP" \
         PRIMEFLEET_DEPLOY_REPO="$D_REPO" \
         PRIME_FLEET_STATE="$D_STATE" \
-        PRIMEFLEET_DEPLOY_OPEN="$SANDBOX/fake-open" \
+        PRIMEFLEET_DEPLOY_OPEN="$D_OPEN" \
+        PRIMEFLEET_DEPLOY_QUIT="$D_QUIT" \
         TMPDIR="$D_TMP" \
         bash "$DEPLOY" "$@" < /dev/null 2>&1)"
     RC=$?
@@ -139,7 +232,67 @@ run_deploy() { # args...
 }
 
 installed_commit() {
-    /usr/bin/plutil -extract PrimeFleetBuildCommit raw -o - "$1/Contents/Info.plist" 2>/dev/null || true
+    plutil_retry -extract PrimeFleetBuildCommit raw -o - "$1/Contents/Info.plist" || true
+}
+
+# Log reads that explain themselves when the log is missing (one flaky run
+# hit an assert over a missing open.log with no way to tell why from the log).
+open_log() {
+    if [[ -f "$SANDBOX/open.log" ]]; then
+        cat "$SANDBOX/open.log"
+    else
+        echo "(no open.log yet)"
+    fi
+}
+quit_log() {
+    if [[ -f "$SANDBOX/quit.log" ]]; then
+        cat "$SANDBOX/quit.log"
+    else
+        echo "(no quit.log yet)"
+    fi
+}
+
+# Kill the stand-in processes whose command line runs exactly this
+# executable path (the same regex-escape + first-character-bracket trick as
+# fake-quit, so the pkill never matches this harness's own command lines).
+kill_exe() { # exe-path
+    local pat
+    pat="$(printf '%s' "$1" | sed -e 's/[][\.*^$(){}|+?]/\\&/g')"
+    pat="[${pat:0:1}]${pat:1}"
+    pkill -f "$pat" 2>/dev/null || true
+}
+kill_installed() { # per-test cleanup of stand-ins at the current install path
+    [[ -n "${D_DEST:-}" ]] || return 0
+    [[ -d "$D_DEST/PrimeFleet.app" ]] || return 0
+    kill_exe "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+}
+
+# A process is running at exactly this executable path (same whole-word
+# command-line check deploy.sh uses), for restart assertions.
+proc_at() { # name exe — the process may still be spawning under load, so poll
+    local tries pid cmdline token found=0
+    for tries in $(seq 1 20); do
+        found=0
+        for pid in $(pgrep -f "$2" 2>/dev/null || true); do
+            cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+            for token in $cmdline; do
+                if [[ "$token" == "$2" ]]; then found=1; break 2; fi
+            done
+        done
+        if [[ "$found" == 1 ]]; then break; fi
+        sleep 0.5
+    done
+    if [[ "$found" == 1 ]]; then pass "$1"; else fail "$1" "no process at $2"; fi
+}
+proc_absent() { # name exe
+    local pid cmdline token found=0
+    for pid in $(pgrep -f "$2" 2>/dev/null || true); do
+        cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+        for token in $cmdline; do
+            if [[ "$token" == "$2" ]]; then found=1; break 2; fi
+        done
+    done
+    if [[ "$found" == 0 ]]; then pass "$1"; else fail "$1" "unexpected process at $2"; fi
 }
 
 # --- group 0: argument handling ---------------------------------------------
@@ -237,7 +390,8 @@ assert_exists "fresh install: state backup" "$D_STATE.deploy-backup"
 assert_exists "fresh install: index backup" "$SANDBOX/g2/clips/index.json.deploy-backup"
 assert_contains "fresh install: skipped DR check" "$OUT" "first deploy"
 assert_contains "fresh install: recording check skipped" "$OUT" "recording check skipped"
-assert_contains "fresh install: relaunched" "$(cat "$SANDBOX/open.log")" "$D_DEST/PrimeFleet.app"
+assert_contains "fresh install: relaunched" "$(open_log)" "$D_DEST/PrimeFleet.app"
+kill_installed
 
 # no state file at all: deploys with a note, no state backup
 D_DEST="$SANDBOX/g2b/apps"; mkdir -p "$D_DEST"
@@ -249,6 +403,7 @@ run_deploy --yes
 assert_eq "no state: exit 0" 0 "$RC"
 assert_contains "no state: noted" "$OUT" "no state file"
 assert_missing "no state: no backup file" "$D_STATE.deploy-backup"
+kill_installed
 
 # --- group 3: swap ------------------------------------------------------------
 
@@ -275,6 +430,7 @@ fi
 assert_exists "swap: state backup" "$D_STATE.deploy-backup"
 assert_exists "swap: index backup" "$SANDBOX/g3/clips/index.json.deploy-backup"
 assert_contains "swap: both-ad-hoc DR warning" "$OUT" "ad-hoc"
+kill_installed
 
 # --- group 4: failed swap moves back -------------------------------------------
 
@@ -342,10 +498,12 @@ assert_missing "recording active: no state backup" "$D_STATE.deploy-backup"
 disown "$DUMMY" 2>/dev/null || true
 kill "$DUMMY" 2>/dev/null || true
 
-# 5b: same running process, no open voice file: proceeds (the quit poll waits
-# for the stand-in to exit on its own).
+# 5b: same running process, no open voice file: proceeds. The quit goes
+# through the fake-quit override, so the running stand-in dies on demand and
+# the quit poll is deterministic (no AppleScript latency, no natural-death
+# race).
 D_DEST="$SANDBOX/g5b/apps"; mkdir -p "$D_DEST"
-make_fake_app "$D_DEST/PrimeFleet.app" "$A" 2
+make_fake_app "$D_DEST/PrimeFleet.app" "$A"
 D_APP="$SANDBOX/g5b/new/PrimeFleet.app"
 make_fake_app "$D_APP" "$C"
 D_STATE="$SANDBOX/g5b/state/state.json"
@@ -357,6 +515,10 @@ run_deploy --yes
 assert_eq "no open voice file: exit 0" 0 "$RC"
 assert_contains "no open voice file: recording check passed" "$OUT" "No active voice recording"
 assert_eq "no open voice file: new stamp installed" "$C" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_contains "no open voice file: quit override used" "$(quit_log)" \
+    "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
 
 # 5c: app not running, but a stale float wav sits in TMPDIR: logged, proceeds.
 D_DEST="$SANDBOX/g5c/apps"; mkdir -p "$D_DEST"
@@ -370,6 +532,37 @@ run_deploy --yes
 assert_eq "stale marker: exit 0" 0 "$RC"
 assert_contains "stale marker: logged as leftover" "$OUT" "leftover"
 assert_contains "stale marker: continuing" "$OUT" "continuing"
+kill_installed
+
+# 5d: the ONE test of the default quit path's fallback — no quit override,
+# so deploy.sh tries AppleScript, the fake app does not answer it, and the
+# deploy must wait for the stand-in to exit on its own inside the 30 s
+# window, then proceed. The stand-in is short-lived (8 s) so the window
+# holds even under heavy machine load.
+D_DEST="$SANDBOX/g5d/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A" 8
+D_APP="$SANDBOX/g5d/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g5d/state/state.json"
+D_TMP="$SANDBOX/g5d/tmp"
+D_QUIT=""
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+SECONDS=0
+run_deploy --yes
+FALLBACK_ELAPSED=$SECONDS
+D_QUIT="$SANDBOX/fake-quit"
+assert_eq "quit fallback: exit 0" 0 "$RC"
+assert_contains "quit fallback: quit acknowledged" "$OUT" "quit cleanly"
+assert_eq "quit fallback: new stamp installed" "$C" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+if (( FALLBACK_ELAPSED >= 6 )); then
+    pass "quit fallback: waited for the stand-in (${FALLBACK_ELAPSED}s)"
+else
+    fail "quit fallback: waited for the stand-in" "deploy finished in ${FALLBACK_ELAPSED}s"
+fi
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
 
 # --- group 6: draft confirmation -------------------------------------------------
 
@@ -408,9 +601,10 @@ assert_missing "rollback: backup consumed" "$D_DEST/PrimeFleet.app.bak"
 assert_missing "rollback: staging cleaned up" "$D_DEST/PrimeFleet.app.rollback-staging"
 assert_eq "rollback: state backup untouched" "STATE-BACKUP-SENTINEL" "$(cat "$D_STATE.deploy-backup")"
 assert_eq "rollback: index backup untouched" "INDEX-BACKUP-SENTINEL" "$(cat "$SANDBOX/g7/clips/index.json.deploy-backup")"
-assert_contains "rollback: live state untouched" "$(cat "$D_STATE")" '"voiceClipsDirectory"' 
+assert_contains "rollback: live state untouched" "$(cat "$D_STATE")" '"voiceClipsDirectory"'
 assert_contains "rollback: says backups left in place" "$OUT" "intentionally left in place"
-assert_contains "rollback: relaunched" "$(cat "$SANDBOX/open.log")" "$D_DEST/PrimeFleet.app"
+assert_contains "rollback: relaunched" "$(open_log)" "$D_DEST/PrimeFleet.app"
+kill_installed
 
 # missing .bak: exit 1, nothing changed
 D_DEST="$SANDBOX/g7b/apps"; mkdir -p "$D_DEST"
@@ -423,6 +617,121 @@ run_deploy --rollback --yes
 assert_eq "no backup: rollback fails" 1 "$RC"
 assert_contains "no backup: says nothing to roll back" "$OUT" "nothing to roll back"
 assert_eq "no backup: installed untouched" "$C" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+
+# --- group 8: abort and relaunch semantics ---------------------------------------
+
+echo "group 8: abort and relaunch semantics"
+
+# 8a: the installed bundle carries a custom (non-ad-hoc) designated
+# requirement while the new build is ad-hoc signed: the deploy aborts at the
+# DR comparison, which runs before the quit, so the machine is unchanged and
+# the running app is never asked to quit.
+D_DEST="$SANDBOX/g8/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A"
+codesign --force --sign - -r='designated => identifier "other"' \
+    "$D_DEST/PrimeFleet.app" >/dev/null 2>&1
+D_APP="$SANDBOX/g8/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g8/state/state.json"
+mkdir -p "$SANDBOX/g8/state"
+D_TMP="$SANDBOX/g8/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+run_deploy --yes
+assert_eq "DR mismatch: deploy fails" 1 "$RC"
+assert_contains "DR mismatch: refuses" "$OUT" "Refusing to deploy"
+assert_contains "DR mismatch: names the identity change" "$OUT" "code-signing identity changed"
+assert_eq "DR mismatch: old app untouched" "$A" "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_missing "DR mismatch: no bundle backup" "$D_DEST/PrimeFleet.app.bak"
+assert_missing "DR mismatch: no state backup" "$D_STATE.deploy-backup"
+proc_at "DR mismatch: app still running, no quit attempted" \
+    "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+disown "$DUMMY" 2>/dev/null || true
+kill "$DUMMY" 2>/dev/null || true
+
+# 8b: the app is running and quits, then the swap fails (the tampered new
+# bundle passes the DR read but fails post-copy verification): the previous
+# bundle is restored and the app is restarted from it.
+D_DEST="$SANDBOX/g8b/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A"
+D_APP="$SANDBOX/g8b/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+printf 'tampered' >> "$D_APP/Contents/MacOS/PrimeFleet"
+D_STATE="$SANDBOX/g8b/state/state.json"
+mkdir -p "$SANDBOX/g8b/state"
+D_TMP="$SANDBOX/g8b/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+run_deploy --yes
+assert_eq "post-quit swap failure: deploy fails" 1 "$RC"
+assert_contains "post-quit swap failure: says verification failed" "$OUT" "failed verification"
+assert_contains "post-quit swap failure: says restored" "$OUT" "previous bundle restored"
+assert_contains "post-quit swap failure: says restarted" "$OUT" "Restarted the app"
+assert_eq "post-quit swap failure: old app back in place" "$A" \
+    "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_missing "post-quit swap failure: backup consumed" "$D_DEST/PrimeFleet.app.bak"
+sleep 0.5
+proc_at "post-quit swap failure: old app running again" \
+    "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+disown "$DUMMY" 2>/dev/null || true
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8c: the relaunch of the swapped-in bundle fails (the open stand-in fails its
+# first call): automatic rollback restores the old bundle and relaunches it.
+D_DEST="$SANDBOX/g8c/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A"
+D_APP="$SANDBOX/g8c/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g8c/state/state.json"
+mkdir -p "$SANDBOX/g8c/state"
+D_TMP="$SANDBOX/g8c/tmp"
+"$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet" &
+DUMMY=$!
+sleep 0.5
+rm -f "$SANDBOX/open-failed-once"
+D_OPEN="$SANDBOX/fail-first-open"
+run_deploy --yes
+D_OPEN="$SANDBOX/fake-open"
+assert_eq "failed launch: deploy fails" 1 "$RC"
+assert_contains "failed launch: says rolling back" "$OUT" "rolling back automatically"
+assert_contains "failed launch: says relaunched" "$OUT" "rolled back to the previous bundle and relaunched"
+assert_eq "failed launch: old bundle back in place" "$A" \
+    "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_missing "failed launch: backup consumed" "$D_DEST/PrimeFleet.app.bak"
+proc_at "failed launch: old app running again" \
+    "$D_DEST/PrimeFleet.app/Contents/MacOS/PrimeFleet"
+disown "$DUMMY" 2>/dev/null || true
+kill "$DUMMY" 2>/dev/null || true
+kill_installed
+
+# 8d: the state backup cannot be written (read-only state directory): a loud
+# warning, never an abort; the swap happens and the deploy succeeds.
+D_DEST="$SANDBOX/g8d/apps"; mkdir -p "$D_DEST"
+make_fake_app "$D_DEST/PrimeFleet.app" "$A"
+D_APP="$SANDBOX/g8d/new/PrimeFleet.app"
+make_fake_app "$D_APP" "$C"
+D_STATE="$SANDBOX/g8d/state/state.json"
+mkdir -p "$SANDBOX/g8d/state" "$SANDBOX/g8d/clips"
+printf '{"voiceClipsDirectory": "%s"}' "$SANDBOX/g8d/clips" > "$D_STATE"
+printf '{"clips": []}' > "$SANDBOX/g8d/clips/index.json"
+chmod 555 "$SANDBOX/g8d/state"
+D_TMP="$SANDBOX/g8d/tmp"
+run_deploy --yes
+chmod 755 "$SANDBOX/g8d/state"
+assert_eq "unreadable state dir: deploy continues" 0 "$RC"
+assert_contains "unreadable state dir: warns about the state backup" "$OUT" \
+    "could not back up the state file"
+assert_missing "unreadable state dir: no state backup file" "$D_STATE.deploy-backup"
+assert_exists "unreadable state dir: index backup still made" \
+    "$SANDBOX/g8d/clips/index.json.deploy-backup"
+assert_eq "unreadable state dir: swap happened" "$C" \
+    "$(installed_commit "$D_DEST/PrimeFleet.app")"
+assert_contains "unreadable state dir: relaunched" "$(open_log)" \
+    "$D_DEST/PrimeFleet.app"
+kill_installed
 
 # --- summary ---------------------------------------------------------------------
 

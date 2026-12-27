@@ -10,10 +10,10 @@ Safe install, swap, status, and rollback of `PrimeFleet.app` on a machine, throu
 
 ## 1. Purpose and boundaries
 
-- Owns: the deploy sequence (build and test gate, stamp capture, recording check, draft-loss
-  confirmation, polite quit, designated-requirement comparison, backups, move-back swap, relaunch
-  verification, automatic rollback), `--status` provenance reporting, `--rollback` scope, backup
-  names and replacement policy, and the deploy environment overrides.
+- Owns: the deploy sequence (build and test gate, stamp capture, recording check,
+  designated-requirement comparison, draft-loss confirmation, polite quit, data backups, move-back
+  swap, relaunch verification, automatic rollback), `--status` provenance reporting, `--rollback`
+  scope, backup names and replacement policy, and the deploy environment overrides.
 - Does not own: building, stamping, and signing → [platform](../platform.md); the `state.json`
   schema → [persistence](../persistence.md); the clip index schema and its downgrade compatibility →
   [voice](../voice.md).
@@ -43,6 +43,7 @@ Unknown or combined mode arguments exit with usage and code 2.
 | `PRIMEFLEET_DEPLOY_REPO` | The script's own checkout | Git tree `--status` compares against |
 | `PRIMEFLEET_DEPLOY_SKIP_BUILD` | Unset | When nonempty, skip the build and unit-test gate (hermetic tests, or redeploying an already-built bundle) |
 | `PRIMEFLEET_DEPLOY_OPEN` | `open` | Command used to relaunch the installed app |
+| `PRIMEFLEET_DEPLOY_QUIT` | Unset | Command used to ask the running app to quit; it receives the app's executable path as its only argument. Unset means the built-in AppleScript sequence; either way the deploy waits up to 30 s for the app to exit and never kills it |
 | `TMPDIR` | System default | Where leftover in-progress voice captures are looked for |
 
 ### Backups
@@ -58,23 +59,27 @@ The clip directory is resolved the way the app resolves it: `voiceClipsDirectory
 
 ## 3. States and transitions
 
-Deploy runs these phases in order; every abort before the swap leaves the machine unchanged:
+Deploy runs these phases in order; every abort before the polite quit leaves the machine unchanged
+and the app running. A failure after the quit (a failed swap, a failed post-copy verification, or a
+failed relaunch) restores the previous bundle and restarts it when the app was running before the
+quit:
 
 | Phase | Aborts when |
 |---|---|
 | Build and test | `scripts/build.sh` or `scripts/test.sh` fails (whole phase skipped when `PRIMEFLEET_DEPLOY_SKIP_BUILD` is set) |
 | Stamp capture | The new bundle has no `PrimeFleetBuildCommit`, or the stamp is `local build` |
 | Recording check | The running app holds an open `primefleet-voice-*.wav` file |
+| Designated-requirement comparison | The signing identity changed (see below for the both-ad-hoc exception); the comparison only reads the two bundles |
 | Confirmation | No `--yes` and no interactive terminal, or the user declines |
-| Polite quit | The app does not exit within 30 s |
-| Designated-requirement comparison | The signing identity changed (see below for the both-ad-hoc exception) |
-| Data backups | Never aborts; a missing state file or clip index is skipped with a note |
-| Swap | The copy fails or the copied bundle fails verification → the previous bundle is moved back and the deploy exits nonzero |
+| Polite quit | The app does not exit within 30 s (the app is left running) |
+| Data backups | Never aborts: a missing state file or clip index is skipped with a note, a failed copy is a warning and the deploy continues |
+| Swap | The copy fails or the copied bundle fails verification → the previous bundle is moved back, the app is restarted when it was running, and the deploy exits nonzero |
 | Relaunch and verify | The app is not running or the installed stamp differs → automatic rollback: the previous bundle returns and is relaunched |
 
 Rollback runs: recording check → confirmation → polite quit → move the current bundle to a staging
-name → move `PrimeFleet.app.bak` into place (on failure the staged bundle returns) → relaunch and
-verify the backup's stamp. A missing backup exits nonzero before anything changes.
+name → move `PrimeFleet.app.bak` into place (on failure the staged bundle returns and the app is
+restarted when it was running) → relaunch and verify the backup's stamp. A missing backup exits
+nonzero before anything changes.
 
 ## 4. Interactions and contracts
 
@@ -94,11 +99,14 @@ verify the backup's stamp. A missing backup exits nonzero before anything change
   interactive `y/N`.
 - The app is asked to quit by bundle id (falling back to its name); it is never killed or signaled.
   A killed app leaks daemon `attachedClients`; a graceful quit runs the app's own termination path.
-- Quit waits up to 30 s for the exact executable path to exit; a timeout aborts the deploy.
+- Quit waits up to 30 s for the exact executable path to exit; a timeout aborts the deploy with the
+  app left running and the machine unchanged.
 
 ### Designated-requirement comparison
 
-Before the swap, compare the designated requirements of the installed and new bundles:
+Before the confirmation and the polite quit (the comparison only reads the two bundles), compare
+the designated requirements of the installed and new bundles. A mismatch aborts with the machine
+unchanged and the app still running:
 
 | Case | Result |
 |---|---|
@@ -112,7 +120,8 @@ Before the swap, compare the designated requirements of the installed and new bu
 - The swap never deletes the old bundle before the new one is in place: the old bundle is moved to
   `PrimeFleet.app.bak`, the new bundle is copied in, then verified (`codesign --verify`, the
   designated requirement unchanged, and the installed stamp equal to the built stamp). On any
-  failure the partial copy is removed and the backup moves back.
+  failure the partial copy is removed, the backup moves back, and the restored app is restarted
+  when it was running before the quit.
 - After the swap the app is relaunched and must be running within 20 s with the built stamp. On
   failure the previous bundle is restored and relaunched automatically: the daily swap runs
   unattended, and a stopped app is worse than an old app.
@@ -131,8 +140,8 @@ Before the swap, compare the designated requirements of the installed and new bu
 ### Rollback scope
 
 - `--rollback` restores only the bundle. The `state.json` and clip-index backups are never restored:
-  restoring them would lose state and recordings saved after the deploy. Deploy says so when it
-  leaves them in place.
+  restoring them would lose state and recordings saved after the deploy. `--rollback` says so when
+  it leaves them in place.
 
 ## 5. Edge cases and invariants
 

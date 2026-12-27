@@ -65,11 +65,13 @@ Rolling back to a build that predates Discard in the unsent voice-clips bar is t
 direction: if the `index.json` in the [configured voice clips
 directory](requirements/system/voice.md#configuration-and-storage) contains a `discarded` clip, a
 build without Discard cannot read the entire index — all saved clips are hidden and saving new
-recordings fails. `deploy.sh` saves a copy of the current index automatically before every swap,
-so before such a rollback keep that copy, and restore the pre-deploy index while the app is quit.
-Leave the WAV files in place. Restoring the older index also restores its pending statuses and
-omits metadata created after the backup. Check what was already sent before sending any clips that
-reappear as unsent.
+recordings fails. `--rollback` relaunches the app, so quit the app before restoring an index copy
+manually. Then save a separate copy of the current `index.json` first (the `index.json.deploy-backup`
+that every deploy writes is a snapshot from before that deploy, not the current index; without your
+own copy, clip metadata saved since the deploy would be overwritten with no copy kept), and only
+then restore the pre-deploy copy over `index.json`. Leave the WAV files in place. Restoring the
+older index also restores its pending statuses and omits metadata created after the backup. Check
+what was already sent before sending any clips that reappear as unsent.
 
 ## Optional app metrics
 

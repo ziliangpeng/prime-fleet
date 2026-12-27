@@ -11,9 +11,13 @@
 # (bundle id local.prime-fleet), waits up to 30 s, and aborts on timeout — a
 # killed app leaks daemon attachedClients; a graceful quit runs the app's own
 # termination path. An active voice recording aborts the deploy before any
-# change. Typed composer drafts are memory-only and lost on every swap; deploy
-# says so and requires --yes or an interactive y/N first. A failed swap or a
-# failed relaunch moves the previous bundle back automatically.
+# change. The designated-requirement comparison also runs before the quit, so
+# an identity change aborts with the machine unchanged and the app still
+# running. Typed composer drafts are memory-only and lost on every swap; deploy
+# says so and requires --yes or an interactive y/N first. Data backups never
+# abort the deploy: a failed copy is a warning. A failed swap or a failed
+# relaunch moves the previous bundle back and restarts it when the app was
+# running before the quit (a stopped app is worse than an old app).
 #
 # Backups (each deploy replaces the previous deploy's backups):
 #   ~/Applications/PrimeFleet.app            -> ~/Applications/PrimeFleet.app.bak
@@ -31,6 +35,12 @@
 #   PRIMEFLEET_DEPLOY_SKIP_BUILD when nonempty, skip the build + unit-test gate
 #                                (hermetic tests, or redeploying an already-built bundle)
 #   PRIMEFLEET_DEPLOY_OPEN       command used to relaunch the app (default open)
+#   PRIMEFLEET_DEPLOY_QUIT       command used to ask the running app to quit
+#                                (default: the built-in AppleScript sequence);
+#                                it receives the app's executable path as its
+#                                only argument, like PRIMEFLEET_DEPLOY_OPEN.
+#                                Either way the deploy then waits up to 30 s
+#                                for the app to exit and never kills it.
 #   TMPDIR                       where leftover in-progress voice captures are looked for
 set -euo pipefail
 SCRIPT_ROOT="$(cd -P "$(dirname "$0")/.." && pwd)"
@@ -41,6 +51,8 @@ DEST="${PRIMEFLEET_DEPLOY_DEST:-$HOME/Applications}"
 NEW_APP="${PRIMEFLEET_DEPLOY_APP:-$SCRIPT_ROOT/.build/PrimeFleet.app}"
 STATE="${PRIME_FLEET_STATE:-$HOME/Library/Application Support/PrimeFleet/state.json}"
 OPEN_CMD="${PRIMEFLEET_DEPLOY_OPEN:-open}"
+QUIT_CMD="${PRIMEFLEET_DEPLOY_QUIT:-}"
+APP_WAS_RUNNING=0
 
 INSTALLED="$DEST/PrimeFleet.app"
 BAK="$DEST/PrimeFleet.app.bak"
@@ -195,13 +207,21 @@ polite_quit() {
         echo "PrimeFleet is not running; no quit needed."
         return 0
     fi
+    APP_WAS_RUNNING=1
     plist="$INSTALLED/Contents/Info.plist"
     [[ -f "$plist" ]] || plist="$NEW_APP/Contents/Info.plist"
     bundle_id="$(plist_value CFBundleIdentifier "$plist")"
     name="$(plist_value CFBundleName "$plist")"
     [[ -n "$bundle_id" ]] || bundle_id="local.prime-fleet"
     [[ -n "$name" ]] || name="PrimeFleet"
-    if ! osascript -e "tell application id \"$bundle_id\" to quit" 2>/dev/null; then
+    if [[ -n "$QUIT_CMD" ]]; then
+        # Test/automation hook: the override receives the executable path as
+        # its only argument (same convention as PRIMEFLEET_DEPLOY_OPEN). The
+        # wait-for-exit and never-kill rules below are identical either way.
+        if ! "$QUIT_CMD" "$EXE"; then
+            echo "Note: $QUIT_CMD quit was not accepted; waiting for the app to exit on its own."
+        fi
+    elif ! osascript -e "tell application id \"$bundle_id\" to quit" 2>/dev/null; then
         if ! osascript -e "tell application \"$name\" to quit" 2>/dev/null; then
             echo "Note: AppleScript quit was not accepted; waiting for the app to exit on its own."
         fi
@@ -242,18 +262,26 @@ compare_designated_requirements() {
     die "rebuild with the same identity (scripts/build.sh: PRIMEFLEET_CODESIGN_IDENTITY or the 'PrimeFleet Local Dev' keychain identity), or remove the installed app yourself"
 }
 
+# Data backups never abort the deploy (the deployment contract): a failed
+# copy is a loud warning and the deploy continues.
 backup_data_files() {
     if [[ -f "$STATE" ]]; then
-        cp -p "$STATE" "$STATE.deploy-backup"
-        echo "Backed up state: $STATE.deploy-backup"
+        if cp -p "$STATE" "$STATE.deploy-backup"; then
+            echo "Backed up state: $STATE.deploy-backup"
+        else
+            echo "Warning: could not back up the state file $STATE; continuing without a state backup." >&2
+        fi
     else
         echo "Note: no state file at $STATE; skipped the state backup."
     fi
     local index
     index="$(clip_index_path)"
     if [[ -f "$index" ]]; then
-        cp -p "$index" "$index.deploy-backup"
-        echo "Backed up clip index: $index.deploy-backup"
+        if cp -p "$index" "$index.deploy-backup"; then
+            echo "Backed up clip index: $index.deploy-backup"
+        else
+            echo "Warning: could not back up the clip index $index; continuing without an index backup." >&2
+        fi
     else
         echo "Note: no clip index at $index; skipped the index backup."
     fi
@@ -270,13 +298,33 @@ verify_installed_bundle() {
     return 0
 }
 
+# A stopped app is worse than an old app: after a post-quit failure, once the
+# machine is restored as far as possible, restart the installed bundle when
+# the app was running before the quit. A failed restart is reported but never
+# masks the original failure.
+relaunch_after_abort() {
+    if [[ "$APP_WAS_RUNNING" != 1 ]]; then
+        return 0
+    fi
+    if "$OPEN_CMD" "$INSTALLED" >/dev/null 2>&1; then
+        echo "Restarted the app from the installed bundle: $INSTALLED" >&2
+    else
+        echo "Warning: could not restart the app from $INSTALLED; start it manually." >&2
+    fi
+}
+
 swap_move_back() {
     echo "Deploy failed: $1; restoring the previous bundle." >&2
     rm -rf "$INSTALLED"
     if [[ -e "$BAK" ]]; then
-        mv "$BAK" "$INSTALLED"
-        die "previous bundle restored at $INSTALLED; nothing else was changed"
+        if mv "$BAK" "$INSTALLED"; then
+            relaunch_after_abort
+            die "previous bundle restored at $INSTALLED"
+        fi
+        relaunch_after_abort
+        die "could not move the previous bundle back; it is still at $BAK, and the failed copy was removed from $INSTALLED"
     fi
+    relaunch_after_abort
     die "no previous bundle to restore; the failed copy was removed from $INSTALLED"
 }
 
@@ -353,9 +401,9 @@ do_deploy() {
     echo "New build: commit $STAMP_COMMIT, dirty ${STAMP_DIRTY:-unstamped}, built $STAMP_DATE"
 
     check_recording
+    compare_designated_requirements
     confirm_draft_loss
     polite_quit
-    compare_designated_requirements
     backup_data_files
     swap_bundles
     if ! relaunch_and_verify "$STAMP_COMMIT"; then
@@ -430,6 +478,7 @@ do_rollback() {
         if [[ -e "$staging" ]]; then
             mv "$staging" "$INSTALLED"
         fi
+        relaunch_after_abort
         die "could not restore the backup bundle; the current bundle was left in place"
     fi
     rm -rf "$staging"
