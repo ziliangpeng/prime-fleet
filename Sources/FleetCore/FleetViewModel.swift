@@ -687,7 +687,7 @@ public final class FleetViewModel {
     private struct RetainedSideQuestionAttachment {
         let attachment: RootAttachment
         let route: LocalWorkIdentity
-        let attachedKeys: Set<AttachedSideQuestionKey>
+        var attachedKeys: Set<AttachedSideQuestionKey>
         let localIDs: Set<String>
         let eventGenerations: [String]
     }
@@ -2726,7 +2726,13 @@ public final class FleetViewModel {
             $0.runID == runID && Self.sameSideQuestionRoute($0.identity, identity)
         }
         // A socket that cannot settle a run must not take it away from one that can.
-        guard transfersOwnership || compatible.isEmpty else { return }
+        if !transfersOwnership, !compatible.isEmpty {
+            let exact = AttachedSideQuestionKey(identity: identity, runID: runID)
+            if let key = compatible.contains(exact) ? exact : (compatible.count == 1 ? compatible.first : nil) {
+                refreshAttachedSideQuestion(key, durableID: identity.durableID)
+            }
+            return
+        }
         let stores = Set(compatible.compactMap(\.identity.durableID))
         // Preserve a known store on an unidentified echo, but do not join
         // observations from two conflicting known stores via an unknown ID.
@@ -2742,6 +2748,22 @@ public final class FleetViewModel {
             worker: ObservedWorker(route, instanceID: nil), generation: generation
         )
         if transfersOwnership { pruneRetainedSideQuestionAttachments() }
+    }
+
+    private func refreshAttachedSideQuestion(_ key: AttachedSideQuestionKey, durableID: String?) {
+        guard let owner = attachedSideQuestionRuns[key] else { return }
+        let identity = LocalWorkIdentity(durableID: owner.identity.durableID ?? durableID, liveID: owner.identity.liveID)
+        let refined = AttachedSideQuestionKey(identity: identity, runID: key.runID)
+        if refined != key {
+            // Carry the existing listener's coverage, not the echo's generation.
+            attachedSideQuestionRuns.removeValue(forKey: key)
+            if retainedSideQuestionAttachments[owner.generation]?.attachedKeys.remove(key) != nil {
+                retainedSideQuestionAttachments[owner.generation]?.attachedKeys.insert(refined)
+            }
+        }
+        attachedSideQuestionRuns[refined] = AttachedSideQuestionObservation(
+            worker: ObservedWorker(identity, instanceID: owner.worker.instanceID), generation: owner.generation
+        )
     }
 
     private static func sideQuestionEvidence(_ frame: DaemonEventFrame, route: LocalWorkIdentity) -> LocalWorkIdentity? {

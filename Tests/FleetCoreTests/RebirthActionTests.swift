@@ -1245,6 +1245,65 @@ import Testing
         #expect(retained.detachCount == 1 && newer.detachCount == 1)
     }
 
+    @Test(arguments: [false, true])
+    func observationOnlyEchoRefreshesRetainedRunWithoutTakingOwnership(applyDelayedProof: Bool) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        let roster = try RebirthRig.twoRoots()
+        await rig.attacher.setVerifiedIdentity(false)
+        rig.vm.applyRosterSnapshot(RebirthRig.unidentifiedAlpha(in: roster))
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let retained = try #require(await rig.attacher.handles.last)
+        let retainedFrames = try #require(rig.vm.rootFrameCoalescer)
+        let runID = "fake-run-with-refined-store"
+        try await deliverBTW([sideQuestionFrame("running", runID: runID, liveID: "live-alpha")],
+                             to: retained.event, through: retainedFrames)
+        // Sample a stop after the first running event, but release the result
+        // only after the next running event has been delivered on another socket.
+        var savedAlpha = try #require(RebirthRig.root.objectValue)
+        savedAlpha.removeValue(forKey: "workerState")
+        let delayed = try RebirthRig.twoRoots(alpha: .object(savedAlpha))
+        let proof = try #require(delayed.rebirthEvidence)
+        try #require(proof.provesWorkerStopped(durableID: nil, liveID: "live-alpha"))
+        try #require(proof.provesWorkerStopped(durableID: "fixture-alpha", liveID: "live-alpha"))
+
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        let newer = try #require(await rig.attacher.handles.last)
+        let newerFrames = try #require(rig.vm.rootFrameCoalescer)
+        try #require(newer !== retained)
+        try await deliverBTW([
+            .init(type: "session_binding", value: .object([
+                "previousActiveSessionId": .string("live-alpha"), "activeSessionId": .string("live-alpha-rebound"),
+            ])),
+            sideQuestionFrame("running", runID: runID, liveID: "live-alpha", durableID: "fixture-alpha"),
+        ], to: newer.event, through: newerFrames)
+
+        rig.vm.select("bot-beta")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached && newer.detachCount == 1 }
+        if applyDelayedProof { rig.vm.applyRosterSnapshot(delayed) }
+        await rig.attacher.setVerifiedIdentity(true)
+        let rebound = RebirthRig.edit(RebirthRig.root, "activeSessionId", .string("live-alpha-rebound"))
+        var newRoster = try RebirthRig.twoRoots(alpha: rebound)
+        // Update selection/idle state without a fresh stop-proof list sample.
+        newRoster.rebirthListStartedAt = nil
+        rig.vm.applyRosterSnapshot(newRoster)
+        rig.vm.select("bot-alpha")
+        try await waitForAttachmentFixture { rig.vm.connectionState == .attached }
+        #expect(retained.detachCount == 0)
+        #expect(rig.vm.stageRebirth() == nil) // Now only the durable identity matches.
+        try await deliverBTW([sideQuestionFrame("complete", runID: runID, liveID: "live-alpha", durableID: "fixture-other")],
+                             to: retained.event, through: retainedFrames)
+        #expect(rig.vm.stageRebirth() == nil)
+        try await deliverBTW([sideQuestionFrame("complete", runID: runID, liveID: "live-alpha", durableID: "fixture-alpha")],
+                             to: retained.event, through: retainedFrames)
+        try await waitForAttachmentFixture { retained.detachCount == 1 }
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+    }
+
     @Test(.timeLimit(.minutes(1)))
     func runningBehindUnknownWorkerGenerationVetoesAfterEmptyReattach() async throws {
         let rig = try RebirthRig()

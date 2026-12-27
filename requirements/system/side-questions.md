@@ -58,13 +58,15 @@ The view model holds all side-question state in memory only, keyed by `(sidebar 
   session, scoped to live ID, run and durable store when known. A matching `running` broadcast
   can add a veto while the foreground attachment generation is still current, even if that route
   can no longer settle work. Without a valid route it only records work not already observed on
-  a compatible route; it cannot take ownership or end another listener's coverage. Main-stream
-  side-question frames must include string `question` and `answer` fields, which the daemon
-  sends. A matching terminal from either stream settles both forms of evidence, but main-stream
-  settlement requires a valid route. Broadcasts carry no worker instance, even for a local run's
-  main-stream echo. That echo can retain a veto through a same-live-ID relaunch even when an
-  instance-stamped local ACK marker can be retired. An inferred local instance is used only for
-  list-based stop proof, not to split settlement of one run. This evidence is
+  a compatible route. If the echo identifies an existing record unambiguously, it refreshes the
+  observation time and fills in a missing durable ID without changing the owner or ending its
+  listener's coverage. Main-stream side-question frames must include string `question` and
+  `answer` fields, which the daemon sends. A matching terminal from either stream settles both
+  forms of evidence, but main-stream settlement requires a valid route. Broadcasts carry no
+  worker instance, even for a local run's main-stream echo. That echo can retain a veto through
+  a same-live-ID relaunch even when an instance-stamped local ACK marker can be retired. An
+  inferred local instance is used only for list-based stop proof, not to split settlement of one
+  run. This evidence is
   independent of the dedicated side stream, the local thread, and thread visibility, and never
   projects another client's thread into the side panel, transcript, or main working status.
 - Run evidence outlives local failures. Clearing thread history, an abort error, or a dropped or
