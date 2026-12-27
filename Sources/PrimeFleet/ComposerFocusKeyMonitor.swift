@@ -1,7 +1,7 @@
 import AppKit
 import FleetCore
 
-/// Intercepts Cmd+K anywhere in the app and focuses the chat composer
+/// Intercepts Cmd+K in the main window and focuses the chat composer
 /// (requirements/ui/keyboard.md, issue #94). With an empty draft it also inserts `/` so
 /// the slash popover opens right away; an existing draft is kept as-is.
 ///
@@ -17,22 +17,32 @@ final class ComposerFocusKeyMonitor {
         var eventMonitor: Any?
     }
 
-    init(rebirthDialog: RebirthDialog, focusComposer: @escaping () -> Void) {
+    static func intercept(
+        characters: String?,
+        flags: NSEvent.ModifierFlags,
+        windowState: MainWindowShortcutState,
+        focusComposer: () -> Void
+    ) -> Bool {
+        guard windowState.allowsShortcuts,
+              characters == "k", flags.contains(.command),
+              flags.intersection([.shift, .option, .control]).isEmpty
+        else { return false }
+        focusComposer()
+        // Do not dispatch to a menu key equivalent or text binding as well.
+        return true
+    }
+
+    init(shortcutGate: MainWindowShortcutGate, focusComposer: @escaping () -> Void) {
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard MainActor.assumeIsolated({ !rebirthDialog.blocksMainWindow }) else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let isCmdK = event.charactersIgnoringModifiers == "k"
-                && flags.contains(.command)
-                && !flags.contains(.shift)
-                && !flags.contains(.option)
-                && !flags.contains(.control)
-            if isCmdK {
-                MainActor.assumeIsolated { focusComposer() }
-                // Swallow the event so nothing else (a menu key equivalent,
-                // a text binding) sees it.
-                return nil
+            let characters = event.charactersIgnoringModifiers
+            let swallow = MainActor.assumeIsolated {
+                Self.intercept(
+                    characters: characters, flags: flags, windowState: shortcutGate.state,
+                    focusComposer: focusComposer
+                )
             }
-            return event
+            return swallow ? nil : event
         }
         tokens.eventMonitor = monitor
     }

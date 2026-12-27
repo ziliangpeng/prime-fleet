@@ -36,6 +36,7 @@ struct MainWindowView: View {
     @Bindable var newSessionFlow: NewSessionFlow
     @Bindable var quickSearchFlow: QuickSearchFlow
     @Bindable var rebirthDialog: RebirthDialog
+    let shortcutGate: MainWindowShortcutGate
     /// App-lifetime Command-key tracker for the sidebar's shortcut badges
     /// (owned by `AppRuntime`, #62).
     let commandKeyMonitor: CommandKeyMonitor
@@ -269,7 +270,7 @@ struct MainWindowView: View {
                 }
             },
             voiceInputState: { viewModel.voiceInputState },
-            rebirthDialog: rebirthDialog,
+            shortcutGate: shortcutGate,
             hasRebirthButton: {
                 switch viewModel.selectedRebirthItem {
                 case .available, .notSent: true
@@ -303,23 +304,8 @@ struct MainWindowView: View {
         }
     }
 
-    /// Live AppKit + SwiftUI modal guard shared by both `QuickSearchKeyMonitor`
-    /// and the menu-triggered `openQuickSearch()` path so quick search never
-    /// opens behind a sheet, confirmation dialog, or modal panel.
-    private var isModalPresented: Bool {
-        guard let window = NSApp.mainWindow,
-              NSApp.keyWindow === window,
-              window.attachedSheet == nil,
-              NSApp.modalWindow == nil
-        else { return true }
-        return rebirthDialog.blocksMainWindow
-            || newSessionFlow.isPresented
-            || viewModel.pendingRetireBot != nil
-            || viewModel.pendingModelSwitch != nil
-    }
-
     private func showRebirthConfirmation() {
-        guard !isModalPresented, !quickSearchFlow.isPresented else { return }
+        guard shortcutGate.state.allowsShortcuts, !quickSearchFlow.isPresented else { return }
         rebirthDialog.present(for: viewModel)
     }
 
@@ -339,7 +325,7 @@ struct MainWindowView: View {
         guard quickSearchKeyMonitor == nil else { return }
         quickSearchKeyMonitor = QuickSearchKeyMonitor(
             focusState: focusState,
-            isModalPresented: { isModalPresented },
+            shortcutGate: shortcutGate,
             open: { openQuickSearch() },
             moveSelection: { delta in
                 quickSearchState.moveSelection(delta, in: viewModel.allSearchableEntries)
@@ -356,7 +342,7 @@ struct MainWindowView: View {
     }
 
     private func openQuickSearch() {
-        guard !quickSearchState.isPresented, !isModalPresented else { return }
+        guard !quickSearchState.isPresented, shortcutGate.state.allowsShortcuts else { return }
         let window = NSApp.mainWindow
         let rawFirstResponder = window?.firstResponder
         let isComposerResponder = rawFirstResponder is ComposerTextView

@@ -40,7 +40,7 @@ final class QuickSearchKeyMonitor {
 
     init(
         focusState: WindowFocusState,
-        isModalPresented: @escaping () -> Bool,
+        shortcutGate: MainWindowShortcutGate,
         open: @escaping () -> Void,
         moveSelection: @escaping (Int) -> Void,
         confirmSelection: @escaping () -> Void,
@@ -59,11 +59,8 @@ final class QuickSearchKeyMonitor {
             let controlPressed = flags.contains(.control)
 
             let swallow = MainActor.assumeIsolated { () -> Bool in
-                guard let window = NSApp.keyWindow,
-                      window === NSApp.mainWindow,
-                      window.attachedSheet == nil,
-                      NSApp.modalWindow == nil,
-                      !isModalPresented()
+                guard shortcutGate.state.allowsShortcuts,
+                      let window = NSApp?.mainWindow
                 else { return false }
 
                 if focusState.isQuickSearchOpen {

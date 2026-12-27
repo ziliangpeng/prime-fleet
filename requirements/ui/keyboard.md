@@ -6,7 +6,7 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 |---|---|
 | Parent | [UI architecture](../ui.md) |
 | Subpages | None |
-| Code | `PrimeFleet`: `CommandKeyMonitor`, `ComposerFocusKeyMonitor`, `FocusCycleKeyMonitor`, `ListToggleKeyMonitor`, `NewSessionKeyMonitor`, `QuickSearchKeyMonitor`, `App`; `FleetCore`: `FocusCycle`, `NewSessionKeyLogic`, `QuickSearchKeyLogic` |
+| Code | `PrimeFleet`: `CommandKeyMonitor`, `ComposerFocusKeyMonitor`, `FocusCycleKeyMonitor`, `ListToggleKeyMonitor`, `MainWindowShortcutGate`, `NewSessionKeyMonitor`, `QuickSearchKeyMonitor`, `App`; `FleetCore`: `FocusCycle`, `NewSessionKeyLogic`, `QuickSearchKeyLogic` |
 
 ## 1. Purpose and boundaries
 
@@ -17,13 +17,18 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 
 ### Global shortcut registry
 
+New Session, list cycling (`Ctrl+Tab`, `Cmd+E`, `Cmd+Shift+E`), composer focus, quick search,
+and voice recording shortcuts act only while the main window is key and no sheet, confirmation
+dialog, or modal panel is open. Local keyboard monitors share this check and leave keys to the modal
+UI. The list-cycling and recording menu shortcuts cannot bypass the check.
+
 | Shortcut | Menu item | Scope / condition | Action | Owning component |
 |---|---|---|---|---|
-| `F` | — | Main window, exact bare `F` (no Command/Shift/Option/Control), only when focus is not inside an editable text control (including a temporarily disabled composer) and no modal sheet or dialog is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
-| `Cmd+F` | `Sidebar › Find Bot or Session…` | Main window, exact `Cmd+F` (including while composer or another editable field is focused); inert while a modal sheet or dialog is open | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
-| `Ctrl+Tab` | — | Anywhere, including while composer focused (inserts no tab, focus does not move) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
-| `Cmd+E` | `Sidebar › Switch List` | Anywhere, including while composer focused (Edit menu has no Find items) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
-| `Cmd+Shift+E` | `Sidebar › Switch List Backward` | Anywhere, including while composer focused; exact match only (intercepted ahead of menu matching so it never fires `Cmd+E`); inert while quick search is open | Cycle sidebar tabs in reverse `B → C → L → S → B` | [Sidebar](sidebar.md) |
+| `F` | — | Main window, exact bare `F` (no Command/Shift/Option/Control), only when focus is not inside an editable text control (including a temporarily disabled composer) | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
+| `Cmd+F` | `Sidebar › Find Bot or Session…` | Main window, exact `Cmd+F` (including while composer or another editable field is focused) | Open cross-tab bot/session quick search | [Quick search](sidebar/quick-search.md) |
+| `Ctrl+Tab` | — | Main window, including while composer focused (inserts no tab, focus does not move) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
+| `Cmd+E` | `Sidebar › Switch List` | Main window, including while composer focused (Edit menu has no Find items) | Cycle sidebar tabs `B → S → L → C → B` | [Sidebar](sidebar.md) |
+| `Cmd+Shift+E` | `Sidebar › Switch List Backward` | Main window, including while composer focused; exact match only (intercepted ahead of menu matching so it never fires `Cmd+E`); inert while quick search is open | Cycle sidebar tabs in reverse `B → C → L → S → B` | [Sidebar](sidebar.md) |
 | `Cmd+Shift+[` | `Sidebar › Show Bots` | Anywhere, including while composer focused; no-op if already on Bots | Switch to Bots (`B`) tab | [Sidebar](sidebar.md) |
 | `Cmd+Shift+]` | `Sidebar › Show Sessions` | Anywhere, including while composer focused; no-op if already on Sessions | Switch to Sessions (`S`) tab | [Sidebar](sidebar.md) |
 | — | `Sidebar › Show Long Running` | Menu item | Switch to Long Running (`L`) tab | [Sidebar](sidebar.md) |
@@ -31,8 +36,8 @@ Global shortcut registry, application menu bindings, window Tab focus cycle, Esc
 | `Cmd+D` | `View › Hide Sidebar` / `Show Sidebar` | Anywhere | Toggle sidebar visibility without changing selection | [UI architecture](../ui.md) |
 | `Cmd+Shift+X` | `Sidebar › Pin / Unpin` | Visible list only, when the selected row can be pinned (see [Sidebar](sidebar.md)) | Toggle pin/unpin of selected row | [Sidebar](sidebar.md) |
 | `Cmd+1`…`Cmd+9` | `Sidebar › Go to Bot/Session 1…9` | Visible list in [sidebar order](sidebar.md); no-op beyond list length | Select N-th visible row | [Rows](sidebar/rows.md) |
-| `Cmd+N` | `Sidebar › New Session` | Exact match only; inert while options sheet is open; no `File › New Window` | Quick-create new session (home dir, default model) | [New session](sidebar/new-session.md) |
-| `Cmd+Shift+N` | `Sidebar › New Session with Options…` | Exact match only; inert while options sheet is open | Open New Session options sheet | [New session](sidebar/new-session.md) |
+| `Cmd+N` | `Sidebar › New Session` | Exact match only; no `File › New Window` | Quick-create new session (home dir, default model) | [New session](sidebar/new-session.md) |
+| `Cmd+Shift+N` | `Sidebar › New Session with Options…` | Exact match only | Open New Session options sheet | [New session](sidebar/new-session.md) |
 | `Cmd+K` | — | Main window | Focus composer; if draft is empty, insert `/` to open slash popover (never overwrites an existing draft) | [Composer](composer.md), [Popovers](composer/popovers.md) |
 | `Cmd+'` | `Edit › Quote Selection` | Transcript text selected (never editable fields) | Append selection as Markdown blockquote and move focus to end of draft | [Composer](composer.md) |
 | `Cmd+S` | `File › Start Voice Recording` / `Stop & Send Voice Recording` / `Stop & Save Voice Clip` (when `Multi` is active on a main recording; replaces Save) | Anywhere in main window when voice input is enabled | Toggle voice recording | [Voice](voice.md) |
@@ -91,8 +96,8 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 
 | Trigger | Condition | Result |
 |---|---|---|
-| `N` + Command key event | Any modifier combination with Command + `N` | Local key monitor intercepts ahead of menu matching: exact `Cmd+N` triggers quick create, exact `Cmd+Shift+N` opens options sheet, and other combinations (such as `Cmd+Option+N`) do nothing; all do nothing while the options sheet is open |
-| `F` / `Cmd+F` key event | Main window key, no modal sheet or dialog open | Local key monitor intercepts ahead of menu matching: exact bare `F` (outside editable text controls, including a temporarily disabled composer) or exact `Cmd+F` opens quick search; other `F` modifier combinations (such as `Cmd+Option+F`, `Cmd+Shift+F`, or `⌃⌘F`) do not trigger `Sidebar › Find Bot or Session…` |
+| `N` + Command key event | Main window shortcuts allowed, any modifier combination with Command + `N` | Local key monitor intercepts ahead of menu matching: exact `Cmd+N` triggers quick create, exact `Cmd+Shift+N` opens options sheet, and other combinations (such as `Cmd+Option+N`) do nothing |
+| `F` / `Cmd+F` key event | Main window shortcuts allowed | Local key monitor intercepts ahead of menu matching: exact bare `F` (outside editable text controls, including a temporarily disabled composer) or exact `Cmd+F` opens quick search; other `F` modifier combinations (such as `Cmd+Option+F`, `Cmd+Shift+F`, or `⌃⌘F`) do not trigger `Sidebar › Find Bot or Session…` |
 | Hold Command key | Main window focused | Shows `1`…`9` badges on the first 9 visible rows of the visible list ([Rows](sidebar/rows.md)) |
 
 ## 5. Edge cases and invariants
@@ -102,9 +107,8 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
 - **No `Edit › Find` collision**: Edit menu has no Find items, leaving `Cmd+E` free for `Sidebar › Switch List` and `Cmd+F` free for `Sidebar › Find Bot or Session…`.
 - **No Esc-to-close inspector**: `Esc` never closes the inspector.
 - **Rebirth confirmation keys**: the status-line item has no global shortcut or custom Tab stop.
-  Apply this page's modal conditions when the [Rebirth dialog](status-line.md) is open, using a
-  shared guard where the native sheet does not block main-window commands (including Find and
-  composer activation). The button and both dialog actions participate in native Full Keyboard
+  The main-window shortcut rules above apply when the [Rebirth dialog](status-line.md) is open.
+  The button and both dialog actions participate in native Full Keyboard
   Access and VoiceOver. Only explicit activation of the confirm action can send. `Esc` cancels;
   initial `Return` cancels or does nothing; focus alone never sends.
 - **Rebirth Tab delegation**: with Full Keyboard Access off, a visible Rebirth button and System

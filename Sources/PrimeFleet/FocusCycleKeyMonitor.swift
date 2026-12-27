@@ -3,7 +3,7 @@ import FleetCore
 
 /// Intercepts plain Tab / Shift+Tab for the window's focus cycle
 /// (requirements/ui/keyboard.md), focused control activation and Escape
-/// anywhere while recording.
+/// while recording in the main window.
 ///
 /// A local `NSEvent` monitor for `.keyDown` sees each key event before
 /// `sendEvent` dispatches it, so the cycle works even while the composer
@@ -96,6 +96,7 @@ final class FocusCycleKeyMonitor {
         in window: NSWindow,
         keyCode: Int,
         flags eventFlags: NSEvent.ModifierFlags,
+        windowState: MainWindowShortcutState,
         focusMode: FocusMode,
         setAppFocus: (AppFocusTarget?) -> Void,
         focusState: WindowFocusState,
@@ -111,7 +112,7 @@ final class FocusCycleKeyMonitor {
         activateVoiceClipAction: (VoiceClipAction) -> Void
     ) -> Bool {
         // Quick search owns Tab, Esc, Up, Down, and Return while open.
-        guard !focusState.isQuickSearchOpen else { return false }
+        guard windowState.allowsShortcuts, !focusState.isQuickSearchOpen else { return false }
         // Caps Lock and other device flags are not shortcut modifiers.
         let flags = eventFlags.intersection([.shift, .control, .option, .command])
         // The effective current focus (issues #123, #131), derived from
@@ -405,7 +406,7 @@ final class FocusCycleKeyMonitor {
         hasQuickReply: @escaping () -> Bool = { false },
         activateVoiceButton: @escaping () -> Void,
         voiceInputState: @escaping () -> VoiceInputState,
-        rebirthDialog: RebirthDialog? = nil,
+        shortcutGate: MainWindowShortcutGate,
         hasRebirthButton: @escaping () -> Bool = { false },
         cancelVoiceRecordingIfActive: @escaping () -> Bool,
         exitSideQuestionIfActive: @escaping () -> Bool = { false },
@@ -417,15 +418,13 @@ final class FocusCycleKeyMonitor {
             let keyCode = Int(event.keyCode)
             let flags = event.modifierFlags
             let swallow = MainActor.assumeIsolated {
-                // Do not intercept keys in another window, a sheet, or a modal session.
-                guard rebirthDialog?.blocksMainWindow != true,
-                      let window = NSApp.keyWindow, window === NSApp.mainWindow,
-                      window.attachedSheet == nil, NSApp.modalWindow == nil
-                else { return false }
+                let windowState = shortcutGate.state
+                guard windowState.allowsShortcuts, let window = NSApp?.mainWindow else { return false }
                 return FocusCycleKeyMonitor.intercept(
                     in: window,
                     keyCode: keyCode,
                     flags: flags,
+                    windowState: windowState,
                     focusMode: FocusMode(
                         fullKeyboardAccess: FocusCycleKeyMonitor.readFullKeyboardAccess(),
                         keyboardNavigation: NSApp.isFullKeyboardAccessEnabled,
@@ -455,7 +454,7 @@ final class FocusCycleKeyMonitor {
         // after genuine focus loss (issue #242).
         tokens.mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
             MainActor.assumeIsolated {
-                if rebirthDialog?.blocksMainWindow != true,
+                if !shortcutGate.rebirthDialog.blocksMainWindow,
                    event.window === NSApp.mainWindow {
                     focusState.clearVoiceClipActionFocus()
                     focusState.clearVoiceClipDisclosureFocus()
