@@ -61,7 +61,8 @@ and polite detach.
   by resolved CLI executable path.
 - Reuse a cached path only while its socket file exists.
 - On connection failure, invalidate the cache and rediscover, then retry the connection at most
-  once and only if the discovered path changed.
+  once. The retry also runs when rediscovery reports the same path again: a daemon restart
+  re-creates its fixed per-user socket, and the discovery round-trip is the restart window.
 - Explicit socket paths bypass both the cache and the retry.
 - `fleet-daemon-probe` bypasses the cache and uses `DaemonDiscovery.socketPath()`.
 

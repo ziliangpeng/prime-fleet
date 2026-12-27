@@ -389,6 +389,171 @@ final class StalledReadDaemon: FakeSocketDaemon, @unchecked Sendable {
     #expect(messages.contains { $0.hasPrefix("second-") && $0.count == 300_007 })
 }
 
+/// A fake daemon that completes the handshake and then stalls for the rest
+/// of the test without reading, so a client write big enough to fill the
+/// socket buffer blocks inside `writeAll` — the hung-peer repro: the polite
+/// `detach` must stay bounded instead of joining the blocked write queue.
+final class HungPeerDaemon: FakeSocketDaemon, @unchecked Sendable {
+    init() throws {
+        try super.init(pathPrefix: "pf-hung")
+    }
+
+    override func afterGreeting(fd: Int32) {
+        // Long enough to cover the whole test; the client's corrective
+        // disconnect() is what ends the blocked write, not this sleep.
+        Thread.sleep(forTimeInterval: 20)
+    }
+}
+
+@Test(.timeLimit(.minutes(1)))
+func detachStaysBoundedWhileAHungPeerStallsAnEarlierWrite() async throws {
+    // Regression test for #479: `rawRequest` submits every frame through a
+    // `writeQueue.sync` write, so `detach()` joined the serial write queue
+    // behind a write already blocked on a hung peer's full socket buffer and
+    // never reached its own response timeout — the caller's corrective
+    // `disconnect()` could not run. `detach` now submits without joining the
+    // queue, so it stays bounded and the disconnect unblocks the stuck write.
+    let server = try HungPeerDaemon()
+    defer { server.stop() }
+
+    let client = DaemonClient(socketPath: server.socketPath, clientId: "test-client")
+    try client.connect(timeout: 5)
+
+    // A ~2 MB prompt frame, far beyond the socket buffer: its write blocks on
+    // the peer that stopped reading after the handshake, occupying the
+    // serial write queue.
+    let filler = String(repeating: "a", count: 2_000_000)
+    let stuck = Task.detached {
+        try await client.prompt(activeSessionId: "fake-1", message: filler, timeout: 30)
+    }
+    // Let the stuck write reach the blocked write(2) before detaching.
+    try await Task.sleep(nanoseconds: 300_000_000)
+
+    let clock = ContinuousClock()
+    let started = clock.now
+    do {
+        try await client.detach(activeSessionId: "fake-1", timeout: 0.5)
+        Issue.record("expected requestTimeout — the hung peer never replies")
+    } catch let error as DaemonClient.ClientError {
+        guard case .requestTimeout = error else {
+            Issue.record("unexpected error: \(error)")
+            return
+        }
+    }
+    // Bounded well beyond the 0.5 s request timeout for hosted-runner stalls,
+    // but far below the unbounded join the old code performed.
+    #expect(clock.now - started < .seconds(3))
+
+    // The corrective close, as DaemonAttachedHandle.detach() performs it:
+    // shutting the socket down unblocks the stuck write.
+    client.disconnect()
+    do {
+        _ = try await client.rawRequest(.listSavedSessions, timeout: 1)
+        Issue.record("expected connectionClosed after disconnect")
+    } catch DaemonClient.ClientError.connectionClosed {
+    } catch let error as DaemonClient.ClientError {
+        Issue.record("unexpected error: \(error)")
+    }
+
+    // The stuck request's write failed on the shut-down socket, so its task
+    // throws instead of hanging forever.
+    do {
+        _ = try await stuck.value
+        Issue.record("expected the stuck request to fail once the socket closes")
+    } catch DaemonClient.ClientError.connectionClosed {
+    } catch let error as DaemonClient.ClientError {
+        Issue.record("unexpected error: \(error)")
+    }
+}
+
+/// A fake daemon that records every command it receives but never answers,
+/// so an in-flight RPC stays pending until its own timeout or the caller's
+/// cancellation — the cancelled-attach repro: the failure path's polite
+/// `detach` must still reach the daemon.
+final class NoReplyDaemon: FakeSocketDaemon, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedCommands: [JSONValue] = []
+
+    init() throws {
+        try super.init(pathPrefix: "pf-noreply")
+    }
+
+    override func helloLine() -> String {
+        #"{"type":"daemon_hello","protocol":{"name":"prime-agent.daemon","version":9},"serverCapabilities":["chunked_snapshot"]}"# + "\n"
+    }
+
+    func commands() -> [JSONValue] {
+        lock.withLock { recordedCommands }
+    }
+
+    override func handle(line: String, fd: Int32) {
+        guard let data = line.data(using: .utf8),
+            let envelope = try? JSONDecoder().decode(JSONValue.self, from: data),
+            envelope["id"]?.stringValue != nil,
+            envelope["command"]?["type"]?.stringValue != nil
+        else { return }
+        lock.withLock { recordedCommands.append(envelope) }
+    }
+}
+
+@Test func cancelledAttachStillSendsPoliteDetach() async throws {
+    // Regression test for the #479 follow-up: `detach` submits its frame
+    // asynchronously instead of joining the write queue, but its wait used
+    // the caller's cancellation — a cancelled attach threw out of the wait
+    // at once, and the failure path's corrective `disconnect()` set closed
+    // before the queued frame ran, so the daemon never received the polite
+    // detach and kept routing the attach. The wait must outlive the caller's
+    // cancellation while staying bounded by its own timeout.
+    func runOnce() async throws -> Bool {
+        let server = try NoReplyDaemon()
+        defer { server.stop() }
+
+        let attacher: any SessionAttacher = DaemonSessionAttacher(socketPath: server.socketPath)
+        let attachTask = Task {
+            try await attacher.attach(
+                activeSessionId: "fake-1",
+                resumeCursor: nil,
+                trace: nil,
+                onEvent: { _ in },
+                onDisconnect: {}
+            )
+        }
+
+        // Wait until the attach is genuinely in flight: the daemon has read
+        // the attach command (it never answers, so the RPC stays pending).
+        let clock = ContinuousClock()
+        let attachDeadline = clock.now + .seconds(10)
+        func receivedAttach() -> Bool {
+            server.commands().contains { $0["command"]?["type"]?.stringValue == "attach" }
+        }
+        while !receivedAttach() && clock.now < attachDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try #require(receivedAttach(), "attach command must reach the daemon")
+
+        // A row switch cancels the in-flight attach; the failure path then
+        // performs the bounded polite detach from this cancelled task.
+        attachTask.cancel()
+        _ = try? await attachTask.value
+
+        // The daemon receives the polite detach before the socket closes.
+        let detachDeadline = clock.now + .seconds(5)
+        func receivedDetach() -> Bool {
+            server.commands().contains { $0["command"]?["type"]?.stringValue == "detach" }
+        }
+        while !receivedDetach() && clock.now < detachDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return receivedDetach()
+    }
+
+    // A single run can pass on broken code when cancellation lands late
+    // enough; the repeated scenario pins the regression.
+    for _ in 0..<5 {
+        try #require(await runOnce(), "the cancelled attach must still send the polite detach")
+    }
+}
+
 @Test func daemonAttachedHandleDetachBlockingFlushesDetachOverSocket() async throws {
     // The quit path (#170): `DaemonAttachedHandle.detachBlocking` must send
     // the polite `detach` command over the socket and close cleanly, bounded

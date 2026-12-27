@@ -446,7 +446,31 @@ public final class DaemonClient: @unchecked Sendable {
         activeSessionId: String? = nil,
         timeout: TimeInterval = DaemonClient.requestTimeout
     ) async throws {
-        _ = try await request(.detach(activeSessionId: activeSessionId), timeout: timeout)
+        // Never join the serial write queue: a hung peer can leave an earlier
+        // write blocked on a full socket buffer, and detach is the caller's
+        // way out of that state — the caller's own disconnect() then unblocks
+        // the stuck write. The submission mirrors dispatchFollowUpPrompt, so
+        // only the bounded response wait below caps this call.
+        let request = try register(.detach(activeSessionId: activeSessionId))
+        writeQueue.async { [self] in
+            // Hold a reference to this exact socket while using it. If it
+            // closed since handoff, do not write to a recycled descriptor.
+            let fd = queue.sync { closed ? -1 : dup(socketFD) }
+            guard fd >= 0 else {
+                failWrite(request)
+                return
+            }
+            defer { close(fd) }
+            if !writeAll(fd: fd, data: request.frame) { failWrite(request) }
+        }
+        // The wait must outlive the caller's cancellation: a cancelled caller
+        // throws out of a structured wait at once, and its corrective
+        // disconnect() would overtake the queued frame above. The wait stays
+        // bounded by `timeout`.
+        let response = try await Task { try await waitForResponse(request, timeout: timeout) }.value
+        guard response.success else {
+            throw ClientError.daemonRefusal(response.command, response.error)
+        }
     }
 
     /// Open a saved (offline) session file through the daemon, returning its
