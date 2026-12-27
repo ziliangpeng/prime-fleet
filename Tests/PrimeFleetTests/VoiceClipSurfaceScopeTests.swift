@@ -1,5 +1,6 @@
 import AppKit
 import FleetCore
+import Observation
 import SwiftUI
 import Testing
 @testable import PrimeFleet
@@ -13,7 +14,7 @@ import Testing
 // change within the same surface never stops playback. Playback runs on a
 // real tiny silent PCM WAV written into a temp directory; no fixtures ship.
 
-@Suite(.serialized) @MainActor struct VoiceClipSurfaceScopeTests {
+@Suite(.serialized, .timeLimit(.minutes(1))) @MainActor struct VoiceClipSurfaceScopeTests {
 
     private let size = CGSize(width: 700, height: 500)
 
@@ -26,8 +27,9 @@ import Testing
         return dir
     }
 
-    /// A real playable clip: 2 s of silent 16 kHz mono 16-bit PCM WAV, long
-    /// enough that playback never finishes inside a test.
+    /// A real playable clip: 2 s of silent 16 kHz mono 16-bit PCM WAV.
+    /// These transcript tests check playback without yielding the main actor,
+    /// so the audio completion callback cannot reset it before the assertion.
     private func makePlayingClip(dir: URL) throws -> VoiceClipItem {
         let wav = VoiceAudioNormalizer.normalizeToPCM16WAV(
             samples: Array(repeating: 0, count: 32_000), sampleRate: 16_000)
@@ -144,13 +146,20 @@ import Testing
         let host = NSHostingView(rootView: root)
         window.contentView = host
         window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
         return (host, window)
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !condition() && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
+    private func waitForAttach(_ viewModel: FleetViewModel) async throws {
+        while true {
+            try Task.checkCancellation()
+            let changes = AsyncStream<Void>.makeStream()
+            defer { changes.continuation.finish() }
+            if withObservationTracking({ viewModel.connectionState == .attached }, onChange: {
+                changes.continuation.yield(())
+            }) { return }
+            var events = changes.stream.makeAsyncIterator()
+            guard await events.next() != nil else { throw CancellationError() }
         }
     }
 
@@ -181,7 +190,7 @@ import Testing
 
     // MARK: - Tests
 
-    @Test func botSwitchToAnotherSessionStopsPlayback() async throws {
+    @Test func botSwitchToAnotherSessionStopsPlayback() throws {
         let dir = try makeTempDir("bot-switch")
         defer { try? FileManager.default.removeItem(at: dir) }
         let clip = try makePlayingClip(dir: dir)
@@ -194,16 +203,16 @@ import Testing
         player.toggle(clip: clip)
         try #require(player.isPlaying && player.playingClipID == clip.id)
 
-        // Selecting another bot keeps the view mounted but replaces the
-        // transcript surface with another session's.
+        // Force the new tree's update before checking the lifecycle effect.
+        // Neither this nor the initial layout relies on a later run-loop turn.
         host.rootView = TranscriptSurfaceHost(
             player: player, clip: clip, sessionId: "fake-session-b"
         )
-        try await waitUntil { !player.isPlaying && player.playingClipID == nil }
+        host.layoutSubtreeIfNeeded()
         #expect(!player.isPlaying && player.playingClipID == nil)
     }
 
-    @Test func surfaceUnmountStopsPlayback() async throws {
+    @Test func surfaceUnmountStopsPlayback() throws {
         let dir = try makeTempDir("unmount")
         defer { try? FileManager.default.removeItem(at: dir) }
         let clip = try makePlayingClip(dir: dir)
@@ -221,11 +230,11 @@ import Testing
         host.rootView = TranscriptSurfaceHost(
             player: player, clip: clip, sessionId: "fake-session-a", mounted: false
         )
-        try await waitUntil { !player.isPlaying && player.playingClipID == nil }
+        host.layoutSubtreeIfNeeded()
         #expect(!player.isPlaying && player.playingClipID == nil)
     }
 
-    @Test func contentChangeWithinTheSameSurfaceKeepsPlayback() async throws {
+    @Test func contentChangeWithinTheSameSurfaceKeepsPlayback() throws {
         let dir = try makeTempDir("content-change")
         defer { try? FileManager.default.removeItem(at: dir) }
         let clip = try makePlayingClip(dir: dir)
@@ -245,7 +254,7 @@ import Testing
             player: player, clip: clip, sessionId: "fake-session-a",
             extraItem: .assistant(AssistantMessageItem(id: "fake-reply", text: "Fake reply", isFinal: true))
         )
-        try await Task.sleep(for: .milliseconds(600))
+        host.layoutSubtreeIfNeeded()
         #expect(player.isPlaying && player.playingClipID == clip.id)
         player.stop()
     }
@@ -254,10 +263,13 @@ import Testing
         let dir = try makeTempDir("unsent-send")
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        // One ready unsent clip in the default clip store next to state.json.
+        // The send suspends: use audio longer than the test budget so natural
+        // EOF cannot imitate a stop while we await the daemon's acceptance.
         let clipStore = VoiceClipStore(baseDirectory: dir)
+        let duration = 61
+        let sampleRate = 16_000
         let wav = VoiceAudioNormalizer.normalizeToPCM16WAV(
-            samples: Array(repeating: 0, count: 32_000), sampleRate: 16_000)
+            samples: Array(repeating: 0, count: duration * sampleRate), sampleRate: sampleRate)
         let saved = try clipStore.save(
             wavData: wav,
             targetKey: AcceptingDaemon.selectedID,
@@ -265,7 +277,7 @@ import Testing
             timestamp: Date(),
             deliveryState: .unsent
         )
-        clipStore.updateUnsentTranscript(clipID: saved.id, transcript: "Fake unsent clip", duration: 0.8)
+        clipStore.updateUnsentTranscript(clipID: saved.id, transcript: "Fake unsent clip", duration: Double(duration))
 
         let daemon = AcceptingDaemon()
         let vm = FleetViewModel(
@@ -277,16 +289,18 @@ import Testing
         await vm.refreshNow()
         vm.setVisibleList(.sessions)
         vm.select(AcceptingDaemon.selectedID)
-        try await waitUntil { vm.connectionState == .attached }
+        try await waitForAttach(vm)
         let clips = vm.unsentVoiceClips(for: AcceptingDaemon.selectedID)
         try #require(clips.count == 1)
 
         let player = VoiceClipPlayer()
+        defer { player.stop() }
         let (host, window) = hostInWindow(MainPaneHost(viewModel: vm, player: player))
         defer { window.orderOut(nil) }
         // The unsent-clips bar must be on screen before Send: its clearing
         // is the surface transition under test.
-        try await waitUntil { axText(in: host).contains("unsent voice clip") }
+        let status = UnsentVoiceClipsPresentation(clips: clips, isExpanded: false).statusText
+        try #require(axText(in: host).contains(status))
 
         player.toggle(clip: clips[0])
         try #require(player.isPlaying && player.playingClipID == clips[0].id)
@@ -294,7 +308,7 @@ import Testing
         // The daemon accepts the batch: the bar's clips are marked sent and
         // the bar clears.
         await vm.sendUnsentVoiceClips(for: AcceptingDaemon.selectedID)
-        try await waitUntil { !player.isPlaying && player.playingClipID == nil }
+        host.layoutSubtreeIfNeeded()
         #expect(!player.isPlaying && player.playingClipID == nil)
         #expect(vm.unsentVoiceClips(for: AcceptingDaemon.selectedID).isEmpty)
     }
