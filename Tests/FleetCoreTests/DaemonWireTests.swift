@@ -276,6 +276,192 @@ import Testing
     #expect(snapshot.messages[2]["content"]?.arrayValue?.first?["text"]?.stringValue == "Two")
 }
 
+@Test func snapshotAssemblerRejectsIncompleteChunkStreams() throws {
+    // Issue #325: a gap in the index run means a chunk was lost in transit.
+    // The stream must fail instead of installing a truncated transcript,
+    // with or without an advertised count on the end frame.
+    for endLine in [
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-7","chunkCount":3}"#,
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-7"}"#,
+    ] {
+        var assembler = SnapshotAssembler(activeSessionId: "bot-alpha")
+        let attachData = try JSONValue.fromString(
+            #"{"activeSessionId": "bot-alpha", "snapshotStream": {"id": "bot-alpha-g1-7"}}"#
+        )
+        _ = assembler.applyAttachResponse(attachData)
+        for line in [
+            #"{"type":"session_snapshot_begin","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-7","snapshot":{}}"#,
+            #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-7","index":0,"messages":[{"role":"user","content":"Hello from a fake bot."}]}"#,
+            #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-7","index":2,"messages":[{"role":"assistant","content":[{"type":"text","text":"OK"}]}]}"#,
+            endLine,
+        ] {
+            guard case let .event(frame) = DaemonLine.decode(line: line) else {
+                Issue.record("failed to decode fixture frame")
+                return
+            }
+            _ = assembler.applyEvent(frame)
+        }
+        #expect(assembler.currentState() == .failed("snapshot stream is missing chunk index 1"))
+    }
+
+    // Unindexed chunks have no continuity to check, so only the advertised
+    // count can catch a lost chunk.
+    var unindexed = SnapshotAssembler(activeSessionId: "bot-alpha")
+    _ = unindexed.applyAttachResponse(try JSONValue.fromString(
+        #"{"activeSessionId": "bot-alpha", "snapshotStream": {"id": "bot-alpha-g1-8"}}"#
+    ))
+    for line in [
+        #"{"type":"session_snapshot_begin","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-8","snapshot":{}}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-8","messages":[{"role":"user","content":"Hello from a fake bot."}]}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-8","messages":[{"role":"assistant","content":[{"type":"text","text":"OK"}]}]}"#,
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-8","chunkCount":3}"#,
+    ] {
+        guard case let .event(frame) = DaemonLine.decode(line: line) else {
+            Issue.record("failed to decode fixture frame")
+            return
+        }
+        _ = unindexed.applyEvent(frame)
+    }
+    #expect(unindexed.currentState() == .failed("snapshot stream advertised 3 chunks but delivered 2"))
+}
+
+@Test func snapshotAssemblerRejectsRepeatedChunkIndex() throws {
+    // A repeated index used to overwrite the earlier chunk silently; the
+    // delivered set can still look contiguous, so the repeat is recorded.
+    var assembler = SnapshotAssembler(activeSessionId: "bot-alpha")
+    let attachData = try JSONValue.fromString(
+        #"{"activeSessionId": "bot-alpha", "snapshotStream": {"id": "bot-alpha-g1-9"}}"#
+    )
+    _ = assembler.applyAttachResponse(attachData)
+    for line in [
+        #"{"type":"session_snapshot_begin","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-9","snapshot":{}}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-9","index":0,"messages":[{"role":"user","content":"Hello from a fake bot."}]}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-9","index":1,"messages":[{"role":"assistant","content":[{"type":"text","text":"One"}]}]}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-9","index":0,"messages":[{"role":"assistant","content":[{"type":"text","text":"Two"}]}]}"#,
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-9","chunkCount":2}"#,
+    ] {
+        guard case let .event(frame) = DaemonLine.decode(line: line) else {
+            Issue.record("failed to decode fixture frame")
+            return
+        }
+        _ = assembler.applyEvent(frame)
+    }
+    #expect(assembler.currentState() == .failed("snapshot chunk index 0 was delivered more than once"))
+}
+
+@Test func snapshotAssemblerAcceptsOlderStreamWithoutChunkMetadata() throws {
+    // Older snapshots carry no chunk `index` and no advertised `chunkCount`;
+    // there is nothing to validate against, so they still complete.
+    var assembler = SnapshotAssembler(activeSessionId: "bot-delta")
+    let attachData = try JSONValue.fromString(
+        #"{"activeSessionId": "bot-delta", "snapshotStream": {"id": "bot-delta-g1-3"}}"#
+    )
+    _ = assembler.applyAttachResponse(attachData)
+    for line in [
+        #"{"type":"session_snapshot_begin","activeSessionId":"bot-delta","snapshotId":"bot-delta-g1-3","snapshot":{}}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-delta","snapshotId":"bot-delta-g1-3","messages":[{"role":"user","content":"Hello from a fake bot."}]}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-delta","snapshotId":"bot-delta-g1-3","messages":[{"role":"assistant","content":[{"type":"text","text":"OK"}]}]}"#,
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-delta","snapshotId":"bot-delta-g1-3"}"#,
+    ] {
+        guard case let .event(frame) = DaemonLine.decode(line: line) else {
+            Issue.record("failed to decode fixture frame")
+            return
+        }
+        _ = assembler.applyEvent(frame)
+    }
+    guard case let .completed(snapshot) = assembler.currentState() else {
+        Issue.record("expected older stream without chunk metadata to complete")
+        return
+    }
+    #expect(snapshot.messages.count == 2)
+    #expect(snapshot.chunkCount == 2)
+
+    // An empty chunked stream (advertised zero, nothing delivered) completes
+    // with an empty transcript.
+    var empty = SnapshotAssembler(activeSessionId: "bot-delta")
+    _ = empty.applyAttachResponse(try JSONValue.fromString(
+        #"{"activeSessionId": "bot-delta", "snapshotStream": {"id": "bot-delta-g1-4"}}"#
+    ))
+    for line in [
+        #"{"type":"session_snapshot_begin","activeSessionId":"bot-delta","snapshotId":"bot-delta-g1-4","snapshot":{}}"#,
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-delta","snapshotId":"bot-delta-g1-4","chunkCount":0}"#,
+    ] {
+        guard case let .event(frame) = DaemonLine.decode(line: line) else {
+            Issue.record("failed to decode fixture frame")
+            return
+        }
+        _ = empty.applyEvent(frame)
+    }
+    guard case let .completed(emptySnapshot) = empty.currentState() else {
+        Issue.record("expected empty chunked stream to complete")
+        return
+    }
+    #expect(emptySnapshot.messages.isEmpty)
+    #expect(emptySnapshot.chunkCount == 0)
+}
+
+@Test func snapshotAssemblerLeavesInlineSnapshotsUnvalidated() throws {
+    // Stray snapshot frames around an inline (non-chunked) response must not
+    // fail the attach: completeness applies only to a named chunk stream,
+    // and frames no stream id can vouch for are matched by session id.
+    var assembler = SnapshotAssembler(activeSessionId: "bot-omega")
+    for line in [
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-omega","snapshotId":"bot-omega-g1-2","index":0,"messages":[{"role":"user","content":"Hello from a fake bot."}]}"#,
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-omega","snapshotId":"bot-omega-g1-2","chunkCount":2}"#,
+        #"{"type":"session_snapshot_failed","activeSessionId":"bot-other","snapshotId":"bot-other-g1-1","error":"not this session"}"#,
+    ] {
+        guard case let .event(frame) = DaemonLine.decode(line: line) else {
+            Issue.record("failed to decode fixture frame")
+            return
+        }
+        _ = assembler.applyEvent(frame)
+    }
+    let inlineData = try JSONValue.fromString(#"""
+    {
+      "activeSessionId": "bot-omega",
+      "snapshot": {
+        "state": {"sessionFile": "/tmp/fake-bot-omega.jsonl"},
+        "messages": [{"role": "user", "content": "Hello from a fake bot."}]
+      },
+      "lastEventSequence": 3
+    }
+    """#)
+    guard case let .completed(snapshot) = assembler.applyAttachResponse(inlineData) else {
+        Issue.record("expected inline snapshot to complete despite stray frames")
+        return
+    }
+    #expect(snapshot.messages.count == 1)
+    #expect(snapshot.chunkCount == 0)
+}
+
+@Test func snapshotAssemblerValidatesOnlyTheFirstEndFrame() throws {
+    // A late chunk after the end frame still updates the assembled display;
+    // a second end frame must not re-run completeness over the extended set.
+    var assembler = SnapshotAssembler(activeSessionId: "bot-alpha")
+    _ = assembler.applyAttachResponse(try JSONValue.fromString(
+        #"{"activeSessionId": "bot-alpha", "snapshotStream": {"id": "bot-alpha-g1-5"}}"#
+    ))
+    for line in [
+        #"{"type":"session_snapshot_begin","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-5","snapshot":{}}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-5","index":0,"messages":[{"role":"user","content":"Hello from a fake bot."}]}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-5","index":1,"messages":[{"role":"assistant","content":[{"type":"text","text":"OK"}]}]}"#,
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-5","chunkCount":2}"#,
+        #"{"type":"session_snapshot_chunk","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-5","index":2,"messages":[{"role":"user","content":"Late."}]}"#,
+        #"{"type":"session_snapshot_end","activeSessionId":"bot-alpha","snapshotId":"bot-alpha-g1-5","chunkCount":2}"#,
+    ] {
+        guard case let .event(frame) = DaemonLine.decode(line: line) else {
+            Issue.record("failed to decode fixture frame")
+            return
+        }
+        _ = assembler.applyEvent(frame)
+    }
+    guard case let .completed(snapshot) = assembler.currentState() else {
+        Issue.record("expected the stream to stay completed after a late chunk and second end")
+        return
+    }
+    #expect(snapshot.messages.count == 3)
+}
+
 @Test func snapshotAssemblerHandlesInlineAndFailedSnapshots() throws {
     var inline = SnapshotAssembler(activeSessionId: "bot-beta")
     let inlineData = try JSONValue.fromString(#"""
