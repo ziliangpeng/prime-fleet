@@ -5125,14 +5125,24 @@ public final class FleetViewModel {
             contextStats = nil
             return
         }
-        await loadContextStats(for: entry.listID, activeSessionId: activeId)
+        await loadContextStats(for: entry.listID, activeSessionId: activeId, sessionId: entry.sessionId)
     }
 
-    private func loadContextStats(for listID: SidebarEntryID, activeSessionId: String) async {
-        let sessionId = selectedEntry?.sessionId
-        if rebirthEnabled {
-            guard selectedEntry?.listID == listID, selectedEntry?.activeSessionId == activeSessionId else { return }
-        }
+    /// Internal so tests can drive the delayed stale-start path directly
+    /// (issue #322).
+    func loadContextStats(for listID: SidebarEntryID, activeSessionId: String, sessionId: String) async {
+        // A delayed or stale caller (issue #322) must not start a request or
+        // invalidate the selected row's in-flight context response: the
+        // request is scoped to the row, live id and session routing id it was
+        // issued for, and that row must still be selected and online. The
+        // check runs in both modes — with Rebirth off nothing else guards the
+        // generation bump against a superseded row's late refresh.
+        guard let entry = selectedEntry,
+              entry.isOnline,
+              entry.listID == listID,
+              entry.activeSessionId == activeSessionId,
+              entry.sessionId == sessionId
+        else { return }
         contextStatsGeneration &+= 1
         guard let statusController else {
             contextStats = nil
@@ -7144,10 +7154,11 @@ public final class FleetViewModel {
         // session (issue #42), including rebirths and reconnects;
         // the ⏱ item's heartbeats follow the same refresh (issue
         // #111).
-        if refreshContextOnAttach, !rebirthEnabled || attachGeneration == generation {
+        if refreshContextOnAttach, attachGeneration == generation {
             await loadContextStats(
                 for: SidebarEntryID(target.list, target.key),
-                activeSessionId: target.activeSessionId
+                activeSessionId: target.activeSessionId,
+                sessionId: target.sessionId
             )
         }
         await loadHeartbeats()
@@ -7456,7 +7467,8 @@ public final class FleetViewModel {
         if let eventType = frame.sessionEventType, Self.refetchesContextStats(eventType) {
             scheduleContextStatsRefresh(
                 for: SidebarEntryID(target.list, target.key),
-                activeSessionId: target.activeSessionId
+                activeSessionId: target.activeSessionId,
+                sessionId: target.sessionId
             )
         }
     }
@@ -7541,7 +7553,9 @@ public final class FleetViewModel {
 
     /// Debounced `get_session_stats` fetch (issue #61). Cancelling and
     /// rescheduling coalesces the turn_end + agent_end pair of one boundary.
-    private func scheduleContextStatsRefresh(for listID: SidebarEntryID, activeSessionId: String) {
+    private func scheduleContextStatsRefresh(
+        for listID: SidebarEntryID, activeSessionId: String, sessionId: String
+    ) {
         contextStatsRefreshTask?.cancel()
         contextStatsRefreshTask = Task { [weak self] in
             let delayMs = UInt64(Self.contextStatsRefreshDelayMs) * 1_000_000
@@ -7549,7 +7563,7 @@ public final class FleetViewModel {
                 try? await Task.sleep(nanoseconds: delayMs)
             }
             guard !Task.isCancelled else { return }
-            await self?.loadContextStats(for: listID, activeSessionId: activeSessionId)
+            await self?.loadContextStats(for: listID, activeSessionId: activeSessionId, sessionId: sessionId)
         }
     }
 

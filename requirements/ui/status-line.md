@@ -78,10 +78,12 @@ Items that are false or empty are omitted.
   passed an isolated handoff verification. Registered heartbeats do not hide the item:
   transferring them belongs to that procedure.
 - **Rebirth warning color**: the item shares the `ctx` warning threshold (the displayed, rounded whole percent, `>= 80%`); at or above it the button and `ctx` both use palette amber, never red. Missing stats hide only `ctx` and keep the native totals fallback tooltip; an otherwise eligible button stays quiet in that trailing group.
-- **Rebirth stats binding**: the warning color follows the current attachment's
-  context stats. The Rebirth opt-in also enables clearing or ignoring stale results when an
-  attachment or session is replaced, including under the same row key. With Rebirth off, ordinary
-  context refresh behavior is unchanged.
+- **Context stats binding**: a context-stats request (`ctx`, and the Rebirth
+  warning color that shares its threshold) is scoped to the row, live session id, and session
+  routing id it was issued for. A request or response that no longer matches the selected
+  online row is ignored: it never starts, replaces, clears, or blocks a valid one. When an
+  attachment or session is replaced under the same row key, the last value stays until the new
+  attachment's refresh; the Rebirth opt-in clears it immediately.
 - **Rebirth narrow layout**: `Rebirth` and `ctx` stay unbroken, untruncated, and accessible. When the trailing group no longer fits at roughly 300 pt of actual composer width (measured after sidebar, inspector, and padding), the pair moves to a compact second control line ahead of any metadata that would squeeze their width. No whole-window breakpoint, no icon-only fallback, no larger window minimum, and no change to today's layout when there is no Rebirth item; existing controls and the `ctx` tooltip are preserved.
 - **Rebirth and a missed side-question completion**: an unstamped main-stream BTW broadcast
   can keep the action hidden even after Retry or a same-live-ID relaunch. This includes the
