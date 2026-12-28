@@ -182,6 +182,31 @@ struct ComposerIMEQueueTests {
         #expect(state.text.contains("B"))
     }
 
+    @Test func rowRekeyMidCompositionPreservesTheInFlightSegment() throws {
+        // Issue #534: a row rekey (a provisional row gaining its durable key,
+        // a verified bot rename, a tab reclassification) rekeys the draft and
+        // its identity together in the view model, so the update pass after
+        // the rekey carries the same migrated text under the same identity —
+        // no draft switch is detected, nothing is queued, and the in-flight
+        // composition segment is preserved.
+        let state = DraftState()
+        let rig = makeRig(state)
+        rig.textView.setMarkedText("ni", selectedRange: NSRange(location: 0, length: 0),
+                                  replacementRange: NSRange(location: NSNotFound, length: 0))
+        try #require(rig.textView.hasMarkedText())
+
+        // The roster rekeyed the row mid-composition; the draft (and its
+        // identity, issue #534) followed the row, so the pass sees no change.
+        rig.coordinator.applyProgrammaticDraftUpdate(state.text, draftID: "main", pendingCursorUTF16: nil)
+        #expect(!rig.coordinator.hasPendingProgrammaticDraft)
+
+        // The commit lands in the draft; the segment is never discarded.
+        rig.textView.insertText("nihao", replacementRange: rig.textView.markedRange())
+        try #require(!rig.textView.hasMarkedText())
+        #expect(state.text == rig.textView.string)
+        #expect(state.text.contains("nihao"))
+    }
+
     @Test func equalTextDraftSwitchStillDefersAndKeepsTheNewDraft() throws {
         // The B2 case: the inline BTW toggle between two EMPTY drafts. The
         // text is equal, so only the draft id detects the switch; the

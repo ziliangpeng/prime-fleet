@@ -140,6 +140,15 @@ public final class FleetViewModel {
     public var connectionState: ConversationConnectionState { rootLifecycle.presentation }
     public private(set) var state: AppState
     public private(set) var draftsByEntry: [SidebarEntryID: String] = [:]
+    /// The stable identity of each row's composer draft source (issue #534):
+    /// rekeyed alongside the draft itself, so a row rekey mid-composition
+    /// (a provisional row gaining its durable key, a verified bot rename, a
+    /// tab reclassification) is not mistaken for a draft switch by the
+    /// editor's IME deferral (issue #476). Different rows always hold
+    /// different identities. Ephemeral and not persisted: it only needs to
+    /// outlive a composition, and observing it would re-render the composer
+    /// on every assignment.
+    @ObservationIgnored private var draftIdentityByRow: [SidebarEntryID: String] = [:]
     public private(set) var pendingMessagesByEntry: [SidebarEntryID: [PendingMessage]] = [:]
     public private(set) var sendErrorByEntry: [SidebarEntryID: String] = [:]
     public var sendingEntries: Set<SidebarEntryID> {
@@ -1992,6 +2001,20 @@ public final class FleetViewModel {
         } else {
             draftsByEntry[id] = text
         }
+    }
+
+    /// The identity of the draft source the composer for `key` reads (issue
+    /// #534): stable across row rekeys — it is rekeyed with the draft — and
+    /// distinct per row, so the editor's IME deferral (issue #476) still
+    /// catches a genuine draft switch (a different row's draft) while a
+    /// rekey mid-composition preserves the in-flight segment. The composer
+    /// mode (main vs inline side question) is the caller's suffix.
+    public func draftIdentity(for key: String) -> String {
+        let row = visibleRuntimeID(for: key)
+        if let identity = draftIdentityByRow[row] { return identity }
+        let identity = UUID().uuidString
+        draftIdentityByRow[row] = identity
+        return identity
     }
 
     public var currentDraft: String {
@@ -5877,6 +5900,9 @@ public final class FleetViewModel {
         if let draft = draftsByEntry.removeValue(forKey: old), draftsByEntry[new] == nil {
             draftsByEntry[new] = draft
         }
+        if let identity = draftIdentityByRow.removeValue(forKey: old), draftIdentityByRow[new] == nil {
+            draftIdentityByRow[new] = identity
+        }
         if let pending = pendingMessagesByEntry.removeValue(forKey: old),
             pendingMessagesByEntry[new] == nil
         {
@@ -6108,6 +6134,11 @@ public final class FleetViewModel {
                     {
                         draftsByEntry[new] = draft
                     }
+                    if let identity = draftIdentityByRow.removeValue(forKey: old),
+                        draftIdentityByRow[new] == nil
+                    {
+                        draftIdentityByRow[new] = identity
+                    }
                     if let pending = pendingMessagesByEntry.removeValue(forKey: old),
                         pendingMessagesByEntry[new] == nil
                     {
@@ -6338,6 +6369,11 @@ public final class FleetViewModel {
 
                 if let draft = draftsByEntry.removeValue(forKey: old), draftsByEntry[new] == nil {
                     draftsByEntry[new] = draft
+                }
+                if let identity = draftIdentityByRow.removeValue(forKey: old),
+                    draftIdentityByRow[new] == nil
+                {
+                    draftIdentityByRow[new] = identity
                 }
 
                 guard prevEntry.sessionId == nextEntry.sessionId else {

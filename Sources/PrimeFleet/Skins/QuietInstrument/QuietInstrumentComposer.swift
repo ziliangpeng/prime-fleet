@@ -41,14 +41,18 @@ struct QuietInstrumentComposerView: View {
         )
     }
 
-    /// A stable identity of the draft the binding currently reads: the row
-    /// plus the composer mode. The inline BTW toggle swaps the draft source
-    /// for the same row, and the two drafts can carry equal text (both
-    /// empty), so the editor's deferral logic (issue #476) keys on this id
-    /// as well as on the text.
+    /// A stable identity of the draft the binding currently reads: the row's
+    /// draft identity plus the composer mode. The identity survives row
+    /// rekeys (a provisional row gaining its durable key, a verified bot
+    /// rename, a tab reclassification) because the view model rekeys it with
+    /// the draft itself (issue #534), so a rekey mid-composition is not
+    /// mistaken for a draft switch and the in-flight segment is preserved.
+    /// The inline BTW toggle swaps the draft source for the same row, and
+    /// the two drafts can carry equal text (both empty), so the editor's
+    /// deferral logic (issue #476) keys on this id as well as on the text.
     private var draftID: String {
-        "\(entry.listID.list):\(entry.listID.key):"
-            + (viewModel.isInlineSideQuestionComposerActive ? "btw" : "main")
+        viewModel.draftIdentity(for: entry.key)
+            + (viewModel.isInlineSideQuestionComposerActive ? ":btw" : ":main")
     }
 
     private var isWaking: Bool { viewModel.isWaking(entry.key) }
