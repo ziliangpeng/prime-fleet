@@ -41,7 +41,7 @@ The chronological list of rendered conversation items, pending user bubbles, sub
 | Voice clip bubble | Right-aligned playable clip bubble interleaved chronologically with its owning session's transcript ([Voice](../voice.md), [Voice system](../../system/voice.md)) |
 | Activity trace | Collapsed `▸ ran N tools` group for non-text events between visible messages ([Activity trace](activity-trace.md)) |
 | Assistant text | Left-aligned, full width, selectable rendered Markdown ([Markdown and media](markdown-and-media.md)) |
-| Subagent spawn line | Clickable line `⑂ name · status · Open ›`, one per child (`rlmChildId`), no live duration; status comes from [Subagents](../../system/subagents.md) |
+| Subagent spawn line | Clickable line `⑂ name · status · Open ›`, one per child within its parent conversation (`rlmChildId`), no live duration; status comes from [Subagents](../../system/subagents.md) |
 | Compaction divider | Thin divider labeled `context compacted` |
 | Turn error | Short red line with the error for failed or aborted assistant turns |
 | Working indicator | `working` indicator at the bottom of the transcript while the session is busy |
@@ -69,7 +69,7 @@ The chronological list of rendered conversation items, pending user bubbles, sub
 | Trigger | Condition | Result |
 |---|---|---|
 | Click `▸ session start prompt` | First user message collapsed | Expands / collapses the session start prompt |
-| Click `Open ›` on a spawn line | Spawn line visible in parent transcript | Selects the child in the subagent tree (same action as clicking its tree row, opening [Subagent view](subagent-view.md)); subagent panel visibility is unchanged |
+| Click `Open ›` on a spawn line | Spawn line visible in parent transcript | Selects the child the line resolves to (see [Conversation model](../../system/conversation-model.md#subagent-spawn-line-sources)), same action as clicking its tree row, opening [Subagent view](subagent-view.md); subagent panel visibility is unchanged |
 | Hover gutter timestamp | Item or expanded activity row has a timestamp | Shows tooltip with weekday, date, and seconds |
 
 ## 5. Edge cases and invariants

@@ -203,8 +203,8 @@ struct QuietInstrumentMainPaneView: View {
                 guard !context.rebirthDialog.blocksMainWindow else { return }
                 viewModel.restoreDiscardedVoiceClip(clip.id)
             },
-            spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
-            onOpenSpawnLine: viewModel.openSpawnLine,
+            spawnLineStatus: { viewModel.subagentOutcome(forSpawnLine: $0, under: viewModel.selectedSubagentTree) },
+            onOpenSpawnLine: { viewModel.openSpawnLine($0, under: viewModel.selectedSubagentTree) },
             focusState: context.focusState,
             rebirthDialog: context.rebirthDialog,
             continueAction: viewModel.selectedContinueAction,

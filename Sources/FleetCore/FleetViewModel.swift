@@ -4973,37 +4973,39 @@ public final class FleetViewModel {
         return nil
     }
 
-    private func findNode(rlmChildId: String, in node: SubagentNode) -> SubagentNode? {
-        if node.rlmChildId == rlmChildId { return node }
-        for child in node.childNodes {
-            if let match = findNode(rlmChildId: rlmChildId, in: child) { return match }
-        }
-        return nil
-    }
+    // MARK: - Spawn lines in the conversation (issues #52, #375)
 
-    // MARK: - Spawn lines in the conversation (issue #52)
-
-    /// The tree node of the child carrying `rlmChildId` in the selected
-    /// root's tree (issue #52); `nil` while the roster does not list it
-    /// (the spawn line then shows no status and a disabled Open).
-    public func subagentNode(forRLMChildId childId: String) -> SubagentNode? {
-        guard let tree = selectedSubagentTree else { return nil }
-        return findNode(rlmChildId: childId, in: tree)
+    /// The tree node of the child carrying `rlmChildId` among `parent`'s
+    /// direct children (issues #52, #375): a spawn line belongs to one
+    /// parent conversation, and `rlmChildId` is unique per parent only, so
+    /// the search never leaves that parent's own children — a same id used
+    /// by another parent's child elsewhere in the tree never matches.
+    /// `nil` while the roster does not list such a child (the spawn line
+    /// then shows no status and a no-op Open).
+    public func subagentNode(forRLMChildId childId: String, under parent: SubagentNode?) -> SubagentNode? {
+        parent?.childNodes.first { $0.rlmChildId == childId }
     }
 
     /// A spawn line's status (issue #52): the tree model is the one source —
-    /// looked up by `rlmChildId` from the latest roster snapshot, never
-    /// from the event payload.
-    public func subagentOutcome(forSpawnLine item: SpawnLineItem) -> SubagentOutcome? {
-        subagentNode(forRLMChildId: item.rlmChildId)?.outcome
+    /// looked up by `rlmChildId` among the line's own parent conversation's
+    /// children, from the latest roster snapshot, never from the event
+    /// payload.
+    public func subagentOutcome(
+        forSpawnLine item: SpawnLineItem, under parent: SubagentNode?
+    ) -> SubagentOutcome? {
+        subagentNode(forRLMChildId: item.rlmChildId, under: parent)?.outcome
     }
 
     /// `Open ›` on a spawn line (issue #52): select the child in the tree —
     /// the same action as clicking its tree row, opening the child view —
-    /// without touching the panel's visibility. A child the roster does not
-    /// list is a no-op.
-    public func openSpawnLine(_ item: SpawnLineItem) {
-        guard let node = subagentNode(forRLMChildId: item.rlmChildId) else { return }
+    /// without touching the panel's visibility. The child is resolved among
+    /// the line's own parent conversation's children (issue #375). A child
+    /// the roster does not list is a no-op, and so is a click that lands
+    /// after a roster update dropped the resolved node from the selected
+    /// tree.
+    public func openSpawnLine(_ item: SpawnLineItem, under parent: SubagentNode?) {
+        guard let node = subagentNode(forRLMChildId: item.rlmChildId, under: parent) else { return }
+        guard let tree = selectedSubagentTree, findNode(id: node.id, in: tree) != nil else { return }
         selectSubagentNode(node.id)
     }
 
