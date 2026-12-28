@@ -39,7 +39,7 @@ struct ContinueRoot: Equatable, Sendable {
               snapshot.hasVerifiedAttachIdentity, snapshot.activeSessionId == liveID,
               raw["activeSessionId"] == .string(liveID),
               raw.at("state", "activeSessionId") == .string(liveID), raw.at("state", "sessionId") == .string(durableID),
-              let summary = raw["summary"], Self.isRoot(summary), summary["workerState"] == .string("ready"),
+              let summary = raw["summary"], DaemonRootShape.isRoot(summary), summary["workerState"] == .string("ready"),
               summary["activeSessionId"] == .string(liveID), summary["sessionId"] == .string(durableID),
               let worker = continueIdentifier(summary["workerInstanceId"]),
               let cursor = ContinueEventCursor(raw["lastEventCursor"]),
@@ -95,13 +95,6 @@ struct ContinueRoot: Equatable, Sendable {
             && ["active", "rlmChildStatus", "injectedPrompts"].allSatisfy { value?[$0] == nil }
     }
 
-    private static func isRoot(_ row: JSONValue) -> Bool {
-        row["rlmDepth"] == .int(0) && (row["runtimeKind"] == nil || row["runtimeKind"] == .string("top-level"))
-            && ["parentSessionPath", "parentActiveSessionId", "parentSessionId", "rlmChildId"].allSatisfy {
-                row[$0] == nil || row[$0] == .null
-            }
-    }
-
     private func readyRow(in rows: [JSONValue], scope: ListScope) -> JSONValue? {
         let ids: Set<String> = [durableID, liveID]
         var result: JSONValue?
@@ -119,7 +112,7 @@ struct ContinueRoot: Equatable, Sendable {
                 guard selectors.contains(where: { continueIdentifier($0) != nil }) else { return nil }
                 continue
             }
-            guard Self.isRoot(row), durable == .string(durableID) else { return nil }
+            guard DaemonRootShape.isRoot(row), durable == .string(durableID) else { return nil }
             // all:true may contain a recognizable saved alias. It is not proof,
             // nor may it reserve the live axis or resemble a recovering worker.
             if scope == .roster, durableID != liveID, active == .string(durableID),

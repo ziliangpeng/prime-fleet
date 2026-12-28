@@ -3,20 +3,23 @@ import Observation
 import Testing
 @testable import FleetCore
 
+private let continueLineagePath = "/tmp/fake-superseded.jsonl"
+
 @MainActor
 @Suite(.timeLimit(.minutes(1))) struct ContinueActionTests {
     @Test(arguments: [SidebarListKind.sessions, .bots])
     func verifiedRootCanContinueWithoutEnablingRebirth(_ tab: SidebarListKind) async throws {
-        let daemon = try RebirthWireFixture(holdList: true, daemonRows: [ContinueRig.root])
+        let daemon = try RebirthWireFixture(holdList: true, daemonRows: [ContinueRig.lineageRoot])
         defer { daemon.stop() }
-        let rig = try ContinueRig(tab: tab, sender: daemon.sender)
+        let rig = try ContinueRig(tab: tab, sender: daemon.sender, lineage: true)
         defer { rig.close() }
         await rig.refreshAndAttach()
         let beforeFailure = await rig.roster.refresh()
         try await rig.failRun(status: tab == .sessions ? 429 : 502)
         rig.vm.applyRosterSnapshot(beforeFailure)
         #expect(rig.vm.selectedContinueAction == nil)
-        await rig.vm.refreshNow()
+        let snapshot = await rig.vm.refreshNow()
+        #expect(snapshot.continueSample?.rows.contains(ContinueRig.lineageRoot) == true)
         #expect(rig.vm.selectedRebirthItem == nil)
         let action = try rig.availableAction()
         #expect(rig.vm.conversation.items.contains { if case .error = $0 { true } else { false } })
@@ -113,7 +116,7 @@ import Testing
 
     @Test(arguments: AdmissionRace.allCases)
     func claimIsFencedAtHandoff(_ race: AdmissionRace) async throws {
-        let rig = try ContinueRig()
+        let rig = try ContinueRig(lineage: race == .childView)
         defer { rig.close() }
         await rig.refreshAndAttach(includeChild: race == .childView)
         try await rig.failRun()
@@ -128,6 +131,7 @@ import Testing
         case .childView:
             rig.vm.selectSubagentNode(ContinueRig.childLiveID)
             try #require(rig.vm.isViewingSubagentChild)
+            #expect(rig.vm.selectedContinueAction == nil)
         case .rebind:
             rig.attach.emit(.init(type: "session_binding", value: .object([
                 "type": .string("session_binding"), "previousActiveSessionId": .string(wireLiveID),
@@ -1094,7 +1098,7 @@ import Testing
     }
 
     enum FinalProof: CaseIterable, Sendable {
-        case malformedEnvelope, ambiguousRows, malformedIdleRow
+        case malformedEnvelope, ambiguousRows, malformedIdleRow, childMarker
     }
 
     @Test(arguments: FinalProof.allCases)
@@ -1103,6 +1107,9 @@ import Testing
         case .malformedEnvelope: [ContinueRig.root]
         case .ambiguousRows: [ContinueRig.root, continueRoot(["sessionId": .string("fake-session-collision")])]
         case .malformedIdleRow: [continueRoot(["isQuotaParked": .string("false")])]
+        case .childMarker: [continueRoot([
+            "parentSessionPath": .string(continueLineagePath), "parentActiveSessionId": .string(ContinueRig.betaLiveID),
+        ])]
         }
         let daemon = try RebirthWireFixture(daemonRows: rows, listReply: shape == .malformedEnvelope ? .typeless : .ok)
         defer { daemon.stop() }
@@ -1331,9 +1338,12 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
     private var handles: [String: [Handle]] = [:]
 
     func handle(_ liveID: String = wireLiveID) -> Handle? { lock.withLock { handles[liveID]?.last } }
+    private let lineage: Bool
     private var nextHeldRoot: HeldRootAttachment?
     private var rootInstanceID = "fake-instance-1"
     private var rootMessages: [JSONValue] = []
+
+    init(lineage: Bool = false) { self.lineage = lineage }
 
     func configureRootSnapshot(instanceID: String = "fake-instance-1", messages: [JSONValue] = []) {
         lock.withLock {
@@ -1382,6 +1392,7 @@ final class ContinueTestAttacher: SessionAttacher, @unchecked Sendable {
             "activeSessionId": .string(activeSessionId), "sessionId": .string(durableID),
             "sessionName": .string(name), "sessionFile": .string(sessionFile),
             "workerInstanceId": .string(isBeta ? "fake-instance-1" : fixture.0),
+            "parentSessionPath": activeSessionId == wireLiveID && lineage ? .string(continueLineagePath) : nil,
         ])
         header["lastEventCursor"] = .object(["generation": .string(ContinueRig.generation), "sequence": .int(1)])
         header["lastEventSequence"] = .int(1)
@@ -1419,6 +1430,7 @@ final class ContinueRig {
     nonisolated static let betaLiveID = "live-beta"
     nonisolated static let childLiveID = "fake-live-child"
     static let root = continueRoot()
+    static let lineageRoot = continueRoot(["parentSessionPath": .string(continueLineagePath)])
     static let beta = continueRoot([
         "sessionId": .string(betaID), "activeSessionId": .string(betaLiveID),
         "sessionName": .string("fixture-beta"), "sessionFile": .string("/tmp/fake-beta.jsonl"),
@@ -1432,17 +1444,24 @@ final class ContinueRig {
     static let now = Date(timeIntervalSince1970: 1_700_000_000)
 
     let vm: FleetViewModel
-    let attach = ContinueTestAttacher()
-    let sender = ContinueTestSender(rows: [root])
-    let lister = ContinueTestLister(rows: [root, beta])
+    let attach: ContinueTestAttacher
+    let sender: ContinueTestSender
+    let lister: ContinueTestLister
     let roster: RosterService
+    private let initialRoot: JSONValue
     private let folder: URL
     private let tab: SidebarListKind
     private var sequence: UInt64 = 1
 
     init(tab: SidebarListKind = .sessions, sender: (any SessionSender)? = nil, aliasInBots: Bool = false,
-         rebirthEnabled: Bool = false, statusController: (any SessionStatusController)? = nil) throws {
+         rebirthEnabled: Bool = false, statusController: (any SessionStatusController)? = nil,
+         lineage: Bool = false) throws {
         self.tab = tab
+        let root = lineage ? Self.lineageRoot : Self.root
+        initialRoot = root
+        attach = ContinueTestAttacher(lineage: lineage)
+        self.sender = ContinueTestSender(rows: [root])
+        lister = ContinueTestLister(rows: [root, Self.beta])
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("pf-continue-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let fleet = FleetFile(agentDirectory: folder)
@@ -1473,7 +1492,7 @@ final class ContinueRig {
     }
 
     func refreshAndAttach(includeChild: Bool = false) async {
-        if includeChild { await lister.setRows([Self.root, Self.beta, Self.child]) }
+        if includeChild { await lister.setRows([initialRoot, Self.beta, Self.child]) }
         await vm.refreshNow()
         vm.select(tab == .bots ? wireBotName : wireDurableID)
     }

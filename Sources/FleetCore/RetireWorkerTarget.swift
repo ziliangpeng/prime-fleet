@@ -30,7 +30,7 @@ enum RetireWorkerTarget: Equatable {
         }
         let matches = identities.filter { $0.durable == sessionId || $0.active == sessionId }
         guard !recoveringIDs.contains(sessionId), !matches.isEmpty,
-              matches.allSatisfy({ $0.durable == sessionId && isRoot($0.row) })
+              matches.allSatisfy({ $0.durable == sessionId && DaemonRootShape.isRoot($0.row) })
         else { return .unverified }
 
         let live = matches.filter { $0.row["workerState"] != nil }
@@ -42,13 +42,6 @@ enum RetireWorkerTarget: Equatable {
               identities.filter({ $0.active == liveID || $0.durable == liveID }).count == 1
         else { return .unverified }
         return .live(liveID)
-    }
-
-    private static func isRoot(_ row: JSONValue) -> Bool {
-        let kind = row["runtimeKind"]
-        return row["rlmDepth"] == .int(0) && (isAbsent(kind) || kind == .string("top-level"))
-            && ["parentSessionPath", "parentActiveSessionId", "parentSessionId", "rlmChildId"]
-                .allSatisfy { isAbsent(row[$0]) }
     }
 
     private static func isAbsent(_ value: JSONValue?) -> Bool { value == nil || value == .null }

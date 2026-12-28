@@ -191,20 +191,41 @@ private struct NoopSessionAttacher: SessionAttacher {
         }
     }
 
-    @Test(arguments: ["missingDepth", "noDurableID", "child", "unknownWorkerState", "startingWorker", "duplicateLiveID"])
+    @Test func lineageRootRequiresExactDurableIDForLiveAndOfflineProof() {
+        var row: [String: JSONValue] = [
+            "activeSessionId": .string("fake-live"), "sessionId": .string("fake-durable"),
+            "workerState": .string("ready"), "lifecycle": .string("live"), "rlmDepth": .int(0),
+            "runtimeKind": .string("top-level"), "parentSessionPath": .string("/tmp/fake-superseded.jsonl"),
+        ]
+        #expect(RetireWorkerTarget.resolve(sessionId: "fake-durable", rows: [.object(row)]) == .live("fake-live"))
+        #expect(RetireWorkerTarget.resolve(sessionId: "fake-live", rows: [.object(row)]) == .unverified)
+
+        row["workerState"] = nil
+        row["runtimeKind"] = nil
+        #expect(RetireWorkerTarget.resolve(sessionId: "fake-durable", rows: [.object(row)]) == .offline)
+        #expect(RetireWorkerTarget.resolve(sessionId: "fake-live", rows: [.object(row)]) == .unverified)
+    }
+
+    @Test(arguments: ["missingDepth", "positiveDepth", "noDurableID", "childID", "parentID", "parentLiveID",
+                      "nonRootKind", "unknownWorkerState", "startingWorker", "duplicateLiveID"])
     func malformedOrAmbiguousTargetIsNeverATarget(defect: String) {
         var row: [String: JSONValue] = [
             "activeSessionId": .string("fake-live"),
             "sessionId": .string("fake-durable"),
             "workerState": .string("ready"), "lifecycle": .string("live"), "rlmDepth": .int(0),
+            "parentSessionPath": .string("/tmp/fake-superseded.jsonl"),
         ]
         var others: [JSONValue] = []
         switch defect {
         case "missingDepth": row.removeValue(forKey: "rlmDepth")
+        case "positiveDepth": row["rlmDepth"] = .int(1)
         case "noDurableID":
             row.removeValue(forKey: "sessionId")
             row["activeSessionId"] = .string("fake-durable")
-        case "child": row["parentSessionId"] = .string("fake-parent")
+        case "childID": row["rlmChildId"] = .string("fake-child")
+        case "parentID": row["parentSessionId"] = .string("fake-parent")
+        case "parentLiveID": row["parentActiveSessionId"] = .string("fake-parent-live")
+        case "nonRootKind": row["runtimeKind"] = .string("subagent")
         case "unknownWorkerState": row["workerState"] = .null
         case "startingWorker": row["workerState"] = .string("starting")
         case "duplicateLiveID":
@@ -222,14 +243,18 @@ private struct NoopSessionAttacher: SessionAttacher {
     let dir = makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let fleetFile = writeFleetJSON(dir, payload: demoFleetJSON)
-    var sessions = [DemoSession(activeSessionId: "fake-alpha-live", sessionId: "fake-session-alpha")]
-    if collision {
-        sessions.append(DemoSession(activeSessionId: "fake-session-alpha", sessionId: "fake-other-durable"))
-    }
-    let daemon = try DemoDaemonServer(sessions: sessions)
+    let liveID = "fake-alpha-live"
+    let durableID = "fake-session-alpha"
+    let otherLiveID = collision ? durableID : "fake-other-live"
+    let lineagePath = "/tmp/fake-superseded.jsonl"
+    let daemon = try DemoDaemonServer(sessions: [
+        DemoSession(activeSessionId: liveID, sessionId: durableID, parentSessionPath: lineagePath),
+        DemoSession(activeSessionId: otherLiveID, sessionId: "fake-other-durable"),
+    ])
     defer { daemon.stop() }
+    let lister = DaemonSessionLister(socketPath: daemon.socketPath)
     let vm = makeViewModel(
-        fleetFile: fleetFile, lister: DaemonSessionLister(socketPath: daemon.socketPath),
+        fleetFile: fleetFile, lister: lister,
         killer: DaemonSessionKiller(socketPath: daemon.socketPath),
         stateURL: dir.appendingPathComponent("state.json")
     )
@@ -237,11 +262,25 @@ private struct NoopSessionAttacher: SessionAttacher {
     await vm.refreshNow()
     vm.requestRetireBot("bot-alpha")
     let bot = try #require(vm.pendingRetireBot)
+    #expect(bot.durableSessionId == durableID)
+    #expect(bot.activeSessionId == liveID)
     await vm.confirmRetireBot(bot)
 
-    #expect(daemon.recordedKills() == (collision ? [] : ["fake-alpha-live"]))
-    #expect(vm.retiredBots.contains { $0.name == "bot-alpha" })
-    #expect((vm.lifecycleError != nil) == collision)
+    #expect(daemon.recordedKills() == (collision ? [] : [liveID]))
+    let rows = try await lister.listSessions()
+    let target = try #require(rows.first { $0.sessionId == durableID && $0.activeSessionId == liveID })
+    #expect(target.parentSessionPath == lineagePath)
+    #expect(target.hasLiveWorker == collision)
+    #expect(rows.contains { $0.activeSessionId == otherLiveID && $0.hasLiveWorker })
+    let retired = try #require(try fleetFile.load().first { $0.name == "bot-alpha" })
+    #expect(retired.sessionId == durableID)
+    #expect(retired.isRetired)
+    #expect(vm.retiredBots.contains(retired))
+    if collision {
+        #expect(vm.lifecycleError?.contains("worker stop could not be verified") == true)
+    } else {
+        #expect(vm.lifecycleError == nil)
+    }
 }
 
 // MARK: - FleetStore
