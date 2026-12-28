@@ -38,10 +38,10 @@ final class FocusCycleKeyMonitor {
         case rebirthKeyView
         case fullKeyboardAccess
 
-        init(fullKeyboardAccess: Bool, keyboardNavigation: Bool, hasRebirthButton: Bool) {
+        init(fullKeyboardAccess: Bool, keyboardNavigation: Bool, hasRebirthAction: Bool) {
             if fullKeyboardAccess {
                 self = .fullKeyboardAccess
-            } else if keyboardNavigation, hasRebirthButton {
+            } else if keyboardNavigation, hasRebirthAction {
                 self = .rebirthKeyView
             } else {
                 self = .custom
@@ -474,7 +474,7 @@ final class FocusCycleKeyMonitor {
         activateVoiceButton: @escaping () -> Void,
         voiceInputState: @escaping () -> VoiceInputState,
         shortcutGate: MainWindowShortcutGate,
-        hasRebirthButton: @escaping () -> Bool = { false },
+        hasRebirthAction: @escaping () -> Bool = { false },
         cancelVoiceRecordingIfActive: @escaping () -> Bool,
         exitSideQuestionIfActive: @escaping () -> Bool = { false },
         canActivateVoiceClipAction: @escaping (VoiceClipAction) -> Bool,
@@ -496,7 +496,7 @@ final class FocusCycleKeyMonitor {
                     focusMode: FocusMode(
                         fullKeyboardAccess: FocusCycleKeyMonitor.readFullKeyboardAccess(),
                         keyboardNavigation: NSApp.isFullKeyboardAccessEnabled,
-                        hasRebirthButton: hasRebirthButton()
+                        hasRebirthAction: hasRebirthAction()
                     ),
                     setAppFocus: setAppFocus,
                     focusState: focusState,

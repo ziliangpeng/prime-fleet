@@ -48,11 +48,10 @@ Items that are false or empty are omitted.
 | Thinking read-only | Fixed thinking (`always on`), off-only (`none`), routing alias (`backend decides`), or no levels available (`unknown`) | Non-menu label; if multiple levels are selectable but `off` is not, indicates `always on` without offering an off choice | Model changes to one with selectable levels |
 | Model shrink confirmation | Model switch requires confirmation ([Session controls](../system/session-controls.md)) | Warning dialog naming both sizes before proceeding | User confirms or cancels |
 | Heartbeat popover open | User clicks the heartbeat item | Read-only popover listing active jobs ([Session controls](../system/session-controls.md)) | Popover dismissed |
-| Rebirth item shown | Selected row is an eligible active bot: strict identity proof holds ([Identity](../system/identity.md)), the target is not busy ([Sending](../system/sending.md)), and no Rebirth request is in flight for its durable ID | Quiet `Rebirth` button immediately before `ctx` | Any eligibility condition fails, a request for the durable ID is already in flight, or the row is replaced |
-| Rebirth item hidden | No selection, target offline/attaching/busy, non-bot projected row, retired/history/child view, or a request already in flight for the durable ID | Item not shown; while a request is in flight only its scoped status shows, never an actionable button | Eligibility re-established |
-| Rebirth confirmation dialog | User clicks the Rebirth item | Native modal alert or sheet titled `Ask <name> to start a rebirth?` with body `This asks the bot to start a fresh session with the same name. If it completes, the old session ends and its history is kept. A completed rebirth cannot be undone.` and actions `Cancel` and `Ask to Rebirth` (destructive, not default); scoped to the originating bot; rechecks eligibility and identity at presentation even if the button was previously visible | Cancel, Esc, or explicit Confirm; a selection or identity change closes the dialog without dispatching (zero prompts sent) |
-| Rebirth request status | User explicitly confirms the dialog | Scoped status on the original bot: `Requesting rebirth…` during delivery, `Rebirth requested…` if accepted, or `Delivery not confirmed; check this conversation.` when delivery is unknown | Status changes according to [Sending](../system/sending.md) |
-| Rebirth request not sent | Delivery outcome is proven non-dispatch or non-admission ([Sending](../system/sending.md)) | Scoped status `Rebirth request not sent.` on the original bot; the request guard is released and the item is actionable again for a new explicit confirmation — no automatic retry | User explicitly confirms again, or eligibility is lost |
+| Rebirth button shown | Selected row is an eligible active bot: strict identity proof holds ([Identity](../system/identity.md)), the target is idle ([Sending](../system/sending.md)), and no Rebirth request guards its durable ID | Quiet `Rebirth` button immediately before `ctx` | Any eligibility condition fails, a request guards the durable ID, or the row is replaced |
+| Rebirth confirmation dialog | User clicks the Rebirth button | Native modal alert or sheet titled `Ask <name> to start a rebirth?` with body `This asks the bot to start a fresh session with the same name. If it completes, the old session ends and its history is kept. A completed rebirth cannot be undone.` and actions `Cancel` and `Ask to Rebirth` (destructive, not default); scoped to the originating bot; rechecks eligibility and identity at presentation even if the button was previously visible | Cancel, Esc, explicit Confirm, or token invalidation |
+| Rebirth request status | User explicitly confirms the dialog and the request is claimed | Scoped status on the original bot: `Requesting rebirth…` during delivery, `Rebirth requested…` if accepted, or `Delivery not confirmed; check this conversation.` when delivery is unknown. The last two show `Dismiss`, enabled only when the existing strict idle check passes | Status changes according to [Sending](../system/sending.md) |
+| Rebirth request not sent or confirmation invalidated | Confirm is refused, delivery outcome is proven non-dispatch or non-admission ([Sending](../system/sending.md)), or the confirmation token is invalidated before confirmation | Scoped status `Rebirth request not sent: <reason>.` or `Rebirth cancelled: the session changed.` on the original bot, visible even if it is not idle. No retry button until the bot is eligible for a new request | A new request is claimed, the request status is explicitly dismissed, a newer notice replaces this one, or the original identity leaves the authoritative active roster |
 
 ## 4. Interactions and contracts
 
@@ -64,7 +63,8 @@ Items that are false or empty are omitted.
 | Click `⑂` item | Root session selected | Toggles the [Inspector](inspector.md) without stealing composer focus |
 | Click heartbeat item | Active heartbeats present | Opens read-only heartbeat popover and triggers refresh |
 | Click Rebirth item | Item shown | Opens the rebirth confirmation dialog; sends nothing |
-| Activate `Ask to Rebirth` | Dialog open; what counts as activation and how `Esc` / `Return` / focus behave are owned by [Keyboard](keyboard.md) | Claims the request and dispatches it through [Sending](../system/sending.md) |
+| Activate `Ask to Rebirth` | Dialog open; what counts as activation and how `Esc` / `Return` / focus behave are owned by [Keyboard](keyboard.md) | Closes the dialog and attempts to claim the request through [Sending](../system/sending.md). If refused, records the reason without dispatching |
+| Click `Dismiss` on a Rebirth request status | The button is enabled | Releases the current request guard through [Sending](../system/sending.md); sends nothing |
 
 ## 5. Edge cases and invariants
 
@@ -124,11 +124,10 @@ Items that are false or empty are omitted.
   turn alone but can be included with the next prompt. Background auto-refine after a compaction
   can also run outside the advertised turn state without a start or end frame. Local idle does not
   prove any of this work is absent; these limitations are separate from the opt-in above.
-- **Rebirth dialog scope**: the originating bot's dialog closes without dispatching when its
-  [confirmation token is invalidated](../system/identity.md#rebirth-request-identity), including
-  when the selected identity changes or the attachment is lost or replaced. Dismissal restores
-  focus without triggering an action. [Keyboard](keyboard.md) owns focus traversal, activation and
-  modal key handling.
+- **Rebirth dialog scope**: check the [confirmation token](../system/identity.md#rebirth-request-identity)
+  when the sheet appears and whenever its validity changes. Invalidation closes the dialog
+  without dispatching and leaves the cancellation notice above. Dismissal restores focus without
+  triggering an action. [Keyboard](keyboard.md) owns focus traversal, activation and modal key handling.
 
 ## 6. Unshipped approved targets
 

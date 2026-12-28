@@ -48,11 +48,12 @@ struct QuietRebirthStatusGroup: View {
     let stats: ContextStats?
     let usageTip: String
     let onRebirth: () -> Void
+    let onDismiss: (RebirthDismissal) -> Void
 
     var body: some View {
         HStack(spacing: QuietRebirthStatusLayout.itemSpacing) {
             switch item {
-            case let .available(name), let .notSent(name):
+            case let .available(name):
                 Button(action: onRebirth) {
                     Text("Rebirth")
                         .fixedSize()
@@ -66,16 +67,27 @@ struct QuietRebirthStatusGroup: View {
                 .accessibilityHint("Opens a confirmation dialog")
             case .requesting:
                 status("Requesting rebirth…")
-            case .requested:
+            case let .requested(dismissal):
                 status("Rebirth requested…")
-            case .deliveryUnknown:
+                dismissButton(dismissal)
+            case let .deliveryUnknown(dismissal):
                 status("Delivery not confirmed; check this conversation.")
+                dismissButton(dismissal)
             }
             if let stats {
                 QuietContextStatusReadout(stats: stats, usageTip: usageTip)
                     .fixedSize()
             }
         }
+    }
+
+    private func dismissButton(_ dismissal: RebirthDismissal?) -> some View {
+        Button("Dismiss") {
+            if let dismissal { onDismiss(dismissal) }
+        }
+        .fixedSize()
+        .disabled(dismissal == nil)
+        .accessibilityLabel("Dismiss rebirth request")
     }
 
     private func status(_ message: String) -> some View {

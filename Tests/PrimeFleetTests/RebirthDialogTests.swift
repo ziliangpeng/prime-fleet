@@ -7,7 +7,7 @@ import SwiftUI
 import Testing
 
 @MainActor
-@Suite struct RebirthDialogTests {
+@Suite(.serialized) struct RebirthDialogTests {
     enum Invalidation: CaseIterable, Sendable { case sessionInfoChange, reconnect }
 
     @Test(.timeLimit(.minutes(1)), arguments: Invalidation.allCases)
@@ -19,6 +19,7 @@ import Testing
         let dialog = RebirthDialog()
         dialog.present(for: viewModel)
         try #require(dialog.isPresented && dialog.isCurrent(on: viewModel))
+        dialog.sheetDidAppear(try #require(dialog.confirmation), on: viewModel)
 
         // Observe the same property as the window shell. This verifies the
         // model invalidation reaches the sheet binding, not just Confirm.
@@ -45,11 +46,103 @@ import Testing
         #expect(viewModel.selectedEntry?.activeSessionId == before.activeSessionId)
         dialog.dismissIfInvalidated(on: viewModel)
         #expect(!dialog.isPresented)
+        #expect(viewModel.selectedRebirthNotice == .cancelled)
         #expect(dialog.blocksMainWindow) // Remains guarded through native dismissal.
         dialog.confirm(on: viewModel)
         dialog.dismiss(on: viewModel)
         #expect(!dialog.blocksMainWindow)
         #expect(demo.server.recordedSends().isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func busyConfirmationClosesWithoutSendingAndReportsWhy() async throws {
+        let fixture = try await Self.makeDialogFixture()
+        defer { fixture.close() }
+        let (demo, viewModel) = (fixture.demo, fixture.viewModel)
+        let dialog = RebirthDialog()
+        dialog.present(for: viewModel)
+        try #require(dialog.isPresented && dialog.isCurrent(on: viewModel))
+        demo.server.pushEvent(activeSessionId: "fake-session-delta", event: .object(["type": .string("agent_start")]))
+        try await observeUntil { viewModel.conversation.isWorking }
+        try #require(dialog.isCurrent(on: viewModel)) // Starting work does not change the session identity.
+        dialog.confirm(on: viewModel)
+        #expect(!dialog.isPresented)
+        dialog.dismiss(on: viewModel)
+        #expect(viewModel.selectedRebirthNotice == .notSent(.sessionNotIdle))
+        #expect(viewModel.selectedRebirthItem == nil)
+        #expect(demo.server.recordedSends().isEmpty)
+    }
+
+    enum PresentationInvalidation: CaseIterable, Sendable {
+        case sameTurn, nextMainQueueTurn
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: PresentationInvalidation.allCases)
+    func sheetAppearanceDismissesTokenInvalidatedDuringPresentation(_ timing: PresentationInvalidation) async throws {
+        let fixture = try await Self.makeDialogFixture()
+        defer { fixture.close() }
+        let viewModel = fixture.viewModel
+        let dialog = RebirthDialog()
+        _ = NSApplication.shared
+        let parent = NSWindow(contentRect: .init(x: -10_000, y: -10_000, width: 500, height: 240),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        defer {
+            if let sheet = parent.attachedSheet { parent.endSheet(sheet) }
+            parent.orderOut(nil)
+        }
+        parent.contentView = NSHostingView(rootView: Color.clear.rebirthSheet(dialog: dialog, viewModel: viewModel))
+        parent.alphaValue = 0
+        parent.orderFront(nil)
+
+        #expect(!dialog.isCurrent(on: viewModel))
+        dialog.present(for: viewModel)
+        try #require(dialog.isPresented && dialog.isCurrent(on: viewModel))
+        switch timing {
+        case .sameTurn:
+            // No validity transition is visible to the host in this case.
+            viewModel.retryAttach()
+            try #require(dialog.isPresented && !dialog.isCurrent(on: viewModel))
+        case .nextMainQueueTurn:
+            // The host may observe the validity transition before AppKit attaches the sheet.
+            DispatchQueue.main.async { viewModel.retryAttach() }
+        }
+        try await observeUntil { !dialog.blocksMainWindow }
+        #expect(!dialog.isPresented)
+        #expect(viewModel.selectedRebirthNotice == .cancelled)
+        #expect(fixture.demo.server.recordedSends().isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func invalidationBeforeSheetReadinessWaitsForAppearance() async throws {
+        let fixture = try await Self.makeDialogFixture()
+        defer { fixture.close() }
+        let viewModel = fixture.viewModel
+        let dialog = RebirthDialog()
+        dialog.present(for: viewModel)
+        let confirmation = try #require(dialog.confirmation)
+        viewModel.retryAttach()
+        dialog.dismissIfInvalidated(on: viewModel)
+        #expect(dialog.isPresented)
+        #expect(viewModel.selectedRebirthNotice == nil)
+
+        dialog.sheetDidAppear(confirmation, on: viewModel)
+        #expect(!dialog.isPresented)
+        #expect(dialog.blocksMainWindow)
+        #expect(viewModel.selectedRebirthNotice == .cancelled)
+        dialog.dismiss(on: viewModel)
+        #expect(!dialog.blocksMainWindow)
+        #expect(fixture.demo.server.recordedSends().isEmpty)
+    }
+
+    private func observeUntil(_ predicate: @MainActor () -> Bool) async throws {
+        while true {
+            try Task.checkCancellation()
+            let changes = AsyncStream<Void>.makeStream()
+            defer { changes.continuation.finish() }
+            if withObservationTracking(predicate, onChange: { changes.continuation.yield(()) }) { return }
+            var events = changes.stream.makeAsyncIterator()
+            guard await events.next() != nil else { throw CancellationError() }
+        }
     }
 
     enum CancelKey: CaseIterable, Sendable {
@@ -59,7 +152,7 @@ import Testing
         var keyCode: UInt16 { self == .return ? 36 : 53 }
     }
 
-    @Test(.serialized, .timeLimit(.minutes(1)), arguments: CancelKey.allCases)
+    @Test(.timeLimit(.minutes(1)), arguments: CancelKey.allCases)
     func sheetKeysCancelWithoutSending(_ key: CancelKey) async throws {
         let fixture = try await Self.makeDialogFixture()
         defer { fixture.close() }
@@ -123,6 +216,7 @@ import Testing
         }
         #expect(!dialog.isPresented)
         #expect(!viewModel.isStagingRebirth(confirmation))
+        #expect(viewModel.selectedRebirthNotice == nil)
         #expect(fixture.demo.server.recordedSends().isEmpty)
     }
 
