@@ -207,17 +207,19 @@ identity plus its own single-request guard (see Interactions).
   error string: `preHandshake` (connection setup), `preAdmission` (settings or final local admission
   before the prompt), `daemonRefusal` (a verified matching refusal that explicitly means not
   admitted), `postDispatchUnknown` (partial write, cancellation, timeout, or lost response once
-  the `prompt` write is attempted), or `accepted`. Only proven non-dispatch or non-admission — a
-  pre-handshake failure, a `preAdmission` block, or a verified unadmitted refusal — releases the
-  guard by delivery outcome and permits a new explicit confirmation
-  ([status line](../ui/status-line.md)). [Identity](identity.md#rebirth-request-identity) owns the
-  roster transition release rule. `accepted` and `postDispatchUnknown` keep the request on the
-  original identity with no auto-retry, no
-  timeout-as-success, and no parsing of assistant text. The guard is in-memory only (it cannot
-  dedupe other clients or app restarts) and is retained across ACK,
-  echo, turn end, worker unload or restart, transient roster failures, and tab movements; it never
-  transfers to a same-name replacement ([identity](identity.md)). There is no success toast: a
-  roster replacement is observed state, never proof this request caused it.
+  the `prompt` write is attempted), or `accepted`. Only proven non-dispatch or non-admission releases
+  a guard by delivery outcome. After `accepted` or `postDispatchUnknown`, the user may explicitly
+  dismiss the request for its original durable ID once the same strict identity and idle check
+  passes again, including a healthy matching attachment and current roster proof. A later request
+  requires a new confirmation. Dismissal does not prove the earlier request completed or failed;
+  another confirmation can send a second prompt even if the first arrived. There is no auto-retry,
+  timeout-as-success, or interpretation of assistant text. Retire blocked by a handed-off Rebirth
+  request reports the reason; it does not release the guard.
+  [Identity](identity.md#rebirth-request-identity) owns the roster transition release rule. Until
+  explicitly released, the in-memory guard is retained across ACK, echo, turn end, worker unload
+  or restart, transient roster failures, and tab movements; it cannot dedupe other clients or app
+  restarts and never transfers to a same-name replacement. There is no success toast: a roster
+  replacement is observed state, never proof this request caused it.
 
 ## 5. Edge cases and invariants
 

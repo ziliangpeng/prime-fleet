@@ -9,6 +9,7 @@ import SwiftUI
 final class RebirthDialog {
     private(set) var confirmation: RebirthConfirmation?
     var isPresented = false
+    private var isSheetReady = false
 
     // Cover the intervals before AppKit attaches the sheet and during dismissal.
     var blocksMainWindow: Bool { confirmation != nil }
@@ -23,8 +24,17 @@ final class RebirthDialog {
         confirmation.map(viewModel.isStagingRebirth) ?? false
     }
 
+    func sheetDidAppear(_ confirmation: RebirthConfirmation, on viewModel: FleetViewModel) {
+        guard isPresented, self.confirmation == confirmation else { return }
+        isSheetReady = true
+        dismissIfInvalidated(on: viewModel)
+    }
+
     func dismissIfInvalidated(on viewModel: FleetViewModel) {
-        guard isPresented, !isCurrent(on: viewModel) else { return }
+        // If presentation is still pending, the appearance check handles the
+        // invalid token. Cancelling here could suppress the native callback.
+        guard isPresented, isSheetReady, let confirmation, !viewModel.isStagingRebirth(confirmation) else { return }
+        viewModel.noteRebirthCancellation(confirmation)
         isPresented = false
         // Keep the shared modal guard through the native dismissal callback.
     }
@@ -41,6 +51,32 @@ final class RebirthDialog {
         if let confirmation { viewModel.cancelRebirth(confirmation) }
         confirmation = nil
         isPresented = false
+        isSheetReady = false
+    }
+}
+
+extension View {
+    func rebirthSheet(dialog: RebirthDialog, viewModel: FleetViewModel) -> some View {
+        @Bindable var dialog = dialog
+        return sheet(isPresented: $dialog.isPresented, onDismiss: {
+            dialog.dismiss(on: viewModel)
+        }) {
+            if let confirmation = dialog.confirmation {
+                RebirthConfirmationSheet(
+                    name: confirmation.name,
+                    onCancel: { dialog.isPresented = false },
+                    onConfirm: { dialog.confirm(on: viewModel) }
+                )
+                .onAppear {
+                    // Wait for SwiftUI to commit the native sheet presentation before
+                    // changing its binding; otherwise it can skip onDismiss entirely.
+                    DispatchQueue.main.async { dialog.sheetDidAppear(confirmation, on: viewModel) }
+                }
+            }
+        }
+        .onChange(of: dialog.isCurrent(on: viewModel)) { _, _ in
+            dialog.dismissIfInvalidated(on: viewModel)
+        }
     }
 }
 

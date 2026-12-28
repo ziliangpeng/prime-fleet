@@ -110,17 +110,7 @@ struct MainWindowView: View {
         .sheet(isPresented: $newSessionFlow.isPresented) {
             NewSessionSheetView(viewModel: viewModel, flow: newSessionFlow)
         }
-        .sheet(isPresented: $rebirthDialog.isPresented, onDismiss: {
-            rebirthDialog.dismiss(on: viewModel)
-        }) {
-            if let confirmation = rebirthDialog.confirmation {
-                RebirthConfirmationSheet(
-                    name: confirmation.name,
-                    onCancel: { rebirthDialog.isPresented = false },
-                    onConfirm: { rebirthDialog.confirm(on: viewModel) }
-                )
-            }
-        }
+        .rebirthSheet(dialog: rebirthDialog, viewModel: viewModel)
         // Whenever the `@FocusState` moves to the composer or the sidebar
         // (programmatic focus, a mouse click on another control, Esc in the
         // composer), the mic button stops owning the cycle (issue #123).
@@ -165,9 +155,6 @@ struct MainWindowView: View {
             let target: AppFocusTarget? = hasComposerEditor ? .composer : (viewModel.isSidebarVisible ? .sidebar : nil)
             appFocus = target
             focusState.appFocus = target
-        }
-        .onChange(of: rebirthDialog.isCurrent(on: viewModel)) { _, _ in
-            rebirthDialog.dismissIfInvalidated(on: viewModel)
         }
         // The mic button disappears with the composer: a subagent child
         // view (issue #51) or no selection must clear its focus flag, or a
@@ -289,12 +276,7 @@ struct MainWindowView: View {
             },
             voiceInputState: { viewModel.voiceInputState },
             shortcutGate: shortcutGate,
-            hasRebirthButton: {
-                switch viewModel.selectedRebirthItem {
-                case .available, .notSent: true
-                default: false
-                }
-            },
+            hasRebirthAction: { viewModel.selectedRebirthItem?.hasAction == true },
             cancelVoiceRecordingIfActive: {
                 guard case .recording = viewModel.voiceInputState else { return false }
                 viewModel.cancelVoiceRecording()

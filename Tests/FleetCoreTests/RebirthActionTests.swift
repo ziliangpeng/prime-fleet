@@ -257,7 +257,8 @@ import Testing
         #expect(await rig.sender.dispatchCount == 0)
 
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+        #expect(rig.vm.selectedRebirthNotice == .notSent(.sessionChanged))
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
         #expect(rig.vm.stageRebirth() != nil)
     }
 
@@ -458,7 +459,8 @@ import Testing
         #expect(rig.vm.stageRebirth() == nil)
 
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+        #expect(rig.vm.selectedRebirthNotice == .notSent(.admissionDenied))
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
         #expect(rig.vm.stageRebirth() != nil)
     }
 
@@ -567,7 +569,8 @@ import Testing
         #expect(daemon.commandTypes == ["list"])
         #expect(rig.vm.stageRebirth() == nil)
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+        #expect(rig.vm.selectedRebirthNotice == .notSent(.admissionDenied))
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
     @Test(arguments: AttachedWorkFrame.cases)
@@ -599,7 +602,8 @@ import Testing
         #expect(rig.vm.stageRebirth() == nil)
         if frame.type == "compaction_summary_delta" { try await rig.push("compaction_end") }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
-        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+        #expect(rig.vm.selectedRebirthNotice == .notSent(.admissionDenied))
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
     @Test(arguments: [false, true])
@@ -720,7 +724,8 @@ import Testing
         #expect(rig.vm.sideQuestions.turns.isEmpty)
         #expect(rig.vm.stageRebirth() == nil)
         try await rig.pushSideQuestion(.complete, runID: "external-run")
-        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+        #expect(rig.vm.selectedRebirthNotice == .notSent(.admissionDenied))
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
     @Test(arguments: [false, true])
@@ -2428,7 +2433,8 @@ import Testing
         await rig.sender.reply.open()
         await request.value
         #expect(await rig.sender.dispatchCount == 0)
-        #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+        #expect(rig.vm.selectedRebirthNotice == .notSent(.admissionDenied))
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
     @Test(arguments: [RebirthDeliveryOutcome.preHandshake, .preAdmission, .daemonRefusal, .postDispatchUnknown, .accepted])
@@ -2446,20 +2452,69 @@ import Testing
 
         switch outcome {
         case .preHandshake, .preAdmission, .daemonRefusal:
-            #expect(rig.vm.selectedRebirthItem == .notSent(name: "bot-alpha"))
+            let reason: RebirthNotice.Refusal = switch outcome {
+            case .preHandshake: .connectionFailed
+            case .daemonRefusal: .daemonRefused
+            default: .admissionDenied
+            }
+            #expect(rig.vm.selectedRebirthNotice == .notSent(reason))
             #expect(rig.vm.stageRebirth() != nil)
         case .postDispatchUnknown:
-            #expect(rig.vm.selectedRebirthItem == .deliveryUnknown)
+            guard case .deliveryUnknown = rig.vm.selectedRebirthItem else { Issue.record("Expected unknown delivery"); return }
             #expect(rig.vm.stageRebirth() == nil)
         case .accepted:
-            #expect(rig.vm.selectedRebirthItem == .requested)
+            guard case .requested = rig.vm.selectedRebirthItem else { Issue.record("Expected accepted request"); return }
             #expect(rig.vm.stageRebirth() == nil)
         }
         #expect(rig.vm.sendError(for: "bot-alpha") == nil)
         #expect(await rig.sender.openCount == 0)
     }
 
-    @Test func rebirthResolvesOnlyOnRosterReplacement() async throws {
+    @Test(arguments: [RebirthDeliveryOutcome.accepted, .postDispatchUnknown])
+    func dismissalReleasesOnlyTheCurrentIdleRequest(outcome: RebirthDeliveryOutcome) async throws {
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await rig.waitForAttachment()
+        await rig.sender.configure(outcome: outcome)
+        await rig.sender.admit.open()
+        await rig.sender.reply.open()
+        let first = try #require(rig.vm.stageRebirth())
+        let initialRequest = try #require(rig.vm.confirmRebirth(first))
+        await initialRequest.value
+        let dismissal: RebirthDismissal
+        switch rig.vm.selectedRebirthItem {
+        case let .requested(.some(action)), let .deliveryUnknown(.some(action)): dismissal = action
+        default: Issue.record("Expected a dismissible rebirth request"); return
+        }
+        #expect(rig.vm.stageRebirth() == nil)
+        rig.vm.requestRetireBot("bot-alpha")
+        #expect(rig.vm.pendingRetireBot == nil)
+        #expect(rig.vm.lifecycleError?.contains("Dismiss the request when the bot is idle") == true)
+
+        try await rig.push("agent_start")
+        #expect(rig.vm.selectedRebirthItem == (outcome == .accepted ? .requested(dismissal: nil) : .deliveryUnknown(dismissal: nil)))
+        rig.vm.dismissRebirthRequest(dismissal) // The button may have been enabled before the live frame.
+        #expect(rig.vm.stageRebirth() == nil)
+        try await rig.push("agent_end")
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot()) // Same durable ID, no roster replacement.
+        #expect(rig.vm.selectedRebirthItem == (outcome == .accepted
+            ? .requested(dismissal: dismissal) : .deliveryUnknown(dismissal: dismissal)))
+        rig.vm.dismissRebirthRequest(dismissal)
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        #expect(await rig.sender.dispatchCount == 1) // Dismiss did not send a prompt.
+        rig.vm.requestRetireBot("bot-alpha")
+        #expect(rig.vm.pendingRetireBot?.sessionId == rig.vm.selectedEntry?.sessionId)
+        rig.vm.cancelRetireBot()
+        let second = try #require(rig.vm.stageRebirth())
+        let secondRequest = try #require(rig.vm.confirmRebirth(second))
+        await secondRequest.value
+        rig.vm.dismissRebirthRequest(dismissal) // Cannot release the newer request.
+        #expect(rig.vm.stageRebirth() == nil)
+        #expect(await rig.sender.dispatchCount == 2)
+    }
+
+    @Test func rebirthGuardSurvivesUntilAuthoritativeRosterReplacementWithoutDismissal() async throws {
         let rig = try RebirthRig()
         defer { rig.close() }
         rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
@@ -2544,7 +2599,7 @@ import Testing
         #expect(sent.message.hasPrefix("Use the installed FleetOS"))
         #expect(sent.message.contains("active FleetOS roster entry"))
         #expect(sent.message.contains("take no action and report why"))
-        #expect(vm.selectedRebirthItem == .requested)
+        guard case .requested = vm.selectedRebirthItem else { Issue.record("Expected accepted request"); return }
         #expect(vm.draft(for: "bot-delta") == "Keep draft")
         #expect(try Data(contentsOf: roster) == before)
         #expect(demo.server.recordedCreates().isEmpty)

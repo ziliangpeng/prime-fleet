@@ -120,10 +120,10 @@ When `Esc` is pressed, the highest matching condition handles it and stops propa
   The button and both dialog actions participate in native Full Keyboard
   Access and VoiceOver. Only explicit activation of the confirm action can send. `Esc` cancels;
   initial `Return` cancels or does nothing; focus alone never sends.
-- **Rebirth Tab delegation**: with Full Keyboard Access off, a visible Rebirth button and System
-  Settings › Keyboard › Keyboard navigation enabled select the native key-view loop. The monitor
-  starts it directly when the composer has focus so the editor does not swallow the key. Rebirth
-  has no custom stop. Otherwise, with Full Keyboard Access off, the custom cycle applies.
+- **Rebirth Tab delegation**: with Full Keyboard Access off, an enabled `Rebirth` or Rebirth
+  `Dismiss` button and System Settings › Keyboard › Keyboard navigation enabled select the native
+  key-view loop. The monitor starts it directly when the composer has focus so the editor does not
+  swallow the key. Neither button has a custom stop. Otherwise the custom cycle applies.
 
 ## 6. Unshipped approved targets
 

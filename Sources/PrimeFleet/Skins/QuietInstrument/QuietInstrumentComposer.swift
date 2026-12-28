@@ -1197,8 +1197,8 @@ struct QuietInstrumentStatusLine: View {
                 .foregroundStyle(QuietInstrumentPalette.red)
             }
 
-            if case .notSent = viewModel.selectedRebirthItem {
-                Text("Rebirth request not sent.")
+            if let notice = viewModel.selectedRebirthNotice {
+                Text(notice.text)
                     .font(.system(size: 11.5))
                     .foregroundStyle(QuietInstrumentPalette.ink3)
                     .padding(.horizontal, 7)
@@ -1246,7 +1246,8 @@ struct QuietInstrumentStatusLine: View {
                     item: rebirthItem,
                     stats: contextStats,
                     usageTip: StatusLineFormat.contextTooltip(entry.status),
-                    onRebirth: context.showRebirthConfirmation
+                    onRebirth: context.showRebirthConfirmation,
+                    onDismiss: viewModel.dismissRebirthRequest
                 )
             }
         } else {

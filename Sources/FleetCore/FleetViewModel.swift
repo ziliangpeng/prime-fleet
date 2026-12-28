@@ -173,6 +173,7 @@ public final class FleetViewModel {
     private var rebirthObservedCompactionAt: ContinuousClock.Instant?
     private var stagedRebirth: RebirthConfirmation?
     private var rebirthOperations: [String: RebirthOperation] = [:]
+    private var rebirthNotices: [String: RebirthNotice] = [:]
     private var explicitSettingsWrites: [String: Int] = [:]
     private var modelSwitchClaims: [String: Int] = [:]
     private var rebirthSettingsRevision: [String: UInt64] = [:]
@@ -183,7 +184,7 @@ public final class FleetViewModel {
     @ObservationIgnored var sendAdmissionClock: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     private struct RebirthOperation {
-        enum Phase { case requesting, dispatched, requested, deliveryUnknown, notSent }
+        enum Phase { case requesting, dispatched, requested, deliveryUnknown }
         let token: UUID
         var phase: Phase
     }
@@ -1522,27 +1523,43 @@ public final class FleetViewModel {
         rebirthEnabled = true
     }
 
-    public var selectedRebirthItem: RebirthStatusItem? {
+    private var selectedRebirthEntry: SidebarEntry? {
         guard rebirthEnabled, let entry = selectedEntry, visibleList.isBotList,
               entry.kind.isBotList, !isViewingSubagentChild else { return nil }
-        switch rebirthOperations[entry.sessionId]?.phase {
-        case .requesting, .dispatched: return .requesting
-        case .requested: return .requested
-        case .deliveryUnknown: return .deliveryUnknown
-        case .notSent, nil: break
+        return entry
+    }
+
+    public var selectedRebirthNotice: RebirthNotice? {
+        selectedRebirthEntry.flatMap { rebirthNotices[$0.sessionId] }
+    }
+
+    public var selectedRebirthItem: RebirthStatusItem? {
+        guard let entry = selectedRebirthEntry else { return nil }
+        guard let operation = rebirthOperations[entry.sessionId] else {
+            return rebirthIdleRoot(for: entry) == nil ? nil : .available(name: entry.key)
         }
-        guard rebirthIdleRoot(for: entry) != nil else { return nil }
-        return rebirthOperations[entry.sessionId]?.phase == .notSent
-            ? .notSent(name: entry.key) : .available(name: entry.key)
+        switch operation.phase {
+        case .requesting, .dispatched: return .requesting
+        case .requested, .deliveryUnknown:
+            let dismissal = rebirthIdleRoot(for: entry).map { _ in
+                RebirthDismissal(row: entry.listID, sessionId: entry.sessionId, token: operation.token)
+            }
+            return operation.phase == .requested ? .requested(dismissal: dismissal) : .deliveryUnknown(dismissal: dismissal)
+        }
+    }
+
+    public func dismissRebirthRequest(_ dismissal: RebirthDismissal) {
+        guard let entry = selectedRebirthEntry, entry.listID == dismissal.row, entry.sessionId == dismissal.sessionId,
+              let operation = rebirthOperations[entry.sessionId], operation.token == dismissal.token,
+              operation.phase == .requested || operation.phase == .deliveryUnknown,
+              rebirthIdleRoot(for: entry) != nil else { return }
+        rebirthOperations.removeValue(forKey: entry.sessionId)
+        rebirthNotices.removeValue(forKey: entry.sessionId)
     }
 
     public func stageRebirth() -> RebirthConfirmation? {
-        guard stagedRebirth == nil, let entry = selectedEntry, let activeID = entry.activeSessionId,
-              let item = selectedRebirthItem else { return nil }
-        switch item {
-        case .available, .notSent: break
-        default: return nil
-        }
+        guard stagedRebirth == nil, let entry = selectedRebirthEntry, let activeID = entry.activeSessionId,
+              rebirthOperations[entry.sessionId] == nil, rebirthIdleRoot(for: entry) != nil else { return nil }
         let confirmation = RebirthConfirmation(name: entry.key, sessionId: entry.sessionId,
             activeSessionId: activeID, row: entry.listID, attachmentGeneration: attachGeneration)
         stagedRebirth = confirmation
@@ -1558,15 +1575,30 @@ public final class FleetViewModel {
         if stagedRebirth == confirmation { stagedRebirth = nil }
     }
 
+    public func noteRebirthCancellation(_ confirmation: RebirthConfirmation) {
+        guard !isStagingRebirth(confirmation) else { return }
+        recordRebirthNotice(.cancelled, for: confirmation.sessionId)
+    }
+
+    private func recordRebirthNotice(_ notice: RebirthNotice, for sessionID: String) {
+        // An obsolete sheet must not bring a removed durable identity back.
+        guard rebirthEnabled, rebirthEvidence?.activeDurableIDs?.contains(sessionID) != false else { return }
+        rebirthNotices[sessionID] = notice
+    }
+
     /// Consume and claim synchronously, before the confirmation UI can dismiss.
     @discardableResult
     public func confirmRebirth(_ confirmation: RebirthConfirmation) -> Task<Void, Never>? {
-        guard stagedRebirth == confirmation else { return nil }
+        func refuse(_ reason: RebirthNotice.Refusal) -> Task<Void, Never>? {
+            recordRebirthNotice(.notSent(reason), for: confirmation.sessionId)
+            return nil
+        }
+        guard stagedRebirth == confirmation else { return refuse(.inactiveConfirmation) }
         stagedRebirth = nil
-        guard let entry = selectedEntry, rebirthMatches(confirmation, entry),
-              rebirthIdleRoot(for: entry) != nil else { return nil }
-        let phase = rebirthOperations[confirmation.sessionId]?.phase
-        guard phase == nil || phase == .notSent else { return nil }
+        guard let entry = selectedRebirthEntry, rebirthMatches(confirmation, entry) else { return refuse(.sessionChanged) }
+        guard rebirthOperations[confirmation.sessionId] == nil else { return refuse(.alreadyPending) }
+        guard rebirthIdleRoot(for: entry) != nil else { return refuse(.sessionNotIdle) }
+        rebirthNotices.removeValue(forKey: confirmation.sessionId)
         refuseGuarded(.rebirth) { $0.token.facts.durableSessionId == confirmation.sessionId }
         rebirthOperations[confirmation.sessionId] = .init(token: confirmation.token, phase: .requesting)
         return Task { [weak self] in
@@ -1628,10 +1660,17 @@ public final class FleetViewModel {
         guard let operation = rebirthOperations[confirmation.sessionId], operation.token == confirmation.token,
               operation.phase == .requesting || operation.phase == .dispatched else { return }
         switch outcome {
-        case .preHandshake, .preAdmission, .daemonRefusal: rebirthOperations[confirmation.sessionId]?.phase = .notSent
+        case .preHandshake: finishRebirthWithoutSending(confirmation.sessionId, reason: .connectionFailed)
+        case .preAdmission: finishRebirthWithoutSending(confirmation.sessionId, reason: .admissionDenied)
+        case .daemonRefusal: finishRebirthWithoutSending(confirmation.sessionId, reason: .daemonRefused)
         case .accepted: rebirthOperations[confirmation.sessionId]?.phase = .requested
         case .postDispatchUnknown: rebirthOperations[confirmation.sessionId]?.phase = .deliveryUnknown
         }
+    }
+
+    private func finishRebirthWithoutSending(_ sessionID: String, reason: RebirthNotice.Refusal) {
+        rebirthOperations.removeValue(forKey: sessionID)
+        recordRebirthNotice(.notSent(reason), for: sessionID)
     }
 
     private func forgetRebirthPendingSend(_ token: UUID) {
@@ -1643,7 +1682,7 @@ public final class FleetViewModel {
     private func invalidateUndispatchedRebirths() {
         stagedRebirth = nil
         for (sessionID, operation) in rebirthOperations where operation.phase == .requesting {
-            rebirthOperations[sessionID]?.phase = .notSent
+            finishRebirthWithoutSending(sessionID, reason: .sessionChanged)
             forgetRebirthPendingSend(operation.token)
         }
     }
@@ -4110,18 +4149,22 @@ public final class FleetViewModel {
         SidebarListKind.botLists.lazy.compactMap { self.entriesByList[$0]?[name] }.first
     }
 
-    private func retireBlockedByRebirth(sessionId: String) -> Bool {
+    private func reportRebirthBlockingRetire(sessionId: String) -> Bool {
         switch rebirthOperations[sessionId]?.phase {
-        case .dispatched, .requested, .deliveryUnknown: true
-        default: false
+        case .dispatched:
+            lifecycleNotice = .error("Retire is blocked while a rebirth request is being delivered.")
+        case .requested, .deliveryUnknown:
+            lifecycleNotice = .error("Retire is blocked by a rebirth request. Dismiss the request when the bot is idle to try again.")
+        default: return false
         }
+        return true
     }
 
     /// Open the Retire confirmation for the visible Bots row `key`
     /// (the archivebox button or "Retire Bot…" menu item, issue #99).
     public func requestRetireBot(_ key: String) {
         guard let entry = retireBotEntry(named: key), let sessionId = entry.durableSessionId,
-              !retiringBotSessionIDs.contains(sessionId), !retireBlockedByRebirth(sessionId: sessionId)
+              !retiringBotSessionIDs.contains(sessionId), !reportRebirthBlockingRetire(sessionId: sessionId)
         else { return }
         noteContinueWork(LocalWorkIdentity(entry))
         pendingRetireBot = entry
@@ -4140,7 +4183,7 @@ public final class FleetViewModel {
         defer { pendingRetireBot = nil }
         guard let sessionId = bot.durableSessionId,
               retireBotEntry(named: bot.key)?.durableSessionId == sessionId,
-              !retiringBotSessionIDs.contains(sessionId), !retireBlockedByRebirth(sessionId: sessionId)
+              !retiringBotSessionIDs.contains(sessionId), !reportRebirthBlockingRetire(sessionId: sessionId)
         else { return nil }
         guard let fleetStore else {
             lifecycleNotice = .error("Retire is unavailable (no fleet.json writer)")
@@ -4151,7 +4194,7 @@ public final class FleetViewModel {
         refuseGuarded(.retire) { $0.token.facts.durableSessionId == sessionId }
         noteContinueRootStop(durableID: sessionId, liveID: bot.activeSessionId)
         if let rebirth = rebirthOperations[sessionId], rebirth.phase == .requesting {
-            rebirthOperations[sessionId]?.phase = .notSent
+            finishRebirthWithoutSending(sessionId, reason: .retirePending)
             forgetRebirthPendingSend(rebirth.token)
         }
         return Task { [weak self] in
@@ -6067,6 +6110,7 @@ public final class FleetViewModel {
                 if let compactionAt = rebirthObservedCompactionAt, listStartedAt > compactionAt { rebirthObservedCompactionAt = nil }
             }
             if hasAuthoritativeRows, let activeIDs = snapshot.rebirthEvidence?.activeDurableIDs {
+                rebirthNotices = rebirthNotices.filter { activeIDs.contains($0.key) }
                 for (sessionID, operation) in rebirthOperations where !activeIDs.contains(sessionID) {
                     rebirthOperations.removeValue(forKey: sessionID)
                     forgetRebirthPendingSend(operation.token)

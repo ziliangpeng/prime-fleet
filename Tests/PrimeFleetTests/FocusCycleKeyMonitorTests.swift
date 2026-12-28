@@ -7,7 +7,7 @@ import Testing
     @Test(arguments: [false, true])
     func fullKeyboardAccessPassesTabToTheSystemWithoutRebirth(keyboardNavigation: Bool) {
         let mode = FocusCycleKeyMonitor.FocusMode(
-            fullKeyboardAccess: true, keyboardNavigation: keyboardNavigation, hasRebirthButton: false
+            fullKeyboardAccess: true, keyboardNavigation: keyboardNavigation, hasRebirthAction: false
         )
         #expect(action([], in: mode) == .passThrough)
         #expect(action(.shift, in: mode) == .passThrough)
@@ -18,7 +18,7 @@ import Testing
     @Test(arguments: [false, true])
     func disablingFullKeyboardAccessRestoresCustomTraversal(keyboardNavigation: Bool) {
         let mode = FocusCycleKeyMonitor.FocusMode(
-            fullKeyboardAccess: false, keyboardNavigation: keyboardNavigation, hasRebirthButton: false
+            fullKeyboardAccess: false, keyboardNavigation: keyboardNavigation, hasRebirthAction: false
         )
         #expect(action([], in: mode) == .custom(.plain))
         #expect(action(.capsLock, in: mode) == .custom(.plain))
@@ -30,10 +30,10 @@ import Testing
 
     @Test func fullKeyboardAccessTakesPriorityOverTheRebirthKeyViewLoop() {
         let rebirth = FocusCycleKeyMonitor.FocusMode(
-            fullKeyboardAccess: false, keyboardNavigation: true, hasRebirthButton: true
+            fullKeyboardAccess: false, keyboardNavigation: true, hasRebirthAction: true
         )
         let accessibility = FocusCycleKeyMonitor.FocusMode(
-            fullKeyboardAccess: true, keyboardNavigation: true, hasRebirthButton: true
+            fullKeyboardAccess: true, keyboardNavigation: true, hasRebirthAction: true
         )
         #expect(action([], in: rebirth) == .rebirthKeyView(.plain))
         #expect(action(.shift, in: rebirth) == .rebirthKeyView(.shift))

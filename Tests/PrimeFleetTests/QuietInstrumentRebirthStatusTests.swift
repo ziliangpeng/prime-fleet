@@ -33,7 +33,7 @@ import Testing
 
     @Test func missingStatsAndUnknownDeliveryFitBelowLongMetadata() throws {
         let missing = try measureStatus(at: 300, item: .available(name: "bot-alpha"), includeStats: false)
-        let unknown = try measureStatus(at: 300, item: .deliveryUnknown)
+        let unknown = try measureStatus(at: 300, item: .deliveryUnknown(dismissal: nil))
         for layout in [missing, unknown] {
             #expect(layout.group.minY >= layout.metadata.maxY)
             #expect(layout.group.minX >= 0 && layout.group.maxX <= 300)
@@ -64,7 +64,7 @@ import Testing
             }
             .lineLimit(1)
             .background { MeasureStatusFrame(id: "metadata") }
-            QuietRebirthStatusGroup(item: item, stats: stats, usageTip: "Session total: 55k in", onRebirth: {})
+            QuietRebirthStatusGroup(item: item, stats: stats, usageTip: "Session total: 55k in", onRebirth: {}, onDismiss: { _ in })
                 .background { MeasureStatusFrame(id: "group") }
         }
         .font(.system(size: 11.5))
