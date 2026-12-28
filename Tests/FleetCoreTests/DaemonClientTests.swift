@@ -315,7 +315,8 @@ private final class ReaderDisconnectProbe: @unchecked Sendable {
     /// Deterministic completion signal for "the hook's read has run" (#527):
     /// the hooked read is the event itself, so a parked continuation replaces
     /// the old sleep-past-deadline poll. No wall-clock deadline — hosted
-    /// scheduling starvation cannot expire it (the #507/#519 latch idiom).
+    /// scheduling starvation cannot expire it (the waitForOpen (#510) / #523
+    /// latch idiom).
     func waitForHookRead() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let alreadyRead = state.withLock { state in
@@ -344,14 +345,19 @@ private func socketInode(_ fd: Int32) -> ino_t? {
         socketPath: server.socketPath, clientId: "test-client", metrics: nil,
         socketWrite: Darwin.write, socketRead: probe.read
     )
-    try client.connect(timeout: 5)
+    // Stall guards, not timing budgets (#527): hosted scheduling starvation
+    // can expire short round-trip bounds, so both get the #523 55 s tier.
+    try client.connect(timeout: 55)
     defer { client.disconnect() }
 
     // The hook runs after poll, immediately before the reader would use the fd.
     probe.arm(client)
     do {
-        _ = try await client.listSessions(timeout: 5)
+        _ = try await client.listSessions(timeout: 55)
         Issue.record("expected connectionClosed error")
+        // Fail fast instead of parking on the latch below: a request that
+        // succeeded means the hooked read never ran (final-review finding).
+        return
     } catch DaemonClient.ClientError.connectionClosed {}
 
     // Latched, not polled (#527): the wait ends exactly when the reader
