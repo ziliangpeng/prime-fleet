@@ -214,6 +214,42 @@ private final class FakeLister: SessionLister, @unchecked Sendable {
     #expect(bots[0].lastActivityAt == date("2026-01-02T00:00:00Z"))
 }
 
+@Test func lineageRootProjectsOnceAsTheBotRow() {
+    // #536: a root created by another session (`rlm.create_session`; a
+    // rebirth successor is one instance) carries `parentSessionPath` lineage. It
+    // still projects as the bot's online row exactly once, and the archived
+    // predecessor stays out of both lists.
+    let entries = [
+        FleetEntry(name: "bot-alpha", sessionId: "fake-session-reborn", status: "active",
+                   previousSessionIds: ["fake-session-old"]),
+    ]
+    let supersededFile = "/tmp/fake-old.jsonl"
+    let reborn = DaemonSessionInfo(
+        activeSessionId: "fake-live-reborn",
+        sessionId: "fake-session-reborn",
+        name: "bot-alpha",
+        activity: "idle",
+        hasLiveWorker: true,
+        sessionFile: "/tmp/fake-reborn.jsonl",
+        parentSessionPath: supersededFile
+    )
+    let superseded = DaemonSessionInfo(
+        activeSessionId: "fake-live-old",
+        sessionId: "fake-session-old",
+        name: "bot-alpha-old",
+        lifecycle: "archived",
+        sessionFile: supersededFile
+    )
+    let (bots, _) = mergeRoster(entries: entries, sessions: [superseded, reborn])
+    #expect(bots.count == 1)
+    #expect(bots[0].key == "bot-alpha")
+    #expect(bots[0].isOnline)
+    #expect(bots[0].activeSessionId == "fake-live-reborn")
+
+    let sessionRows = mergeSessions(sessions: [superseded, reborn], excludingBotSessionIds: ["fake-session-reborn"])
+    #expect(sessionRows.isEmpty)
+}
+
 @Test func mergeProducesRenamesFromPreviousNames() {
     let entries = [
         FleetEntry(name: "bot-gamma", sessionId: "fake-session-gamma", status: "active",

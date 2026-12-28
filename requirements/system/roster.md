@@ -83,6 +83,12 @@ explicit `labels` IDs only (the app never adds or modifies labels):
   session; a live ID shared by multiple workers is not projected onto a bot.
 - Sessions membership uses the daemon root's durable ID when present, otherwise its live ID.
   A different durable session stays in Sessions even if its live ID matches a bot's durable ID.
+- A depth-0 root whose only lineage field is a `parentSessionPath` carries created-root lineage:
+  the daemon records the path on roots created by another session (`rlm.create_session`), including
+  every rebirth successor. It is an ordinary root for bot projection, Sessions membership, and root
+  proof; the path is lineage metadata, never a parent link, so the root never counts as a descendant
+  of its creator. `rlmChildId`, `parentActiveSessionId`, or `parentSessionId` on a row are child
+  markers that disqualify root proof.
 
 ### Refresh cadence
 

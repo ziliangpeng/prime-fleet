@@ -81,11 +81,14 @@ provisional rekey, and the lifetime of every piece of per-row or per-session sta
   canonical `sessionName` is missing, non-canonical, or differs from the captured Fleet name (a
   rename that landed before the roster published the name vetoes); duplicate or conflicting rows
   under either the live or the durable ID (including a colliding child); absent or malformed root
-  proof; child markers (`parentSessionPath`, `rlmChildId`); and a plain session projected into a
-  bot tab. A separate saved row for the same durable session is an alias, never another live
-  candidate: it neither blocks nor extends the proof and is no longer tolerated once its IDs
-  collide with the live candidate. The displayed tab never implies bot status. Malformed or
+  proof; child markers (`rlmChildId`, `parentActiveSessionId`, `parentSessionId`); and a plain
+  session projected into a bot tab. A separate saved row for the same durable session is an alias,
+  never another live candidate: it neither blocks nor extends the proof and is no longer tolerated
+  once its IDs collide with the live candidate. The displayed tab never implies bot status. Malformed or
   ambiguous proof fails closed: no request is made ([sending](sending.md)).
+- A [created-root lineage row](roster.md#session-identity-in-the-projection) — a depth-0 root whose
+  only lineage field is a `parentSessionPath` — is valid root proof, so a reborn row can certify as
+  an idle root.
 - The staged confirmation and any request not yet handed to the writer are valid only for the
   original selection and attachment generation. Changing selection or replacing or losing that
   attachment invalidates them; returning to the same row does not revive them. A cursor-accepted

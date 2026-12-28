@@ -604,11 +604,9 @@ public struct FullSnapshotProof: Equatable, Sendable {
         else { return false }
 
         // Root markers, from the summary only; a `parentSessionPath` alone
-        // does not disqualify a root.
+        // does not disqualify a root (shared root shape, #536).
         let summary = snapshot["summary"] ?? .null
-        guard summary["rlmDepth"] == .int(0),
-            absent(summary["runtimeKind"]) || summary["runtimeKind"] == .string("top-level"),
-            ["rlmChildId", "parentActiveSessionId", "parentSessionId"].allSatisfy({ absent(summary[$0]) }),
+        guard DaemonRootShape.isRoot(summary),
             summary["workerState"] == .string("ready"),
             let workerID = summary["workerInstanceId"]?.stringValue, !workerID.isEmpty
         else { return false }

@@ -2569,6 +2569,32 @@ import Testing
         #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
     }
 
+    @Test func rebirthResolvesOnARosterReplacementWithLineage() async throws {
+        // #536: every root created by another session (`rlm.create_session`)
+        // carries `parentSessionPath` lineage, so a rebirth replacement
+        // normally has it. The replacement must still resolve to `.available`.
+        let rig = try RebirthRig()
+        defer { rig.close() }
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot())
+        try await rig.waitForAttachment()
+        let confirmation = try #require(rig.vm.stageRebirth())
+        let request = try #require(rig.vm.confirmRebirth(confirmation))
+        await rig.sender.admit.open()
+        await rig.sender.dispatched.wait()
+        try await rig.push("agent_start")
+        try await rig.push("agent_end")
+        let replacement = RebirthRig.edit(RebirthRig.edit(RebirthRig.edit(RebirthRig.root,
+            "sessionId", .string("fixture-new")), "activeSessionId", .string("live-new")),
+            "parentSessionPath", .string("/tmp/fake-predecessor-alpha.jsonl"))
+        rig.vm.applyRosterSnapshot(RebirthRig.snapshot(root: replacement))
+        try await rig.waitForAttachment()
+        #expect(rig.vm.selectedEntry?.sessionId == "fixture-new")
+        #expect(rig.vm.selectedRebirthItem == .available(name: "bot-alpha"))
+        await rig.sender.reply.open()
+        await request.value
+        #expect(rig.vm.sendError(for: "bot-alpha") == nil)
+    }
+
     @Test func rebirthConfirmUsesOneUserPromptAndNeverMutatesLifecycle() async throws {
         let root = try RebirthRig.directory()
         defer { try? FileManager.default.removeItem(at: root) }
