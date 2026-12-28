@@ -25,7 +25,9 @@ public struct DaemonSessionInfo: Equatable, Sendable {
     public let sessionFile: String?
     public let workingDirectory: String?
     /// The parent session's file path (`parentSessionPath`); present on
-    /// subagent rows, `nil` on root rows (issue #50).
+    /// subagent rows and on roots created by another session
+    /// (`rlm.create_session`), where it records the creating session (#536);
+    /// `nil` on ordinary root rows (issue #50).
     public let parentSessionPath: String?
     /// The child id within its parent (`rlmChildId`); unique per parent, so
     /// it never keys nodes daemon-wide (issue #50).
@@ -552,11 +554,10 @@ struct RebirthEvidence: Equatable, Sendable {
                 guard activeId != nil, durableId != nil, file != nil else { return nil }
             }
             if depth == 0 {
-                guard parent == nil, childId == nil,
-                      raw["parentActiveSessionId"] == nil || raw["parentActiveSessionId"] == .null,
-                      raw["parentSessionId"] == nil || raw["parentSessionId"] == .null,
-                      runtimeKind == nil || runtimeKind == "top-level"
-                else { return nil }
+                // A root created by another session (`rlm.create_session`)
+                // may carry `parentSessionPath` lineage (#536); it is not a
+                // parent link. The shared root shape owns the marker checks.
+                guard DaemonRootShape.isRoot(raw) else { return nil }
             } else {
                 guard parent != nil, file != nil, runtimeKind == nil || runtimeKind == "subagent"
                 else { return nil }
@@ -565,7 +566,9 @@ struct RebirthEvidence: Equatable, Sendable {
             self.activeId = activeId
             self.durableId = durableId
             self.file = file
-            self.parent = parent
+            // A depth-0 row's `parentSessionPath` is lineage metadata, not a
+            // parent link: the row never files as a child of its creator (#536).
+            self.parent = depth == 0 ? nil : parent
             self.depth = depth
             self.live = live
         }

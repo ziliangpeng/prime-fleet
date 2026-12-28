@@ -32,6 +32,69 @@ import Testing
         #expect(proof.idleRoot(name: wireBotName, sessionId: wireLiveID, activeSessionId: wireDurableID) == nil)
     }
 
+    @Test func lineageRootIsACertifiableIdleRoot() {
+        // #536: a root created by another session (`rlm.create_session`)
+        // carries `parentSessionPath` lineage (a rebirth successor is one
+        // instance).
+        // The lineage root must certify like any ordinary root, with its
+        // archived predecessor still listed under the named path.
+        let predecessorFile = "/tmp/fake-predecessor-alpha.jsonl"
+        let reborn = wireRoot(["parentSessionPath": .string(predecessorFile)])
+        let predecessor = wireRoot([
+            "activeSessionId": .string("fake-predecessor-live"), "sessionId": .string("fake-predecessor-durable"),
+            "sessionFile": .string(predecessorFile), "sessionName": .string("bot-alpha-old"),
+            "workerState": nil, "workerInstanceId": nil, "lifecycle": .string("archived"),
+        ])
+        let proof = evidence([reborn, predecessor])
+        #expect(idleRoot(proof)?.activeSessionId == wireLiveID)
+        #expect(idleRoot(proof)?.parentSessionPath == predecessorFile)
+        // Only `parentSessionPath` is newly legal on the lineage root; the
+        // other child markers still reject it.
+        for (key, value): (String, JSONValue) in [
+            ("rlmChildId", .string("fake-child")),
+            ("parentActiveSessionId", .string("fake-parent-live")),
+            ("parentSessionId", .string("fake-parent-durable")),
+            ("runtimeKind", .string("subagent")),
+        ] {
+            #expect(idleRoot(evidence([wireRoot(["parentSessionPath": .string(predecessorFile), key: value])])) == nil)
+        }
+    }
+
+    @Test func createdRootLineageNeverBlocksItsCreator() {
+        // #536: the daemon records `parentSessionPath` on roots created by
+        // another session (`rlm.create_session`). The lineage is metadata, not a
+        // parent link: a created root never counts as a descendant of its
+        // creator, whether idle, working, archived, or a same-name successor.
+        func created(_ overrides: [String: JSONValue?] = [:]) -> JSONValue {
+            var change: [String: JSONValue?] = [
+                "activeSessionId": .string("fake-created-live"), "sessionId": .string("fake-created-durable"),
+                "sessionFile": .string("/tmp/fake-created.jsonl"),
+                "parentSessionPath": .string(wireRootFile),
+            ]
+            for (key, value) in overrides { change.updateValue(value, forKey: key) }
+            return wireRoot(change)
+        }
+        #expect(idleRoot(evidence([wireRoot(), created(["sessionName": .string("bot-other")])])) != nil)
+        #expect(idleRoot(evidence([wireRoot(), created([
+            "sessionName": .string("bot-other"), "activity": .string("working"), "isStreaming": .bool(true),
+        ])])) != nil)
+        #expect(idleRoot(evidence([wireRoot(), created([
+            "sessionName": .string("bot-other"), "workerState": nil, "workerInstanceId": nil,
+            "lifecycle": .string("archived"),
+        ])])) != nil)
+        // A live same-name successor (the mid-rebirth shape) is not a
+        // descendant either; the predecessor stays certifiable.
+        #expect(idleRoot(evidence([wireRoot(), created()])) != nil)
+    }
+
+    @Test func workingSubagentStillBlocksALineageRoot() {
+        // A real subagent (depth 1) of a lineage root that is working still
+        // blocks idle certification.
+        let reborn = wireRoot(["parentSessionPath": .string("/tmp/fake-predecessor-alpha.jsonl")])
+        let worker = child("fake-child", depth: 1, parent: wireRootFile, ["isBashRunning": .bool(true)])
+        #expect(idleRoot(evidence([reborn, worker])) == nil)
+    }
+
     @Test func malformedOrConflictingFleetRowsNeverProveIdentityOrGuardRemoval() {
         let broken: [JSONValue] = [
             .object(["name": .string(wireBotName), "status": .string("active")]),
@@ -54,7 +117,7 @@ import Testing
             ["activeSessionId": nil], ["sessionId": nil], ["rlmDepth": nil], ["rlmDepth": .string("0")],
             ["activeSessionId": .string(" ")], ["sessionId": .string("")], ["workerState": .bool(true)],
             ["workerState": nil], ["workerState": .null], ["lifecycle": .string("draft")],
-            ["parentSessionPath": .string("/tmp/fake-parent.jsonl")], ["rlmChildId": .string("fake-child")],
+            ["rlmChildId": .string("fake-child")],
             ["runtimeKind": .string("subagent")], ["runtimeKind": .string("unknown")], ["sessionFile": nil],
             ["workerState": .string("starting")], ["workerState": .string("unknown")],
             ["statusLabel": .string("queued")], ["taskState": .string("running")],
