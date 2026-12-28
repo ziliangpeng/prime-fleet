@@ -56,10 +56,11 @@ Lifecycle operations act on two stores and the daemon without consuming LLM toke
   identify one active Fleet roster entry before attempting a stop. It never uses the sidebar or
   last good list as proof. A stop requires an exact durable-ID match to a root, a ready live
   worker (including a live draft), and an explicit live ID with no conflicting live or durable
-  aliases. A recovering placeholder cannot provide proof but blocks a stop if its worker
-  ID collides with either target ID. A verified offline root needs no stop. Missing or
-  conflicting proof skips `kill`. A definitive already-stopped reply for the target needs
-  no further stop; an unknown result is unverified.
+  aliases. A [lineage-bearing root](roster.md#session-identity-in-the-projection) can prove either
+  the exact live worker to stop or that the session is already offline. A recovering placeholder
+  cannot provide proof but blocks a stop if its worker ID collides with either target ID. A
+  verified offline root needs no stop. Missing or conflicting proof skips `kill`. A definitive
+  already-stopped reply for the target needs no further stop; an unknown result is unverified.
 - If the stop cannot be verified, the roster edit can still succeed. The app distinguishes a
   saved retirement from an unverified worker stop (see [Lifecycle actions](../ui/sidebar/lifecycle-actions.md)).
   The roster mutation checks the same Fleet identity again; a removed, ambiguous, or replaced

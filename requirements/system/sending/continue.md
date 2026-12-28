@@ -44,9 +44,12 @@ Send a daemon `prompt` with the exact prompt text above, `streamingBehavior: fol
   `data.sessions` after hello and preflight.
 - Require a unique ready exact root matching both ID axes and worker instance, explicit idle
   activity and false work flags, no compaction or quota parking, and complete empty action lanes
-  with no active action. Only the roster read may ignore a recognizable saved alias that does not
-  occupy the live ID. Such an alias blocks when it appears on the live-only read; a conflicting or
-  malformed possible collision blocks either read. No second polling loop or descendant lookup.
+  with no active action. A [lineage-bearing root](../roster.md#session-identity-in-the-projection)
+  can qualify in the attach summary, roster sample and final live-only read; lineage does not relax
+  the identity or idle checks. Only the roster read may ignore a recognizable saved alias that
+  does not occupy the live ID. Such an alias blocks when it appears on the live-only read; a
+  conflicting or malformed possible collision blocks either read. No second polling loop or
+  descendant lookup.
 - Gate both surfaces on same-root local recording, transcription, settings, lifecycle and main
   send work, and observed [side-question work](../side-questions.md#separate-daemon-attachment).
   A running side question invalidates existing Continue evidence for that root; settlement alone
