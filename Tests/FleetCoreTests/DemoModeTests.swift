@@ -43,12 +43,22 @@ struct DemoModeTests {
     @Test func sideQuestionAbortKeepsLastWrittenPartialAndNoLaterFrames() async throws {
         let server = try DemoDaemonServer()
         defer { server.stop() }
-        let sender = DaemonSessionSender(socketPath: server.socketPath, handshakeTimeout: 2, requestTimeout: 2)
+        // Stall guards, not timing budgets (#523): hosted scheduling
+        // starvation delayed this run's request processing past the 0.4 s
+        // frame window, so every round trip gets the #507/#519 55 s tier.
+        let sender = DaemonSessionSender(socketPath: server.socketPath, handshakeTimeout: 55, requestTimeout: 55)
         let runId = "fake-abort"
+        // Latch the schedule (#523): the abort must not race the fixed
+        // 0.4/0.8/1.6 s frames. A held run has no timers; the test fires and
+        // releases frames itself, so the abort deterministically lands after
+        // the first partial and before any later frame.
+        server.holdSideQuestionFrames(runId: runId)
         let events = try await sender.startSideQuestion(activeSessionId: alpha, sideQuestionId: runId,
                                                         question: question, previousTurns: [])
-        let deadline = ContinuousClock.now + .seconds(2)
         var stream = events.makeAsyncIterator()
+        let fired = try #require(server.fireHeldSideQuestionFrame(runId: runId))
+        #expect(fired.status == "running")
+        #expect(fired.answer == firstAnswer)
         let first = try #require(try await stream.next())
         #expect(first.status == .running)
         #expect(first.answer == firstAnswer)
@@ -58,9 +68,12 @@ struct DemoModeTests {
         #expect(terminal.answer == firstAnswer)
         #expect(try await stream.next() == nil)
 
-        // The sender closes on a terminal frame; only the server log can
-        // prove it didn't successfully write extra frames later.
-        try await ContinuousClock().sleep(until: deadline)
+        // The sender closes on a terminal frame. Releasing the still-held
+        // frames is the structural proof that no later frame is written: they
+        // are the only possible later frames, and the run, terminal and
+        // connection guards must suppress every one of them, synchronously on
+        // the write queue.
+        server.releaseHeldSideQuestionFrames(runId: runId)
         let writes = try #require(server.recordedSideQuestionWrites()[runId])
         #expect(writes.map(\.status) == ["running", "cancelled"])
         #expect(writes.map(\.answer) == [firstAnswer, firstAnswer])
@@ -72,15 +85,25 @@ struct DemoModeTests {
         let runId = "fake-disconnected"
         let oldClient = DaemonClient(socketPath: server.socketPath)
         let (oldEvents, oldSink) = AsyncStream<SideQuestionTurn>.makeStream()
-        try oldClient.connect(timeout: 2, onEvent: { frame in
+        // Stall guards, not timing budgets (#523, same as the abort test).
+        try oldClient.connect(timeout: 55, onEvent: { frame in
             if let turn = frame.sideQuestionTurn { oldSink.yield(turn) }
         })
         defer { oldClient.disconnect() }
-        _ = try await oldClient.attach(activeSessionId: alpha, timeout: 2)
+        _ = try await oldClient.attach(activeSessionId: alpha, timeout: 55)
         let oldFD = try #require(server.connectedClientFDs().first)
+        // Latch the schedule (#523): the disconnect must not race the fixed
+        // 0.4/0.8/1.6 s frames. A held run has no timers, so no scheduled
+        // frame can be written after the test begins the disconnect (the
+        // hosted flake had the 0.8 s frame reach the still-connected old
+        // client before the test's own disconnect call ran).
+        server.holdSideQuestionFrames(runId: runId)
         _ = try await oldClient.request(.startSideQuestion(activeSessionId: alpha, sideQuestionId: runId,
-                                                           question: question, previousTurns: []), timeout: 2)
+                                                           question: question, previousTurns: []), timeout: 55)
         var oldStream = oldEvents.makeAsyncIterator()
+        let fired = try #require(server.fireHeldSideQuestionFrame(runId: runId))
+        #expect(fired.status == "running")
+        #expect(fired.answer == firstAnswer)
         let first = try #require(await oldStream.next())
         #expect(first.status == .running)
         #expect(first.answer == firstAnswer)
@@ -99,17 +122,24 @@ struct DemoModeTests {
         for _ in 0..<(requireReuse ? 8 : 1) {
             let replacement = DaemonClient(socketPath: server.socketPath)
             replacements.append(replacement)
-            try replacement.connect(timeout: 2, onEvent: { observed.record($0) })
-            _ = try await replacement.attach(activeSessionId: alpha, timeout: 2)
+            try replacement.connect(timeout: 55, onEvent: { observed.record($0) })
+            _ = try await replacement.attach(activeSessionId: alpha, timeout: 55)
             if server.connectedClientFDs().contains(oldFD) { break }
         }
         if requireReuse {
             #expect(server.connectedClientFDs().contains(oldFD), "Expected the fake server's fd to be reused")
         }
 
-        // A marker observed after the old run's deadline also drains every
-        // earlier frame on the replacement sockets' reader threads.
-        try await Task.sleep(for: .milliseconds(1400))
+        // Release the still-held frames BEFORE the marker: this is the
+        // client-side proof that the disconnected run writes nothing else.
+        // The disconnect cleanup removed the run, so the run, terminal and
+        // connection guards must suppress every released frame. The release
+        // is synchronous on the write queue, so any stray frame precedes the
+        // marker on every replacement socket.
+        server.releaseHeldSideQuestionFrames(runId: runId)
+        // A marker observed on a replacement drains every earlier frame on
+        // that socket's reader thread (in-order delivery), so the emptiness
+        // check below sees every frame the release could have produced.
         server.pushEvent(activeSessionId: alpha, event: .object(["type": .string("demo_marker")]))
         let markerCount = replacements.count
         try await waitUntil { observed.frames.filter { $0.sessionEventType == "demo_marker" }.count == markerCount }
@@ -151,7 +181,11 @@ struct DemoModeTests {
         try await waitUntil { server.connectedClientFDs().isEmpty }
     }
 
-    private func waitUntil(timeout: Duration = .seconds(2), _ condition: () -> Bool) async throws {
+    private func waitUntil(timeout: Duration = .seconds(55), _ condition: () -> Bool) async throws {
+        // Stall guard, not a timing budget (#523): the 2 s bound converted
+        // hosted scheduling starvation into false failures in the same
+        // family as #500/#501. 55 s absorbs that tier (matches the
+        // #507/#519 hardened helpers).
         let deadline = ContinuousClock.now + timeout
         while !condition(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(5))
