@@ -1785,6 +1785,153 @@ private func sessionEventFrame(_ type: String, activeSessionId: String) -> Daemo
     vm.stop()
 }
 
+@Test @MainActor func delayedStaleContextFetchKeepsTheSelectedRowsValidContext() async throws {
+    let dir = makeTempDir("pf-vm-ctx-stale-start")
+    let lister = CountingLister(sessions: [
+        DaemonSessionInfo(
+            activeSessionId: "live-alpha-1",
+            sessionId: "fake-session-alpha",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-opus-5.5", thinkingLevel: "off")
+        ),
+        DaemonSessionInfo(
+            activeSessionId: "live-beta-1",
+            sessionId: "fake-session-beta",
+            activity: "idle",
+            hasLiveWorker: true,
+            status: SessionStatus(modelName: "demo-glm-5.3", thinkingLevel: "low")
+        ),
+    ])
+    let status = GatedStatsController()
+    let fleetFile = writeFleetJSON(
+        dir,
+        botsJSON: #"""
+            {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+            {"name": "bot-beta", "sessionId": "fake-session-beta", "status": "active"}
+            """#
+    )
+    let vm = FleetViewModel(
+        store: StateStore(url: dir.appendingPathComponent("state.json")),
+        rosterService: RosterService(fleetFile: fleetFile, lister: lister),
+        attacher: FakeAttacher(snapshots: [
+            "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil),
+            "live-beta-1": snapshotWithThinkingLevels(sessionId: "live-beta-1", levels: nil),
+        ]),
+        statusController: status
+    )
+    await vm.refreshNow()
+
+    // bot-alpha selected: the selection and the attach each park a stats
+    // request. A direct fetch for the CURRENT row still issues one (the
+    // guard passes for the selected row) — the negative control.
+    vm.select("bot-alpha")
+    _ = await waitUntil { status.parkedRequests.filter { $0.kind == .stats && $0.sessionID == "live-alpha-1" }.count >= 2 }
+    let alphaStats = ContextStats(contextTokens: 103_000, contextWindow: 300_000)
+    let alphaEntry = try #require(vm.selectedEntry)
+    let alphaListID = alphaEntry.listID
+    let alphaSessionId = alphaEntry.sessionId
+    let alphaLiveID = try #require(alphaEntry.activeSessionId)
+    let directAlpha = Task { await vm.loadContextStats(for: alphaListID, activeSessionId: alphaLiveID, sessionId: alphaSessionId) }
+    _ = await waitUntil { status.parkedRequests.filter { $0.kind == .stats && $0.sessionID == "live-alpha-1" }.count >= 3 }
+    let resumedAlpha = try #require(
+        status.parkedRequests.last { $0.kind == .stats && $0.sessionID == "live-alpha-1" }
+    )
+    status.resumeStats(resumedAlpha, stats: alphaStats)
+    _ = await waitUntil { vm.connectionState == .attached && vm.contextStats == alphaStats }
+    _ = await directAlpha.value
+
+    // Switch to bot-beta: its selection fetch parks and stays in flight. The
+    // delayed sync for bot-alpha lands only now (the debounced refresh of a
+    // superseded row, the effort-era carrier of issue #322): before the fix
+    // it started anyway, bumped the generation, and bot-beta's own valid
+    // response was discarded when it landed.
+    vm.select("bot-beta")
+    _ = await waitUntil { vm.connectionState == .attached }
+    _ = await waitUntil { status.parkedRequests.filter { $0.kind == .stats && $0.sessionID == "live-beta-1" }.count >= 2 }
+    let parkedForAlpha = status.parkedRequests.filter { $0.kind == .stats && $0.sessionID == "live-alpha-1" }.count
+    _ = Task { await vm.loadContextStats(for: alphaListID, activeSessionId: alphaLiveID, sessionId: alphaSessionId) }
+    // Settle: with the fix the stale call returns without parking a request.
+    // (The stale task is never awaited: on a regression it stays parked on
+    // the gate until the cleanup pass fails it, so the test fails on the
+    // count below instead of hanging.)
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    #expect(status.parkedRequests.filter { $0.kind == .stats && $0.sessionID == "live-alpha-1" }.count == parkedForAlpha)
+
+    // bot-beta's in-flight response lands and mounts: the stale start must
+    // not have invalidated it (the removed effort test asserted nil here).
+    let betaStats = ContextStats(contextTokens: 61_000, contextWindow: 200_000)
+    let resumedBeta = try #require(
+        status.parkedRequests.last { $0.kind == .stats && $0.sessionID == "live-beta-1" }
+    )
+    status.resumeStats(resumedBeta, stats: betaStats)
+    _ = await waitUntil { vm.contextStats == betaStats }
+    #expect(vm.contextStats == betaStats)
+
+    // Cleanup: fail whatever is still parked and stop.
+    status.resumeRemainingAsFailures()
+    vm.stop()
+}
+
+@Test @MainActor func staleContextFetchForASwappedLiveIdKeepsTheNewWorkersContext() async throws {
+    // Same row key and routing id, different live worker id (#322, #459):
+    // the start guard must still block the old live id's delayed refresh,
+    // and the new live id's own response must mount.
+    let dir = makeTempDir("pf-vm-ctx-live-swap")
+    let lister = CountingLister(sessions: [swapRow(activeSessionId: "live-alpha-1")])
+    let status = GatedStatsController()
+    let vm = makeStatusViewModel(
+        lister: lister,
+        attacher: FakeAttacher(snapshots: [
+            "live-alpha-1": snapshotWithThinkingLevels(sessionId: "live-alpha-1", levels: nil),
+            "live-alpha-2": snapshotWithThinkingLevels(sessionId: "live-alpha-2", levels: nil),
+        ]),
+        statusController: status,
+        storeDir: dir
+    )
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    _ = await waitUntil { vm.connectionState == .attached }
+    let alphaListID = try #require(vm.selectedEntry?.listID)
+    // The first worker's fetch parks; resume it so the row shows numbers.
+    _ = await waitUntil { !status.parkedRequests.filter { $0.kind == .stats && $0.sessionID == "live-alpha-1" }.isEmpty }
+    let firstParked = try #require(
+        status.parkedRequests.last { $0.kind == .stats && $0.sessionID == "live-alpha-1" }
+    )
+    let oldStats = ContextStats(contextTokens: 103_000, contextWindow: 300_000)
+    status.resumeStats(firstParked, stats: oldStats)
+    _ = await waitUntil { vm.contextStats == oldStats }
+
+    // The roster swaps the row's live worker id (same durable session).
+    lister.setSessions([swapRow(activeSessionId: "live-alpha-2")])
+    await vm.refreshNow()
+    _ = await waitUntil { vm.selectedEntry?.activeSessionId == "live-alpha-2" }
+    // The re-attach's post-attach refetch parks for the new live id and
+    // stays in flight.
+    _ = await waitUntil { !status.parkedRequests.filter { $0.kind == .stats && $0.sessionID == "live-alpha-2" }.isEmpty }
+
+    // The old live id's delayed refresh lands now: it must not start a
+    // request (the guard rejects the live id even though the row key and
+    // routing id still match) and must not disturb the new worker's
+    // in-flight response.
+    let parkedForOld = status.parkedRequests.filter { $0.kind == .stats && $0.sessionID == "live-alpha-1" }.count
+    _ = Task { await vm.loadContextStats(for: alphaListID, activeSessionId: "live-alpha-1", sessionId: "fake-session-alpha") }
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    #expect(status.parkedRequests.filter { $0.kind == .stats && $0.sessionID == "live-alpha-1" }.count == parkedForOld)
+
+    // The new live id's response mounts.
+    let newStats = ContextStats(contextTokens: 61_000, contextWindow: 200_000)
+    let newParked = try #require(
+        status.parkedRequests.last { $0.kind == .stats && $0.sessionID == "live-alpha-2" }
+    )
+    status.resumeStats(newParked, stats: newStats)
+    _ = await waitUntil { vm.contextStats == newStats }
+
+    // Cleanup: fail whatever is still parked and stop.
+    status.resumeRemainingAsFailures()
+    vm.stop()
+}
+
 @Test @MainActor func contextStatsClearsOnSessionClosedAndRefreshesOnModelSwitch() async throws {
     let dir = makeTempDir("pf-vm-ctx-lifecycle")
     let lister = CountingLister(sessions: [
