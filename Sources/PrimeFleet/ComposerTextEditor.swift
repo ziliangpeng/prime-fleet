@@ -36,8 +36,9 @@ struct ComposerTextEditor: NSViewRepresentable {
     static let maxHeight: CGFloat = 132
 
     @Binding var text: String
-    /// A stable identity of the draft source the binding reads (the row plus
-    /// the composer mode, e.g. main vs inline side question). Two drafts can
+    /// A stable identity of the draft source the binding reads: the row's
+    /// draft identity (which survives row rekeys, issue #534) plus the
+    /// composer mode, e.g. main vs inline side question. Two drafts can
     /// carry equal text — both empty is common — so the deferral logic of
     /// issue #476 detects a programmatic switch by this id as well as by the
     /// text.

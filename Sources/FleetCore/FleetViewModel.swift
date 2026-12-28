@@ -4240,6 +4240,7 @@ public final class FleetViewModel {
         entriesByList[.sessions]?.removeValue(forKey: key)
         provisionalSessions.removeValue(forKey: key)
         draftsByEntry.removeValue(forKey: id)
+        draftIdentityByRow.removeValue(forKey: id)
         pendingMessagesByEntry.removeValue(forKey: id)
         sendErrorByEntry.removeValue(forKey: id)
         recomputeSections(.sessions)
