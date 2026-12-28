@@ -442,7 +442,7 @@ func sideQuestionRunAndDraftAreIsolatedBySessionAcrossSidebarSwitches(mainTermin
     #expect(await sender.mainMessages.isEmpty)
 }
 
-@Test(arguments: [false, true]) @MainActor
+@Test(.timeLimit(.minutes(1)), arguments: [false, true]) @MainActor
 func sideQuestionStartFailureOnlyReleasesHeldRootWhenExplicitlyNotStarted(notStarted: Bool) async throws {
     let sender = SideQuestionTestSender()
     let error = DaemonClient.ClientError.connectionClosed
@@ -470,7 +470,7 @@ func sideQuestionStartFailureOnlyReleasesHeldRootWhenExplicitlyNotStarted(notSta
     else { #expect(rig.vm.selectedContinueAction == nil) }
 }
 
-@Test @MainActor func sideQuestionTerminalDuringLocalStartKeepsDispatchVeto() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func sideQuestionTerminalDuringLocalStartKeepsDispatchVeto() async throws {
     let sender = SideQuestionTestSender()
     await sender.holdNextStart(failingWith: DaemonClient.ClientError.connectionClosed)
     let rig = try ContinueRig(sender: sender)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Hermetic checks for scripts/test.sh (no Swift or Xcode required)."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from pathlib import Path
 import resource
 import signal
 import stat
+import subprocess
 import sys
 
 args = sys.argv[1:]
@@ -74,14 +76,29 @@ event_text = "".join(json.dumps(record) + "\n" for record in records)
 if mode == "corrupt-event-file":
     event_text += '{"kind":\n'
 path.write_text(event_text)
-if mode == "wait-for-interrupt":
-    # Exit 0 on SIGINT, but only after producing its otherwise-valid result.
+if mode in {"orphan-in-group", "orphan-in-own-group"}:
+    # A helper-like descendant that ignores TERM and keeps the console
+    # pipe's write end open, so the wrapper's drain can only end after the
+    # session reap kills it. The own-group variant puts the child outside
+    # the runner's process group, so the killpg forward cannot reach it
+    # and only the session reap can (#494).
+    subprocess.Popen([
+        sys.executable, os.environ["FAKE_ORPHAN"], os.environ["FAKE_ORPHAN_LOCK"],
+        os.environ["FAKE_ORPHAN_PID"], "1" if mode == "orphan-in-own-group" else "",
+    ])
+
+if mode in {"wait-for-interrupt", "orphan-in-group", "orphan-in-own-group"}:
+    # Exit 0 on SIGINT/TERM, but only after producing the otherwise-valid
+    # result above (and, for the orphan modes, after arming the child).
     def finish(_signum, _frame):
         Path(os.environ["FAKE_READY"] + ".interrupted").touch()
         sys.exit(0)
 
     signal.signal(signal.SIGINT, finish)
     signal.signal(signal.SIGTERM, finish)
+    # Self-destruct so a hard-killed wrapper cannot leak a paused runner.
+    signal.alarm(60)
+    Path(os.environ["FAKE_RUNNER_PID"]).write_text(str(os.getpid()))
     Path(os.environ["FAKE_READY"]).touch()
     signal.pause()
 # Deliberately omit the console event lines. SwiftPM's console relay can lose
@@ -111,6 +128,52 @@ if mode in {"helper-signal", "test-failure", "wrong-status"}:
 '''
 
 
+# The child half of the orphan rig cases. It takes an exclusive lock the
+# wrapper never depends on (the TEST uses it as a zombie-proof,
+# pid-reuse-proof liveness check), ignores TERM, leaves the process group
+# on request, self-destructs eventually, and then waits to be killed.
+# Everything is arranged BEFORE the pid file appears (atomically), so the
+# test never signals into a half-configured child and passes for the wrong
+# reason.
+ORPHAN_CHILD = """import fcntl, os, signal, sys
+lock_path, pid_path, new_group = sys.argv[1], sys.argv[2], sys.argv[3]
+if new_group == "1":
+    os.setpgid(0, 0)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+# Last-resort self-destruct: long enough that a slow but valid run cannot
+# hit it and blame the reap, short enough that a broken rig cannot leak us.
+signal.alarm(120)
+with open(lock_path, "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    # The pid file appears atomically and only once fully written, so the
+    # test can never read a half-configured child.
+    staged = pid_path + ".tmp"
+    with open(staged, "w") as pid_file:
+        pid_file.write(str(os.getpid()))
+    os.replace(staged, pid_path)
+    signal.pause()
+"""
+
+
+def wait_for_file(path, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return path.exists()
+
+
+def orphan_alive(lock_path):
+    """True while the orphan still holds its lock: a zombie or a reused pid
+    does not, so a reap check cannot pass for the wrong reason."""
+    try:
+        with open(lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return True
+
+
 class TestRigTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -126,7 +189,12 @@ class TestRigTests(unittest.TestCase):
             "TMPDIR": str(self.spool),
             "FAKE_ARGS": str(self.args_file),
             "FAKE_READY": str(self.root / "ready"),
+            "FAKE_ORPHAN": str(self.root / "orphan.py"),
+            "FAKE_ORPHAN_LOCK": str(self.root / "orphan.lock"),
+            "FAKE_ORPHAN_PID": str(self.root / "orphan.pid"),
+            "FAKE_RUNNER_PID": str(self.root / "runner.pid"),
         }
+        (self.root / "orphan.py").write_text(ORPHAN_CHILD)
         self.fake_tool("swift", f"#!{sys.executable}\n" + FAKE_SWIFT)
         self.fake_tool("xcode-select", '#!/bin/bash\nprintf \'%s\\n\' "$FAKE_DEVELOPER"\n')
         self.fake_tool("python3", f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n')
@@ -226,6 +294,92 @@ class TestRigTests(unittest.TestCase):
                 self.assertIn(f"TEST RUN ABORTED (signal {signum}) — results incomplete", output)
                 self.assertNotIn("Swift Testing verdict:", output)
                 self.assertEqual(list(self.spool.iterdir()), [], output)
+
+    def _run_with_orphan(self, mode, target):
+        """Runs the rig with a TERM-ignoring helper-like child of the fake
+        runner, interrupts it (`target="script"` TERMs the script's whole
+        group, `target="runner"` kills the runner directly and leaves the
+        wrapper unsignalled), and returns (exit code, output, orphan pid).
+        The finally arm can never leak the child or hang the rig."""
+        ready = Path(self.env["FAKE_READY"])
+        runner_pid_file = Path(self.env["FAKE_RUNNER_PID"])
+        orphan_pid_file = Path(self.env["FAKE_ORPHAN_PID"])
+        lock = Path(self.env["FAKE_ORPHAN_LOCK"])
+        for marker in (ready, runner_pid_file, orphan_pid_file, lock):
+            marker.unlink(missing_ok=True)
+        orphan_pid = None
+        with subprocess.Popen([str(SCRIPT)], env={
+            **self.env, "FAKE_MODE": mode, "FAKE_DEVELOPER": "/fake/Toolchain",
+        }, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", start_new_session=True) as process:
+            try:
+                self.assertTrue(wait_for_file(ready), "fake runner did not start")
+                self.assertTrue(wait_for_file(orphan_pid_file), "orphan child did not start")
+                orphan_pid = int(orphan_pid_file.read_text())
+                self.assertTrue(orphan_alive(lock), "orphan never took its lock")
+                if target == "script":
+                    os.killpg(process.pid, signal.SIGTERM)
+                else:
+                    os.kill(int(runner_pid_file.read_text()), signal.SIGTERM)
+                output, _ = process.communicate(timeout=30)
+                returncode = process.returncode
+                # Record survival BEFORE the finally arm cleans up: the
+                # wrapper has exited, so whatever holds the lock now is what
+                # the run itself left behind. A short grace absorbs the
+                # teardown lag of a killed child without masking a survivor
+                # (a missed reap leaves the child alive indefinitely).
+                deadline = time.monotonic() + 2.0
+                while orphan_alive(lock) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                orphan_survived = orphan_alive(lock)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                if orphan_pid is not None and orphan_alive(lock):
+                    try:
+                        os.kill(orphan_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+        # Proof of the reap, not of our own cleanup.
+        self.assertFalse(orphan_survived, f"orphan survived the run: {output}")
+        self.assertEqual(list(self.spool.iterdir()), [], output)
+        return returncode, output, orphan_pid
+
+    def test_script_interrupt_reaps_term_ignoring_helpers(self):
+        for mode in ("orphan-in-group", "orphan-in-own-group"):
+            with self.subTest(mode=mode):
+                status, output, _ = self._run_with_orphan(mode, target="script")
+                self.assertEqual(status, 1, output)
+                self.assertIn("TEST RUN ABORTED (signal 15) — results incomplete", output)
+                self.assertNotIn("Swift Testing verdict:", output)
+                self.assertIn("wrapper: stopping", output)
+
+    def test_directly_killed_runner_still_completes_and_reaps_helpers(self):
+        # The Issue's literal scenario: the runner is killed, the wrapper
+        # never sees a signal, and the reparented helper must not survive.
+        status, output, _ = self._run_with_orphan("orphan-in-group", target="runner")
+        self.assertEqual(status, 0, output)
+        self.assertIn("Swift Testing verdict:", output)
+        self.assertIn("wrapper: stopping", output)
+
+    def test_the_reap_never_leaves_the_runners_session(self):
+        # A TERM-ignoring process in an unrelated session (this test's own)
+        # must survive the wrapper's reap untouched.
+        bystander_lock = self.root / "bystander.lock"
+        bystander_pid = self.root / "bystander.pid"
+        for marker in (bystander_lock, bystander_pid):
+            marker.unlink(missing_ok=True)
+        bystander = subprocess.Popen(
+            [sys.executable, self.env["FAKE_ORPHAN"], str(bystander_lock), str(bystander_pid), ""],
+        )
+        try:
+            self.assertTrue(wait_for_file(bystander_pid), "bystander did not start")
+            status, output, _ = self._run_with_orphan("orphan-in-group", target="script")
+            self.assertEqual(status, 1, output)
+            self.assertTrue(orphan_alive(bystander_lock), f"the reap left the runner's session: {output}")
+        finally:
+            bystander.kill()
+            bystander.wait(timeout=5)
 
     def test_lifecycle_events_must_be_ordered_and_include_parameter_cases(self):
         for mode in ("early-summary", "early-end", "partial-case", "missing-case"):
