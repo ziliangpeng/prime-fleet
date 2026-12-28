@@ -23,18 +23,13 @@ final class EventGate: @unchecked Sendable {
         case cancelled
     }
 
-    private struct Generations {
-        let current: String?
-        let earlier: Set<String>
-    }
-
     private let lock = NSLock()
     private let activeSessionId: String
     private let onEvent: @Sendable (DaemonEventFrame) -> Void
     private let onDisconnect: @Sendable () -> Void
     private var state: State = .holding
     private var queue: [Delivery] = []
-    private var generations: Generations?
+    private var generations: CursorGenerationHistory?
     private var revoked = false
 
     init(
@@ -53,8 +48,7 @@ final class EventGate: @unchecked Sendable {
     func setEventGenerations(current: String?, prior: [String]) {
         lock.withLock {
             guard state == .holding, generations == nil else { return }
-            let current = current.flatMap { $0.isEmpty ? nil : $0 }
-            generations = Generations(current: current, earlier: Set(prior.filter { $0 != current }.suffix(3)))
+            generations = CursorGenerationHistory(committing: current, prior: prior)
             guard !revoked else { return }
             for case let .frame(frame) in queue where hasUnknownGeneration(frame) {
                 revoked = true
@@ -75,12 +69,8 @@ final class EventGate: @unchecked Sendable {
     }
 
     private func hasUnknownGeneration(_ frame: DaemonEventFrame) -> Bool {
-        // As in root admission, older frames lacking generation metadata
-        // are not evidence of a worker replacement.
-        guard frame.type == "session_event", frame.activeSessionId == activeSessionId,
-              let generations, let current = generations.current, let generation = frame.eventGeneration
-        else { return false }
-        return current != generation && !generations.earlier.contains(generation)
+        frame.type == "session_event" && frame.activeSessionId == activeSessionId
+            && generations?.classify(frame.eventGeneration) == .unknown
     }
 
     private func revokesHandoff(_ frame: DaemonEventFrame) -> Bool {

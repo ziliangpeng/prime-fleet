@@ -7,7 +7,7 @@ and polite detach.
 |---|---|
 | Parent | [system](../system.md) |
 | Subpages | None |
-| Code | `FleetCore`: `Daemon/` (`DaemonClient`, `DaemonDiscovery`, `ChildProcessRunner`) |
+| Code | `FleetCore`: `AttachmentLifecycle`, `EventGate`, `SessionAttacher`, and `Daemon/` (`DaemonClient`, `DaemonDiscovery`, `ChildProcessRunner`) |
 
 ## 1. Purpose and boundaries
 
@@ -26,16 +26,33 @@ and polite detach.
   keyed by resolved CLI executable path ([platform](platform.md)).
 - `DaemonClient` provides all wire operations for daemon-backed `FleetCore` services.
 - `fleet-daemon-probe` performs uncached discovery through `DaemonDiscovery.socketPath()`.
+- `AttachmentLifecycle` owns the subscription phase, local epoch, accepted binding, retry work and
+  cursor generation history. The selected root and the viewed child have separate instances: looking
+  at a child leaves the root attached. The view model runs daemon I/O and transcript, status and action
+  effects from lifecycle decisions. Retained root side-question listeners are outside the active
+  lifecycle and may settle only work they own.
+- The snapshot assembler validates the wire stream; the lifecycle decides whether the assembled
+  result still belongs to this attempt and may install. `EventGate` independently revokes guarded
+  handoff at ingress under its lock, using the same cursor generation history rules without waiting
+  for the main actor. It does not schedule retries or publish connection state.
 
 ## 3. States and transitions
 
-| State | Entered when | Does | Leaves when |
-|---|---|---|---|
-| Detached | No session selected or selected row is offline | No active session stream | Online row selected |
-| Attaching | Online row selected | Connects to daemon socket and requests attach snapshot | Snapshot received, or attach fails |
-| Attached | Attach snapshot received | Renders snapshot, applies live events (including streaming assistant deltas), tracks last event cursor | Row deselected, app quits, or stream disconnects |
-| Reconnecting | Live stream drops while the target remains selected, or an event has an unknown cursor generation | Keeps the loaded transcript visible while reconnecting; see §4 for request mode | Stream restored or target deselected |
-| Detaching | Row deselected, attach fails after connecting, or app quits | Sends bounded best-effort polite `detach` before closing socket | Detach completes or bound expires |
+| Phase | Entered when | Transitions |
+|---|---|---|
+| Detached | No online target, matching root close, or stop/quit | No target or binding. Stop keeps the root's last presentation; the child clears it. An online selection or wake can start a first attach. |
+| Attaching | First attach starts, or a current wait starts a recovery attempt | Capture a new local epoch and the target. Recovery still shows the reconnecting banner. A current, accepted result begins install; a failed first attach enters Error, and a failed recovery goes back to Reconnect wait in the same mode. |
+| Installing | An assembled result passes admission | Make the binding available for install effects without changing the prior presentation. Update the model and publish Attached, then start delivery in the same main-actor turn. |
+| Attached | Install publishes the binding | Another selection or a forced retry supersedes the binding. A drop enters Reconnect wait; an unknown generation enters Replacement wait. |
+| Error | First attach fails, or a result is rejected while a saved copy is displayed | Retain the target and reason without a binding. Retry on selection, explicit Retry, or an eligible roster tick. |
+| Reconnect wait | A current stream drops or a recovery attempt fails | Retain the target and reason without a binding. Duplicate drops do not schedule another retry. An unknown generation can instead start Replacement wait. |
+| Replacement wait | A current event names an unknown cursor generation | Remove the binding, then detach it and wait before starting a full attach. Ignore duplicate replacement signals and late drops. The child invalidates the old epoch immediately; the root keeps it until the next attempt. |
+
+Callbacks match the target and local epoch, not just the attached presentation. The root can still
+observe queued events during either wait, but no longer has a binding to settle side-question work.
+Matching close invalidates a root wait without advancing the epoch or cancelling its task. For the
+child, matching close uses normal teardown. A new selection invalidates old callbacks and retry work
+before detaching the former binding.
 
 ## 4. Interactions and contracts
 
@@ -85,8 +102,10 @@ and polite detach.
   never taken from the response.
 - One shared commit step installs every accepted attach result in a single main-actor turn
   (model, cursor, connection state, retry counters, event delivery start). A stale result —
-  superseded attach, changed target or durable ID, or cancellation — detaches once and is dropped;
-  wake reuses an attach that already runs or finished for the returned live ID.
+  superseded attach, changed target, conflicting known durable IDs, or cancellation — detaches once
+  and is dropped. Wake reuses a same-target installed binding or waits for the whole owned first-attach
+  task, including its post-attach work. Wake supersedes reconnect/replacement waits and in-flight
+  recovery, and runs a new direct attach in the caller's task.
 - If a saved copy is shown, an unproven result or a lower sequence under the same live ID,
   worker and generation is rejected before install. The result detaches once, starts no event
   delivery and binds no attachment or action. The view enters the attach error state.
@@ -98,8 +117,9 @@ and polite detach.
 
 - On an ordinary stream drop or `daemon_closing`, the viewed child reconnects with its last applied
   cursor if it has one. It keeps the transcript and watermark on an empty replay only if the request
-  actually sent a cursor, the snapshot matches the viewed live ID, and the snapshot has no generation
-  or agrees with the sent cursor's generation. Otherwise the snapshot replaces the view.
+  actually sent a cursor, the snapshot and nonempty prior conversation match the viewed live ID, and
+  the snapshot has no generation, an empty generation, or the generation sent with the cursor.
+  Otherwise the snapshot replaces the view.
 - An unknown generation uses the full-recovery path below, not cursor resume. Retries of that recovery
   also send no cursor.
 
@@ -108,8 +128,9 @@ and polite detach.
 One check runs before every other use of a `session_event` frame for an attached root or viewed child.
 For the current live ID, keep at most the last four distinct generations committed by accepted
 snapshots; the latest commit is current. Live frames never add to that history. A snapshot without a
-generation clears it, as does leaving or changing the live ID. The child history is scoped to the
-current viewed attach target and cleared on its teardown or change.
+generation or with an empty generation clears it. Changing the loaded root row clears root history;
+previous generations are sent on a root request only if they belong to its exact live ID. The child
+clears its history on teardown. An empty frame generation is metadata, not an absent generation.
 
 | Frame | Admission |
 |---|---|
@@ -133,8 +154,9 @@ current viewed attach target and cleared on its teardown or change.
   count separately. Selecting another row or node attaches at once.
 - Management frames (`session_closed`, `daemon_closing`, `heartbeats_changed`,
   `side_question_event`, `session_binding`, `session_replaced`/`resynced`/`attached`/`detached`)
-  keep their own rules. Callbacks from a superseded child subscription cannot change the viewed
-  child after replacement starts.
+  keep their own rules. Root binding and topology notices naming the current live ID revoke guarded
+  handoff and side-question settlement, but keep the subscription and observation route. An unscoped
+  topology or close notice revokes guarded handoff without revoking settlement or closing the view.
 
 ### Snapshot stream completeness
 
@@ -156,15 +178,18 @@ current viewed attach target and cleared on its teardown or change.
 - The snapshot assembler records whether an attach snapshot is provably a complete full snapshot of
   the attached root session, decided only from raw wire facts — the request, the attach response,
   and the accepted stream frames up to the end frame — never from assembled display fields.
-- A missing or unprovable field only means not proven; display and behaviour never change, and
-  nothing visible depends on the proof yet. An incomplete chunk stream is the one exception: it
-  fails the attach before a proof verdict exists (see Snapshot stream completeness).
+- Missing proof does not fail an ordinary attachment. Saved-copy admission, the
+  [transcript cache](transcript-cache.md) and [guarded sending](sending.md) consult the proof.
+  A chunk stream that fails validation fails the attach before a proof verdict exists (see Snapshot
+  stream completeness).
 
 ### Attach retries after failure
 
 - After a failed first attach, automatic retries (roster ticks) wait for the existing reconnect
   backoff, tracked by their own consecutive-failure counter; any attach success resets it.
-- A manual **Retry**, selecting another row, or a new live ID retries at once.
+- A manual **Retry**, selecting another row, or a new live ID retries at once. A roster-proven worker
+  replacement forces a retry without waiting for the first-failure window. An online selection change
+  resets the first-failure count; direct wake inherits it.
 - The same rule covers the viewed child's attachment: roster-tick retries of a failed child attach
   wait on the same backoff with the child's own counter; the child view's **Retry**, selecting
   another node, or a new live ID attaches at once.
@@ -181,11 +206,9 @@ current viewed attach target and cleared on its teardown or change.
   any viewed child before process exit.
 - If attach fails after connecting, await a bounded, best-effort `detach` before closing the socket,
   in case the daemon registered the attachment.
-- A polite detach outside app quit waits at most 1 s for the daemon's reply, counted from the end of
-  the write. The write itself has no limit: if the daemon stops reading and the socket buffer is
-  full, the write, and a worker-replacement attach that follows it, wait until the daemon reads or the
-  connection closes. Selecting another row or node attaches without this wait, and app quit keeps its
-  own bound.
+- A polite detach outside app quit queues the command and waits at most 1 s for the reply. The handle
+  disconnects even if the peer never drains an earlier write. Replacement waits for this detach;
+  selecting another row or node does not, and app quit keeps its own bound.
 - The reader and each write use their own duplicate of the connection's socket descriptor. Disconnect
   shuts the socket down and closes only the connection's own descriptor, so a late read or write ends
   on this socket and never reaches another connection.
