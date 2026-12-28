@@ -67,44 +67,6 @@
 import Foundation
 import Observation
 
-/// Reconnect delay schedule (issue #61): the base delay doubles with each
-/// consecutive failed attempt, capped, so an unreachable daemon is not
-/// hammered every second. Reset happens on a successful attach.
-public enum ReconnectBackoff {
-    /// The cap of the exponential schedule.
-    public static let maxDelay: TimeInterval = 30
-
-    /// The delay before reconnect attempt `attempt` (0-based, counting
-    /// failures since the last successful attach).
-    public static func delay(base: TimeInterval, attempt: Int) -> TimeInterval {
-        guard base > 0 else { return 0 }
-        let doubled = base * pow(2.0, Double(max(0, attempt)))
-        return min(doubled, maxDelay)
-    }
-}
-
-/// Spaces worker-replacement attaches of one live id. The first starts at once; each further one
-/// is scheduled no earlier than the backoff delay after the previous scheduled start.
-struct ReplacementAttachPacing {
-    private var liveID: String?
-    private var count = 0
-    private var lastStart = Date.distantPast
-
-    /// Seconds to wait before the replacement attach needed at `now`; records its scheduled start.
-    mutating func nextDelay(liveID: String, now: Date, base: TimeInterval) -> TimeInterval {
-        let elapsed = now.timeIntervalSince(lastStart)
-        if self.liveID != liveID || elapsed >= ReconnectBackoff.maxDelay {
-            self.liveID = liveID
-            count = 0
-        }
-        let window = count == 0 ? 0 : ReconnectBackoff.delay(base: base, attempt: count - 1)
-        let wait = min(window, max(0, window - elapsed))
-        count += 1
-        lastStart = now.addingTimeInterval(wait)
-        return wait
-    }
-}
-
 /// Connection lifecycle of the conversation pane for the currently selected row.
 public enum ConversationConnectionState: Equatable, Sendable {
     case none
@@ -175,7 +137,7 @@ public final class FleetViewModel {
     @ObservationIgnored private var presentedSavedTranscript: TranscriptCacheEntry?
     @ObservationIgnored private var rejectedSavedTranscript = false
     @ObservationIgnored private var savedTagTask: Task<Void, Never>?
-    public private(set) var connectionState: ConversationConnectionState = .none
+    public var connectionState: ConversationConnectionState { rootLifecycle.presentation }
     public private(set) var state: AppState
     public private(set) var draftsByEntry: [SidebarEntryID: String] = [:]
     public private(set) var pendingMessagesByEntry: [SidebarEntryID: [PendingMessage]] = [:]
@@ -451,7 +413,7 @@ public final class FleetViewModel {
     /// viewed.
     public private(set) var childConversation = ConversationModel()
     /// Connection state of the viewed child's attachment (issue #51).
-    public private(set) var childConnectionState: ConversationConnectionState = .none
+    public var childConnectionState: ConversationConnectionState { childLifecycle.presentation }
     /// Context size vs window of the viewed child (`get_session_stats`,
     /// issue #51); `nil` hides the child's ctx readout.
     public private(set) var childContextStats: ContextStats?
@@ -602,39 +564,7 @@ public final class FleetViewModel {
     private let foregroundInterval: TimeInterval
     private let backgroundInterval: TimeInterval
     private let reconnectDelay: TimeInterval
-    @ObservationIgnored private var rootReplacementPacing = ReplacementAttachPacing()
-    @ObservationIgnored private var childReplacementPacing = ReplacementAttachPacing()
     private let activityFlag = ActiveFlag(isActive: true)
-    /// Consecutive failed reconnect attempts of the root attachment (backoff).
-    private var reconnectAttempts: Int = 0
-    /// Consecutive failed reconnect attempts of the child attachment (backoff).
-    private var childReconnectAttempts: Int = 0
-    @ObservationIgnored private var reconnectScheduledGeneration: UInt64?
-    @ObservationIgnored private var childReconnectScheduledGeneration: UInt64?
-    /// Consecutive failed first attaches of the viewed child (error-state
-    /// backoff, mirroring the root's #331 rule): roster ticks retry no
-    /// earlier than `ReconnectBackoff` allows, while a manual Retry,
-    /// another node, or a new live id attaches at once.
-    private var childAttachRetryAttempts: Int = 0
-    private var childAttachRetryFailedAt: Date?
-    /// Consecutive failed first attaches of the root (error-state backoff,
-    /// #331): roster ticks retry no earlier than `ReconnectBackoff` allows,
-    /// while a manual Retry, another row, or a new live id attaches at once.
-    private var attachRetryAttempts: Int = 0
-    private var attachRetryFailedAt: Date?
-    /// The last (at most 4) cursor generations committed for the current
-    /// root live id, most recent last (#331). Frames of an earlier entry are
-    /// ignored outright; a generation outside the ring is a worker
-    /// replacement.
-    @ObservationIgnored private var rootGenerationRing: [String] = []
-    /// The live id the generation ring belongs to: a new live id for the
-    /// same row starts an empty ring (its daemon's generations are
-    /// unrelated to the previous worker's).
-    @ObservationIgnored private var rootGenerationRingLiveID: String?
-    /// The attach generation a worker-replacement reconnect was scheduled
-    /// for (#331): redelivered unknown-generation frames during the detach
-    /// window must not restart the pending replacement.
-    @ObservationIgnored private var workerReplacementScheduledGeneration: UInt64?
 
     private var refresher: RosterRefresher?
     /// Debounced streaming-render flush (issue #71): one scheduled task while
@@ -666,7 +596,7 @@ public final class FleetViewModel {
     private var baselineActivityAt: [SidebarEntryID: Date] = [:]
     private var previousWorking: [SidebarEntryID: Bool] = [:]
 
-    private struct AttachTarget: Equatable {
+    private struct AttachTarget: AttachmentTarget {
         let list: SidebarListKind
         let key: String
         let sessionId: String
@@ -675,18 +605,9 @@ public final class FleetViewModel {
         let durableSessionId: String?
     }
 
-    private var currentTarget: AttachTarget?
-
-    /// One attach attempt (#331): the target plus the row's raw durable
-    /// session id captured before the request, and what started it. The
-    /// durable id feeds the full-snapshot proof and the commit staleness
-    /// check; it is never taken from a response and is not part of
-    /// `AttachTarget` equality.
-    private struct AttachRequest {
-        let target: AttachTarget
-        let durableSessionId: String?
-        let trigger: AttachTrigger
-    }
+    private typealias RootLifecycle = AttachmentLifecycle<AttachTarget, RootAttachment>
+    private let rootLifecycle = RootLifecycle()
+    private var currentTarget: AttachTarget? { rootLifecycle.target }
     /// The row the current voice recording belongs to (issue #115); the
     /// observable state only carries its key for the UI.
     private var voiceTarget: SidebarEntry?
@@ -722,8 +643,8 @@ public final class FleetViewModel {
     private var loadedTarget: SidebarEntryID?
     private var loadedSessionId: String?
     private var loadedDurableSessionId: String?
-    private var attachGeneration: UInt64 = 0
-    private(set) var attachTask: Task<Void, Never>?
+    private var attachGeneration: UInt64 { rootLifecycle.generation }
+    var attachTask: Task<Void, Never>? { rootLifecycle.task }
     @ObservationIgnored private var switchingModels: Set<String> = []
     private struct ModelSwitchEvidence {
         let revision = UUID()
@@ -741,9 +662,9 @@ public final class FleetViewModel {
         let route: LocalWorkIdentity
         var attachedKeys: Set<AttachedSideQuestionKey>
         let localIDs: Set<String>
-        let eventGenerations: [String]
+        let eventGenerations: CursorGenerationHistory
     }
-    private var rootAttachment: RootAttachment?
+    private var rootAttachment: RootAttachment? { rootLifecycle.binding }
     // The current generation may still report work after losing its handle or
     // settlement authority. Keep its observation identity until it is superseded.
     @ObservationIgnored private var rootSideQuestionObservationRoute: LocalWorkIdentity?
@@ -3258,15 +3179,14 @@ public final class FleetViewModel {
     ) {
         let generation = retained.attachment.generation
         if frame.type == "daemon_closing"
-            || Self.rootAttachmentTopologyChanged(frame, liveID: retained.route.liveID)
+            || RootLifecycle.rootNotice(frame, liveID: retained.route.liveID) == .topologyChanged
             || (frame.type == "session_closed" && frame.activeSessionId == retained.route.liveID) {
             // This socket alone cannot bind a close to a worker instance.
             closeRetainedSideQuestionAttachment(generation)
             return
         }
         if frame.type == "session_event", frame.activeSessionId == retained.route.liveID,
-           let eventGeneration = frame.eventGeneration, !retained.eventGenerations.isEmpty,
-           !retained.eventGenerations.contains(eventGeneration) {
+           retained.eventGenerations.classify(frame.eventGeneration) == .unknown {
             closeRetainedSideQuestionAttachment(generation)
             return
         }
@@ -3306,9 +3226,8 @@ public final class FleetViewModel {
         pruneRetainedSideQuestionAttachments()
     }
 
-    private func retainSideQuestionAttachment() -> Bool {
-        guard connectionState == .attached, let attachment = rootAttachment,
-              attachment.generation == attachGeneration, let route = attachment.sideQuestionRoute else { return false }
+    private func retainSideQuestionAttachment(_ attachment: RootAttachment, history: CursorGenerationHistory) -> Bool {
+        guard let route = attachment.sideQuestionRoute else { return false }
         let attachedKeys = Set(attachedSideQuestionRuns.compactMap { key, owner in
             owner.generation == attachment.generation ? key : nil
         })
@@ -3320,7 +3239,7 @@ public final class FleetViewModel {
         guard !attachedKeys.isEmpty || !localIDs.isEmpty else { return false }
         retainedSideQuestionAttachments[attachment.generation] = RetainedSideQuestionAttachment(
             attachment: attachment, route: route, attachedKeys: attachedKeys, localIDs: localIDs,
-            eventGenerations: rootGenerationRing
+            eventGenerations: history
         )
         return true
     }
@@ -5220,7 +5139,7 @@ public final class FleetViewModel {
 
     /// The child the current attachment serves: its tree-node id (which is
     /// the daemon row's live `activeSessionId` while the worker is loaded).
-    private struct ChildAttachTarget: Equatable {
+    private struct ChildAttachTarget: AttachmentTarget {
         let nodeID: String
         let activeSessionId: String
         /// The child id within its parent, captured at attach time: the
@@ -5233,19 +5152,10 @@ public final class FleetViewModel {
         let parentID: String?
     }
 
-    private enum ChildAttachMode {
-        case initial
-        case resumeReconnect
-        case workerReplacement
-    }
-
-    private var childTarget: ChildAttachTarget?
-    private var childAttachGeneration: UInt64 = 0
-    private var childAttachTask: Task<Void, Never>?
-    private var childActiveHandle: (any AttachedSessionHandle)?
+    private typealias ChildLifecycle = AttachmentLifecycle<ChildAttachTarget, any AttachedSessionHandle>
+    private let childLifecycle = ChildLifecycle()
+    private var childTarget: ChildAttachTarget? { childLifecycle.target }
     private let childReplacementDetaches = DispatchGroup()
-    @ObservationIgnored private var childGenerationRing: [String] = []
-    @ObservationIgnored private var childGenerationRingLiveID: String?
     private var childContextStatsGeneration: UInt64 = 0
     /// Debounced child context-stats fetch (issue #61), like the root's.
     private var childContextStatsRefreshTask: Task<Void, Never>?
@@ -5284,41 +5194,16 @@ public final class FleetViewModel {
             rlmChildId: child.rlmChildId,
             parentID: parentID
         )
-        if childTarget == target {
-            switch childConnectionState {
-            case .attaching, .attached, .reconnecting:
-                return
-            case .none, .offline, .error:
-                // A roster tick retries a failed child attach only once the
-                // error-state backoff allows it; a manual Retry, another
-                // node, or a new live id attaches at once (#331, #344).
-                if case .error = childConnectionState, trigger == .roster,
-                   let failedAt = childAttachRetryFailedAt,
-                   now().timeIntervalSince(failedAt)
-                       < ReconnectBackoff.delay(base: reconnectDelay, attempt: childAttachRetryAttempts) {
-                    return
-                }
-            }
-        }
-        if childTarget != target {
-            childAttachRetryAttempts = 0
-            childAttachRetryFailedAt = nil
-        }
+        guard childLifecycle.select(target, force: false, roster: trigger == .roster,
+                                    now: now(), base: reconnectDelay) else { return }
         teardownChildAttachment(resetConversation: childTarget?.nodeID != target.nodeID)
-        childTarget = target
-        beginChildAttach(target: target, mode: .initial)
+        beginChildAttach(target: target, mode: .initial, trigger: trigger)
     }
 
-    private func beginChildAttach(target: ChildAttachTarget, mode: ChildAttachMode) {
-        childAttachGeneration += 1
-        let generation = childAttachGeneration
-        childAttachTask?.cancel()
-
-        if mode == .initial {
-            childConnectionState = .attaching
-        }
-
-        let cursor = mode == .resumeReconnect ? childConversation.resumeCursor : nil
+    private func beginChildAttach(target: ChildAttachTarget, mode: ChildLifecycle.Mode, trigger: AttachTrigger) {
+        let attempt = childLifecycle.begin(target, mode: mode, trigger: trigger)
+        let generation = attempt.generation
+        let cursor = mode == .ordinaryReconnect ? childConversation.resumeCursor : nil
         let attacher = self.attacher
 
         // Issue #71: frames hop to the main actor through the coalescer, not
@@ -5330,7 +5215,7 @@ public final class FleetViewModel {
             collapsible: Self.isCollapsibleStreamingUpdate
         )
 
-        childAttachTask = Task { @MainActor [weak self] in
+        childLifecycle.own(Task { @MainActor [weak self] in
             do {
                 let result = try await attacher.attach(
                     activeSessionId: target.activeSessionId,
@@ -5345,51 +5230,36 @@ public final class FleetViewModel {
                     }
                 )
 
-                guard let self, self.childAttachGeneration == generation,
-                      self.childTarget == target, !Task.isCancelled else {
+                guard let self else {
+                    await result.handle.detach()
+                    return
+                }
+                let decision = self.childLifecycle.childSnapshotDecision(
+                    result.snapshot, attempt: attempt, cancelled: Task.isCancelled,
+                    sentCursor: cursor, prior: self.childConversation
+                )
+                guard decision != .stale else {
                     await result.handle.detach()
                     return
                 }
 
-                self.childActiveHandle = result.handle
-                // A compatible empty replay keeps the transcript and the last
-                // applied cursor; queued replay frames may still advance it.
-                let snapshotGeneration = result.snapshot.lastEventGeneration
-                let keepExistingOnReplay = cursor != nil
-                    && result.snapshot.activeSessionId == target.activeSessionId
-                    && self.childConversation.activeSessionId == target.activeSessionId
-                    && result.snapshot.messages.isEmpty
-                    && !self.childConversation.items.isEmpty
-                    && (snapshotGeneration == nil || snapshotGeneration == ""
-                        || snapshotGeneration == cursor?.generation)
-                if !keepExistingOnReplay {
+                self.childLifecycle.beginInstall(attempt, binding: result.handle)
+                if decision != .keepChildTranscript {
                     self.childConversation.load(snapshot: result.snapshot)
                 }
-                Self.commitGenerationRing(&self.childGenerationRing, owner: &self.childGenerationRingLiveID,
-                                          liveID: target.activeSessionId, snapshot: result.snapshot)
-                self.childConnectionState = .attached
-                self.childReconnectAttempts = 0
-                self.childAttachRetryAttempts = 0
-                self.childAttachRetryFailedAt = nil
+                self.childLifecycle.commitHistory(liveID: target.activeSessionId, generation: result.snapshot.lastEventGeneration)
+                self.childLifecycle.publishInstall()
                 result.handle.startDeliveringEvents()
                 await self.loadChildContextStats(for: target)
             } catch {
-                guard let self, self.childAttachGeneration == generation,
-                      self.childTarget == target, !Task.isCancelled else { return }
-                if mode == .initial {
-                    self.childConnectionState = .error(String(describing: error))
-                    self.childAttachRetryFailedAt = self.now()
-                    self.childAttachRetryAttempts += 1
-                } else {
-                    self.scheduleChildReconnect(
-                        generation: generation,
-                        target: target,
-                        mode: mode,
-                        reason: String(describing: error)
-                    )
+                guard let self, self.childLifecycle.mayReportFailure(attempt, cancelled: Task.isCancelled, origin: .child)
+                else { return }
+                if let wait = self.childLifecycle.fail(attempt, reason: String(describing: error),
+                                                       now: self.now(), base: self.reconnectDelay) {
+                    self.scheduleChildReconnect(wait)
                 }
             }
-        }
+        })
     }
 
     private func handleChildLiveEvent(
@@ -5397,7 +5267,7 @@ public final class FleetViewModel {
         generation: UInt64,
         target: ChildAttachTarget
     ) {
-        guard childAttachGeneration == generation, childTarget == target else { return }
+        guard childLifecycle.matches(generation: generation, target: target) else { return }
 
         // A bare `heartbeats_changed` broadcast on the child's own
         // attachment: refresh the viewed child's ⏱ readout (issue #464).
@@ -5417,7 +5287,7 @@ public final class FleetViewModel {
         }
 
         if frame.type == "session_closed" {
-            guard frame.activeSessionId == target.activeSessionId else { return }
+            guard childLifecycle.matchesClose(frame) else { return }
             // The child's worker stopped (finished or was killed): keep its
             // final answer as the summary preview, detach, and let the roster
             // refresh switch the view to the summary page (issue #51), keyed
@@ -5435,10 +5305,8 @@ public final class FleetViewModel {
         }
 
         if frame.type == "session_event" {
-            switch Self.admitSessionEvent(
-                frame: frame,
-                activeSessionId: target.activeSessionId,
-                generationRing: childGenerationRing,
+            switch childLifecycle.admitSessionEvent(
+                frame, liveID: target.activeSessionId,
                 watermarkGeneration: childConversation.lastEventGeneration,
                 watermarkSequence: childConversation.lastEventSequence
             ) {
@@ -5476,52 +5344,34 @@ public final class FleetViewModel {
     }
 
     private func handleChildDisconnect(generation: UInt64, target: ChildAttachTarget) {
-        guard childAttachGeneration == generation, childTarget == target else { return }
-        childActiveHandle = nil
-        scheduleChildReconnect(
-            generation: generation, target: target, mode: .resumeReconnect, reason: "Reconnecting to daemon…"
-        )
+        guard let wait = childLifecycle.waitForReconnect(generation: generation, target: target, mode: .ordinaryReconnect,
+                                                         reason: "Reconnecting to daemon…", base: reconnectDelay) else { return }
+        scheduleChildReconnect(wait)
     }
 
-    private func scheduleChildReconnect(
-        generation: UInt64, target: ChildAttachTarget, mode: ChildAttachMode, reason: String
-    ) {
-        guard childAttachGeneration == generation, childTarget == target else { return }
-        guard childReconnectScheduledGeneration != generation else { return }
-        childReconnectScheduledGeneration = generation
-        childConnectionState = .reconnecting(reason)
-        // Same exponential backoff as the root attachment (issue #61).
-        let delay = ReconnectBackoff.delay(base: reconnectDelay, attempt: childReconnectAttempts)
-        childReconnectAttempts += 1
-        childAttachTask?.cancel()
-        childAttachTask = Task { @MainActor [weak self] in
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+    private func scheduleChildReconnect(_ wait: ChildLifecycle.Wait) {
+        childLifecycle.own(Task { @MainActor [weak self] in
+            if wait.delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(wait.delay * 1_000_000_000))
             }
-            guard let self, self.childAttachGeneration == generation, !Task.isCancelled else { return }
-            guard self.childTarget == target else { return }
-            self.beginChildAttach(target: target, mode: mode)
-        }
+            guard let self, self.childLifecycle.canResume(wait, cancelled: Task.isCancelled) else { return }
+            self.beginChildAttach(target: wait.target, mode: wait.mode, trigger: .reconnect)
+        })
     }
 
     private func scheduleChildWorkerReplacementReconnect(generation: UInt64, target: ChildAttachTarget) {
-        guard childAttachGeneration == generation, childTarget == target else { return }
-        let delay = childReplacementPacing.nextDelay(liveID: target.activeSessionId, now: now(), base: reconnectDelay)
-        // Invalidate callbacks from the old socket, even during detach.
-        childAttachGeneration += 1
-        let replacementGeneration = childAttachGeneration
-        let handle = childActiveHandle
-        childActiveHandle = nil
-        childConnectionState = .reconnecting("Reconnecting to daemon…")
-        childReconnectAttempts = 0
-        childAttachTask?.cancel()
+        guard let replacement = childLifecycle.waitForReplacement(
+            generation: generation, target: target, invalidateCallbacks: true,
+            reason: "Reconnecting to daemon…", now: now(), base: reconnectDelay
+        ) else { return }
+        let wait = replacement.wait
         childContextStatsRefreshTask?.cancel()
         childContextStatsGeneration &+= 1
 
         // Register before dispatch so quit can wait even before detach starts.
         // The detach must finish independently of the cancelled attach task
         // and of the main actor, which may be blocked in stopBlocking().
-        let detachTask = handle.map { handle in
+        let detachTask = replacement.displaced.map { handle in
             let pending = childReplacementDetaches
             pending.enter()
             return Task.detached {
@@ -5530,13 +5380,12 @@ public final class FleetViewModel {
             }
         }
         let sleep = self.sleep
-        childAttachTask = Task { @MainActor [weak self] in
+        childLifecycle.own(Task { @MainActor [weak self] in
             await detachTask?.value
-            if delay > 0 { try? await sleep(delay) }
-            guard let self, self.childAttachGeneration == replacementGeneration,
-                  self.childTarget == target, !Task.isCancelled else { return }
-            self.beginChildAttach(target: target, mode: .workerReplacement)
-        }
+            if wait.delay > 0 { try? await sleep(wait.delay) }
+            guard let self, self.childLifecycle.canResume(wait, cancelled: Task.isCancelled) else { return }
+            self.beginChildAttach(target: wait.target, mode: wait.mode, trigger: .reconnect)
+        })
     }
 
     /// Detach from the viewed child (issue #51). Before dropping the
@@ -5549,27 +5398,20 @@ public final class FleetViewModel {
         resetConversation: Bool = true,
         detachTimeout: TimeInterval? = nil
     ) {
-        childAttachGeneration += 1
-        childAttachTask?.cancel()
-        childAttachTask = nil
+        let target = childTarget
+        let handle = childLifecycle.teardown(presentation: ConversationConnectionState.none, clearHistory: true)
         childContextStatsRefreshTask?.cancel()
         // The shared flush task is deliberately NOT cancelled here (#460):
         // it also re-projects the ROOT's pending streaming partial, and its
         // body self-clears on schedule — a reset child conversation has no
         // pending rebuild left to flush, and a kept one is flushed as usual.
-        childReconnectAttempts = 0
-        let handle = childActiveHandle
-        childActiveHandle = nil
-        if let target = childTarget {
+        if let target {
             captureChildAnswerPreview(
                 conversation: childConversation,
                 parentIDs: childPreviewParentIDs(for: target),
                 rlmChildId: target.rlmChildId
             )
         }
-        childTarget = nil
-        childGenerationRing = []
-        childGenerationRingLiveID = nil
         if let detachTimeout {
             let deadline = DispatchTime.now() + detachTimeout
             handle?.detachBlocking(timeout: detachTimeout)
@@ -5582,7 +5424,6 @@ public final class FleetViewModel {
             childContextStatsGeneration &+= 1
             childContextStats = nil
         }
-        childConnectionState = .none
     }
 
     /// Fetch the viewed child's context size against its model's window
@@ -6863,34 +6704,26 @@ public final class FleetViewModel {
         let selectedDurableID = selectedEntry?.durableSessionId
         refuseGuarded(.otherRootSelected) { $0.token.facts.durableSessionId != selectedDurableID }
         guard let entry = selectedEntry else {
-            teardownAttachment(resetConversation: true, retainSideQuestionListener: sidebarNavigation && !forceReconnect)
+            teardownAttachment(resetConversation: true, presentation: .some(.none), clearHistory: true,
+                               retainSideQuestionListener: sidebarNavigation && !forceReconnect)
             loadedTarget = nil
             loadedSessionId = nil
             loadedDurableSessionId = nil
-            rootGenerationRing = []
-            rootGenerationRingLiveID = nil
-            connectionState = .none
             return
         }
 
         guard let activeSessionId = entry.activeSessionId, entry.isOnline else {
             let sameLoadedSession = isLoadedSession(entry)
-            teardownAttachment(resetConversation: !sameLoadedSession,
+            teardownAttachment(resetConversation: !sameLoadedSession, presentation: .offline,
+                               clearHistory: !sameLoadedSession,
                                retainSideQuestionListener: sidebarNavigation && !forceReconnect && !sameLoadedSession)
-            // The generation ring belongs to the row: leaving the row clears
-            // it, staying on it keeps the committed generations (#331).
-            if !sameLoadedSession {
-                rootGenerationRing = []
-                rootGenerationRingLiveID = nil
-                publishSavedTranscript(for: entry)
-            }
+            if !sameLoadedSession { publishSavedTranscript(for: entry) }
             savedTagTask?.cancel()
             savedTagTask = nil
             showsSavedTranscriptUpdatingTag = false
             loadedTarget = entry.listID
             loadedSessionId = entry.sessionId
             loadedDurableSessionId = entry.durableSessionId
-            connectionState = .offline
             contextStatsGeneration &+= 1
             contextStats = nil
             // Going offline drops the heartbeat fetch's result too (issue #111).
@@ -6910,70 +6743,46 @@ public final class FleetViewModel {
             resetContinueAttachment()
         }
 
-        if !forceReconnect, currentTarget == target {
-            switch connectionState {
-            case .attaching, .attached, .reconnecting:
-                return
-            case .none, .offline, .error:
-                // A roster tick retries a failed first attach only once the
-                // error-state backoff allows it; a manual Retry, another row,
-                // or a new live id attaches at once (#331).
-                if case .error = connectionState, trigger == .roster,
-                   let failedAt = attachRetryFailedAt,
-                   now().timeIntervalSince(failedAt)
-                       < ReconnectBackoff.delay(base: reconnectDelay, attempt: attachRetryAttempts) {
-                    return
-                }
-            }
-        }
-
-        if currentTarget != target {
-            attachRetryAttempts = 0
-            attachRetryFailedAt = nil
-        }
+        guard rootLifecycle.select(target, force: forceReconnect, roster: trigger == .roster,
+                                   now: now(), base: reconnectDelay) else { return }
         let isNewSession = !isLoadedSession(entry)
-        teardownAttachment(resetConversation: isNewSession,
+        teardownAttachment(resetConversation: isNewSession, clearHistory: isNewSession,
                            retainSideQuestionListener: sidebarNavigation && !forceReconnect && isNewSession)
-        if isNewSession {
-            rootGenerationRing = []
-            rootGenerationRingLiveID = nil
-            publishSavedTranscript(for: entry)
-        }
+        if isNewSession { publishSavedTranscript(for: entry) }
         loadedTarget = entry.listID
         loadedSessionId = entry.sessionId
         loadedDurableSessionId = entry.durableSessionId
-        currentTarget = target
-
         // The first attach belongs to the selection, even when its row was
         // restored by the roster. Subsequent poll-driven attempts are roster retries.
         let startTrigger = trigger == .roster && selectionTiming?.hasStartedAttach == false ? .selection : trigger
-        beginAttach(
-            request: AttachRequest(target: target, durableSessionId: entry.durableSessionId, trigger: startTrigger),
-            isReconnect: false,
-            refreshContextOnAttach: refreshContextOnAttach
-        )
+        beginAttach(target: target, durableID: entry.durableSessionId, trigger: startTrigger,
+                    mode: .initial, refreshContextOnAttach: refreshContextOnAttach)
     }
 
-    private func beginAttach(request: AttachRequest, isReconnect: Bool, refreshContextOnAttach: Bool = true) {
-        let target = request.target
-        let trace = beginAttachTiming(request.trigger)
+    private func beginAttach(
+        target: AttachTarget, durableID: String?, trigger: AttachTrigger, mode: RootLifecycle.Mode,
+        refreshContextOnAttach: Bool = true
+    ) {
+        let run = prepareRootAttach(target: target, durableID: durableID, trigger: trigger, mode: mode,
+                                    refreshContextOnAttach: refreshContextOnAttach)
+        rootLifecycle.own(Task(operation: run))
+    }
+
+    /// Prepare on the calling turn. Wake executes the same runner in its caller's
+    /// task, rather than taking ownership of a cancellable subscription task.
+    private func prepareRootAttach(
+        target: AttachTarget, durableID: String?, trigger: AttachTrigger, mode: RootLifecycle.Mode,
+        refreshContextOnAttach: Bool, directWake: Bool = false
+    ) -> @MainActor () async -> Void {
+        let trace = beginAttachTiming(trigger)
         let selection = selectionTiming
-        attachmentChanged()
-        attachGeneration += 1
-        let generation = attachGeneration
-        rootSideQuestionObservationRoute = LocalWorkIdentity(durableID: request.durableSessionId,
-                                                              liveID: target.activeSessionId)
-        // Any new attach supersedes a pending worker replacement.
-        workerReplacementScheduledGeneration = nil
-        attachTask?.cancel()
-
-        if !isReconnect {
-            connectionState = .attaching
-        }
-
+        if !directWake { attachmentChanged() }
+        let attempt = rootLifecycle.begin(target, mode: mode, trigger: trigger, durableSessionId: durableID)
+        let generation = attempt.generation
+        rootSideQuestionObservationRoute = LocalWorkIdentity(durableID: durableID, liveID: target.activeSessionId)
         delaySavedTranscriptUpdatingTag()
         let attacher = self.attacher
-        let priorEventGenerations = rootGenerationRingLiveID == target.activeSessionId ? rootGenerationRing : []
+        let priorEventGenerations = rootLifecycle.generationHistory(for: target.activeSessionId).generations
 
         // Issue #71: frames hop to the main actor through the coalescer, not
         // one Task per frame (streaming bursts otherwise peg the main thread).
@@ -6985,7 +6794,7 @@ public final class FleetViewModel {
             collapsible: Self.isCollapsibleStreamingUpdate
         )
 
-        attachTask = Task { @MainActor [weak self] in
+        return { @MainActor [weak self] in
             do {
                 // The root never sends a resume cursor: every root attach
                 // requests a fresh full snapshot (#331).
@@ -6993,7 +6802,7 @@ public final class FleetViewModel {
                     activeSessionId: target.activeSessionId,
                     resumeCursor: nil,
                     trace: trace,
-                    durableSessionId: request.durableSessionId,
+                    durableSessionId: attempt.durableSessionId,
                     priorEventGenerations: priorEventGenerations,
                     onEvent: { frame in
                         eventCoalescer.enqueue(frame)
@@ -7010,31 +6819,25 @@ public final class FleetViewModel {
                     return
                 }
                 await self.commitAttach(
-                    request: request,
+                    attempt: attempt,
                     result: result,
-                    generation: generation,
                     trace: trace,
                     selection: selection,
                     refreshContextOnAttach: refreshContextOnAttach,
                     eventCoalescer: eventCoalescer
                 )
             } catch {
-                guard let self, self.attachGeneration == generation, !Task.isCancelled else {
-                    return
-                }
+                // Direct wake records a current failure even if its caller was
+                // cancelled. It does not abort the send if pre-send attach failed.
+                guard let self, self.rootLifecycle.mayReportFailure(
+                    attempt, cancelled: Task.isCancelled, origin: directWake ? .directWake : .queuedRoot
+                ) else { return }
+                let reason = String(describing: error)
                 self.recordAttachFailure(error, trace: trace, selection: selection)
-                self.recordSavedTranscriptRefreshFailure(String(describing: error))
-                self.noteGuardedAttachFailure(request.durableSessionId)
-                if isReconnect {
-                    self.scheduleReconnect(
-                        generation: generation,
-                        target: target,
-                        reason: String(describing: error)
-                    )
-                } else {
-                    self.attachRetryAttempts += 1
-                    self.attachRetryFailedAt = self.now()
-                    self.connectionState = .error(String(describing: error))
+                self.recordSavedTranscriptRefreshFailure(reason)
+                self.noteGuardedAttachFailure(attempt.durableSessionId)
+                if let wait = self.rootLifecycle.fail(attempt, reason: reason, now: self.now(), base: self.reconnectDelay) {
+                    self.scheduleReconnect(wait)
                 }
             }
         }
@@ -7048,54 +6851,42 @@ public final class FleetViewModel {
     /// runs, and event delivery starts. Work that can await runs after the
     /// turn.
     private func commitAttach(
-        request: AttachRequest,
+        attempt: RootLifecycle.Attempt,
         result: AttachResult,
-        generation: UInt64,
         trace: AttachTrace?,
         selection: SelectionTiming?,
         refreshContextOnAttach: Bool,
         eventCoalescer: DaemonFrameCoalescer
     ) async {
-        let target = request.target
-        // X→Y durable change while the attach was in flight makes the older
-        // result stale; unknown→known changes nothing (#331).
-        let durableStale = request.durableSessionId != nil
-            && Self.rowDurableSessionID(for: target, entry: selectedEntry) != nil
-            && request.durableSessionId != Self.rowDurableSessionID(for: target, entry: selectedEntry)
-        guard attachGeneration == generation, currentTarget == target, !Task.isCancelled, !durableStale else {
+        let target = attempt.target
+        let generation = attempt.generation
+        let durableID = attempt.durableSessionId
+        switch rootLifecycle.rootSnapshotDecision(
+            result.snapshot, attempt: attempt, cancelled: Task.isCancelled,
+            currentDurableID: Self.rowDurableSessionID(for: target, entry: selectedEntry), saved: presentedSavedTranscript
+        ) {
+        case .stale:
             await result.handle.detach()
             return
-        }
-
-        if let saved = presentedSavedTranscript {
-            let snapshot = result.snapshot
-            let worker = snapshot.snapshot["summary"]?["workerInstanceId"]?.stringValue
-            let regressed = snapshot.activeSessionId == saved.liveSessionId
-                && worker == saved.workerInstanceId
-                && snapshot.lastEventGeneration == saved.lastEventGeneration
-                && (snapshot.lastEventSequence ?? 0) < (saved.lastEventSequence ?? 0)
-            if snapshot.proof?.proven != true || regressed {
-                if let id = request.durableSessionId { transcriptCache?.remove(durableSessionId: id) }
-                let reason = regressed ? "The snapshot is older than the saved copy." : "The snapshot could not be verified."
-                rejectedSavedTranscript = true
-                recordSavedTranscriptRefreshFailure(reason)
-                noteGuardedAttachFailure(request.durableSessionId, rejected: true)
-                recordAttachFailure(DaemonClient.ClientError.snapshotFailed(reason), trace: trace, selection: selection)
-                attachRetryAttempts += 1
-                attachRetryFailedAt = now()
-                connectionState = .error(reason)
-                await result.handle.detach()
-                return
-            }
+        case let .reject(reason):
+            if let durableID { transcriptCache?.remove(durableSessionId: durableID) }
+            rejectedSavedTranscript = true
+            recordSavedTranscriptRefreshFailure(reason)
+            noteGuardedAttachFailure(durableID, rejected: true)
+            recordAttachFailure(DaemonClient.ClientError.snapshotFailed(reason), trace: trace, selection: selection)
+            rootLifecycle.firstFailure(attempt, reason: reason, now: now())
+            await result.handle.detach()
+            return
+        case .install, .keepChildTranscript:
+            break
         }
 
         trace?.beginLoad()
-        let replacedHandle = activeHandle
-        let settlementRoute = Self.sideQuestionRoute(request, snapshot: result.snapshot)
+        let settlementRoute = Self.sideQuestionRoute(attempt, snapshot: result.snapshot)
         if let settlementRoute { rootSideQuestionObservationRoute = settlementRoute }
-        rootAttachment = RootAttachment(generation: generation, handle: result.handle, coalescer: eventCoalescer,
-                                        sideQuestionRoute: settlementRoute)
-        workerReplacementScheduledGeneration = nil
+        let replacedHandle = rootLifecycle.beginInstall(attempt, binding: RootAttachment(
+            generation: generation, handle: result.handle, coalescer: eventCoalescer, sideQuestionRoute: settlementRoute
+        ))?.handle
         // Every root install goes through the replacement planner: identical
         // content keeps the published revision, append/diverged bump it, an
         // unprovable shared row raises the row epoch (so expanded state and
@@ -7105,7 +6896,7 @@ public final class FleetViewModel {
         // transcript, and over a fresh model the planner degenerates to a
         // first install. The child path keeps `load`. The new snapshot's
         // header decides the working state (#331).
-        if let transcriptCache, let id = request.durableSessionId {
+        if let transcriptCache, let id = durableID {
             let loaded = ConversationModel(snapshot: result.snapshot)
             conversation.replace(with: loaded)
             if !archivingSessionIDs.contains(id), !retiringBotSessionIDs.contains(id) {
@@ -7116,8 +6907,7 @@ public final class FleetViewModel {
         }
         resetSavedTranscriptPresentation()
         transcriptSource = .live
-        Self.commitGenerationRing(&rootGenerationRing, owner: &rootGenerationRingLiveID,
-                                  liveID: target.activeSessionId, snapshot: result.snapshot)
+        rootLifecycle.commitHistory(liveID: target.activeSessionId, generation: result.snapshot.lastEventGeneration)
         // Children that finished before this attach left their
         // terminal notices in the history: harvest their answer
         // previews for the child summary pages (issue #51), keyed by
@@ -7131,17 +6921,14 @@ public final class FleetViewModel {
         // The thinking-level menu needs the session's supported levels
         // (issue #38); absent in older snapshots.
         reportedThinkingLevels = Self.thinkingLevels(from: result.snapshot)
-        bindContinueAttachment(result.snapshot, target: target, durableID: request.durableSessionId)
+        bindContinueAttachment(result.snapshot, target: target, durableID: durableID)
         if let root = continueEpisode?.root {
             reconcileContinuePendingPrompts(from: result.snapshot, root: root)
         }
         captureRebirthAttachHint(from: result.snapshot)
         reconcilePendingSendEvidence(from: result.snapshot, target: target)
-        connectionState = .attached
-        recordGuardedCommit(result.snapshot, durableID: request.durableSessionId, generation: generation)
-        reconnectAttempts = 0
-        attachRetryAttempts = 0
-        attachRetryFailedAt = nil
+        rootLifecycle.publishInstall()
+        recordGuardedCommit(result.snapshot, durableID: durableID, generation: generation)
         reconcilePendingMessages(for: SidebarEntryID(target.list, target.key))
         markEntrySeen(SidebarEntryID(target.list, target.key))
         recordInstalledConversation(trace, selection: selection)
@@ -7169,9 +6956,9 @@ public final class FleetViewModel {
 
     /// Freeze provenance before delivery starts. A verified attach may
     /// identify the store even if its name is not eligible for Rebirth.
-    private static func sideQuestionRoute(_ request: AttachRequest, snapshot: DaemonSnapshot) -> LocalWorkIdentity? {
-        let liveID = request.target.activeSessionId
-        let requestedDurableID = request.durableSessionId
+    private static func sideQuestionRoute(_ attempt: RootLifecycle.Attempt, snapshot: DaemonSnapshot) -> LocalWorkIdentity? {
+        let liveID = attempt.target.activeSessionId
+        let requestedDurableID = attempt.durableSessionId
         let header = snapshot.snapshot
         let state = header["state"], summary = header["summary"]
         let claimedStore = state?["sessionId"]?.stringValue
@@ -7203,35 +6990,6 @@ public final class FleetViewModel {
         return entry.durableSessionId
     }
 
-    /// The generation ring holds the last (at most 4) generations committed
-    /// for the current live id; the newest entry is the current one. A
-    /// snapshot without a generation clears it: nothing is called proven
-    /// and frames display as today (#331).
-    private static func commitGenerationRing(
-        _ ring: inout [String], owner: inout String?, liveID: String?, snapshot: DaemonSnapshot
-    ) {
-        if owner != liveID {
-            ring = []
-            owner = liveID
-        }
-        guard let generation = snapshot.lastEventGeneration, !generation.isEmpty else {
-            ring = []
-            return
-        }
-        ring.removeAll { $0 == generation }
-        ring.append(generation)
-        if ring.count > 4 {
-            ring.removeFirst(ring.count - 4)
-        }
-    }
-
-    private static func rootAttachmentTopologyChanged(_ frame: DaemonEventFrame, liveID: String?) -> Bool {
-        guard let liveID else { return false }
-        return (frame.type == "session_binding" && frame.value["previousActiveSessionId"] == .string(liveID))
-            || (frame.activeSessionId == liveID
-                && ["session_replaced", "session_resynced", "session_attached", "session_detached"].contains(frame.type))
-    }
-
     private func handleLiveEvent(
         _ frame: DaemonEventFrame,
         firstReceipt: ContinuousClock.Instant,
@@ -7243,19 +7001,13 @@ public final class FleetViewModel {
             handleRetainedSideQuestionEvent(frame, retained: retained)
             return
         }
-        guard attachGeneration == generation, currentTarget == target else { return }
-        let bindingChanged = frame.type == "session_binding"
-            && frame.value["previousActiveSessionId"] == .string(target.activeSessionId)
-        if bindingChanged || frame.type == "daemon_closing"
-            || ((frame.activeSessionId == nil || frame.activeSessionId == target.activeSessionId)
-                && ["session_replaced", "session_resynced", "session_attached", "session_detached", "session_closed"].contains(frame.type)) {
+        guard rootLifecycle.matches(generation: generation, target: target) else { return }
+        let notice = RootLifecycle.rootNotice(frame, liveID: target.activeSessionId)
+        if notice != .none {
             refuseGuarded(.attachmentRevoked) { $0.token.currentAttachment?.attachGeneration == generation }
         }
-        // The upstream topology reset covers both binding and topology
-        // changes (see `rootAttachmentTopologyChanged`); the guarded-send
-        // revocation above is the #319 addition.
-        if Self.rootAttachmentTopologyChanged(frame, liveID: target.activeSessionId) {
-            rootAttachment?.sideQuestionRoute = nil
+        if notice == .topologyChanged {
+            rootLifecycle.updateBinding { $0.sideQuestionRoute = nil }
             resetContinueAttachment()
             if rebirthEnabled {
                 // The replacement notice cannot establish a new attachment.
@@ -7307,7 +7059,7 @@ public final class FleetViewModel {
         }
 
         if frame.type == "session_closed" {
-            guard frame.activeSessionId == target.activeSessionId else { return }
+            guard rootLifecycle.matchesClose(frame) else { return }
             // Rust's explicit kill clears the lane before this notice.
             // A shutdown/recovery close is not a delivery/cancel receipt.
             if frame.value["reason"] == .string("killed") {
@@ -7337,10 +7089,7 @@ public final class FleetViewModel {
             _ = conversation.apply(frame)
             projectTurnLatency()
             stopTracingAttachment(activeOutcome: .aborted)
-            let handle = activeHandle
-            rootAttachment = nil
-            currentTarget = nil
-            connectionState = .offline
+            let handle = rootLifecycle.closeRoot()?.handle
             attachmentChanged()
             if !rebirthEnabled {
                 contextStatsGeneration &+= 1
@@ -7363,10 +7112,8 @@ public final class FleetViewModel {
         // this live id are ignored; an unknown generation means the worker
         // was replaced (one fresh full attach, paced for repeats).
         if frame.type == "session_event" {
-            switch Self.admitSessionEvent(
-                frame: frame,
-                activeSessionId: target.activeSessionId,
-                generationRing: rootGenerationRing,
+            switch rootLifecycle.admitSessionEvent(
+                frame, liveID: target.activeSessionId,
                 watermarkGeneration: conversation.lastEventGeneration,
                 watermarkSequence: conversation.lastEventSequence
             ) {
@@ -7502,37 +7249,6 @@ public final class FleetViewModel {
         eventType == "turn_end" || eventType == "agent_end" || eventType.hasPrefix("compaction")
     }
 
-    private enum SessionEventAdmission {
-        case use
-        case ignore
-        case unknownGeneration
-    }
-
-    /// Admission for root and child `session_event` frames, before any frame
-    /// side effects. Without a frame generation or a snapshot-committed ring,
-    /// fall back to the model's sequence checks. A sequence gap is normal.
-    private static func admitSessionEvent(
-        frame: DaemonEventFrame,
-        activeSessionId: String,
-        generationRing: [String],
-        watermarkGeneration: String?,
-        watermarkSequence: UInt64?
-    ) -> SessionEventAdmission {
-        guard frame.activeSessionId == activeSessionId else { return .ignore }
-        guard let frameGeneration = frame.eventGeneration else { return .use }
-        guard let current = generationRing.last else { return .use }
-        if frameGeneration == current {
-            if let sequence = frame.eventSequence,
-               watermarkGeneration == frameGeneration,
-               let watermark = watermarkSequence, sequence <= watermark {
-                return .ignore
-            }
-            return .use
-        }
-        if generationRing.contains(frameGeneration) { return .ignore }
-        return .unknownGeneration
-    }
-
     /// Whether two consecutive buffered frames may collapse into one
     /// (issue #71): the daemon streams assistant deltas as full-message
     /// `message_update` frames, so a run of them for one session leaves the
@@ -7574,79 +7290,53 @@ public final class FleetViewModel {
             closeRetainedSideQuestionAttachment(generation)
             return
         }
-        guard attachGeneration == generation, currentTarget == target,
-            workerReplacementScheduledGeneration != generation else { return }
-        rootAttachment = nil
+        guard rootLifecycle.admitDrop(generation: generation, target: target) != .ignore else { return }
+        let wait = rootLifecycle.waitForReconnect(generation: generation, target: target, mode: .ordinaryReconnect,
+                                                  reason: "Reconnecting to daemon…", base: reconnectDelay)
         provenSendCommit = nil
         refuseGuarded(.attachmentDisconnected) { $0.token.currentAttachment?.attachGeneration == generation }
         stopTracingAttachment()
-        scheduleReconnect(generation: generation, target: target, reason: "Reconnecting to daemon…")
+        if let wait { scheduleReconnect(wait) }
     }
 
-    private func scheduleReconnect(generation: UInt64, target: AttachTarget, reason: String) {
-        guard attachGeneration == generation, currentTarget == target else { return }
-        // A closing frame and a later socket close can report the same drop.
-        guard reconnectScheduledGeneration != generation else { return }
-        reconnectScheduledGeneration = generation
-        connectionState = .reconnecting(reason)
+    private func scheduleReconnect(_ wait: RootLifecycle.Wait) {
         resetContinueAttachment()
         invalidateUndispatchedRebirths()
-        // Exponential backoff while the daemon stays unreachable (issue #61):
-        // the delay doubles per consecutive failed attempt, capped.
-        let delay = ReconnectBackoff.delay(base: reconnectDelay, attempt: reconnectAttempts)
-        reconnectAttempts += 1
-        attachTask?.cancel()
-        attachTask = Task { @MainActor [weak self] in
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        rootLifecycle.own(Task { @MainActor [weak self] in
+            if wait.delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(wait.delay * 1_000_000_000))
             }
-            guard let self, self.attachGeneration == generation, !Task.isCancelled else { return }
-            guard self.currentTarget == target else { return }
-            self.beginAttach(request: self.reconnectRequest(for: target), isReconnect: true)
-        }
+            guard let self, self.rootLifecycle.canResume(wait, cancelled: Task.isCancelled) else { return }
+            self.beginReconnect(wait)
+        })
     }
 
-    /// The reconnect request for `target` (#331): the row may have changed
-    /// while the delay ran, so the current row's durable id is re-checked
-    /// here rather than reused from the schedule-time capture.
-    private func reconnectRequest(for target: AttachTarget) -> AttachRequest {
-        AttachRequest(
-            target: target,
-            durableSessionId: Self.rowDurableSessionID(for: target, entry: selectedEntry),
-            trigger: .reconnect
-        )
+    private func beginReconnect(_ wait: RootLifecycle.Wait) {
+        // Re-read the durable ID now: the row may have changed during the wait.
+        beginAttach(target: wait.target, durableID: Self.rowDurableSessionID(for: wait.target, entry: selectedEntry),
+                    trigger: .reconnect, mode: wait.mode)
     }
 
-    /// An unknown cursor generation means the worker was replaced (#331):
-    /// detach the current handle once and keep the transcript visible while
-    /// starting a fresh full attach. Repeats for one live ID are paced even
-    /// after successful attaches; failures enter the normal reconnect backoff.
     private func scheduleWorkerReplacementReconnect(generation: UInt64, target: AttachTarget) {
-        guard attachGeneration == generation, currentTarget == target else { return }
-        // A redelivered unknown-generation frame during the detach or wait
-        // still passes the generation guard (a new attach bumps it only once
-        // the replacement starts): schedule once per attach generation.
-        if workerReplacementScheduledGeneration == generation { return }
-        workerReplacementScheduledGeneration = generation
+        guard let replacement = rootLifecycle.waitForReplacement(
+            generation: generation, target: target, invalidateCallbacks: false,
+            reason: "Reconnecting to daemon…", now: now(), base: reconnectDelay
+        ) else { return }
+        let wait = replacement.wait
+        let handle = replacement.displaced?.handle
         provenSendCommit = nil
         refuseGuarded(.workerChanged) { $0.token.currentAttachment?.attachGeneration == generation }
-        let delay = rootReplacementPacing.nextDelay(liveID: target.activeSessionId, now: now(), base: reconnectDelay)
-        let handle = activeHandle
-        rootAttachment = nil
         stopTracingAttachment()
-        connectionState = .reconnecting("Reconnecting to daemon…")
         resetContinueAttachment()
         invalidateUndispatchedRebirths()
-        reconnectAttempts = 0
-        attachTask?.cancel()
         let sleep = self.sleep
-        attachTask = Task { @MainActor [weak self] in
+        rootLifecycle.own(Task { @MainActor [weak self] in
+            // The captured handle is ours even if the wait has been superseded.
             if let handle { await handle.detach() }
-            if delay > 0 { try? await sleep(delay) }
-            guard let self, self.attachGeneration == generation, !Task.isCancelled else { return }
-            guard self.currentTarget == target else { return }
-            self.beginAttach(request: self.reconnectRequest(for: target), isReconnect: true)
-        }
+            if wait.delay > 0 { try? await sleep(wait.delay) }
+            guard let self, self.rootLifecycle.canResume(wait, cancelled: Task.isCancelled) else { return }
+            self.beginReconnect(wait)
+        })
     }
 
     private func observePendingQueue(_ actions: JSONValue?, liveID: String) {
@@ -7782,17 +7472,18 @@ public final class FleetViewModel {
     private func teardownAttachment(
         resetConversation: Bool,
         detachTimeout: TimeInterval? = nil,
+        presentation: ConversationConnectionState? = nil,
+        clearHistory: Bool = false,
         retainSideQuestionListener: Bool = false
     ) {
-        let retained = retainSideQuestionListener && retainSideQuestionAttachment()
-        let handle = activeHandle
-        rootAttachment = nil
+        let canRetain = retainSideQuestionListener && connectionState == .attached
+            && rootAttachment?.generation == attachGeneration
+        let history = canRetain ? currentTarget.map { rootLifecycle.generationHistory(for: $0.activeSessionId) } : nil
+        let displaced = rootLifecycle.teardown(presentation: presentation, clearHistory: clearHistory)
+        let retained = if let displaced, let history { retainSideQuestionAttachment(displaced, history: history) } else { false }
         rootSideQuestionObservationRoute = nil
         cancelAttachTiming()
         attachmentChanged()
-        attachGeneration += 1
-        attachTask?.cancel()
-        attachTask = nil
         if !rebirthEnabled { contextStatsRefreshTask?.cancel() }
         // The shared flush task is deliberately NOT cancelled here (#487,
         // like the child teardown in #460): its body swallows cancellation
@@ -7803,10 +7494,7 @@ public final class FleetViewModel {
         // (stop, reconnect) is flushed on its own schedule — on the quit
         // path the process exits first, which is harmless.
         stopTracingAttachment()
-        currentTarget = nil
-        reconnectAttempts = 0
-        workerReplacementScheduledGeneration = nil
-        if let handle, !retained {
+        if let handle = displaced?.handle, !retained {
             if let detachTimeout {
                 handle.detachBlocking(timeout: detachTimeout)
             } else {
@@ -7838,18 +7526,11 @@ public final class FleetViewModel {
             activeSessionId: activeSessionId,
             durableSessionId: rebirthEnabled ? durableSessionId : nil
         )
-        // Reuse a finished attach for this live id (e.g. a roster tick won
-        // the race while the open was in flight): the history is installed,
-        // so one attach per live id is enough (#331).
-        if currentTarget == target, connectionState == .attached {
-            return
-        }
-        // Reuse a running attach, but let it settle first: a send that
-        // follows must compute its pending baseline on the loaded history,
-        // not on an empty transcript — otherwise the snapshot's copy of the
-        // sent text reconciles the pending bubble away before its own echo
-        // exists (issue #331 review).
-        if currentTarget == target, connectionState == .attaching, let running = attachTask {
+        switch rootLifecycle.wakeReuse(for: target) {
+        case .attached: return
+        case let .wait(running):
+            // A following send must compute its pending baseline on the
+            // installed history. Wait for the whole attach, including stats.
             await running.value
             // Retry through the normal path below only when this row's own
             // attach failed or dropped while the wake was suspended. If the
@@ -7859,83 +7540,23 @@ public final class FleetViewModel {
             guard currentTarget == target,
                 selectedEntry?.listID == id,
                 selectedEntry?.sessionId == sessionId else { return }
-            if connectionState == .attached {
-                return
-            }
+            if connectionState == .attached { return }
+        case .start:
+            break
         }
         // The durable id was captured before the open call (#331).
-        let request = AttachRequest(target: target, durableSessionId: durableSessionId, trigger: .wake)
         let isNewSession = if let durableSessionId, let loadedDurableSessionId {
             durableSessionId != loadedDurableSessionId
         } else {
             loadedTarget != id || loadedSessionId != sessionId
         }
-        teardownAttachment(resetConversation: isNewSession)
-        if isNewSession {
-            rootGenerationRing = []
-            rootGenerationRingLiveID = nil
-        }
+        teardownAttachment(resetConversation: isNewSession, clearHistory: isNewSession)
         loadedTarget = id
         loadedSessionId = sessionId
         loadedDurableSessionId = durableSessionId
-        currentTarget = target
-        let trace = beginAttachTiming(.wake)
-        let selection = selectionTiming
-        attachGeneration += 1
-        let generation = attachGeneration
-        rootSideQuestionObservationRoute = LocalWorkIdentity(durableID: request.durableSessionId,
-                                                              liveID: target.activeSessionId)
-        // Any new attach supersedes a pending worker replacement.
-        workerReplacementScheduledGeneration = nil
-        connectionState = .attaching
-        delaySavedTranscriptUpdatingTag()
-
-        // Issue #71: batched main-actor hops, like the root attachment.
-        let eventCoalescer = DaemonFrameCoalescer(
-            deliverMeasured: { [weak self] frame, firstReceipt, drops in
-                self?.handleLiveEvent(frame, firstReceipt: firstReceipt, drops: drops,
-                                      generation: generation, target: target)
-            },
-            collapsible: Self.isCollapsibleStreamingUpdate
-        )
-
-        do {
-            let result = try await attacher.attach(
-                activeSessionId: activeSessionId,
-                resumeCursor: nil,
-                trace: trace,
-                durableSessionId: request.durableSessionId,
-                priorEventGenerations: rootGenerationRingLiveID == activeSessionId ? rootGenerationRing : [],
-                onEvent: { frame in
-                    eventCoalescer.enqueue(frame)
-                },
-                onDisconnect: { [weak self] in
-                    eventCoalescer.noteDisconnect { [weak self] in
-                        self?.handleUnexpectedDisconnect(generation: generation, target: target)
-                    }
-                }
-            )
-            await commitAttach(
-                request: request,
-                result: result,
-                generation: generation,
-                trace: trace,
-                selection: selection,
-                refreshContextOnAttach: true,
-                eventCoalescer: eventCoalescer
-            )
-        } catch {
-            // Do not abort the send if pre-send attach failed; the post-wake roster
-            // refresh or user retry will attach cleanly.
-            if attachGeneration == generation, currentTarget == target {
-                recordAttachFailure(error, trace: trace, selection: selection)
-                recordSavedTranscriptRefreshFailure(String(describing: error))
-                noteGuardedAttachFailure(request.durableSessionId)
-                attachRetryAttempts += 1
-                attachRetryFailedAt = now()
-                connectionState = .error(String(describing: error))
-            }
-        }
+        let run = prepareRootAttach(target: target, durableID: durableSessionId, trigger: .wake, mode: .initial,
+                                    refreshContextOnAttach: true, directWake: true)
+        await run()
     }
 
     // MARK: - Turn latency (issue #211)

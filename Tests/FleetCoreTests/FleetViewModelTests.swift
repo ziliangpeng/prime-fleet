@@ -2056,6 +2056,39 @@ private final class MutableClock: @unchecked Sendable {
     try #require(await waitUntil { vm.connectionState == .attached })
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor
+func rootReplacementDetachesCapturedHandleEvenWhenCloseSupersedesTheWait() async throws {
+    let directory = makeTempDir("pf-replacement-close")
+    let fleet = writeFleetJSON(directory, botsJSON:
+        #"{"name":"fake-bot","sessionId":"fake-live","status":"active"}"#)
+    let lister = FakeSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "fake-live", sessionId: "fake-live", activity: "idle", hasLiveWorker: true),
+    ])
+    let attacher = FakeSessionAttacher(snapshots: ["fake-live": fakeSnapshot(sessionId: "fake-live")])
+    let vm = FleetViewModel(store: StateStore(url: directory.appendingPathComponent("state.json")),
+                            rosterService: RosterService(fleetFile: fleet, lister: lister), attacher: attacher,
+                            reconnectDelay: 60)
+    defer { vm.stop(); try? FileManager.default.removeItem(at: directory) }
+    await vm.refreshNow()
+    await vm.attachTask?.value
+    #expect(vm.connectionState == .attached)
+    let original = try #require(attacher.latestHandle(for: "fake-live"))
+    let frames = try #require(vm.rootFrameCoalescer)
+    frames.flushBudget = 60 // Drain both fixture frames in one actor turn.
+    // Keep the roster refresh offline rather than starting an independent attach.
+    lister.setSessions([])
+    frames.enqueue(.init(type: "session_event", value: .object([
+        "activeSessionId": .string("fake-live"),
+        "meta": .object(["cursor": .object(["generation": .string("fake-new-generation")])]),
+    ])))
+    frames.enqueue(.init(type: "session_closed", value: .object(["activeSessionId": .string("fake-live")])))
+    // The close is already queued behind the unknown generation. Whatever
+    // order the subsequent tasks run in, the displaced handle is detached.
+    try #require(await waitUntil { vm.connectionState == .offline && original.isDetached() })
+    await vm.attachTask?.value
+    #expect(attacher.calls().count == 1)
+}
+
 @Test @MainActor func rootAttachCarriesTheRowsCapturedDurableId() async throws {
     let dir = makeTempDir("pf-durable-capture")
     let fleetFile = writeFleetJSON(dir, botsJSON: #"{"name": "bot-unused", "sessionId": "fake-unused", "status": "retired"}"#)
