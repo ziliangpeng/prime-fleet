@@ -104,8 +104,8 @@ struct QuietInstrumentChildPaneView: View {
             isWorking: viewModel.childConversation.isWorking,
             isWaking: false,
             voiceClipPlayer: voiceClipPlayer,
-            spawnLineStatus: viewModel.subagentOutcome(forSpawnLine:),
-            onOpenSpawnLine: viewModel.openSpawnLine,
+            spawnLineStatus: { viewModel.subagentOutcome(forSpawnLine: $0, under: node) },
+            onOpenSpawnLine: { viewModel.openSpawnLine($0, under: node) },
             leadingCardText: node.taskText,
             focusState: context.focusState,
             rebirthDialog: context.rebirthDialog

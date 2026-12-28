@@ -389,8 +389,9 @@ public struct ErrorItem: Equatable, Sendable, Identifiable {
 
 /// One subagent spawn line in the parent's conversation (issue #52):
 /// `⑂ name · status · Open ›`. The line carries only the child's identity;
-/// the status is resolved from the tree model by `rlmChildId` (one source)
-/// and never stored here, and there is no live duration.
+/// the status is resolved from the tree model by `rlmChildId` within the
+/// line's own parent conversation (issue #375) — one source — and never
+/// stored here, and there is no live duration.
 public struct SpawnLineItem: Equatable, Sendable, Identifiable {
     public let id: String
     /// The child id within its parent (`rlmChildId`); dedupes the line.

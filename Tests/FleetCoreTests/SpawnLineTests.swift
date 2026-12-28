@@ -365,6 +365,83 @@ private func spawnRows() -> [DaemonSessionInfo] {
     ]
 }
 
+/// Ambiguous-tree fixtures for issue #375: two parents in one tree use the
+/// same `rlmChildId`. The `row` helper gives every row the same `createdAt`,
+/// so sibling order comes from the row-id tie-break in `SubagentForest
+/// .spawnOrder` — the `a-`/`b-` prefixes are what set the order, and depth-2
+/// rows link under the depth-1 row whose session file is their `parentFile`.
+
+/// Fixture 1 (root-side wrongness under the old whole-tree lookup): the
+/// root's `"sub-1"` child (b-live, done) is shadowed by the grandchild
+/// gc-live (`"sub-1"`, running) under a-live, which the old DFS visited
+/// first.
+private func ambiguousRootRows() -> [DaemonSessionInfo] {
+    [
+        row(id: "root-1", name: "bot-alpha", depth: 0, parentFile: nil, childId: nil, online: true),
+        row(
+            id: "a-live",
+            name: "alpha-worker",
+            depth: 1,
+            parentFile: "/tmp/pf-spawn/root-1.jsonl",
+            childId: "sub-a",
+            online: true,
+            activity: "working"
+        ),
+        row(
+            id: "b-live",
+            name: "beta-worker",
+            depth: 1,
+            parentFile: "/tmp/pf-spawn/root-1.jsonl",
+            childId: "sub-1",
+            taskState: "completed"
+        ),
+        row(
+            id: "gc-live",
+            name: "grandchild-worker",
+            depth: 2,
+            parentFile: "/tmp/pf-spawn/a-live.jsonl",
+            childId: "sub-1",
+            online: true,
+            activity: "working"
+        ),
+    ]
+}
+
+/// Fixture 2 (child-view mirror): viewing b-live, its own child gc-live
+/// (`"sub-1"`, running) is shadowed by the root's child a-live (`"sub-1"`,
+/// done), which the old DFS visited first.
+private func mirrorRows() -> [DaemonSessionInfo] {
+    [
+        row(id: "root-1", name: "bot-alpha", depth: 0, parentFile: nil, childId: nil, online: true),
+        row(
+            id: "a-live",
+            name: "alpha-worker",
+            depth: 1,
+            parentFile: "/tmp/pf-spawn/root-1.jsonl",
+            childId: "sub-1",
+            taskState: "completed"
+        ),
+        row(
+            id: "b-live",
+            name: "beta-worker",
+            depth: 1,
+            parentFile: "/tmp/pf-spawn/root-1.jsonl",
+            childId: "sub-b",
+            online: true,
+            activity: "working"
+        ),
+        row(
+            id: "gc-live",
+            name: "grandchild-worker",
+            depth: 2,
+            parentFile: "/tmp/pf-spawn/b-live.jsonl",
+            childId: "sub-1",
+            online: true,
+            activity: "working"
+        ),
+    ]
+}
+
 private func waitUntil(
     timeout: TimeInterval = 5,
     _ condition: @MainActor () -> Bool
@@ -422,7 +499,7 @@ private func makeViewModel(
     let lines = vm.conversation.items.compactMap(spawnLine)
     #expect(lines.count == 1)
     #expect(lines[0].rlmChildId == "sub-2")
-    #expect(vm.subagentOutcome(forSpawnLine: lines[0]) == .done)
+    #expect(vm.subagentOutcome(forSpawnLine: lines[0], under: vm.selectedSubagentTree) == .done)
 
     // The tree is the one source: when the roster says the child errored
     // instead, the line's status follows without any new event.
@@ -437,11 +514,11 @@ private func makeViewModel(
     )
     lister.setSessions(rows)
     await vm.refreshNow()
-    #expect(vm.subagentOutcome(forSpawnLine: lines[0]) == .error)
+    #expect(vm.subagentOutcome(forSpawnLine: lines[0], under: vm.selectedSubagentTree) == .error)
 
     // A child the roster does not list has no status yet.
     let unknown = SpawnLineItem(id: "spawn-sub-x", rlmChildId: "sub-x", name: "unknown-worker")
-    #expect(vm.subagentOutcome(forSpawnLine: unknown) == nil)
+    #expect(vm.subagentOutcome(forSpawnLine: unknown, under: vm.selectedSubagentTree) == nil)
     vm.stop()
 }
 
@@ -460,7 +537,7 @@ private func makeViewModel(
     vm.setSubagentPanelVisible(false)
     #expect(!vm.isSubagentPanelVisible)
     let line = SpawnLineItem(id: "spawn-sub-1", rlmChildId: "sub-1", name: "running-worker")
-    vm.openSpawnLine(line)
+    vm.openSpawnLine(line, under: vm.selectedSubagentTree)
     #expect(vm.isViewingSubagentChild)
     #expect(vm.viewedSubagentChild?.id == "sub-1-live")
     #expect(vm.viewedSubagentChild?.rlmChildId == "sub-1")
@@ -469,14 +546,179 @@ private func makeViewModel(
     // With the panel open, Open › keeps it open.
     vm.setSubagentPanelVisible(true)
     let failed = SpawnLineItem(id: "spawn-sub-err", rlmChildId: "sub-err", name: "failed-worker")
-    vm.openSpawnLine(failed)
+    vm.openSpawnLine(failed, under: vm.selectedSubagentTree)
     #expect(vm.viewedSubagentChild?.id == "sub-err-live")
     #expect(vm.isSubagentPanelVisible)
 
     // A child the roster does not list is a no-op (selection unchanged).
     let before = vm.selectedSubagentNodeID
-    vm.openSpawnLine(SpawnLineItem(id: "spawn-sub-x", rlmChildId: "sub-x", name: "unknown-worker"))
+    vm.openSpawnLine(SpawnLineItem(id: "spawn-sub-x", rlmChildId: "sub-x", name: "unknown-worker"), under: vm.selectedSubagentTree)
     #expect(vm.selectedSubagentNodeID == before)
+    vm.stop()
+}
+
+@Test @MainActor func spawnLineResolvesUnderItsOwnParentConversation() async throws {
+    let dir = makeTempDir()
+    let lister = FakeSpawnLister(sessions: ambiguousRootRows())
+    let attacher = FakeSpawnAttacher(snapshots: ["root-1": makeSnapshot(sessionId: "root-1")])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    guard let tree = vm.selectedSubagentTree else {
+        Issue.record("expected the selected root's tree")
+        return
+    }
+    // The root's "sub-1" line resolves to the root's own child b-live
+    // (done), never to the grandchild gc-live that reuses the id under
+    // a-live (the old whole-tree lookup returned gc-live, running).
+    let line = SpawnLineItem(id: "spawn-sub-1", rlmChildId: "sub-1", name: "beta-worker")
+    #expect(vm.subagentOutcome(forSpawnLine: line, under: tree) == .done)
+    guard let bLive = vm.subagentNode(forRLMChildId: "sub-1", under: tree), bLive.id == "b-live" else {
+        Issue.record("expected the root's \"sub-1\" line to resolve to b-live")
+        return
+    }
+    // Open selects the root's own child, not the grandchild.
+    vm.openSpawnLine(line, under: tree)
+    #expect(vm.viewedSubagentChild?.id == "b-live")
+    // Sanity: a non-colliding id still resolves (a-live is "sub-a").
+    #expect(vm.subagentNode(forRLMChildId: "sub-a", under: tree)?.id == "a-live")
+    // An id the parent itself carries never matches: b-live is itself
+    // "sub-1" and has no children, so a search that wrongly started at the
+    // parent node (instead of its children) would find b-live's own id —
+    // the direct-children-only search finds nothing.
+    #expect(vm.subagentNode(forRLMChildId: "sub-1", under: bLive) == nil)
+    // The colliding grandchild stays reachable from its own parent:
+    // under a-live, "sub-1" resolves to gc-live (running).
+    let aLive = vm.subagentNode(forRLMChildId: "sub-a", under: tree)
+    #expect(vm.subagentNode(forRLMChildId: "sub-1", under: aLive)?.id == "gc-live")
+    vm.stop()
+}
+
+@Test @MainActor func childViewSpawnLineResolvesUnderTheViewedChild() async throws {
+    let dir = makeTempDir()
+    let lister = FakeSpawnLister(sessions: mirrorRows())
+    let attacher = FakeSpawnAttacher(snapshots: [
+        "root-1": makeSnapshot(sessionId: "root-1"),
+        "b-live": makeSnapshot(sessionId: "b-live"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    guard let tree = vm.selectedSubagentTree else {
+        Issue.record("expected the selected root's tree")
+        return
+    }
+    // View b-live (its own id is "sub-b").
+    vm.selectSubagentNode("b-live")
+    guard let beta = vm.viewedSubagentChild, beta.id == "b-live" else {
+        Issue.record("expected the viewed child to be b-live")
+        return
+    }
+    // b-live's spawn line for its own child "sub-1" resolves to gc-live
+    // (running), never to the root's child a-live that reuses the id
+    // (the old whole-tree lookup returned a-live, done).
+    let line = SpawnLineItem(id: "spawn-sub-1", rlmChildId: "sub-1", name: "grandchild-worker")
+    #expect(vm.subagentOutcome(forSpawnLine: line, under: beta) == .running)
+    #expect(vm.subagentNode(forRLMChildId: "sub-1", under: beta)?.id == "gc-live")
+    // Open selects the grandchild, not the root's child.
+    vm.openSpawnLine(line, under: beta)
+    #expect(vm.viewedSubagentChild?.id == "gc-live")
+    vm.stop()
+}
+
+@Test @MainActor func spawnLineWithUnknownChildOrMissingParentHasNoStatus() async throws {
+    let dir = makeTempDir()
+    let lister = FakeSpawnLister(sessions: ambiguousRootRows())
+    let attacher = FakeSpawnAttacher(snapshots: ["root-1": makeSnapshot(sessionId: "root-1")])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    guard let tree = vm.selectedSubagentTree else {
+        Issue.record("expected the selected root's tree")
+        return
+    }
+    // A child the roster does not list: no status, Open is a no-op.
+    let unknown = SpawnLineItem(id: "spawn-sub-x", rlmChildId: "sub-x", name: "unknown-worker")
+    #expect(vm.subagentOutcome(forSpawnLine: unknown, under: tree) == nil)
+    let before = vm.selectedSubagentNodeID
+    vm.openSpawnLine(unknown, under: tree)
+    #expect(vm.selectedSubagentNodeID == before)
+    // No parent conversation (no tree selected): no status, no-op Open,
+    // even for an id that does exist elsewhere.
+    #expect(vm.subagentOutcome(forSpawnLine: unknown, under: nil) == nil)
+    #expect(vm.subagentOutcome(
+        forSpawnLine: SpawnLineItem(id: "spawn-sub-1", rlmChildId: "sub-1", name: "beta-worker"),
+        under: nil
+    ) == nil)
+    vm.openSpawnLine(unknown, under: nil)
+    #expect(vm.selectedSubagentNodeID == before)
+    vm.stop()
+}
+
+@Test @MainActor func spawnLinesResolveAgainstTheirOwnConversationEndToEnd() async throws {
+    // Real-use wiring (plan N2): the fake attacher anchors a "sub-1"
+    // terminal notice in BOTH the root's and the viewed child's
+    // conversations; each conversation's own line resolves against its own
+    // parent node end to end.
+    let dir = makeTempDir()
+    let lister = FakeSpawnLister(sessions: mirrorRows())
+    let attacher = FakeSpawnAttacher(snapshots: [
+        "root-1": makeSnapshot(
+            sessionId: "root-1",
+            messages: [
+                .object([
+                    "role": .string("user"),
+                    "content": .string("Fake start prompt."),
+                    "timestamp": .string("2026-01-01T00:00:00Z"),
+                ]),
+                terminalNoticeMessage(childId: "sub-1", name: "alpha-worker"),
+            ]
+        ),
+        "b-live": makeSnapshot(
+            sessionId: "b-live",
+            messages: [
+                .object([
+                    "role": .string("user"),
+                    "content": .string("Fake child start prompt."),
+                    "timestamp": .string("2026-01-01T00:00:00Z"),
+                ]),
+                terminalNoticeMessage(childId: "sub-1", name: "grandchild-worker"),
+            ]
+        ),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+
+    // The root conversation's anchored "sub-1" line is the root's own child
+    // a-live (done) — resolved against the tree root.
+    let rootLine = vm.conversation.items.compactMap(spawnLine)
+    #expect(rootLine.count == 1)
+    #expect(rootLine[0].rlmChildId == "sub-1")
+    guard let tree = vm.selectedSubagentTree else {
+        Issue.record("expected the selected root's tree")
+        return
+    }
+    #expect(vm.subagentOutcome(forSpawnLine: rootLine[0], under: tree) == .done)
+    #expect(vm.subagentNode(forRLMChildId: "sub-1", under: tree)?.id == "a-live")
+
+    // Open the child view on b-live; its own conversation anchors its own
+    // "sub-1" line, which resolves to its own child gc-live (running).
+    vm.selectSubagentNode("b-live")
+    #expect(await waitUntil { vm.childConnectionState == .attached })
+    guard let beta = vm.viewedSubagentChild, beta.id == "b-live" else {
+        Issue.record("expected the viewed child to be b-live")
+        return
+    }
+    let childLine = vm.childConversation.items.compactMap(spawnLine)
+    #expect(childLine.count == 1)
+    #expect(childLine[0].rlmChildId == "sub-1")
+    #expect(vm.subagentOutcome(forSpawnLine: childLine[0], under: beta) == .running)
+    #expect(vm.subagentNode(forRLMChildId: "sub-1", under: beta)?.id == "gc-live")
     vm.stop()
 }
 
