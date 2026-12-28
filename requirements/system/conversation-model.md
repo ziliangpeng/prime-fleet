@@ -131,8 +131,8 @@ current projected items:
 - For finished children, the parent's `rlm_child_terminal_notice` message anchors the spawn line in
   the history.
 - A line resolves only to a direct child of its own parent conversation's tree node, matched by
-  `rlmChildId` (unique per parent); its status comes from that node in the subagent tree model
-  (single source of truth; [subagents](subagents.md)). With no such child, the line has no status.
+  `rlmChildId`; its status comes from that node in the subagent tree model (single source of
+  truth; [subagents](subagents.md)). With no such child, the line has no status.
 - Visual format (`⑂ name · status · Open ›`) and click behaviour are owned by
   [ui/conversation/transcript.md](../ui/conversation/transcript.md).
 

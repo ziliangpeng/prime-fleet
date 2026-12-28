@@ -69,7 +69,7 @@ The chronological list of rendered conversation items, pending user bubbles, sub
 | Trigger | Condition | Result |
 |---|---|---|
 | Click `▸ session start prompt` | First user message collapsed | Expands / collapses the session start prompt |
-| Click `Open ›` on a spawn line | Spawn line visible in parent transcript | Selects the child the line resolves to (see [Conversation model](../../system/conversation-model.md) "Subagent spawn line sources"), same action as clicking its tree row, opening [Subagent view](subagent-view.md); subagent panel visibility is unchanged |
+| Click `Open ›` on a spawn line | Spawn line visible in parent transcript | Selects the child the line resolves to (see [Conversation model](../../system/conversation-model.md#subagent-spawn-line-sources)), same action as clicking its tree row, opening [Subagent view](subagent-view.md); subagent panel visibility is unchanged |
 | Hover gutter timestamp | Item or expanded activity row has a timestamp | Shows tooltip with weekday, date, and seconds |
 
 ## 5. Edge cases and invariants

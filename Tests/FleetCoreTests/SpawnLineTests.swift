@@ -649,12 +649,41 @@ private func makeViewModel(
     // No parent conversation (no tree selected): no status, no-op Open,
     // even for an id that does exist elsewhere.
     #expect(vm.subagentOutcome(forSpawnLine: unknown, under: nil) == nil)
-    #expect(vm.subagentOutcome(
-        forSpawnLine: SpawnLineItem(id: "spawn-sub-1", rlmChildId: "sub-1", name: "beta-worker"),
-        under: nil
-    ) == nil)
-    vm.openSpawnLine(unknown, under: nil)
+    // Even an id that does exist in the tree stays unresolved without a
+    // parent conversation, and Open stays a no-op.
+    let real = SpawnLineItem(id: "spawn-sub-1", rlmChildId: "sub-1", name: "beta-worker")
+    #expect(vm.subagentOutcome(forSpawnLine: real, under: nil) == nil)
+    vm.openSpawnLine(real, under: nil)
     #expect(vm.selectedSubagentNodeID == before)
+    vm.stop()
+}
+
+@Test @MainActor func openSpawnLineAfterTheRosterDropsTheChildIsANoop() async throws {
+    let dir = makeTempDir()
+    let lister = FakeSpawnLister(sessions: ambiguousRootRows())
+    let attacher = FakeSpawnAttacher(snapshots: ["root-1": makeSnapshot(sessionId: "root-1")])
+    let vm = makeViewModel(dir: dir, lister: lister, attacher: attacher)
+    await vm.refreshNow()
+    vm.select("bot-alpha")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    guard let tree = vm.selectedSubagentTree else {
+        Issue.record("expected the selected root's tree")
+        return
+    }
+    // A roster tick drops b-live ("sub-1") from the tree while a render
+    // still holds the pre-update tree node. The click that lands with that
+    // stale parent must not select the dropped child (issue #375's N1
+    // guard): Open is a no-op, the root conversation stays selected.
+    var rows = ambiguousRootRows()
+    rows.removeAll { $0.activeSessionId == "b-live" }
+    lister.setSessions(rows)
+    await vm.refreshNow()
+    #expect(vm.subagentNode(forRLMChildId: "sub-1", under: vm.selectedSubagentTree) == nil)
+    let before = vm.selectedSubagentNodeID
+    let line = SpawnLineItem(id: "spawn-sub-1", rlmChildId: "sub-1", name: "beta-worker")
+    vm.openSpawnLine(line, under: tree)
+    #expect(vm.selectedSubagentNodeID == before)
+    #expect(!vm.isViewingSubagentChild)
     vm.stop()
 }
 
