@@ -866,3 +866,204 @@ private func makeViewModel(
     await vm.refreshNow()
     #expect(vm.visibleEntries.map(\.listID) == [SidebarEntryID(.sessions, id)])
 }
+
+
+// MARK: - Long Running bots in Bots: shared runtime state (#516)
+
+@Test @MainActor func longRunningInBotsSharesUnreadSeenSendAndDraftWithLongRunningTab() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let t0 = isoDate("2026-01-01T00:00:00Z")
+    let t1 = t0.addingTimeInterval(10)
+    let lister = FakeLister(sessions: [
+        listRow("live-alpha", durableId: "fake-session-alpha", name: "bot-alpha", online: true, lastActivityAt: t1),
+        listRow("live-long", durableId: "s-long", name: "bot-long", online: true, lastActivityAt: t1),
+    ])
+    let botsJSON = #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-long", "sessionId": "s-long", "status": "active", "labels": ["long-running"]}
+        """#
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    var seeded = AppState(lastSeenAt: ["bot-alpha": t0], selected: "bot-alpha")
+    seeded.longRunningList = SidebarListState(lastSeenAt: ["bot-long": t0])
+    try store.save(seeded)
+    let sender = FakeSender()
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
+        "live-long": fakeSnapshot(sessionId: "live-long"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, botsJSON: botsJSON, attacher: attacher, sender: sender, now: { t1 })
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+
+    // The projected row is selectable from Bots and visible at the end of the list.
+    let projected = try #require(vm.longRunningInBotsEntries.first { $0.key == "bot-long" })
+    #expect(projected.listID == SidebarEntryID(.longRunning, "bot-long"))
+    #expect(vm.visibleEntries.last?.listID == projected.listID)
+
+    // The unread dot is canonical: it shows on the projected row in Bots and counts
+    // in the Long Running tab's attention tally; selecting it from Bots marks it
+    // seen under the Long Running key.
+    #expect(vm.isUnread("bot-long"))
+    #expect(vm.tabCounts(for: .longRunning).attention == 1)
+    #expect(vm.tabCounts(for: .bots).attention == 1)
+    vm.select("bot-long")
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-long"))
+    #expect(!vm.isUnread("bot-long"))
+    vm.setVisibleList(.longRunning)
+    #expect(!vm.isUnread("bot-long"))
+    #expect(vm.state.longRunningList.lastSeenAt["bot-long"] == t1)
+    #expect(vm.state.lastSeenAt["bot-long"] == nil)
+
+    // A send from Bots lands in the Long Running list's records, not the Bots list's.
+    #expect(await waitUntil { vm.connectionState == .attached })
+    vm.setVisibleList(.bots)
+    vm.select("bot-long")
+    vm.currentDraft = "Fake projected send"
+    await vm.sendMessage()
+    #expect(sender.recordedSends().map(\.activeSessionId) == ["live-long"])
+    #expect(vm.state.longRunningList.lastSentAt["bot-long"] == t1)
+    #expect(vm.state.lastSentAt["bot-long"] == nil)
+
+    // Switching B -> L -> B on the same canonical row does not reattach.
+    let attachedBefore = attacher.recordedAttachedIds().filter { $0 == "live-long" }.count
+    vm.setVisibleList(.longRunning)
+    vm.setVisibleList(.bots)
+    vm.select("bot-long")
+    #expect(attacher.recordedAttachedIds().filter { $0 == "live-long" }.count == attachedBefore)
+}
+
+@Test @MainActor func longRunningInBotsDwellWakesViaBotSessionPathAndAttaches() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeLister(sessions: [
+        listRow("live-alpha", durableId: "fake-session-alpha", name: "bot-alpha", online: true),
+        listRow("saved-long", durableId: "s-long", name: "bot-long", online: false),
+    ])
+    let botsJSON = #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-long", "sessionId": "s-long", "status": "active", "labels": ["long-running"]}
+        """#
+    let sender = FakeSender()
+    sender.setWokenId("woken-fake")
+    let attacher = FakeAttacher(snapshots: ["woken-fake": fakeSnapshot(sessionId: "woken-fake")])
+    let vm = makeViewModel(dir: dir, lister: lister, botsJSON: botsJSON, attacher: attacher, sender: sender)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    vm.select("bot-long")
+    #expect(vm.isDwellingWake("bot-long"))
+
+    // The wake opens the bot's saved transcript path, not a session file.
+    #expect(await waitUntil { vm.connectionState == .attached })
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-long"))
+    let expectedPath = "/tmp/pf-fake-agent/sessions/s-long.jsonl"
+    #expect(sender.recordedOpenedPaths().last == expectedPath)
+    #expect(sender.recordedSends().isEmpty)
+    #expect(attacher.recordedAttachedIds().last == "woken-fake")
+}
+
+@Test @MainActor func longRunningInBotsReclassifyKeepsSelectedNameAndReattachesOnce() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = FakeLister(sessions: [
+        listRow("live-alpha", durableId: "fake-session-alpha", name: "bot-alpha", online: true),
+        listRow("live-mover", durableId: "s-mover", name: "bot-mover", online: true),
+    ])
+    var botsJSON = #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-mover", "sessionId": "s-mover", "status": "active", "labels": ["long-running"]}
+        """#
+    let sender = FakeSender()
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
+        "live-mover": fakeSnapshot(sessionId: "live-mover"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, botsJSON: botsJSON, attacher: attacher, sender: sender)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    vm.select("bot-mover")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    vm.currentDraft = "Draft across the move"
+
+    // L -> B reclassification: Bots keeps the selected name, the canonical listID changes,
+    // and the conversation reattaches exactly once to the same live session.
+    let attachesBefore = attacher.recordedAttachedIds().filter { $0 == "live-mover" }.count
+    botsJSON = #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-mover", "sessionId": "s-mover", "status": "active"}
+        """#
+    _ = writeFleetJSON(dir, botsJSON: botsJSON)
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-mover"))
+    // The attach task is asynchronous; the reattach to the same live session lands within
+    // the roster turn.
+    #expect(await waitUntil {
+        attacher.recordedAttachedIds().filter { $0 == "live-mover" }.count == attachesBefore + 1
+    })
+    #expect(vm.connectionState == .attached)
+    #expect(vm.currentDraft == "Draft across the move")
+
+    // B -> L: the row returns to the projection; the conversation reattaches once again.
+    let attachesAfterFirst = attacher.recordedAttachedIds().filter { $0 == "live-mover" }.count
+    botsJSON = #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-mover", "sessionId": "s-mover", "status": "active", "labels": ["long-running"]}
+        """#
+    _ = writeFleetJSON(dir, botsJSON: botsJSON)
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-mover"))
+    #expect(await waitUntil {
+        attacher.recordedAttachedIds().filter { $0 == "live-mover" }.count == attachesAfterFirst + 1
+    })
+    #expect(vm.connectionState == .attached)
+}
+
+@Test @MainActor func longRunningInBotsRebirthWhileSelectedAttachesOnlyTheNewWorker() async throws {
+    let dir = makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var botsJSON = #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-long", "sessionId": "s-long", "status": "active", "labels": ["long-running"]}
+        """#
+    let lister = FakeLister(sessions: [
+        listRow("live-alpha", durableId: "fake-session-alpha", name: "bot-alpha", online: true),
+        listRow("live-long", durableId: "s-long", name: "bot-long", online: true),
+    ])
+    let sender = FakeSender()
+    let attacher = FakeAttacher(snapshots: [
+        "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
+        "live-long": fakeSnapshot(sessionId: "live-long"),
+        "live-long-2": fakeSnapshot(sessionId: "live-long-2"),
+    ])
+    let vm = makeViewModel(dir: dir, lister: lister, botsJSON: botsJSON, attacher: attacher, sender: sender)
+    defer { vm.stop() }
+    await vm.refreshNow()
+    vm.setVisibleList(.bots)
+    vm.select("bot-long")
+    #expect(await waitUntil { vm.connectionState == .attached })
+    #expect(vm.conversation.activeSessionId == "live-long")
+
+    // Rebirth: same name, new session. The projected row stays selected in Bots,
+    // and only the new worker's live id attaches.
+    botsJSON = #"""
+        {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
+        {"name": "bot-long", "sessionId": "s-long-2", "status": "active", "labels": ["long-running"]}
+        """#
+    lister.setSessions([
+        listRow("live-alpha", durableId: "fake-session-alpha", name: "bot-alpha", online: true),
+        listRow("live-long-2", durableId: "s-long-2", name: "bot-long", online: true),
+        listRow("live-long", durableId: "s-long", name: "bot-long", online: false),
+    ])
+    _ = writeFleetJSON(dir, botsJSON: botsJSON)
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-long"))
+    #expect(vm.selectedEntry?.sessionId == "s-long-2")
+    #expect(await waitUntil { vm.conversation.activeSessionId == "live-long-2" })
+    let longAttaches = attacher.recordedAttachedIds().filter { $0 == "live-long" }.count
+    let newAttaches = attacher.recordedAttachedIds().filter { $0 == "live-long-2" }.count
+    #expect(longAttaches == 1)
+    #expect(newAttaches == 1)
+}

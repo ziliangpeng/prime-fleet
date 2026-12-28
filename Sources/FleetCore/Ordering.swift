@@ -19,8 +19,8 @@ public struct SidebarSections: Equatable, Sendable {
         self.recent = recent
     }
 
-    func presentedEntries(projected: [SidebarEntry] = []) -> [SidebarEntry] {
-        fixed + pinned + projected + recent
+    func presentedEntries(projected: [SidebarEntry] = [], trailing: [SidebarEntry] = []) -> [SidebarEntry] {
+        fixed + pinned + projected + recent + trailing
     }
 
     public static let empty = SidebarSections(pinned: [], recent: [])

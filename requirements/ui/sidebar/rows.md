@@ -51,7 +51,7 @@ Precedence: selection takes precedence over hover styling; working (green tint) 
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Right-click row (context menu) | FleetOS bot row in `B`, `L`, or `C` that is not a [fixed row](../sidebar.md#2-model) | Shows `Pin` / `Unpin` and `Retire Bot…` |
+| Right-click row (context menu) | FleetOS bot row in `B`, `L`, or `C` that is not a [fixed row](../sidebar.md#2-model) | Shows `Pin` / `Unpin` and `Retire Bot…`. A Long Running bot's projected row in `B` is not pinnable there (see [Sidebar](../sidebar.md)): it shows only `Retire Bot…`. |
 | Right-click row (context menu) | Fixed bot row in `B` | Shows `Retire Bot…` |
 | Right-click row (context menu) | Row in `S` | Shows `Pin` / `Unpin` and `Archive Session`. For an eligible session, also shows `Show in Bots` or `Remove from Bots` (see [Sidebar](../sidebar.md)). |
 | Right-click row (context menu) | Session row shown in `B` | Shows `Remove from Bots` and `Archive Session`. |

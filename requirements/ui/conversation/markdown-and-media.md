@@ -44,7 +44,7 @@ Rendering rules for Markdown elements, bot links, responsive tables, inline SVG 
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Click a bot link | Bot is in the sidebar | Uses the same VM selection operation as [Quick Search](../sidebar/quick-search.md) confirm (not its overlay or focus handling) |
+| Click a bot link | Bot is in the sidebar | Uses the same VM selection operation as [Quick Search](../sidebar/quick-search.md) confirm (not its overlay or focus handling). It opens the bot's own tab: a Long Running bot opens in `L`, its Bots projection is not the link target ([Sidebar](../sidebar.md)) |
 | Click a stale bot link | Bot is no longer in the sidebar | Shows a dismissible `<name> is not in the sidebar.` notice, without changing selection, calling the daemon or writing state |
 | Toggle `Diagram` / `Source` | Valid `svg` fence | Switches between rendered SVG diagram and raw source |
 | Copy source / Copy image | Valid `svg` fence | Copies SVG source text or rendered image to clipboard |

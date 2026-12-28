@@ -72,7 +72,7 @@ explicit `labels` IDs only (the app never adds or modifies labels):
 - **Sessions (`S`, shipped):** root sessions (`rlmDepth` 0) from the daemon session
   list excluding all active `fleet.json` entries (across Bots, Long Running, and Cron) and archived
   sessions (`archivedSessionKeys` in [persistence](persistence.md)). Ordinary drafts and live/saved
-  roots are shown; subagents are never shown. The [Sidebar](../ui/sidebar.md) owns any extra display of a Sessions row in Bots; it does not change roster classification.
+  roots are shown; subagents are never shown. The [Sidebar](../ui/sidebar.md) owns any extra display of a Sessions row in Bots and of a Long Running bot in Bots; neither changes roster classification.
 
 ### Session identity in the projection
 

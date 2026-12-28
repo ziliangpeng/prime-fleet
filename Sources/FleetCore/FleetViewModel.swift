@@ -981,6 +981,11 @@ public final class FleetViewModel {
         visibleList == .bots ? projectedSessionsInBots : []
     }
 
+    /// Long Running bots projected into the Bots tab, below Recent (requirements/ui/sidebar.md).
+    public var longRunningInBotsEntries: [SidebarEntry] {
+        visibleList == .bots ? projectedLongRunningInBots : []
+    }
+
     /// All visible sidebar rows in top-to-bottom order (requirements/ui/sidebar.md).
     public var visibleEntries: [SidebarEntry] {
         presentedEntries(in: visibleList)
@@ -988,7 +993,11 @@ public final class FleetViewModel {
 
     private func presentedEntries(in list: SidebarListKind) -> [SidebarEntry] {
         let sections = sectionsByList[list] ?? .empty
-        return sections.presentedEntries(projected: list == .bots ? projectedSessionsInBots : [])
+        guard list == .bots else { return sections.presentedEntries() }
+        return sections.presentedEntries(
+            projected: projectedSessionsInBots,
+            trailing: projectedLongRunningInBots
+        )
     }
 
     private var projectedSessionsInBots: [SidebarEntry] {
@@ -998,12 +1007,25 @@ public final class FleetViewModel {
         }.sorted(by: hasNewerActivity)
     }
 
+    /// Every active Long Running bot, projected into Bots below Recent (requirements/ui/sidebar.md).
+    /// Built through the resolver so a key that also exists as a native Bots row or an opted-in
+    /// session never presents twice; the canonical `.longRunning` identity is kept.
+    private var projectedLongRunningInBots: [SidebarEntry] {
+        (entriesByList[.longRunning] ?? [:]).keys.compactMap { key in
+            guard let entry = presentedEntry(forKey: key, in: .bots), entry.kind == .longRunning else { return nil }
+            return entry
+        }.sorted(by: hasNewerActivity)
+    }
+
     /// Resolves presentation keys without changing a row's canonical identity.
     private func presentedEntry(forKey key: String, in list: SidebarListKind) -> SidebarEntry? {
         if let entry = entriesByList[list]?[key] { return entry }
-        guard list == .bots, let session = entriesByList[.sessions]?[key],
-              let id = session.durableSessionId, state.botsSessions.contains(id) else { return nil }
-        return session
+        guard list == .bots else { return nil }
+        if let session = entriesByList[.sessions]?[key],
+           let id = session.durableSessionId, state.botsSessions.contains(id) {
+            return session
+        }
+        return entriesByList[.longRunning]?[key]
     }
 
     private func selectedEntry(in list: SidebarListKind) -> SidebarEntry? {
@@ -1020,7 +1042,8 @@ public final class FleetViewModel {
         BotLinkRoster(names: activeBots.filter { $0.kind.isBotList }.map(\.key))
     }
 
-    /// Visible rows in sidebar order. A projected session is included only in its first tab (Bots).
+    /// Visible rows in sidebar order. A projected row (an opted-in session, or a
+    /// Long Running bot) is included only in its first tab (Bots).
     public var allSearchableEntries: [SidebarEntry] {
         var seen: Set<SidebarEntryID> = []
         return SidebarListKind.allCases.flatMap { presentedEntries(in: $0) }
@@ -1182,7 +1205,8 @@ public final class FleetViewModel {
         return unreadByList[entry.kind]?.contains(entry.key) == true ? .needsAttention : .idle
     }
 
-    /// Projected sessions can be pinned only in Sessions; fixed Bots rows cannot be pinned.
+    /// Projected rows (opted-in sessions, Long Running bots) can be pinned only
+    /// in their own tab; fixed Bots rows cannot be pinned.
     public func canPin(_ entry: SidebarEntry) -> Bool {
         entry.kind == visibleList && !fixedEntries.contains { $0.listID == entry.listID }
     }

@@ -162,6 +162,13 @@ struct QuietInstrumentSidebarView: View {
                                 ForEach(viewModel.recentEntries, id: \.key) { entry in
                                     row(entry, now: timeline.date)
                                 }
+
+                                if !viewModel.longRunningInBotsEntries.isEmpty {
+                                    sectionHeader("Long Running")
+                                    ForEach(viewModel.longRunningInBotsEntries, id: \.listID) { entry in
+                                        row(entry, now: timeline.date)
+                                    }
+                                }
                             }
                             .padding(.horizontal, 8)
                             .padding(.bottom, 8)
