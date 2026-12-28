@@ -281,6 +281,7 @@ private final class ReaderDisconnectProbe: @unchecked Sendable {
     private struct State {
         weak var client: DaemonClient?
         var read: Read?
+        var waiter: CheckedContinuation<Void, Never>?
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -298,11 +299,36 @@ private final class ReaderDisconnectProbe: @unchecked Sendable {
         client.disconnect()
         let after = socketInode(fd)
         let result = Darwin.read(fd, buffer, count)
-        state.withLock { $0.read = Read(fd: fd, before: before, after: after, result: result) }
+        let waiter: CheckedContinuation<Void, Never>? = state.withLock { state in
+            state.read = Read(fd: fd, before: before, after: after, result: result)
+            let waiter = state.waiter
+            state.waiter = nil
+            return waiter
+        }
+        // Resume outside the lock: a resumption body must never re-enter it.
+        waiter?.resume()
         return result
     }
 
     var observation: Read? { state.withLock { $0.read } }
+
+    /// Deterministic completion signal for "the hook's read has run" (#527):
+    /// the hooked read is the event itself, so a parked continuation replaces
+    /// the old sleep-past-deadline poll. No wall-clock deadline — hosted
+    /// scheduling starvation cannot expire it (the waitForOpen (#510) / #523
+    /// latch idiom).
+    func waitForHookRead() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let alreadyRead = state.withLock { state in
+                if state.read == nil {
+                    state.waiter = continuation
+                    return false
+                }
+                return true
+            }
+            if alreadyRead { continuation.resume(returning: ()) }
+        }
+    }
 }
 
 private func socketInode(_ fd: Int32) -> ino_t? {
@@ -319,26 +345,35 @@ private func socketInode(_ fd: Int32) -> ino_t? {
         socketPath: server.socketPath, clientId: "test-client", metrics: nil,
         socketWrite: Darwin.write, socketRead: probe.read
     )
-    try client.connect(timeout: 5)
+    // Stall guards, not timing budgets (#527): hosted scheduling starvation
+    // can expire short round-trip bounds, so both get the #523 55 s tier.
+    try client.connect(timeout: 55)
     defer { client.disconnect() }
 
     // The hook runs after poll, immediately before the reader would use the fd.
     probe.arm(client)
     do {
-        _ = try await client.listSessions(timeout: 5)
+        _ = try await client.listSessions(timeout: 55)
         Issue.record("expected connectionClosed error")
+        // Fail fast instead of parking on the latch below: a request that
+        // succeeded means the hooked read never ran (final-review finding).
+        return
     } catch DaemonClient.ClientError.connectionClosed {}
 
-    let deadline = ContinuousClock.now + .seconds(5)
-    while probe.observation == nil && ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    // Latched, not polled (#527): the wait ends exactly when the reader
+    // thread runs the hook, with no deadline for hosted scheduling
+    // starvation to expire.
+    await probe.waitForHookRead()
     let read = try #require(probe.observation)
     let inode = try #require(read.before)
     #expect(read.after == inode)
     #expect(read.result == 0)
 
-    let closeDeadline = ContinuousClock.now + .seconds(5)
+    // Stall guard, not a timing budget (#527): the reader thread releases its
+    // duplicate fd in a bare defer with no observable hook, so polling the
+    // inode is the only witness. 55 s absorbs the hosted starvation tier and
+    // fails only on a true fd leak (the #507/#519 treatment).
+    let closeDeadline = ContinuousClock.now + .seconds(55)
     while socketInode(read.fd) == inode && ContinuousClock.now < closeDeadline {
         try await Task.sleep(for: .milliseconds(10))
     }
