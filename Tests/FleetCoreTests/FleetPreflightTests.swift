@@ -42,7 +42,10 @@ import Testing
 
     @Test func shapeUsesAnIndependentCounterfactualWithoutChangingNow() {
         let a = live("fake-a", ["activity": .string("working"), "isBashRunning": .bool(true)])
-        let b = live("fake-b", ["workerState": .string("running"), "isQuotaParked": .bool(true)])
+        let actions: JSONValue = .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([]),
+                                         "active": .object(["kind": .string("turn"), "phase": .string("running"),
+                                                            "label": .string("Fake turn")])])
+        let b = live("fake-b", ["workerState": .string("running"), "isQuotaParked": .bool(true), "sessionActions": actions])
         let child = live("fake-child", ["rlmDepth": .int(1), "runtimeKind": .string("subagent"),
             "parentSessionPath": a["sessionFile"], "rlmChildId": .string("fake-child"), "isStreaming": .bool(true)])
         let rows = [a, b, child]
@@ -63,6 +66,10 @@ import Testing
             ["unfinishedActionCount": .int(-1)], ["workerState": .string("unknown")],
             ["sessionActions": .object(["queuedCount": .int(0), "steering": .array([.bool(true)]), "followUps": .array([])])],
             ["statusLabel": .string("fake-unknown-status")], ["taskState": .bool(false)],
+            ["sessionActions": .object(["queuedCount": .int(0), "steering": .array([]), "followUps": .array([]),
+                                        "active": .object(["kind": .string("fake-kind"), "phase": .string("fake-phase"),
+                                                           "label": .string("Fake turn")])])],
+            ["streamingMessage": .object(["role": .string("assistant"), "content": .array([.bool(true)])])],
         ] {
             let report = evaluate([bot(id)], [live(id, changes)], expected: 1)
             #expect(report.exitCode == 3)
@@ -94,6 +101,14 @@ import Testing
         let id = "fake-recovery"
         let placeholder = JSONValue.object(["id": .string(id), "sessionId": .string(""), "lifecycle": .string("recovering")])
         #expect(evaluate([bot(id)], [placeholder], expected: 0).exitCode == 3)
+
+        let root = live(id)
+        let livePlaceholder = JSONValue.object([
+            "id": .string("live-fake-recovery"), "sessionId": .string(""), "lifecycle": .string("recovering"),
+        ])
+        let report = evaluate([bot(id)], [root, livePlaceholder], expected: 0)
+        #expect(report.exitCode == 3)
+        #expect(!report.output.contains("missing or ambiguous target identity"))
     }
 
     @Test func dataAndDiagnosticsStaySeparate() {

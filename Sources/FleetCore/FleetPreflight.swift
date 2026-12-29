@@ -70,8 +70,10 @@ public enum FleetPreflight {
         for bot in fleet where bot["status"] == .string("active") {
             guard let durable = bot["sessionId"]?.stringValue, let name = bot["name"]?.stringValue else { continue }
             let matches = list.indices.filter { list[$0]["sessionId"] == .string(durable) }
+            let routes = Set(matches.compactMap { identifier(list[$0]["activeSessionId"]) }).union([durable])
             let isRecovering = list.contains { row in
-                row["lifecycle"] == .string("recovering") && selectors.contains { row[$0] == .string(durable) }
+                row["lifecycle"] == .string("recovering")
+                    && selectors.contains { identifier(row[$0]).map(routes.contains) == true }
             }
             let live = matches.filter { list[$0]["workerState"] != nil }
             // Select a candidate, not a verdict. Native checks see competing rows and saved aliases.
@@ -164,8 +166,7 @@ public enum FleetPreflight {
         for key in workFlags where fields[key] == .bool(true) { fields[key] = .bool(false) }
         if case let .int(count) = fields["unfinishedActionCount"], count > 0 { fields["unfinishedActionCount"] = .int(0) }
         if let actions = fields["sessionActions"], RebirthEvidence.knownQueuedActions(actions) != nil,
-           actions["active"] == nil || (identifier(actions.at("active", "kind")) != nil
-                                       && identifier(actions.at("active", "phase")) != nil),
+           actions["active"] == nil || isKnownActiveTurn(actions["active"]),
            actions["rlmChildStatus"] == nil, actions["injectedPrompts"] == nil {
             fields["sessionActions"] = idleActions
         }
@@ -175,11 +176,14 @@ public enum FleetPreflight {
         if ["running", "completed", "cancelled", "error"].contains(fields["taskState"]?.stringValue ?? "") {
             fields.removeValue(forKey: "taskState")
         }
-        if fields["streamingMessage"]?["role"] == .string("assistant"),
-           fields["streamingMessage"]?["content"]?.arrayValue != nil {
-            fields.removeValue(forKey: "streamingMessage")
-        }
         return .object(fields)
+    }
+
+    // The daemon worker emits these phases for a visible turn and supplies a string label.
+    private static func isKnownActiveTurn(_ action: JSONValue?) -> Bool {
+        guard let fields = action?.objectValue, fields.count == 3 else { return false }
+        return fields["kind"] == .string("turn") && fields["label"]?.stringValue != nil
+            && ["preparing", "committing", "running"].contains(fields["phase"]?.stringValue ?? "")
     }
 
     private static func syntheticSaved(_ row: JSONValue, durable: String, name: String, rows: [JSONValue]) -> JSONValue? {
