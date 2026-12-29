@@ -1044,6 +1044,38 @@ func blockedFutureVersionBackupStaysBlockedOnRepeatSave() throws {
     #expect(legacy?["botsSessions"] == nil)
 }
 
+@Test func conflictedLongRunningRenameDoesNotBlockAnIndependentRebirth() {
+    var state = AppState(botsLongRunning: ["bot-old": "s-old", "bot-reused": "s-absent", "bot-stable": "s-stable"])
+    let verified = state.reconcileLongRunningInBots(with: [
+        FleetEntry(name: "bot-reused", sessionId: "s-old", status: "active", previousNames: ["bot-old"]),
+        FleetEntry(name: "bot-stable", sessionId: "s-reborn", status: "active", previousSessionIds: ["s-stable"]),
+    ])
+    #expect(state.botsLongRunning == ["bot-old": "s-old", "bot-reused": "s-absent", "bot-stable": "s-reborn"])
+    #expect(verified["bot-old"] == nil)
+    #expect(verified["bot-stable"]?.sessionId == "s-reborn")
+}
+
+@Test func botsLongRunningIsAnOptionalVersionTwoField() throws {
+    let store = StateStore(url: temporaryStateURL())
+    try store.save(AppState(pinned: ["bot-alpha"], botsLongRunning: ["bot-beta": "s-beta", "bot-alpha": "s-alpha"]))
+    let json = try JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any]
+    #expect(json?["version"] as? Int == 2)
+    #expect(json?["botsLongRunning"] as? [String: String] == ["bot-alpha": "s-alpha", "bot-beta": "s-beta"])
+    #expect(store.load().botsLongRunning == ["bot-alpha": "s-alpha", "bot-beta": "s-beta"])
+
+    for field in ["", #", "botsLongRunning": null"#, #", "botsLongRunning": 7"#] {
+        try Data(#"{"version":2,"bots":{"pinned":["bot-alpha"]},"botsSessions":["session-alpha"]\#(field)}"#.utf8)
+            .write(to: store.url)
+        let legacy = store.load()
+        #expect(legacy.botsLongRunning.isEmpty)
+        #expect(legacy.botsSessions == ["session-alpha"])
+        #expect(legacy.pinned == ["bot-alpha"])
+        try store.save(legacy)
+        let rewritten = try JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any]
+        #expect(rewritten?["botsLongRunning"] == nil)
+    }
+}
+
 @Test(arguments: [nil, "null", #""false""#, "0", "true"] as [String?])
 func legacyV2DefaultsToLockedWithoutLosingListFields(lockValue: String?) throws {
     let store = StateStore(url: temporaryStateURL())

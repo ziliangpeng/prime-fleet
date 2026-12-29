@@ -22,7 +22,7 @@ Compact floating overlay for searching and jumping to any active bot or root ses
   1. Single-line query input (`Find bot or session…`) with a leading search icon and a clear (`×`) button when the query is non-empty.
   2. Scrollable result list (bounded height) or a single-line empty / no-match message.
   3. Slim footer showing key hints (`↑↓ select`, `↵ open`, `esc close`) and the match count when non-empty.
-- **Searchable corpus**: all active visible sidebar rows across `B`, `S`, `L`, and `C` in tab order (`B → S → L → C`, in [sidebar order](../sidebar.md) within each tab). Retired bots, archived sessions, and subagent child nodes are excluded. Each canonical row appears once: when a row is projected into `B` (an opted-in session, or a Long Running bot), its result is shown at its `B` position with a `B` badge.
+- **Searchable corpus**: all active visible sidebar rows across `B`, `S`, `L`, and `C` in tab order (`B → S → L → C`, in [sidebar order](../sidebar.md) within each tab). Retired bots, archived sessions, and subagent child nodes are excluded. Each canonical row appears once: when a row is projected into `B` (an opted-in session or Long Running bot), its result is shown at its `B` position with a `B` badge.
 - **Result row**: status dot (matching [Rows](rows.md) tint precedence and online/offline state), display name (italic when derived from first message), and a compact `B` / `S` / `L` / `C` tab badge with a full tab title tooltip. Each result is exposed to assistive technology as one button labeled with its display name and full tab title; only the highlighted result has the selected trait.
 - **Matching and ranking**:
   - Empty or whitespace-only query shows the full searchable corpus in its sidebar order.

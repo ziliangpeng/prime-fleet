@@ -80,7 +80,10 @@ import Testing
         app.accessibilitySetValue(true, forAttribute: enhancedUI)
         defer { app.accessibilitySetValue(priorEnhancedUI, forAttribute: enhancedUI) }
 
-        let bot = SidebarEntry(kind: .longRunning, key: "bot-alpha")
+        let bot = SidebarEntry(kind: .longRunning, key: "bot-alpha", labels: [
+            BotLabel(id: "long-running", displayName: "Long Running", color: .blue),
+            BotLabel(id: "fixture", displayName: "Fixture", color: .gray, description: "Fixture label"),
+        ])
         let session = SidebarEntry(kind: .sessions, key: "fake-session", displayName: "Fixture session")
         let hidden = SidebarEntry(kind: .sessions, key: "fake-hidden", displayName: "Hidden fixture")
         var lifecycleActions: [SidebarEntryID] = []
@@ -88,7 +91,7 @@ import Testing
         var openedResult: SidebarEntryID?
         var openedTab: SidebarListKind?
         let root = VStack {
-            lifecycleRow(bot, isSelected: true, onSelect: { rowSelectionCount += 1 }) {
+            lifecycleRow(bot, isSelected: true, showsBotsBadge: true, onSelect: { rowSelectionCount += 1 }) {
                 lifecycleActions.append(bot.listID)
             }
             lifecycleRow(session, isSelected: true) { lifecycleActions.append(session.listID) }
@@ -107,7 +110,13 @@ import Testing
         host.layoutSubtreeIfNeeded()
         defer { window.orderOut(nil) }
 
-        let buttons = accessibilityNodes(in: host).filter {
+        let nodes = accessibilityNodes(in: host)
+        let rowLabels = nodes.compactMap { accessibilityObject($0, "accessibilityLabel") as? String }
+        #expect(rowLabels.filter { $0.contains("Shown in Bots") } == [
+            "bot-alpha, Shown in Bots, Labels: Long Running; Fixture: Fixture label",
+        ])
+        #expect(!rowLabels.contains("B"))
+        let buttons = nodes.filter {
             accessibilityObject($0, "accessibilityRole") as? String == NSAccessibility.Role.button.rawValue
         }
         let labels = buttons.compactMap { accessibilityObject($0, "accessibilityLabel") as? String }
@@ -151,11 +160,12 @@ import Testing
     }
 
     private func lifecycleRow(
-        _ entry: SidebarEntry, isSelected: Bool, onSelect: @escaping () -> Void = {}, activate: @escaping () -> Void
+        _ entry: SidebarEntry, isSelected: Bool, showsBotsBadge: Bool = false,
+        onSelect: @escaping () -> Void = {}, activate: @escaping () -> Void
     ) -> QuietSidebarRow {
         QuietSidebarRow(
             entry: entry, isSelected: isSelected, isWorking: false, statusTint: .idle, isUnread: false,
-            hasSubagentFailure: false, isPinned: false, showsBotsBadge: false, lastActivityText: nil,
+            hasSubagentFailure: false, isPinned: false, showsBotsBadge: showsBotsBadge, lastActivityText: nil,
             shortcutNumber: nil, onSelect: onSelect, onPinToggle: nil, botsVisibilityAction: nil,
             onRetireOrArchive: activate
         )

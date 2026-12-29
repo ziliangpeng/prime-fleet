@@ -19,8 +19,8 @@ public struct SidebarSections: Equatable, Sendable {
         self.recent = recent
     }
 
-    func presentedEntries(projected: [SidebarEntry] = [], trailing: [SidebarEntry] = []) -> [SidebarEntry] {
-        fixed + pinned + projected + recent + trailing
+    func presentedEntries(projectedSessions: [SidebarEntry] = [], recentRows: [SidebarEntry]? = nil) -> [SidebarEntry] {
+        fixed + pinned + projectedSessions + (recentRows ?? recent)
     }
 
     public static let empty = SidebarSections(pinned: [], recent: [])
@@ -232,6 +232,8 @@ public struct AppState: Equatable, Sendable {
     public var archivedSessionKeys: [String]
     /// Durable session IDs opted into the Sessions section of Bots.
     public var botsSessions: Set<String>
+    /// Opted-in bot names and their last known durable IDs, which disambiguate old aliases.
+    public var botsLongRunning: [String: String]
     /// Voice input settings (issue #115); nil disables the mic button.
     public var voiceInput: VoiceInputConfig?
     /// Path to the folder storing voice clips (issue #169): `index.json`
@@ -259,6 +261,7 @@ public struct AppState: Equatable, Sendable {
         sideQuestionLayoutMode: SideQuestionLayoutMode = .inline,
         archivedSessionKeys: [String] = [],
         botsSessions: Set<String> = [],
+        botsLongRunning: [String: String] = [:],
         voiceInput: VoiceInputConfig? = nil,
         voiceClipsDirectory: String? = nil,
         voiceClipsMaxCount: Int? = nil
@@ -279,6 +282,7 @@ public struct AppState: Equatable, Sendable {
         self.sideQuestionLayoutMode = sideQuestionLayoutMode
         self.archivedSessionKeys = archivedSessionKeys
         self.botsSessions = botsSessions
+        self.botsLongRunning = botsLongRunning
         self.voiceInput = voiceInput
         self.voiceClipsDirectory = voiceClipsDirectory
         self.voiceClipsMaxCount = voiceClipsMaxCount
@@ -300,7 +304,7 @@ extension AppState: Codable {
         case version
         case subagentPanelWidth
         case sideQuestionLayoutMode
-        case archivedSessionKeys, botsSessions
+        case archivedSessionKeys, botsSessions, botsLongRunning
         case voiceInput
         case voiceClipsDirectory
         case voiceClipsMaxCount
@@ -353,6 +357,7 @@ extension AppState: Codable {
         // key degrades to "nothing archived" instead of failing the state.
         archivedSessionKeys = (try? c.decodeIfPresent([String].self, forKey: .archivedSessionKeys)) ?? []
         botsSessions = (try? c.decodeIfPresent(Set<String>.self, forKey: .botsSessions)) ?? []
+        botsLongRunning = (try? c.decodeIfPresent([String: String].self, forKey: .botsLongRunning)) ?? [:]
         // Issue #115: tolerant like the rest — a missing or wrongly typed
         // key degrades to "voice input off" instead of failing the state.
         voiceInput = (try? c.decodeIfPresent(VoiceInputConfig.self, forKey: .voiceInput)) ?? nil
@@ -392,6 +397,9 @@ extension AppState: Codable {
         }
         if !botsSessions.isEmpty {
             try c.encode(botsSessions.sorted(), forKey: .botsSessions)
+        }
+        if !botsLongRunning.isEmpty {
+            try c.encode(botsLongRunning, forKey: .botsLongRunning)
         }
         try c.encodeIfPresent(voiceInput, forKey: .voiceInput)
         try c.encodeIfPresent(voiceClipsDirectory, forKey: .voiceClipsDirectory)
@@ -470,6 +478,36 @@ public extension AppState {
         var list = listState(.bots)
         list.recordSeen(name, at: date)
         updateList(.bots, with: list)
+    }
+
+    static func verifiedLongRunningIdentity(name: String, id: String, in roster: [FleetEntry]) -> FleetEntry? {
+        let matches = roster.filter { bot in
+            (bot.name == name || bot.previousNames.contains(name)) &&
+                (bot.sessionId == id || bot.previousSessionIds.contains(id))
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    /// Move opt-ins only when roster name and durable lineage agree.
+    /// Return the verified rows so a selected projection follows the same decision.
+    mutating func reconcileLongRunningInBots(with roster: [FleetEntry]) -> [String: FleetEntry] {
+        var matchesByName: [String: FleetEntry] = [:]
+        for (name, id) in botsLongRunning {
+            matchesByName[name] = Self.verifiedLongRunningIdentity(name: name, id: id, in: roster)
+        }
+        // Keep conflicting choices at their saved keys; independent moves and swaps can proceed.
+        while true {
+            let destinations = Dictionary(grouping: botsLongRunning.keys, by: { matchesByName[$0]?.name ?? $0 })
+            let conflicts = destinations.values.filter { $0.count > 1 }.flatMap { $0 }
+            let withdrawn = conflicts.filter { matchesByName[$0]?.name != $0 && matchesByName[$0] != nil }
+            guard !withdrawn.isEmpty else { break }
+            for name in withdrawn { matchesByName.removeValue(forKey: name) }
+        }
+        botsLongRunning = Dictionary(uniqueKeysWithValues: botsLongRunning.map { name, id in
+            let match = matchesByName[name]
+            return (match?.name ?? name, match?.sessionId ?? id)
+        })
+        return matchesByName
     }
 
     /// Moves records from old names to new names after roster renames (requirements/system/identity.md).

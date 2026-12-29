@@ -40,6 +40,7 @@ Example version 2 document:
     "selected": "session-42"
   },
   "botsSessions": ["session-42"],
+  "botsLongRunning": {"bot-worker": "session-worker"},
   "sidebarList": "bots",
   "sidebarVisible": true
 }
@@ -55,6 +56,7 @@ Example version 2 document:
 | `longRunning` | [Tab object](#tab-object) (optional) | Empty lists/maps, `selected: null` | This page; keyed by bot name ([identity](identity.md)) |
 | `cron` | [Tab object](#tab-object) (optional) | Empty lists/maps, `selected: null` | This page; keyed by bot name ([identity](identity.md)) |
 | `botsSessions` | array of durable session IDs (optional) | `[]` (omitted when empty) | This page; [Sidebar](../ui/sidebar.md) owns membership rules |
+| `botsLongRunning` | object from opted-in roster name to last confirmed durable ID (optional) | `{}` if absent, null, or malformed (omitted when empty) | This page; [Sidebar](../ui/sidebar.md) owns membership rules and [Identity](identity.md) owns migration |
 | `sidebarList` | `"bots"` \| `"sessions"` \| `"longRunning"` \| `"cron"` | `"bots"` | This page ([ui/sidebar.md](../ui/sidebar.md)) |
 | `sidebarVisible` | boolean | `true` | This page ([ui](../ui.md)) |
 | `archivedSessionKeys` | array of durable session IDs | `[]` | This page; newest first ([session-lifecycle](session-lifecycle.md)) |

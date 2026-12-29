@@ -599,6 +599,7 @@ public final class FleetViewModel {
     private var subagentFailureKeys: Set<String> = []
     private let fixedBotNames: [String]
     private var staffRoster: StaffRoster?
+    private var rosterBotIdentities: [FleetEntry] = []
     private var entriesByList: [SidebarListKind: [String: SidebarEntry]] = [:]
     private var sectionsByList: [SidebarListKind: SidebarSections] = [:]
     private var selectedKeys: [SidebarListKind: String] = [:]
@@ -905,16 +906,11 @@ public final class FleetViewModel {
 
     /// Recent rows of the visible list (requirements/ui/sidebar.md).
     public var recentEntries: [SidebarEntry] {
-        sectionsByList[visibleList]?.recent ?? []
+        recentEntries(in: visibleList)
     }
 
     public var sessionsInBotsEntries: [SidebarEntry] {
         visibleList == .bots ? projectedSessionsInBots : []
-    }
-
-    /// Long Running bots projected into the Bots tab, below Recent (requirements/ui/sidebar.md).
-    public var longRunningInBotsEntries: [SidebarEntry] {
-        visibleList == .bots ? projectedLongRunningInBots : []
     }
 
     /// All visible sidebar rows in top-to-bottom order (requirements/ui/sidebar.md).
@@ -926,8 +922,8 @@ public final class FleetViewModel {
         let sections = sectionsByList[list] ?? .empty
         guard list == .bots else { return sections.presentedEntries() }
         return sections.presentedEntries(
-            projected: projectedSessionsInBots,
-            trailing: projectedLongRunningInBots
+            projectedSessions: projectedSessionsInBots,
+            recentRows: recentEntries(in: list)
         )
     }
 
@@ -938,14 +934,14 @@ public final class FleetViewModel {
         }.sorted(by: hasNewerActivity)
     }
 
-    /// Every active Long Running bot, projected into Bots below Recent (requirements/ui/sidebar.md).
-    /// Built through the resolver so a key that also exists as a native Bots row or an opted-in
-    /// session never presents twice; the canonical `.longRunning` identity is kept.
-    private var projectedLongRunningInBots: [SidebarEntry] {
-        (entriesByList[.longRunning] ?? [:]).keys.compactMap { key in
+    private func recentEntries(in list: SidebarListKind) -> [SidebarEntry] {
+        let native = sectionsByList[list]?.recent ?? []
+        guard list == .bots, !state.botsLongRunning.isEmpty else { return native }
+        let projected = state.botsLongRunning.keys.compactMap { key -> SidebarEntry? in
             guard let entry = presentedEntry(forKey: key, in: .bots), entry.kind == .longRunning else { return nil }
             return entry
-        }.sorted(by: hasNewerActivity)
+        }
+        return (native + projected).sorted(by: hasNewerActivity)
     }
 
     /// Resolves presentation keys without changing a row's canonical identity.
@@ -956,7 +952,8 @@ public final class FleetViewModel {
            let id = session.durableSessionId, state.botsSessions.contains(id) {
             return session
         }
-        return entriesByList[.longRunning]?[key]
+        guard let bot = entriesByList[.longRunning]?[key], isShownInBots(bot) else { return nil }
+        return bot
     }
 
     private func selectedEntry(in list: SidebarListKind) -> SidebarEntry? {
@@ -973,8 +970,7 @@ public final class FleetViewModel {
         BotLinkRoster(names: activeBots.filter { $0.kind.isBotList }.map(\.key))
     }
 
-    /// Visible rows in sidebar order. A projected row (an opted-in session, or a
-    /// Long Running bot) is included only in its first tab (Bots).
+    /// Visible rows in sidebar order. An opted-in row is included only in its first tab (Bots).
     public var allSearchableEntries: [SidebarEntry] {
         var seen: Set<SidebarEntryID> = []
         return SidebarListKind.allCases.flatMap { presentedEntries(in: $0) }
@@ -1395,29 +1391,65 @@ public final class FleetViewModel {
     }
 
     public func isShownInBots(_ entry: SidebarEntry) -> Bool {
-        entry.kind == .sessions && entry.durableSessionId.map(state.botsSessions.contains) == true
-    }
-
-    /// Whether the row currently shows the passive `B` badge
-    /// (requirements/ui/sidebar/rows.md): Sessions-tab rows only, for
-    /// durable sessions also shown in the Bots list.
-    public func showsBotsBadge(_ entry: SidebarEntry) -> Bool {
-        visibleList == .sessions && isShownInBots(entry)
-    }
-
-    /// Changes only a durable session's presentation, never its roster kind or pin.
-    public func setShownInBots(_ shown: Bool, for entry: SidebarEntry) {
-        guard entry.kind == .sessions, let id = entry.durableSessionId,
-              entriesByList[.sessions]?[entry.key]?.durableSessionId == id else { return }
-        let previousSelection = selectedEntry?.listID
-        if shown {
-            guard state.botsSessions.insert(id).inserted else { return }
-        } else {
-            guard state.botsSessions.remove(id) != nil else { return }
+        switch entry.kind {
+        case .sessions: entry.durableSessionId.map(state.botsSessions.contains) == true
+        case .longRunning: state.botsLongRunning[entry.key] == entry.sessionId
+        case .bots, .cron: false
         }
-        _ = resolveSelection(.bots)
+    }
+
+    public func canChangeBotsVisibility(_ entry: SidebarEntry) -> Bool {
+        switch entry.kind {
+        case .sessions: entry.durableSessionId != nil
+        case .longRunning:
+            entriesByList[.longRunning]?[entry.key]?.sessionId == entry.sessionId &&
+                (isShownInBots(entry) || presentedEntry(forKey: entry.key, in: .bots) == nil)
+        case .bots, .cron: false
+        }
+    }
+
+    /// The passive `B` badge is shown on native rows, not their Bots presentation.
+    public func showsBotsBadge(_ entry: SidebarEntry) -> Bool {
+        guard visibleList == entry.kind, isShownInBots(entry) else { return false }
+        return entry.kind != .longRunning || presentedEntry(forKey: entry.key, in: .bots)?.kind == .longRunning
+    }
+
+    /// Changes only the row's presentation, never its roster kind or pin.
+    public func setShownInBots(_ shown: Bool, for entry: SidebarEntry) {
+        let previousSelection = selectedEntry?.listID
+        let previouslySelectedInBots = selectedEntry(in: .bots)?.listID
+        switch entry.kind {
+        case .sessions:
+            guard let id = entry.durableSessionId,
+                  entriesByList[.sessions]?[entry.key]?.durableSessionId == id else { return }
+            if shown {
+                guard state.botsSessions.insert(id).inserted else { return }
+            } else {
+                guard state.botsSessions.remove(id) != nil else { return }
+            }
+        case .longRunning:
+            guard canChangeBotsVisibility(entry) else { return }
+            guard shown != isShownInBots(entry) else { return }
+            state.botsLongRunning = state.botsLongRunning.filter { name, id in
+                if name == entry.key { return false }
+                let match = AppState.verifiedLongRunningIdentity(name: name, id: id, in: rosterBotIdentities)
+                return match?.name != entry.key || match?.sessionId != entry.sessionId
+            }
+            if shown { state.botsLongRunning[entry.key] = entry.sessionId }
+        case .bots, .cron:
+            return
+        }
+        // Revealing a different row with the same key does not preserve selection.
+        _ = repairBotsSelectionAfterProjectionChange(previous: previouslySelectedInBots)
         persistState()
         syncRepairedSelection(previous: previousSelection)
+    }
+
+    private func repairBotsSelectionAfterProjectionChange(previous: SidebarEntryID?) -> Bool {
+        let next = selectedEntry(in: .bots)?.listID
+        let collision = previous != next && next != nil &&
+            (previous?.list == .longRunning || next?.list == .longRunning)
+        return resolveSelection(.bots, preferFirst: collision)
     }
 
     private func syncRepairedSelection(previous: SidebarEntryID?) {
@@ -4279,6 +4311,7 @@ public final class FleetViewModel {
         // die with it (a Restore starts fresh).
         if let durableID { removeSavedTranscript(durableID: durableID) }
         let previousSelection = selectedEntry?.listID
+        let previouslySelectedInBots = selectedEntry(in: .bots)?.listID
         archivedEntries[key] = entry
         entriesByList[.sessions]?.removeValue(forKey: key)
         provisionalSessions.removeValue(forKey: key)
@@ -4288,7 +4321,7 @@ public final class FleetViewModel {
         sendErrorByEntry.removeValue(forKey: id)
         recomputeSections(.sessions)
         _ = resolveSelection(.sessions)
-        _ = resolveSelection(.bots)
+        _ = repairBotsSelectionAfterProjectionChange(previous: previouslySelectedInBots)
         persistState()
         syncRepairedSelection(previous: previousSelection)
         await refreshNow()
@@ -6049,6 +6082,7 @@ public final class FleetViewModel {
             staffFailure = snapshot.staffFailure
         }
         let hasAuthoritativeRows = snapshot.rowOrder != nil || snapshot.failure == nil
+        if hasAuthoritativeRows { rosterBotIdentities = snapshot.botIdentities }
         var replacedAttachedWorker = false
         // Publish raw proof only for this successful request, never last-good rows.
         if snapshot.requestOrder == nil || snapshot.requestOrder == appliedRosterOrder {
@@ -6147,16 +6181,48 @@ public final class FleetViewModel {
         durableSessionIDByRowID = durableIDsByRowID
 
         var stateChanged = false
+        let previousBotsSelection = selectedEntry(in: .bots)
+        let previouslySavedBotsKey = state.listState(.bots).selected
+        let savedProjectionKey = previouslySavedBotsKey.flatMap { state.botsLongRunning[$0] == nil ? nil : $0 }
+        let projectedBotKey = previousBotsSelection == nil ? savedProjectionKey
+            : (previousBotsSelection?.kind == .longRunning ? previousBotsSelection?.key : nil)
+        var verifiedProjection: FleetEntry?
+        if hasAuthoritativeRows, !state.botsLongRunning.isEmpty {
+            let previous = state.botsLongRunning
+            let verified = state.reconcileLongRunningInBots(with: snapshot.botIdentities)
+            verifiedProjection = projectedBotKey.flatMap { verified[$0] }
+            if state.botsLongRunning != previous { stateChanged = true }
+        }
 
         if !snapshot.renames.isEmpty {
             let before = state
             state.applyRenames(snapshot.renames)
+            // A projected session is not the same row as a bot using its key.
+            let keptSessionKey = (previousBotsSelection == nil || previousBotsSelection?.kind == .sessions)
+                ? (previousBotsSelection?.key ?? previouslySavedBotsKey).flatMap { key in
+                    let projectedSession = !state.archivedSessionKeys.contains(key) &&
+                        snapshot.sessions.contains { $0.key == key && isShownInBots($0) }
+                    let renamedBot = snapshot.botIdentities.contains { bot in
+                        SidebarListKind.botTab(for: bot.labels) == .longRunning && bot.previousNames.contains(key)
+                    }
+                    return projectedSession && renamedBot ? key : nil
+                } : nil
+            let verifiedBotsKey = keptSessionKey ?? verifiedProjection?.name
+            let overrideBotsRename = verifiedBotsKey != nil || projectedBotKey != nil
+            if overrideBotsRename {
+                let key = verifiedBotsKey ?? projectedBotKey
+                var botsState = state.listState(.bots)
+                botsState.selected = key
+                state.updateList(.bots, with: botsState)
+                selectedKeys[.bots] = key
+            }
             if state != before {
                 stateChanged = true
             }
             for list in SidebarListKind.botLists {
                 for rename in snapshot.renames {
-                    if selectedKeys[list] == rename.from {
+                    if selectedKeys[list] == rename.from,
+                       list != .bots || !overrideBotsRename {
                         selectedKeys[list] = rename.to
                     }
                     if unreadByList[list]?.remove(rename.from) != nil {
@@ -6302,9 +6368,20 @@ public final class FleetViewModel {
         // load, or fall back to the first ordered row when the selected row is
         // gone (requirements/system/identity.md, #24). Each list keeps its own selection.
         for list in SidebarListKind.allCases {
-            if resolveSelection(list) {
-                stateChanged = true
+            let preferFirst: Bool
+            if list == .bots, let before = previousBotsSelection, let after = selectedEntry(in: .bots),
+               before.kind == .longRunning || after.kind == .longRunning {
+                // Follow proven bot lineage; a different row with the same key does not count.
+                let sameBot = after.sessionId == before.sessionId || after.sessionId == verifiedProjection?.sessionId ||
+                    snapshot.botIdentities.contains { bot in
+                        bot.name == after.key && bot.sessionId == after.sessionId && bot.previousSessionIds.contains(before.sessionId)
+                    }
+                preferFirst = before.listID != after.listID &&
+                    (before.kind == .sessions || after.kind == .sessions || !sameBot)
+            } else {
+                preferFirst = false
             }
+            if resolveSelection(list, preferFirst: preferFirst) { stateChanged = true }
         }
         // Also reload when a selected bot keeps its key but changes session.
         syncVoiceClipsForSelection()
@@ -6495,9 +6572,9 @@ public final class FleetViewModel {
 
     /// Restores or repairs one list's selection. Returns true when persisted
     /// state changed.
-    private func resolveSelection(_ list: SidebarListKind) -> Bool {
+    private func resolveSelection(_ list: SidebarListKind, preferFirst: Bool = false) -> Bool {
         // Sorting the presentation is only needed when choosing a fallback.
-        if selectedEntry(in: list) != nil { return false }
+        if !preferFirst, selectedEntry(in: list) != nil { return false }
         let orderedFirst = presentedEntries(in: list).first?.key
         var listState = state.listState(list)
         var changed = false

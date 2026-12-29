@@ -159,15 +159,8 @@ struct QuietInstrumentSidebarView: View {
                                 }
 
                                 sectionHeader("Recent")
-                                ForEach(viewModel.recentEntries, id: \.key) { entry in
+                                ForEach(viewModel.recentEntries, id: \.listID) { entry in
                                     row(entry, now: timeline.date)
-                                }
-
-                                if !viewModel.longRunningInBotsEntries.isEmpty {
-                                    sectionHeader("Long Running")
-                                    ForEach(viewModel.longRunningInBotsEntries, id: \.listID) { entry in
-                                        row(entry, now: timeline.date)
-                                    }
                                 }
                             }
                             .padding(.horizontal, 8)
@@ -236,7 +229,7 @@ struct QuietInstrumentSidebarView: View {
 
     /// One sidebar row (issue #149): the 7 pt status dot, the name (italic
     /// when derived, semibold while unread), the failure / unread badges,
-    /// the passive `B` badge on Sessions rows also shown in Bots, the
+    /// the passive `B` badge on native rows also shown in Bots, the
     /// working spinner or the relative time, the hover-revealed retire
     /// / archive action, and the Cmd+1…9 badge while Command is held.
     /// Pinned rows drag to reorder inside the Pinned wash (issue #159).
@@ -290,7 +283,7 @@ struct QuietInstrumentSidebarView: View {
     }
 
     private func botsVisibilityAction(for entry: SidebarEntry) -> (title: String, run: () -> Void)? {
-        guard entry.kind == .sessions, entry.durableSessionId != nil else { return nil }
+        guard viewModel.canChangeBotsVisibility(entry) else { return nil }
         let shown = viewModel.isShownInBots(entry)
         return (shown ? "Remove from Bots" : "Show in Bots", {
             viewModel.setShownInBots(!shown, for: entry)
@@ -716,8 +709,7 @@ private struct QuietInstrumentPinnedDragModifier: ViewModifier {
 }
 
 /// Appends the `Shown in Bots` phrase to the name's accessibility label
-/// only when the passive `B` badge is shown (Sessions rows opted into
-/// Bots), so labeled bot rows keep their own accessibility summary from
+/// for opted-in Sessions rows, so labeled bot rows keep their accessibility summary from
 /// `sidebarBotLabels` (requirements/ui/sidebar/rows.md, issue #286).
 private struct BotsBadgeNameAccessibility: ViewModifier {
     let showsBadge: Bool
@@ -744,8 +736,7 @@ struct QuietSidebarRow: View {
     let isUnread: Bool
     let hasSubagentFailure: Bool
     let isPinned: Bool
-    /// Whether the row shows the passive `B` badge: a Sessions-tab row
-    /// whose session is also shown in Bots (requirements/ui/sidebar/rows.md).
+    /// Whether this native row also appears in Bots (requirements/ui/sidebar/rows.md).
     let showsBotsBadge: Bool
     let lastActivityText: String?
     let shortcutNumber: Int?
@@ -794,8 +785,11 @@ struct QuietSidebarRow: View {
                 )
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .sidebarBotLabels(for: entry, cornerRadius: 5, selectionStyle: isSelectedRow ? .monochrome : .normal, details: staffDetails)
-                .modifier(BotsBadgeNameAccessibility(showsBadge: showsBotsBadge, name: entry.displayName))
+                .sidebarBotLabels(
+                    for: entry, cornerRadius: 5, selectionStyle: isSelectedRow ? .monochrome : .normal,
+                    details: showsBotsBadge && entry.kind == .longRunning ? staffDetails + ["Shown in Bots"] : staffDetails
+                )
+                .modifier(BotsBadgeNameAccessibility(showsBadge: showsBotsBadge && entry.kind == .sessions, name: entry.displayName))
 
             if showsBotsBadge {
                 Text("B")

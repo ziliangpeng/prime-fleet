@@ -66,7 +66,7 @@ private struct NoopAttacher: SessionAttacher {
 }
 
 @Suite @MainActor struct SidebarStaffSectionTests {
-    /// One static text found in the rendered accessibility tree, with its frame.
+    /// Text or a label found in the rendered accessibility tree, with its frame.
     private struct RenderedText {
         let value: String
         let frame: CGRect
@@ -99,7 +99,7 @@ private struct NoopAttacher: SessionAttacher {
     @Test func staffHeaderIsExactlyOnePassiveLabel() async throws {
         let vm = try await makeViewModel(fixedBotNames: ["bot-beta"])
         defer { vm.stop() }
-        let (texts, buttons) = try renderedTextsAndButtons(of: vm)
+        let (texts, _, buttons) = try renderedTextAndLabels(of: vm)
 
         // Exactly one static text, spelled exactly "Staff" (the header helper's
         // plain title, same style as Sessions / Recent).
@@ -120,6 +120,38 @@ private struct NoopAttacher: SessionAttacher {
         _ = try uniqueText("Recent", in: texts)
         _ = try uniqueText("bot-pinned", in: texts)
         _ = try uniqueText("plain session", in: texts)
+    }
+
+    @Test func optedInLongRunningRowRendersInRecentWithoutASeparateHeader() async throws {
+        let vm = try await makeViewModel(fixedBotNames: [], includeLongRunning: true)
+        defer { vm.stop() }
+        // The labeled bot name is an accessibility group, not a static text value.
+        let rowLabel = "bot-long, Labels: long-running"
+        func expectNoLongRunningRowOrHeader() throws {
+            let sidebar = try renderedTextAndLabels(of: vm)
+            #expect(!sidebar.texts.contains { ["Long Running", "bot-long"].contains($0.value) })
+            #expect(!sidebar.labels.contains { $0.value == rowLabel })
+            _ = try uniqueText("bot-alpha", in: sidebar.texts)
+        }
+        try expectNoLongRunningRowOrHeader()
+
+        vm.setVisibleList(.longRunning)
+        let longRunning = try #require(vm.visibleEntries.first { $0.key == "bot-long" })
+        vm.setShownInBots(true, for: longRunning)
+        #expect(vm.showsBotsBadge(longRunning))
+        vm.setVisibleList(.bots)
+        #expect(!vm.showsBotsBadge(longRunning))
+        let optedIn = try renderedTextAndLabels(of: vm)
+        #expect(!optedIn.texts.contains { $0.value == "Long Running" })
+        let recent = try uniqueText("Recent", in: optedIn.texts)
+        let newer = try uniqueText("bot-alpha", in: optedIn.texts)
+        let added = try uniqueText(rowLabel, in: optedIn.labels)
+        let older = try uniqueText("bot-beta", in: optedIn.texts)
+        #expect(recent.frame.minY > newer.frame.maxY)
+        #expect(newer.frame.minY > added.frame.maxY)
+        #expect(added.frame.minY > older.frame.maxY)
+        vm.setShownInBots(false, for: longRunning)
+        try expectNoLongRunningRowOrHeader()
     }
 
     @Test func reportsAreIndentedBelowTheirManagerAndNameIt() async throws {
@@ -148,13 +180,16 @@ private struct NoopAttacher: SessionAttacher {
 
     /// A Bots-tab view model with two fixed bots, one pinned bot, one session
     /// opted into Bots, and one ordinary session row.
-    private func makeViewModel(fixedBotNames: [String], staffJSON: String? = nil) async throws -> FleetViewModel {
+    private func makeViewModel(
+        fixedBotNames: [String], staffJSON: String? = nil, includeLongRunning: Bool = false
+    ) async throws -> FleetViewModel {
         let dir = makeTempDir("pf-staff-section")
+        let longRunningJSON = includeLongRunning ? #", {"name":"bot-long","sessionId":"s-long","status":"active","labels":["long-running"]}"# : ""
         let fleetFile = writeFleetJSON(dir, botsJSON: #"""
             {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
             {"name": "bot-beta", "sessionId": "s-beta", "status": "active"},
             {"name": "bot-pinned", "sessionId": "s-pinned", "status": "active"}
-        """#)
+        """# + longRunningJSON)
         if let staffJSON {
             try Data("{\"version\": 1, \"staff\": [\(staffJSON)]}".utf8)
                 .write(to: dir.appendingPathComponent("fleet/staff.json"))
@@ -163,7 +198,10 @@ private struct NoopAttacher: SessionAttacher {
         let lister = StaticSessionLister(sessions: [
             DaemonSessionInfo(activeSessionId: "w-alpha", sessionId: "s-alpha", hasLiveWorker: true, lastActivityAt: time),
             DaemonSessionInfo(activeSessionId: "w-plain", sessionId: "s-plain", name: "plain session", hasLiveWorker: true),
-        ])
+        ] + (includeLongRunning ? [
+            DaemonSessionInfo(activeSessionId: "w-long", sessionId: "s-long", hasLiveWorker: true,
+                              lastActivityAt: time.addingTimeInterval(-60)),
+        ] : []))
         let store = StateStore(url: dir.appendingPathComponent("state.json"))
         var state = AppState(pinned: ["bot-pinned"])
         state.botsSessions = ["s-plain"]
@@ -223,13 +261,12 @@ private struct NoopAttacher: SessionAttacher {
     }
 
     private func renderedStaticTexts(of viewModel: FleetViewModel) throws -> [RenderedText] {
-        try renderedTextsAndButtons(of: viewModel).texts
+        try renderedTextAndLabels(of: viewModel).texts
     }
 
-    /// Collects the accessibility tree once: every static text with its frame,
-    /// and every button's label / value (for passivity checks).
-    private func renderedTextsAndButtons(of viewModel: FleetViewModel) throws
-        -> (texts: [RenderedText], buttons: [(label: String?, value: String?)]) {
+    /// Collects static texts and labels with their frames, and button text for passivity checks.
+    private func renderedTextAndLabels(of viewModel: FleetViewModel) throws
+        -> (texts: [RenderedText], labels: [RenderedText], buttons: [(label: String?, value: String?)]) {
         let app = NSApplication.shared
         // Enable the accessibility tree for this test process without VoiceOver
         // or a visible window (same trick as SidebarAccessibilityTests).
@@ -240,23 +277,28 @@ private struct NoopAttacher: SessionAttacher {
 
         let host = try renderSidebar(viewModel)
         var texts: [RenderedText] = []
+        var labels: [RenderedText] = []
         var buttons: [(label: String?, value: String?)] = []
         for node in accessibilityNodes(in: host) {
             let role = accessibilityObject(node, "accessibilityRole") as? String
             let label = accessibilityObject(node, "accessibilityLabel") as? String
             let value = accessibilityObject(node, "accessibilityValue") as? String
+            if let label {
+                labels.append(RenderedText(value: label, frame: accessibilityFrame(node)))
+            }
             if role == NSAccessibility.Role.staticText.rawValue, let value {
                 texts.append(RenderedText(value: value, frame: accessibilityFrame(node)))
             } else if role == NSAccessibility.Role.button.rawValue {
                 buttons.append((label, value))
             }
         }
-        return (texts, buttons)
+        return (texts, labels, buttons)
     }
 
     private func uniqueText(_ value: String, in texts: [RenderedText]) throws -> RenderedText {
-        try #require(texts.filter { $0.value == value }.count == 1)
-        return try #require(texts.first { $0.value == value })
+        let matches = texts.filter { $0.value == value }
+        try #require(matches.count == 1, "Expected one rendered element for \(value)")
+        return try #require(matches.first)
     }
 
     // SwiftUI's accessibility nodes respond to these selectors without

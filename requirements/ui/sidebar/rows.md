@@ -30,7 +30,7 @@ Visual anatomy, status indicators, background tints, shortcut badges, and contex
 - **Staff indentation**: in the [Staff section](../sidebar.md#2-model), the status dot and name move right by `15 pt` per reporting level (dot width plus item spacing), so a report's dot sits under the first letter of its manager's name. Levels below the third use the third level's indent. Hover, selection, and status backgrounds keep the full row width, and trailing items keep their positions. There are no guide lines or disclosure controls.
 - **Staff details**: the name's tooltip and accessibility label add, when known, the title, `Reports to <manager>`, and `1 direct report` / `N direct reports`. They describe the tree as drawn and come before the labels.
 - **Label pills** (bot rows only; session rows have none): read-only pills shown beside the bot name using the label order, display names, and color fallbacks from [Roster](../../system/roster.md). `ViewThatFits` renders up to three pills and drops trailing pills as space shrinks; the full label list remains available via hover and accessibility.
-- **Bots presentation badge** (`B`): a compact passive chip beside the name on a Sessions-tab row whose session is also shown in Bots ([Sidebar](../sidebar.md)); never on bot rows or rows in other tabs. Tooltip `Shown in Bots`. The glyph itself is hidden from accessibility; the phrase is appended only to the name's accessibility label.
+- **Bots presentation badge** (`B`): a compact passive chip beside the name in Sessions or Long Running when that row is also shown in Bots ([Sidebar](../sidebar.md)). Tooltip `Shown in Bots`. The glyph is hidden from accessibility; the name's accessibility label includes `Shown in Bots` and preserves any bot label summary.
 - **Trailing activity indicator**: a spinner while the row is working, or the last activity as a relative time (`2m`, `1h`, `3d`) when idle and known. Hover or selection hides only the idle relative time; the spinner stays visible.
 - **Shortcut number badge**: while the Command key is held, each of the first 9 visible rows shows a small trailing number badge (`1`…`9`) alongside whatever activity indicator and row action are already visible.
 - **Trailing row action**: `archivebox` button shown on hover or selection ([Lifecycle actions](lifecycle-actions.md)).
@@ -51,7 +51,8 @@ Precedence: selection takes precedence over hover styling; working (green tint) 
 
 | Trigger | Condition | Result |
 |---|---|---|
-| Right-click row (context menu) | FleetOS bot row in `B`, `L`, or `C` that is not a [fixed row](../sidebar.md#2-model) | Shows `Pin` / `Unpin` and `Retire Bot…`. A Long Running bot's projected row in `B` is not pinnable there (see [Sidebar](../sidebar.md)): it shows only `Retire Bot…`. |
+| Right-click row (context menu) | Native FleetOS bot row in `B`, `L`, or `C` that is not a [fixed row](../sidebar.md#2-model) | Shows `Pin` / `Unpin` and `Retire Bot…`. An eligible Long Running row also shows `Show in Bots` or `Remove from Bots` (see [Sidebar](../sidebar.md)). |
+| Right-click row (context menu) | Long Running row shown in `B` | Shows `Remove from Bots` and `Retire Bot…`, but no pin action. |
 | Right-click row (context menu) | Fixed bot row in `B` | Shows `Retire Bot…` |
 | Right-click row (context menu) | Row in `S` | Shows `Pin` / `Unpin` and `Archive Session`. For an eligible session, also shows `Show in Bots` or `Remove from Bots` (see [Sidebar](../sidebar.md)). |
 | Right-click row (context menu) | Session row shown in `B` | Shows `Remove from Bots` and `Archive Session`. |
@@ -63,7 +64,7 @@ Precedence: selection takes precedence over hover styling; working (green tint) 
 - **Idle workers never tint the parent green**: idle loaded subagents or idle root workers never give a sidebar row a running (green) tint.
 - **No label pills on Sessions**: label pills appear only on bot rows and are strictly read-only.
 - **Badge coexistence**: Command-held shortcut badges appear alongside any visible activity indicator and row action without replacing them.
-- **B badge is passive and Sessions-only**: it appears only in the Sessions tab on rows opted into Bots, marks presentation only (no click target, no state change), and sits beside the name so long names keep truncating and trailing controls keep their layout.
+- **B badge is passive**: it marks presentation only (no click target, no state change). Long names still truncate, and trailing controls keep their layout.
 
 ## 6. Unshipped approved targets
 

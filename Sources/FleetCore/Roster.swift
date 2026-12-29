@@ -615,6 +615,8 @@ public struct RosterSnapshot: Equatable, Sendable {
     public let retiredBots: [FleetEntry]
     /// Active fleet entries with previous durable IDs in `fleet.json`.
     let rebornBotNames: Set<String>
+    /// Roster lineage for matching an opted-in name across rename and rebirth.
+    var botIdentities: [FleetEntry] = []
     /// `nil` when `staff.json` does not exist.
     var staffRoster: StaffRoster?
     /// Set when `staff.json` could not be read; `staffRoster` is then the last good one.
@@ -762,6 +764,7 @@ public final class RosterService: @unchecked Sendable {
             fetchedAt: Date(),
             rebornBotNames: Set(entries.lazy.filter { $0.isActive && !$0.previousSessionIds.isEmpty }.map(\.name))
         )
+        snapshot.botIdentities = entries
         if let daemonRows {
             snapshot.continueSample = ContinueListSample(rows: daemonRows, startedAt: listStartedAt)
         }
@@ -799,6 +802,7 @@ public final class RosterService: @unchecked Sendable {
         )
         snapshot.requestOrder = order
         snapshot.rowOrder = lastGood?.rowOrder
+        snapshot.botIdentities = lastGood?.botIdentities ?? []
         snapshot.staffRoster = lastGood?.staffRoster
         snapshot.staffFailure = lastGood?.staffFailure
         return snapshot

@@ -39,9 +39,6 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
 |   row ...                                 |
 |   row ...                                 |
 +-------------------------------------------+
-| LONG RUNNING                              |  Bots only (shown when non-empty)
-|   row ...                                 |
-+-------------------------------------------+
 | ▸ Retired (N)  /  ▸ Archived (N)          |  Recovery footer (when non-empty)
 +-------------------------------------------+
 | 0123456 - 3d                              |  Build footer
@@ -58,8 +55,7 @@ The hideable left column that lists active FleetOS bots or ordinary root Prime A
   - **Unlocked** (`lock.open`): “Pinned order unlocked. Lock to keep the current order.”
   - Use the full state/action text for both help and the accessibility label. Expose one native button with a decorative icon. Allow native activation through macOS accessibility navigation, including VoiceOver. Focus alone does not activate the button. Do not add an app-defined Tab stop, shortcut, menu item, or focus handling; ordinary Keyboard Navigation is not guaranteed to reach it.
 - **Sessions section** (Bots only, between Pinned and Recent): opted-in Sessions rows, in [Recent sort order](#recent-sort-order) regardless of their pins in Sessions. The section is shown only when it has a row.
-- **Long Running section** (Bots only, after Recent): every active bot the [roster](../system/roster.md) classifies as Long Running, in [Recent sort order](#recent-sort-order). The section is shown only when it has a row. Each row is a second presentation of the same bot, not a conversion: it is not pinnable in Bots, its Long Running pins, manual order and selection are unchanged, and runtime state (unread, working, drafts, sends, wakes) is shared with the Long Running tab through the row's canonical identity. The section sits below Recent so plain bots keep the first-visible-row fallback and their `Cmd+1`…`9` numbers.
-- **Recent section** (below): all native rows that are neither fixed nor pinned, in [Recent sort order](#recent-sort-order).
+- **Recent section** (below): all native rows that are neither fixed nor pinned, plus any eligible opted-in Long Running rows in Bots. These rows sort together in [Recent sort order](#recent-sort-order); there is no separate Long Running section in Bots.
 - **Recovery footer**: collapsed disclosure row for retired bots or archived sessions ([Lifecycle actions](sidebar/lifecycle-actions.md)).
 - **Build footer**: the final row, outside the scrolling list and below any banners and recovery
   footer. Show it whenever the sidebar is visible, on every tab (including empty tabs), before
@@ -86,7 +82,7 @@ Each tab restores its own Pinned mode with its other per-tab state. [Persistence
 
 | State | Entered when | Shows / does | Leaves when |
 |---|---|---|---|
-| Bots (`B`) | Segmented control selects `B` (or list shortcut) | Shows plain active bots classified by [Roster](../system/roster.md) with the fixed block, the Sessions section and the Long Running section when populated; preserves Bots' own selection, bot pins, and manual pinned order | User switches to another tab |
+| Bots (`B`) | Segmented control selects `B` (or list shortcut) | Shows plain active bots classified by [Roster](../system/roster.md) with the sections in §2; preserves Bots' own selection, bot pins, and manual pinned order | User switches to another tab |
 | Sessions (`S`) | Segmented control selects `S` (or list shortcut / new session creation) | Shows ordinary root sessions ([Roster](../system/roster.md), [Identity](../system/identity.md)); preserves Sessions' own selection, pins, manual pinned order, and send times | User switches to another tab |
 | Long Running (`L`) | Segmented control selects `L` (or list shortcut) | Shows active long-running bots classified by [Roster](../system/roster.md); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
 | Cron (`C`) | Segmented control selects `C` (or list shortcut) | Shows active cron bots classified by [Roster](../system/roster.md); stays available even when empty; preserves its own selection, pins, manual pinned order, and send times | User switches to another tab |
@@ -100,8 +96,9 @@ Each tab restores its own Pinned mode with its other per-tab state. [Persistence
 |---|---|---|
 | Switch tabs (`B/S/L/C`) | Segmented control or existing [Keyboard](keyboard.md) bindings and `Sidebar` menu items | Switches visible tab and restores its state (§3); persists the tab choice in [Persistence](../system/persistence.md) |
 | Show a session in Bots | Ordinary root session with a confirmed durable ID | Adds it to the Sessions section of Bots without changing tabs or the Sessions list. This is a second presentation of the same session, not a bot conversion. |
-| Remove a session from Bots | It was opted in | Removes only the extra presentation. If selected in Bots, use the normal first-visible-row fallback (or no selection when empty). |
-| Pin a row | Row is in Recent; use the context menu or the existing [Keyboard](keyboard.md#global-shortcut-registry) command | Appends the pin to the saved order. It appears at the end of **Pinned** when locked or in activity order when unlocked. Membership changes do not change the mode. |
+| Show a Long Running bot in Bots | Current Long Running row whose key is not already taken in Bots | Adds a second presentation in Bots Recent, without switching tabs or changing the Long Running list, its pins, or its selection. |
+| Remove a session or Long Running bot from Bots | It was opted in | Removes only the extra presentation. If selected in Bots, use the normal first-visible-row fallback (or no selection when empty). This fallback does not start a dwell wake. |
+| Pin a row | Native, pinnable row in Recent; use the context menu or the existing [Keyboard](keyboard.md#global-shortcut-registry) command | Appends the pin to the saved order. It appears at the end of **Pinned** when locked or in activity order when unlocked. Membership changes do not change the mode. |
 | Unpin a row | Row is in Pinned; use the same commands | Moves the row back to **Recent** in its activity-sorted position, without changing the mode. |
 | Unlock Pinned order | Activate the Pinned header button for the active tab while locked | Immediately shows the active tab's visible pins in [Recent sort order](#recent-sort-order); leaves the saved manual order unchanged. |
 | Lock Pinned order | Activate the Pinned header button for the active tab while unlocked | Saves the current visible order in the manual order's visible slots (§5) and locks it without changing the displayed order. |
@@ -116,7 +113,7 @@ Each tab restores its own Pinned mode with its other per-tab state. [Persistence
 - **Tab independence**: a mode change affects only the active tab. Switching tabs, hiding/showing the sidebar, or dropping below the button's visibility threshold does not reset any mode. A restored unlocked tab applies activity order once rows are available, keeping the last good rows on roster failure just as Recent does.
 - **Selection and navigation**: a mode change, drag reorder, or activity refresh preserves the selected row by identity while it exists, even when its position changes. It does not reset the conversation, draft, child view, attachment, or dwell timer, or force a scroll to the top or a focus change. Keep the first-visible fallback only when selection becomes invalid, and keep normal reattachment when the underlying session changes (see [Identity](../system/identity.md)). Up/Down steps from the selected row's current position. Row shortcuts, badges, and `Sidebar` menu titles and targets follow the current top-to-bottom order. [Keyboard](keyboard.md#global-shortcut-registry) owns the bindings; [Quick search](sidebar/quick-search.md) keeps its own matching and highlight rules.
 - **Projection membership**: only matching active Sessions rows appear in the Bots Sessions section. A projected session is not pinnable in Bots; its Sessions pin remains unchanged. Membership is not removed when a session is absent, archived, or classified as a bot by the roster. A later return to the active Sessions list shows it in Bots again unless the user opted out.
-- **Long Running projection**: every active Long Running bot also appears in the Bots Long Running section, decided only by [roster classification](../system/roster.md) — never by the Long Running tab's pins, selection or manual order, and there is no opt-in or opt-out. The projected row keeps its canonical Long Running identity, so it is not pinnable in Bots and shares runtime state with the Long Running tab. A bot reclassified between Bots and Long Running keeps the bot selected in Bots; in Long Running a bot that leaves the tab follows the normal first-visible-row fallback (see [Identity](../system/identity.md)). A bot reclassified to Cron or retired leaves the section; a returning Long Running bot appears again.
+- **Long Running membership**: no Long Running bots appear in Bots by default. Only opted-in, active Long Running rows can appear, and they cannot be pinned in Bots. Long Running pins, manual order and selection do not control this presentation. Membership survives absence, retirement, and reclassification, so a returning Long Running row can appear again. A native Bots row or a visible Sessions projection with the same key takes precedence; an existing Long Running opt-in is retained and can still be removed from its source row while shadowed. The extra row keeps its [canonical Long Running identity](../system/identity.md#list-keys).
 - **List membership**: tab classification (`B`, `S`, `L`, `C`) and subagent exclusion are owned by [Roster](../system/roster.md).
 
 ### Recent sort order

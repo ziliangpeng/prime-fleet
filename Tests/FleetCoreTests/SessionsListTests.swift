@@ -868,7 +868,7 @@ private func makeViewModel(
 }
 
 
-// MARK: - Long Running bots in Bots: shared runtime state (#516)
+// MARK: - Long Running bots in Bots: shared runtime state
 
 @Test @MainActor func longRunningInBotsSharesUnreadSeenSendAndDraftWithLongRunningTab() async throws {
     let dir = makeTempDir()
@@ -884,7 +884,7 @@ private func makeViewModel(
         {"name": "bot-long", "sessionId": "s-long", "status": "active", "labels": ["long-running"]}
         """#
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
-    var seeded = AppState(lastSeenAt: ["bot-alpha": t0], selected: "bot-alpha")
+    var seeded = AppState(lastSeenAt: ["bot-alpha": t0], selected: "bot-alpha", botsLongRunning: ["bot-long": "s-long"])
     seeded.longRunningList = SidebarListState(lastSeenAt: ["bot-long": t0])
     try store.save(seeded)
     let sender = FakeSender()
@@ -897,10 +897,9 @@ private func makeViewModel(
     await vm.refreshNow()
     vm.setVisibleList(.bots)
 
-    // The projected row is selectable from Bots and visible at the end of the list.
-    let projected = try #require(vm.longRunningInBotsEntries.first { $0.key == "bot-long" })
+    // The projected row is selectable in Bots Recent and keeps its canonical identity.
+    let projected = try #require(vm.recentEntries.first { $0.key == "bot-long" })
     #expect(projected.listID == SidebarEntryID(.longRunning, "bot-long"))
-    #expect(vm.visibleEntries.last?.listID == projected.listID)
 
     // The unread dot is canonical: it shows on the projected row in Bots and counts
     // in the Long Running tab's attention tally; selecting it from Bots marks it
@@ -948,6 +947,8 @@ private func makeViewModel(
     let sender = FakeSender()
     sender.setWokenId("woken-fake")
     let attacher = FakeAttacher(snapshots: ["woken-fake": fakeSnapshot(sessionId: "woken-fake")])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(botsLongRunning: ["bot-long": "s-long"]))
     let vm = makeViewModel(dir: dir, lister: lister, botsJSON: botsJSON, attacher: attacher, sender: sender)
     defer { vm.stop() }
     await vm.refreshNow()
@@ -980,6 +981,8 @@ private func makeViewModel(
         "live-alpha": fakeSnapshot(sessionId: "live-alpha"),
         "live-mover": fakeSnapshot(sessionId: "live-mover"),
     ])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(botsLongRunning: ["bot-mover": "s-mover"]))
     let vm = makeViewModel(dir: dir, lister: lister, botsJSON: botsJSON, attacher: attacher, sender: sender)
     defer { vm.stop() }
     await vm.refreshNow()
@@ -1038,6 +1041,8 @@ private func makeViewModel(
         "live-long": fakeSnapshot(sessionId: "live-long"),
         "live-long-2": fakeSnapshot(sessionId: "live-long-2"),
     ])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(botsLongRunning: ["bot-long": "s-long"]))
     let vm = makeViewModel(dir: dir, lister: lister, botsJSON: botsJSON, attacher: attacher, sender: sender)
     defer { vm.stop() }
     await vm.refreshNow()
@@ -1050,7 +1055,7 @@ private func makeViewModel(
     // and only the new worker's live id attaches.
     botsJSON = #"""
         {"name": "bot-alpha", "sessionId": "fake-session-alpha", "status": "active"},
-        {"name": "bot-long", "sessionId": "s-long-2", "status": "active", "labels": ["long-running"]}
+        {"name": "bot-long", "sessionId": "s-long-2", "status": "active", "labels": ["long-running"], "previousSessionIds": ["s-long"]}
         """#
     lister.setSessions([
         listRow("live-alpha", durableId: "fake-session-alpha", name: "bot-alpha", online: true),
@@ -1061,6 +1066,7 @@ private func makeViewModel(
     await vm.refreshNow()
     #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-long"))
     #expect(vm.selectedEntry?.sessionId == "s-long-2")
+    #expect(store.load().botsLongRunning == ["bot-long": "s-long-2"])
     #expect(await waitUntil { vm.conversation.activeSessionId == "live-long-2" })
     let longAttaches = attacher.recordedAttachedIds().filter { $0 == "live-long" }.count
     let newAttaches = attacher.recordedAttachedIds().filter { $0 == "live-long-2" }.count
