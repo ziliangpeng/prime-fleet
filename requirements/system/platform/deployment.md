@@ -6,14 +6,15 @@ Safe install, swap, status, and rollback of `PrimeFleet.app` on a machine, throu
 |---|---|
 | Parent | [Platform](../platform.md) |
 | Subpages | None |
-| Code | `scripts/deploy.sh` |
+| Code | `scripts/deploy.sh`, `fleet-preflight`, `FleetCore/FleetPreflight` |
 
 ## 1. Purpose and boundaries
 
 - Owns: the deploy sequence (build and test gate, stamp capture, recording check,
   designated-requirement comparison, draft-loss confirmation, polite quit, data backups, move-back
   swap, relaunch verification, automatic rollback), `--status` provenance reporting, `--rollback`
-  scope, backup names and replacement policy, and the deploy environment overrides.
+  scope, backup names and replacement policy, the deploy environment overrides, and the manual
+  read-only fleet preflight gate.
 - Does not own: building, stamping, and signing → [platform](../platform.md); the `state.json`
   schema → [persistence](../persistence.md); the clip index schema and its downgrade compatibility →
   [voice](../voice.md).
@@ -107,6 +108,37 @@ bundle, the trap restores an empty install path from `PrimeFleet.app.bak`. A mis
 nonzero before anything changes.
 
 ## 4. Interactions and contracts
+
+### Read-only fleet preflight
+
+Before swapping the app, run the preflight from the exact candidate source tree against the local
+fleet. Set `N` independently to the number of active roster roots expected to pass each check. Do
+not take it from the preflight output. An explicitly empty roster can use `N = 0`; a missing
+roster is not an empty fleet.
+
+```sh
+swift run fleet-preflight --expected-shape-count N
+```
+
+- The tool reads the raw fleet roster and a fresh daemon `list(all: true)`, then checks that the
+  roster has not changed. It does not select or attach to a session or change the fleet, daemon
+  workers, app state, or installed bundle. The deploy script does not run the tool itself.
+- **Contextual shape** runs the app's list-side proofs for Rebirth, Retire, and Continue on a copy
+  with each target treated as ready and idle. It preserves identity and normalizes only recognized
+  work evidence. If unrecognized evidence makes the result inconclusive, retry with a fresh sample
+  rather than assuming the worker is idle. Archived targets are excluded from shape; for other
+  saved rows, Retire uses the original saved-row proof when no worker needs stopping. The separate
+  Rebirth **row shape** is diagnostic only: it scopes out demonstrably unrelated lineage roots,
+  retaining possible collisions and actual descendants. It is not a deployment gate.
+- **List-side now** uses the untouched list, not the ready/idle copy. It does not prove UI
+  availability, attachment, an eligible Continue failure, or absence of app-local work. A verified
+  saved row, including an archived one, can qualify for the Retire list-side proof without a
+  loaded worker. The now counts do not gate deployment.
+- Proceed only on exit `0`: all three contextual shape counts match `N` and all shape rejections are
+  explained. Exit `1` means a shape count differs; `2` means invalid usage or input; `3` means
+  inconclusive (the inputs could not be sampled reliably or a shape rejection was unexplained).
+  Do not deploy on a nonzero result. Keep the aggregate counts and fixed reasons local; never
+  publish source roster or daemon data.
 
 ### Recording check
 
