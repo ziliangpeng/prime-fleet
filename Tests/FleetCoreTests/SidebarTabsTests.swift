@@ -115,21 +115,19 @@ private struct NoopAttacher: SessionAttacher {
     vm.setShownInBots(true, for: session)
     #expect(vm.showsBotsBadge(session))
     vm.setVisibleList(.bots)
-    // bot-long is projected into Bots below Recent (#516); bot-cron stays out of Bots.
-    let rowKeys = ["bot-beta", "bot-alpha", "bot-pinned", "s-ordinary", "bot-alias-current", "bot-long"]
+    let rowKeys = ["bot-beta", "bot-alpha", "bot-pinned", "s-ordinary", "bot-alias-current"]
     #expect(vm.visibleEntries.map(\.key) == rowKeys)
-    #expect(vm.visibleEntries.map { vm.shortcutNumber(for: $0) } == [1, 2, 3, 4, 5, 6])
+    #expect(vm.visibleEntries.map { vm.shortcutNumber(for: $0) } == [1, 2, 3, 4, 5])
     #expect(vm.goToMenuTitle(position: 1) == "Go to Bot 1 — bot-beta")
     #expect(vm.goToMenuTitle(position: 4) == "Go to Session 4 — bot-retired")
-    #expect(SidebarListKind.allCases.map { vm.tabCounts(for: $0).total } == [6, 1, 1, 1])
+    #expect(SidebarListKind.allCases.map { vm.tabCounts(for: $0).total } == [5, 1, 1, 1])
     #expect(vm.activeBots.map(\.key) == ["bot-beta", "bot-alpha", "bot-pinned", "bot-alias-current", "bot-long", "bot-cron"])
     #expect(Set(vm.botLinkRoster.names) == Set(["bot-beta", "bot-alpha", "bot-pinned", "bot-alias-current", "bot-long", "bot-cron"]))
     #expect(!vm.showsBotsBadge(session))
     #expect(!vm.canPin(session))
 
     let search = QuickSearchMatcher.results(for: "", in: vm.allSearchableEntries)
-    // bot-long is searchable at its Bots position (first-tab rule, #516).
-    #expect(search.map(\.key) == rowKeys + ["bot-cron"])
+    #expect(search.map(\.key) == rowKeys + ["bot-long", "bot-cron"])
     #expect(vm.quickSearchTab(for: session) == .bots)
     let hit = try #require(search.first { $0.listID == onlineID })
     #expect(vm.quickSearchTab(for: hit) == .bots)
@@ -563,9 +561,7 @@ private struct NoopAttacher: SessionAttacher {
     defer { vm.stop() }
     await vm.refreshNow()
 
-    // The two Long Running bots are projected into Bots (#516): their green
-    // (running subagent) and yellow (unread) tints count in Bots as well.
-    #expect(vm.tabCounts(for: .bots) == SidebarTabCounts(attention: 2, running: 2, total: 5))
+    #expect(vm.tabCounts(for: .bots) == SidebarTabCounts(attention: 1, running: 1, total: 3))
     #expect(vm.tabCounts(for: .sessions) == SidebarTabCounts(attention: 1, running: 0, total: 2))
     #expect(vm.tabCounts(for: .longRunning) == SidebarTabCounts(attention: 1, running: 1, total: 2))
     #expect(vm.tabCounts(for: .cron) == SidebarTabCounts(attention: 0, running: 1, total: 2))
@@ -635,9 +631,7 @@ private struct NoopAttacher: SessionAttacher {
 
     let sample = try #require(metrics.snapshot().sidebarSample)
     let inventory = sample.inventory
-    // Bots also counts the Long Running bot projected into it (#516): the same
-    // row contributes to both tabs' visible/online/running/unread counts.
-    #expect(inventory[.bots] == .init(total: 7, visible: 6, online: 3, running: 2, unread: 2))
+    #expect(inventory[.bots] == .init(total: 6, visible: 5, online: 3, running: 2, unread: 2))
     #expect(inventory[.sessions] == .init(total: 8, visible: 4, online: 1, running: 1, unread: 1))
     #expect(inventory[.longRunning] == .init(total: 1, visible: 1, online: 0, running: 0, unread: 0))
     #expect(inventory[.cron] == .init(total: 2, visible: 1, online: 0, running: 0, unread: 0))
@@ -1461,16 +1455,14 @@ private struct FakeSendError: Error, CustomStringConvertible {
     #expect(killer.killedIDs == ["w-la", "w-c"])
     #expect(vm.tabCounts(for: .cron) == .zero)
     #expect(vm.selectedKey == nil)
-    // Bots counts the native plain bot plus the projected lr-b (#516).
-    #expect(vm.tabCounts(for: .bots).total == 2)
+    #expect(vm.tabCounts(for: .bots).total == 1)
 
     // Reinstate both: each returns to its labeled tab (L / C, not B) with its pin intact.
     let retiredLongRunning = try #require(vm.retiredBots.first { $0.name == "lr-a" })
     let retiredCron = try #require(vm.retiredBots.first { $0.name == "cron-only" })
     await vm.reinstateBot(retiredLongRunning)
     await vm.reinstateBot(retiredCron)
-    // The plain bot plus both projected Long Running bots (#516).
-    #expect(vm.tabCounts(for: .bots).total == 3)
+    #expect(vm.tabCounts(for: .bots).total == 1)
     #expect(vm.tabCounts(for: .longRunning).total == 2)
     #expect(vm.tabCounts(for: .cron).total == 1)
     #expect(vm.pinnedEntries.map(\.key) == ["cron-only"])
@@ -1506,18 +1498,16 @@ private struct FakeSendError: Error, CustomStringConvertible {
     vm.setDraft("keep this draft", for: "bot-mover")
     #expect(vm.tabCounts(for: .bots).total == 2)
 
-    // B -> L: no duplicates, the projected row keeps bot-mover in B (its selection is
-    // preserved through the projection), draft follows bot-mover into L.
+    // B -> L without opt-in: Bots falls back to bot-stay, but the draft follows bot-mover.
     _ = writeFleetJSON(dir, botsJSON: #"""
         {"name": "bot-mover", "sessionId": "s-mover", "status": "active", "labels": ["long-running"]},
         {"name": "bot-stay", "sessionId": "s-stay", "status": "active"}
     """#)
     await vm.refreshNow()
-    #expect(vm.tabCounts(for: .bots).total == 2)
+    #expect(vm.tabCounts(for: .bots).total == 1)
     #expect(vm.tabCounts(for: .longRunning).total == 1)
     #expect(vm.tabCounts(for: .cron).total == 0)
-    #expect(vm.selectedKey == "bot-mover")
-    #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-mover"))
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-stay"))
     vm.setVisibleList(.longRunning)
     #expect(vm.draft(for: "bot-mover") == "keep this draft")
 
@@ -1915,9 +1905,6 @@ private func writeVoiceEnabledState(
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
     var seeded = AppState(sidebarList: .bots)
     seeded.updateList(.bots, with: SidebarListState(selected: "bot-offline"))
-    // The mid-wake tab move below goes to Cron: a Long Running target would stay
-    // visible in Bots through the #516 projection, so the hidden-tab scenario
-    // needs a tab that is genuinely not presented in Bots.
     seeded.cronList = SidebarListState(lastSeenAt: ["bot-offline": t0])
     try store.save(seeded)
 
@@ -2132,9 +2119,7 @@ private func writeVoiceEnabledState(
     sender.completeWake(activeSessionId: "w-stale-old")
     await rebornSuccessTask.value
     vm.setVisibleList(.bots)
-    // bot-wake stays selectable in Bots through the #516 projection, so the Bots
-    // selection no longer falls back to the reborn bot; select it explicitly.
-    vm.select("bot-wake-2")
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-wake-2"))
     #expect(!vm.isWaking("bot-wake-2"))
     #expect(vm.wakeError(for: "bot-wake-2") == nil)
     #expect(vm.selectedEntry?.isOnline == false)
@@ -2675,11 +2660,9 @@ private func wakeCollisionKeepsTheWakeOfTheRowsCurrentSession(order: WakeCollisi
 
 
 
-// MARK: - Long Running bots projected into Bots (#516)
+// MARK: - Long Running bots shown in Bots
 
-/// Shared fixture for the #516 projection tests: two plain bots, a pinned bot, a long-running
-/// bot, a cron-labelled long-running bot (cron wins, so it is not projected), and an opted-in
-/// session. Activity timestamps pin the Recent order.
+/// Shared roster: two plain bots, a Long Running bot, and a dual-labelled Cron bot.
 @MainActor
 private func makeLongRunningProjectionViewModel(
     dir: URL,
@@ -2704,7 +2687,7 @@ private func makeLongRunningProjectionViewModel(
     )
 }
 
-@Test @MainActor func longRunningBotsProjectIntoBotsBelowRecentInRecentOrder() async throws {
+@Test @MainActor func longRunningBotsInterleaveWithNativeRecentAndLeaveSessionsSectionInPlace() async throws {
     let dir = makeTempDir("pf-lr-bots")
     defer { try? FileManager.default.removeItem(at: dir) }
     let older = isoDate("2026-01-01T00:00:00Z")
@@ -2717,29 +2700,32 @@ private func makeLongRunningProjectionViewModel(
         DaemonSessionInfo(activeSessionId: "w-notes", sessionId: "session-notes", hasLiveWorker: true, lastActivityAt: older),
     ])
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
-    try store.save(AppState(selected: "bot-alpha", botsSessions: ["session-notes"]))
+    try store.save(AppState(selected: "bot-alpha", botsSessions: ["session-notes"], botsLongRunning: ["bot-long": "s-long", "bot-cron": "s-cron"]))
     let vm = makeLongRunningProjectionViewModel(dir: dir, lister: lister, store: store)
     defer { vm.stop() }
     #expect(await vm.refreshNow().failure == nil)
 
-    // Bots tab: Recent first (activity order), the projected session in its own section,
-    // the long-running bot LAST, below Recent; the cron-labelled bot stays out of Bots.
+    // Sessions stays above Recent. The Long Running bot sorts by activity with native rows;
+    // the dual-labelled Cron bot stays out even if its name is in saved membership.
     #expect(vm.visibleEntries.map(\.listID) == [
         SidebarEntryID(.sessions, "session-notes"),
         SidebarEntryID(.bots, "bot-alpha"),
-        SidebarEntryID(.bots, "bot-gamma"),
         SidebarEntryID(.longRunning, "bot-long"),
+        SidebarEntryID(.bots, "bot-gamma"),
     ])
-    #expect(vm.longRunningInBotsEntries.map(\.listID) == [SidebarEntryID(.longRunning, "bot-long")])
     #expect(vm.sessionsInBotsEntries.map(\.listID) == [SidebarEntryID(.sessions, "session-notes")])
-    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-gamma"])
+    #expect(vm.recentEntries.map(\.key) == ["bot-alpha", "bot-long", "bot-gamma"])
+    #expect(vm.visibleEntries.map { vm.shortcutNumber(for: $0) } == [1, 2, 3, 4])
+    #expect(vm.allSearchableEntries.map(\.key) == vm.visibleEntries.map(\.key) + ["bot-cron"])
 
     // The L tab itself is unchanged: native rows, own sections.
     vm.setVisibleList(.longRunning)
     #expect(vm.visibleEntries.map(\.key) == ["bot-long"])
-    #expect(vm.longRunningInBotsEntries.isEmpty)
     vm.setVisibleList(.cron)
     #expect(vm.visibleEntries.map(\.key) == ["bot-cron"])
+    let cron = try #require(vm.visibleEntries.first)
+    #expect(!vm.canChangeBotsVisibility(cron))
+    #expect(!vm.showsBotsBadge(cron))
 }
 
 @Test @MainActor func longRunningProjectionSkipsNameCollisionsWithNativeBotsRows() async throws {
@@ -2755,9 +2741,12 @@ private func makeLongRunningProjectionViewModel(
     // so the roster does not dedupe it across lists. The projection must not
     // present it twice in Bots: the resolver prefers the native plain row, so
     // the long-running copy stays a Long Running tab row only.
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(botsLongRunning: ["bot-long": "s-long", "bot-dupe": "s-dupe-l"]))
     let vm = makeLongRunningProjectionViewModel(
         dir: dir,
         lister: lister,
+        store: store,
         botsJSON: #"""
         {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
         {"name": "bot-dupe", "sessionId": "s-dupe-b", "status": "active"},
@@ -2768,20 +2757,29 @@ private func makeLongRunningProjectionViewModel(
     defer { vm.stop() }
     #expect(await vm.refreshNow().failure == nil)
 
-    // Bots: one bot-dupe row (the native plain one), plus bot-long projected last.
+    // Bots: one bot-dupe row (the native plain one), plus the unshadowed bot-long.
     #expect(vm.visibleEntries.filter { $0.key == "bot-dupe" }.count == 1)
     #expect(vm.visibleEntries.first { $0.key == "bot-dupe" }?.kind == .bots)
-    #expect(vm.longRunningInBotsEntries.map(\.key) == ["bot-long"])
-    #expect(vm.visibleEntries.last?.listID == SidebarEntryID(.longRunning, "bot-long"))
+    #expect(vm.recentEntries.filter { $0.kind == .longRunning }.map(\.key) == ["bot-long"])
+    vm.select("bot-dupe")
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-dupe"))
 
     // The Long Running tab still shows both long-running rows, including the
     // colliding copy, keyed by its own session.
     vm.setVisibleList(.longRunning)
     #expect(vm.visibleEntries.map(\.key) == ["bot-dupe", "bot-long"])
-    #expect(vm.visibleEntries.first { $0.key == "bot-dupe" }?.sessionId == "s-dupe-l")
+    let dupe = try #require(vm.visibleEntries.first { $0.key == "bot-dupe" })
+    #expect(dupe.sessionId == "s-dupe-l")
+    #expect(vm.isShownInBots(dupe))
+    #expect(!vm.showsBotsBadge(dupe))
+    #expect(vm.canChangeBotsVisibility(dupe))
+    vm.setShownInBots(false, for: dupe)
+    #expect(!vm.canChangeBotsVisibility(dupe))
+    vm.setShownInBots(true, for: dupe)
+    #expect(store.load().botsLongRunning == ["bot-long": "s-long"])
 }
 
-@Test @MainActor func longRunningProjectionOrdersWithinSectionAndSkipsStaffAndSessionCollisions() async throws {
+@Test @MainActor func longRunningProjectionSkipsStaffAndGivesOptedInSessionPrecedence() async throws {
     let dir = makeTempDir("pf-lr-order")
     defer { try? FileManager.default.removeItem(at: dir) }
     let older = isoDate("2026-01-01T00:00:00Z")
@@ -2810,7 +2808,7 @@ private func makeLongRunningProjectionViewModel(
         {"version": 1, "staff": [{"name": "staff-lr", "reportsTo": null}]}
         """#.utf8).write(to: dir.appendingPathComponent("fleet/staff.json"))
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
-    try store.save(AppState(selected: "bot-alpha", botsSessions: ["s-collide"]))
+    try store.save(AppState(selected: "bot-alpha", botsSessions: ["s-collide"], botsLongRunning: ["lr-new": "s-lr-new", "lr-old": "s-lr-old", "staff-lr": "s-staff-lr", "s-collide": "s-bot-collide"]))
     let vm = FleetViewModel(
         store: store,
         rosterService: RosterService(fleetFile: fleetFile, lister: lister),
@@ -2821,12 +2819,12 @@ private func makeLongRunningProjectionViewModel(
     defer { vm.stop() }
     #expect(await vm.refreshNow().failure == nil)
 
-    // The section sorts by Recent order; staff-lr stays in Staff; the colliding
+    // Staff stays in its own section; the colliding
     // session presents in Sessions while its same-named bot does not project.
     #expect(vm.fixedEntries.map(\.key) == ["staff-lr"])
     #expect(vm.sessionsInBotsEntries.map(\.key) == ["s-collide"])
     #expect(vm.sessionsInBotsEntries.map(\.kind) == [.sessions])
-    #expect(vm.longRunningInBotsEntries.map(\.key) == ["lr-new", "lr-old"])
+    #expect(vm.recentEntries.filter { $0.kind == .longRunning }.map(\.key) == ["lr-new", "lr-old"])
     #expect(vm.visibleEntries.map(\.listID) == [
         SidebarEntryID(.bots, "staff-lr"),
         SidebarEntryID(.sessions, "s-collide"),
@@ -2834,10 +2832,31 @@ private func makeLongRunningProjectionViewModel(
         SidebarEntryID(.longRunning, "lr-new"),
         SidebarEntryID(.longRunning, "lr-old"),
     ])
+    vm.select("s-collide")
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.sessions, "s-collide"))
     // The Long Running tab itself keeps every long-running bot except the staff one.
     vm.setVisibleList(.longRunning)
     #expect(vm.visibleEntries.map(\.key) == ["lr-new", "lr-old", "s-collide"])
-    #expect(vm.visibleEntries.first { $0.key == "s-collide" }?.kind == .longRunning)
+    let collidingBot = try #require(vm.visibleEntries.first { $0.key == "s-collide" })
+    #expect(store.load().botsLongRunning[collidingBot.key] == collidingBot.sessionId)
+    #expect(!vm.showsBotsBadge(collidingBot))
+    vm.setVisibleList(.sessions)
+    let collidingSession = try #require(vm.visibleEntries.first { $0.key == "s-collide" })
+    vm.setVisibleList(.bots)
+    vm.setShownInBots(false, for: collidingSession)
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "staff-lr"))
+    vm.setVisibleList(.longRunning)
+    #expect(vm.showsBotsBadge(collidingBot))
+    vm.setVisibleList(.bots)
+    vm.select("s-collide")
+    #expect(vm.selectedEntry?.listID == collidingBot.listID)
+
+    vm.setShownInBots(true, for: collidingSession)
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "staff-lr"))
+    vm.select("s-collide")
+    #expect(vm.selectedEntry?.listID == collidingSession.listID)
+    await vm.archiveSession("s-collide")
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "staff-lr"))
 }
 
 @Test @MainActor func longRunningProjectionSelectionCountsShortcutsAndPins() async throws {
@@ -2849,10 +2868,26 @@ private func makeLongRunningProjectionViewModel(
         DaemonSessionInfo(activeSessionId: "w-alpha", sessionId: "s-alpha", hasLiveWorker: true, lastActivityAt: newer),
         DaemonSessionInfo(activeSessionId: "w-long", sessionId: "s-long", activity: "working", hasLiveWorker: true, lastActivityAt: older),
     ])
-    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: lister)
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    var seeded = AppState(selected: "bot-alpha")
+    seeded.longRunningList.pinned = ["bot-long"]
+    try store.save(seeded)
+    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: lister, store: store)
     defer { vm.stop() }
     #expect(await vm.refreshNow().failure == nil)
+    vm.setVisibleList(.longRunning)
+    let source = try #require(vm.pinnedEntries.first)
+    #expect(!vm.showsBotsBadge(source))
+    #expect(vm.canChangeBotsVisibility(source))
+    vm.setShownInBots(true, for: source)
+    #expect(vm.showsBotsBadge(source))
+    #expect(vm.visibleList == .longRunning)
+    #expect(vm.state.selected == "bot-alpha")
     vm.setVisibleList(.bots)
+    let projected = try #require(vm.recentEntries.first { $0.listID == source.listID })
+    #expect(!vm.showsBotsBadge(projected))
+    #expect(vm.isShownInBots(projected))
+    #expect(vm.canChangeBotsVisibility(projected))
 
     // Selecting the projected row keeps the canonical identity and Bots' own selection.
     vm.select("bot-long")
@@ -2863,15 +2898,15 @@ private func makeLongRunningProjectionViewModel(
     vm.togglePinSelected()
     vm.pin("bot-long")
     #expect(vm.state.pinned.isEmpty)
-    #expect(vm.state.longRunningList.pinned.isEmpty)
+    #expect(vm.state.longRunningList.pinned == ["bot-long"])
 
     // Counts, shortcuts, and index navigation cover the projected row.
     #expect(vm.tabCounts(for: .bots) == SidebarTabCounts(running: 1, total: 3))
     #expect(vm.tabCounts(for: .longRunning) == SidebarTabCounts(running: 1, total: 1))
     #expect(vm.visibleEntries.map { vm.shortcutNumber(for: $0) } == [1, 2, 3])
-    vm.select(atSidebarIndex: 2)
+    vm.select(atSidebarIndex: 1)
     #expect(vm.selectedEntry?.key == "bot-long")
-    #expect(vm.entry(atSidebarIndex: 2)?.listID == SidebarEntryID(.longRunning, "bot-long"))
+    #expect(vm.entry(atSidebarIndex: 1)?.listID == SidebarEntryID(.longRunning, "bot-long"))
 
     // Bots keeps its selection; L keeps its own, independently.
     vm.setVisibleList(.longRunning)
@@ -2880,20 +2915,18 @@ private func makeLongRunningProjectionViewModel(
     #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-long"))
 
     // Bots' selection survives a restart; L's selection is untouched by it.
-    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    #expect(store.load().botsLongRunning == ["bot-long": "s-long"])
     let restarted = makeLongRunningProjectionViewModel(dir: dir, lister: lister, store: store)
     defer { restarted.stop() }
     #expect(await restarted.refreshNow().failure == nil)
     #expect(restarted.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-long"))
 }
 
-@Test @MainActor func longRunningProjectionKeepsPlainBotDefaultSelectionAndShortcuts() async throws {
+@Test @MainActor func longRunningBotsDefaultOffAndOptOutRepairsSelectionPassively() async throws {
     let dir = makeTempDir("pf-lr-default")
     defer { try? FileManager.default.removeItem(at: dir) }
     let older = isoDate("2026-01-01T00:00:00Z")
-    let newer = isoDate("2026-01-02T00:00:00Z")
     let lister = StaticSessionLister(sessions: [
-        DaemonSessionInfo(activeSessionId: "w-alpha", sessionId: "s-alpha", hasLiveWorker: true, lastActivityAt: newer),
         DaemonSessionInfo(activeSessionId: "w-long", sessionId: "s-long", hasLiveWorker: true, lastActivityAt: older),
     ])
     let store = StateStore(url: dir.appendingPathComponent("state.json"))
@@ -2904,11 +2937,30 @@ private func makeLongRunningProjectionViewModel(
     defer { vm.stop() }
     #expect(await vm.refreshNow().failure == nil)
 
-    // No saved Bots selection: the fallback stays the first plain bot, not the projected
-    // long-running bot, and the launch selection does not clear its unread state.
+    // A newer Long Running bot does not change the default Bots rows or their shortcuts.
     #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-alpha"))
+    #expect(vm.state.botsLongRunning.isEmpty)
+    #expect(vm.visibleEntries.map(\.key) == ["bot-alpha", "bot-gamma"])
+    #expect(vm.visibleEntries.map { vm.shortcutNumber(for: $0) } == [1, 2])
+    #expect(vm.tabCounts(for: .bots) == SidebarTabCounts(total: 2))
+    #expect(vm.tabCounts(for: .longRunning) == SidebarTabCounts(attention: 1, total: 1))
+    #expect(!vm.isUnread("bot-long"))
+    #expect(!vm.select(key: "bot-long", in: .bots))
+    vm.setVisibleList(.longRunning)
+    let source = try #require(vm.visibleEntries.first)
+    vm.setShownInBots(true, for: source)
     vm.setVisibleList(.bots)
-    #expect(vm.isUnread("bot-long"))
+    vm.select("bot-long")
+    #expect(vm.selectedEntry?.listID == source.listID)
+    let projected = try #require(vm.selectedEntry)
+    vm.setShownInBots(false, for: projected)
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-alpha"))
+    #expect(!vm.isDwellingWake("bot-alpha"))
+    #expect(store.load().botsLongRunning.isEmpty)
+    #expect(vm.tabCounts(for: .bots) == SidebarTabCounts(total: 2))
+    vm.setVisibleList(.longRunning)
+    #expect(vm.selectedEntry?.listID == source.listID)
+    #expect(!vm.showsBotsBadge(source))
 
     // A Bots list with zero native bots falls back to the projected long-running row.
     let emptyDir = makeTempDir("pf-lr-only")
@@ -2916,15 +2968,22 @@ private func makeLongRunningProjectionViewModel(
     let onlyLister = StaticSessionLister(sessions: [
         DaemonSessionInfo(activeSessionId: "w-long", sessionId: "s-long", hasLiveWorker: true, lastActivityAt: older),
     ])
+    let onlyStore = StateStore(url: emptyDir.appendingPathComponent("state.json"))
+    try onlyStore.save(AppState(botsLongRunning: ["bot-long": "s-long"]))
     let onlyVM = makeLongRunningProjectionViewModel(
         dir: emptyDir,
         lister: onlyLister,
+        store: onlyStore,
         botsJSON: #"{"name": "bot-long", "sessionId": "s-long", "status": "active", "labels": ["long-running"]}"#
     )
     defer { onlyVM.stop() }
     #expect(await onlyVM.refreshNow().failure == nil)
     #expect(onlyVM.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-long"))
     #expect(onlyVM.tabCounts(for: .bots) == SidebarTabCounts(total: 1))
+    let onlyRow = try #require(onlyVM.selectedEntry)
+    onlyVM.setShownInBots(false, for: onlyRow)
+    #expect(onlyVM.selectedEntry == nil)
+    #expect(onlyVM.tabCounts(for: .bots) == .zero)
 }
 
 @Test @MainActor func longRunningProjectionQuickSearchAndBotLinksOpenDifferentTabs() async throws {
@@ -2934,7 +2993,9 @@ private func makeLongRunningProjectionViewModel(
         DaemonSessionInfo(activeSessionId: "w-alpha", sessionId: "s-alpha", hasLiveWorker: true),
         DaemonSessionInfo(activeSessionId: "w-long", sessionId: "s-long", hasLiveWorker: true),
     ])
-    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: lister)
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(botsLongRunning: ["bot-long": "s-long"]))
+    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: lister, store: store)
     defer { vm.stop() }
     #expect(await vm.refreshNow().failure == nil)
 
@@ -2950,6 +3011,9 @@ private func makeLongRunningProjectionViewModel(
     #expect(vm.openBotLink(named: "bot-long"))
     #expect(vm.visibleList == .longRunning)
     #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-long"))
+    vm.setShownInBots(false, for: row)
+    #expect(vm.allSearchableEntries.filter { $0.listID == row.listID }.count == 1)
+    #expect(vm.quickSearchTab(for: row) == .longRunning)
 }
 
 @Test @MainActor func longRunningProjectionReclassificationAndRetirementFallbacks() async throws {
@@ -2963,7 +3027,9 @@ private func makeLongRunningProjectionViewModel(
         {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
         {"name": "bot-mover", "sessionId": "s-mover", "status": "active", "labels": ["long-running"]}
         """#
-    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: lister, botsJSON: botsJSON)
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(botsLongRunning: ["bot-mover": "s-mover"]))
+    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: lister, store: store, botsJSON: botsJSON)
     defer { vm.stop() }
     #expect(await vm.refreshNow().failure == nil)
     vm.setVisibleList(.bots)
@@ -2977,18 +3043,23 @@ private func makeLongRunningProjectionViewModel(
         """#
     _ = writeFleetJSON(dir, botsJSON: botsJSON)
     await vm.refreshNow()
-    #expect(vm.longRunningInBotsEntries.isEmpty)
+    #expect(vm.recentEntries.filter { $0.kind == .longRunning }.isEmpty)
     #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-mover"))
 
-    // Back to L, then L -> cron: the projected row is gone, so Bots falls back to the first
-    // visible row.
+    // With saved membership, B -> L keeps the selected name; L -> C then falls back.
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
+        {"name": "bot-mover", "sessionId": "s-mover", "status": "active", "labels": ["long-running"]}
+        """#)
+    await vm.refreshNow()
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-mover"))
     botsJSON = #"""
         {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
         {"name": "bot-mover", "sessionId": "s-mover", "status": "active", "labels": ["cron"]}
         """#
     _ = writeFleetJSON(dir, botsJSON: botsJSON)
     await vm.refreshNow()
-    #expect(vm.longRunningInBotsEntries.isEmpty)
+    #expect(vm.recentEntries.filter { $0.kind == .longRunning }.isEmpty)
     #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-alpha"))
 
     // Retire the projected bot while selected in Bots: same fallback, and a reinstate returns it.
@@ -2998,7 +3069,7 @@ private func makeLongRunningProjectionViewModel(
         """#
     _ = writeFleetJSON(dir, botsJSON: botsJSON)
     await vm.refreshNow()
-    #expect(vm.longRunningInBotsEntries.map(\.key) == ["bot-mover"])
+    #expect(vm.recentEntries.filter { $0.kind == .longRunning }.map(\.key) == ["bot-mover"])
     vm.select("bot-mover")
     botsJSON = #"""
         {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},
@@ -3006,7 +3077,7 @@ private func makeLongRunningProjectionViewModel(
         """#
     _ = writeFleetJSON(dir, botsJSON: botsJSON)
     await vm.refreshNow()
-    #expect(vm.longRunningInBotsEntries.isEmpty)
+    #expect(vm.recentEntries.filter { $0.kind == .longRunning }.isEmpty)
     #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-alpha"))
 
     botsJSON = #"""
@@ -3015,7 +3086,7 @@ private func makeLongRunningProjectionViewModel(
         """#
     _ = writeFleetJSON(dir, botsJSON: botsJSON)
     await vm.refreshNow()
-    #expect(vm.longRunningInBotsEntries.map(\.key) == ["bot-mover"])
+    #expect(vm.recentEntries.filter { $0.kind == .longRunning }.map(\.key) == ["bot-mover"])
     vm.select("bot-mover")
 
     // A rename keeps the Bots-side selection on the new name.
@@ -3025,8 +3096,111 @@ private func makeLongRunningProjectionViewModel(
         """#
     _ = writeFleetJSON(dir, botsJSON: botsJSON)
     await vm.refreshNow()
-    #expect(vm.longRunningInBotsEntries.map(\.key) == ["bot-mover-2"])
+    #expect(vm.recentEntries.filter { $0.kind == .longRunning }.map(\.key) == ["bot-mover-2"])
+    #expect(store.load().botsLongRunning == ["bot-mover-2": "s-mover"])
     #expect(vm.selectedEntry?.listID == SidebarEntryID(.longRunning, "bot-mover-2"))
+}
+
+@Test @MainActor func longRunningProjectionFollowsTheRenamedBotNotTheRecycledName() async throws {
+    let dir = makeTempDir("pf-lr-alias")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = StaticSessionLister(sessions: [])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(botsLongRunning: ["bot-old": "s-original"]))
+    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: lister, store: store, botsJSON: #"""
+        {"name":"bot-renamed","sessionId":"s-original","status":"active","labels":["long-running"],"previousNames":["bot-old"]},
+        {"name":"bot-old","sessionId":"s-reused","status":"active","labels":["long-running"]}
+        """#)
+    defer { vm.stop() }
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.recentEntries.map(\.key) == ["bot-renamed"])
+    #expect(store.load().botsLongRunning == ["bot-renamed": "s-original"])
+
+    vm.setVisibleList(.longRunning)
+    let reused = try #require(vm.visibleEntries.first { $0.key == "bot-old" })
+    let renamed = try #require(vm.visibleEntries.first { $0.key == "bot-renamed" })
+    vm.setShownInBots(true, for: reused)
+    vm.setVisibleList(.bots)
+    vm.select("bot-old")
+    #expect(vm.selectedEntry?.sessionId == "s-reused")
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.selectedEntry?.sessionId == "s-reused")
+    #expect(store.load().listState(.bots).selected == "bot-old")
+    vm.setShownInBots(false, for: renamed)
+    for status in ["retired", "active"] {
+        _ = writeFleetJSON(dir, botsJSON: #"""
+            {"name":"bot-renamed","sessionId":"s-original","status":"active","labels":["long-running"],"previousNames":["bot-old"]},
+            {"name":"bot-old","sessionId":"s-reused","status":"\#(status)","labels":["long-running"]}
+            """#)
+        #expect(await vm.refreshNow().failure == nil)
+        vm.setVisibleList(.bots)
+        #expect(vm.recentEntries.map(\.key) == (status == "active" ? ["bot-old"] : []))
+        #expect(store.load().botsLongRunning == ["bot-old": "s-reused"])
+    }
+}
+
+@Test @MainActor func changingLongRunningVisibilityDoesNotEraseAnAmbiguousAlias() async throws {
+    let dir = makeTempDir("pf-lr-ambiguous-visibility")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(botsLongRunning: ["bot-origin": "s-origin"]))
+    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: StaticSessionLister(sessions: []), store: store, botsJSON: #"""
+        {"name":"bot-origin","sessionId":"s-origin","status":"active","labels":["long-running"]},
+        {"name":"bot-other","sessionId":"s-other","status":"active","labels":["long-running"],"previousNames":["bot-origin"],"previousSessionIds":["s-origin"]}
+        """#)
+    defer { vm.stop() }
+    #expect(await vm.refreshNow().failure == nil)
+    vm.setVisibleList(.longRunning)
+    let other = try #require(vm.visibleEntries.first { $0.key == "bot-other" })
+    vm.setShownInBots(true, for: other)
+    #expect(store.load().botsLongRunning == ["bot-origin": "s-origin", "bot-other": "s-other"])
+    vm.setShownInBots(false, for: other)
+    #expect(store.load().botsLongRunning == ["bot-origin": "s-origin"])
+    #expect(await vm.refreshNow().failure == nil)
+    vm.setVisibleList(.bots)
+    #expect(vm.recentEntries.map(\.key) == ["bot-origin"])
+}
+
+@Test @MainActor func missingSavedLongRunningSelectionDoesNotFollowAnUnverifiedAliasOnLaunch() async throws {
+    let dir = makeTempDir("pf-lr-alias-launch")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(pinned: ["bot-first"], selected: "bot-old", botsLongRunning: ["bot-old": "s-old", "bot-other": "s-other"]))
+    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: StaticSessionLister(sessions: []), store: store, botsJSON: #"""
+        {"name":"bot-first","sessionId":"s-first","status":"active"},
+        {"name":"bot-other","sessionId":"s-other","status":"active","labels":["long-running"],"previousNames":["bot-old"]}
+        """#)
+    defer { vm.stop() }
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.bots, "bot-first"))
+    #expect(store.load().listState(.bots).selected == "bot-first")
+}
+
+@Test @MainActor func renamingShadowedLongRunningBotDoesNotSelectItOverTheProjectedSession() async throws {
+    let dir = makeTempDir("pf-lr-rename-shadowed")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let lister = StaticSessionLister(sessions: [
+        DaemonSessionInfo(activeSessionId: "w-session", sessionId: "s-shared", hasLiveWorker: true),
+    ])
+    let store = StateStore(url: dir.appendingPathComponent("state.json"))
+    try store.save(AppState(selected: "s-shared", botsSessions: ["s-shared"], botsLongRunning: ["s-shared": "s-bot"]))
+    let vm = makeLongRunningProjectionViewModel(dir: dir, lister: lister, store: store, botsJSON: #"""
+        {"name":"s-shared","sessionId":"s-bot","status":"active","labels":["long-running"]}
+        """#)
+    defer { vm.stop() }
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.sessions, "s-shared"))
+    _ = writeFleetJSON(dir, botsJSON: #"""
+        {"name":"bot-renamed","sessionId":"s-bot","status":"active","labels":["long-running"],"previousNames":["s-shared"]}
+        """#)
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.recentEntries.map(\.key) == ["bot-renamed"])
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.sessions, "s-shared"))
+    #expect(store.load().listState(.bots).selected == "s-shared")
+    let renamed = try #require(vm.recentEntries.first { $0.key == "bot-renamed" })
+    vm.setShownInBots(false, for: renamed)
+    #expect(await vm.refreshNow().failure == nil)
+    #expect(vm.selectedEntry?.listID == SidebarEntryID(.sessions, "s-shared"))
 }
 
 @Test @MainActor func longRunningProjectionEmptyLeavesBotsAndLUnchanged() async throws {
@@ -3042,7 +3216,7 @@ private func makeLongRunningProjectionViewModel(
     )
     defer { vm.stop() }
     #expect(await vm.refreshNow().failure == nil)
-    #expect(vm.longRunningInBotsEntries.isEmpty)
+    #expect(vm.recentEntries.filter { $0.kind == .longRunning }.isEmpty)
     #expect(vm.visibleEntries.map(\.key) == ["bot-alpha"])
     vm.setVisibleList(.longRunning)
     #expect(vm.visibleEntries.isEmpty)

@@ -422,12 +422,10 @@ private final class RecordingAttacher: SessionAttacher, @unchecked Sendable {
     await vm.refreshNow()
 
     let searchable = vm.allSearchableEntries
-    // bot-long is projected into Bots below Recent (#516): its single result sits at
-    // its Bots position (right after the native bot-alpha row), not in the L block.
     #expect(searchable.map(\.listID) == [
         SidebarEntryID(.bots, "bot-alpha"),
-        SidebarEntryID(.longRunning, "bot-long"),
         SidebarEntryID(.sessions, "s-plain"),
+        SidebarEntryID(.longRunning, "bot-long"),
         SidebarEntryID(.cron, "bot-cron"),
     ])
 }

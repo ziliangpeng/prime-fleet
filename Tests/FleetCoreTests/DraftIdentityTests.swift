@@ -100,6 +100,8 @@ struct DraftIdentityTests {
              "labels": ["long-running"]}
             """#)
         await vm.refreshNow()
+        #expect(vm.selectedEntry == nil)
+        vm.setVisibleList(.longRunning)
         #expect(vm.selectedEntry?.kind == .longRunning)
         #expect(vm.draft(for: "bot-mover") == "Composing mid-reclass")
         #expect(vm.draftIdentity(for: "bot-mover") == identity)

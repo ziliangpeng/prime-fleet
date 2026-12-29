@@ -1210,10 +1210,7 @@ private struct BotLinkSelectionFixture {
         try await link.start()
         try await normal.start()
         #expect(link.vm.botLinkRoster.names == ["bot-alpha", "bot-beta", "bot-gamma"])
-        // The Long Running bot's unread row is projected into Bots (#516): the Bots
-        // tab counts it in addition to its own unread row, while every row's own
-        // tab still counts exactly its own unread row.
-        #expect(link.vm.tabCounts(for: list).attention == (list == .bots ? 2 : 1))
+        #expect(link.vm.tabCounts(for: list).attention == 1)
 
         #expect(link.vm.openBotLink(named: name))
         #expect(normal.vm.select(key: name, in: list))
