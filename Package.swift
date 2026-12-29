@@ -11,6 +11,7 @@ let package = Package(
         .target(name: "FleetCore"),
         .executableTarget(name: "PrimeFleet", dependencies: ["FleetCore"]),
         .executableTarget(name: "fleet-daemon-probe", dependencies: ["FleetCore"]),
+        .executableTarget(name: "fleet-preflight", dependencies: ["FleetCore"]),
         .testTarget(name: "FleetCoreTests", dependencies: ["FleetCore"]),
         .testTarget(name: "PrimeFleetTests", dependencies: ["FleetCore", "PrimeFleet"]),
     ]

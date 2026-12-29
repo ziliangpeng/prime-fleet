@@ -59,7 +59,8 @@ voice-clip `index.json`, swaps the new bundle in with move-back on failure, and 
 verifies it. `--yes` skips the confirmation, `--status` reports the installed build against main,
 and `--rollback` restores the previous bundle only. The full contract — recording check, backups,
 status semantics, rollback scope — is owned by
-[Deployment](requirements/system/platform/deployment.md).
+[Deployment](requirements/system/platform/deployment.md). Before a swap, run the
+[read-only fleet preflight](requirements/system/platform/deployment.md#read-only-fleet-preflight).
 
 Rolling back is the risky direction, in two ways. A build that predates Discard in the unsent
 voice-clips bar cannot read an `index.json` that contains a `discarded` clip, and after this
