@@ -109,7 +109,8 @@ public enum FleetPreflight {
                     else if original == nil { .identity }
                     else if passesRowShape || lineageVeto(check, target, rows: scopedRows, fleet: fleet,
                                                          name: name, durable: durable) { .lineage }
-                    else if hasConflictingSelector(original, at: index, rows: list, durable: durable) { .identity }
+                    else if provenIdentityConflict(check, at: index, rows: shapeRows, fleet: fleet,
+                                                   name: name, durable: durable) { .identity }
                     else { .unproven }
                 let whyNow: Reason? = if now { nil }
                     else if let whyShape { whyShape }
@@ -165,10 +166,13 @@ public enum FleetPreflight {
         if fields["activity"] == .string("working") { fields["activity"] = .string("idle") }
         for key in workFlags where fields[key] == .bool(true) { fields[key] = .bool(false) }
         if case let .int(count) = fields["unfinishedActionCount"], count > 0 { fields["unfinishedActionCount"] = .int(0) }
-        if let actions = fields["sessionActions"], RebirthEvidence.knownQueuedActions(actions) != nil,
+        if let actions = fields["sessionActions"], var lanes = actions.objectValue,
+           RebirthEvidence.knownQueuedActions(actions) != nil,
            actions["active"] == nil || isKnownActiveTurn(actions["active"]),
            actions["rlmChildStatus"] == nil, actions["injectedPrompts"] == nil {
-            fields["sessionActions"] = idleActions
+            for key in ["queuedCount", "steering", "followUps"] { lanes[key] = idleActions[key] }
+            lanes.removeValue(forKey: "active")
+            fields["sessionActions"] = .object(lanes)
         }
         if ["failed", "queued", "recovering"].contains(fields["statusLabel"]?.stringValue ?? "") {
             fields.removeValue(forKey: "statusLabel")
@@ -252,21 +256,32 @@ public enum FleetPreflight {
             .contains { identifier(row[$0]) != nil }
     }
 
-    private static func hasConflictingSelector(_ row: JSONValue?, at index: Int?, rows: [JSONValue], durable: String) -> Bool {
-        guard let row else { return false }
-        if let id = row["id"], let live = row["activeSessionId"], id != live, !absent(id), !absent(live) { return true }
-        let live = identifier(row["activeSessionId"])
-        return rows.enumerated().contains { offset, other in
-            guard offset != index else { return false }
-            let collides = selectors.contains { key in
-                guard let value = other[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
-                return value == durable || value == live
+    private static func provenIdentityConflict(_ check: Check, at index: Int?, rows: [JSONValue],
+                                               fleet: [JSONValue], name: String, durable: String) -> Bool {
+        guard let index else { return false }
+        let target = rows[index]
+        let live = identifier(target["activeSessionId"])
+        let routes = Set([live, durable].compactMap { $0 })
+        let axes = check == .resume ? selectors : ["sessionId", "activeSessionId"]
+        let retry = rows.enumerated().compactMap { offset, row -> JSONValue? in
+            guard offset != index else { return row }
+            let collision = axes.contains { key in
+                let selector = check == .retire ? identifier(row[key])
+                    : row[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return selector.map(routes.contains) == true
             }
-            guard collides else { return false }
-            // One saved alias with its own selector may coexist with a live target.
-            return other["workerState"] != nil || other["sessionId"] != .string(durable)
-                || (live != nil && (other["activeSessionId"] == .string(live) || other["id"] == .string(live)))
+            return collision ? nil : row
         }
+        if retry.count != rows.count, accepts(check, target, rows: retry, fleet: fleet, name: name, durable: durable) {
+            return true
+        }
+        // Only Continue checks the target's secondary id against the live route.
+        guard check == .resume, let live, let id = identifier(target["id"]), id != live,
+              var fields = target.objectValue else { return false }
+        fields["id"] = .string(live)
+        var corrected = rows
+        corrected[index] = .object(fields)
+        return accepts(check, corrected[index], rows: corrected, fleet: fleet, name: name, durable: durable)
     }
 
     private static func absent(_ value: JSONValue?) -> Bool { value == nil || value == .null }

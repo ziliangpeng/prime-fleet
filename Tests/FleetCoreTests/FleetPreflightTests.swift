@@ -97,6 +97,15 @@ import Testing
         #expect(unresolved.output.contains("Rebirth row shape (diagnostic only): 0"))
     }
 
+    @Test func idOnlyCollisionDoesNotExplainMalformedWorker() {
+        let id = "fake-a"
+        let target = live(id, ["workerState": .bool(false)])
+        let other = live("fake-b", ["id": target["activeSessionId"]])
+        let report = evaluate([bot(id)], [target, other], expected: 0)
+        #expect(report.exitCode == 3)
+        #expect(!report.output.contains("missing or ambiguous target identity"))
+    }
+
     @Test func recoveringPlaceholdersAreNotSavedOrDefinitivelyMissing() {
         let id = "fake-recovery"
         let placeholder = JSONValue.object(["id": .string(id), "sessionId": .string(""), "lifecycle": .string("recovering")])
