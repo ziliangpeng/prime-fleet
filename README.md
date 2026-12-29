@@ -41,6 +41,13 @@ only use it with a known fixture directory.
 `scripts/test.sh` adds the framework paths that Swift Testing needs when only Command Line Tools
 are installed.
 
+Hosted CI runs `hygiene` on Ubuntu and `build-test` on `macos-15`. If GitHub cancels
+`build-test` because no hosted runner was acquired, the **CI capacity retry** workflow
+reruns the failed jobs, up to four times, and leaves real test failures alone. To send
+`build-test` to a self-hosted Mac instead, install a runner with the Swift toolchain and
+set the repository variable `PRIME_FLEET_MACOS_RUNNER` to that runner's label. Fork pull
+requests still use GitHub-hosted `macos-15`.
+
 `scripts/make-icon.sh` regenerates `Resources/AppIcon.icns` from `Resources/AppIcon.svg` (needs
 only `swift` and `iconutil` from the Command Line Tools). The icns is committed, so a normal build
 does not need to re-render the icon.

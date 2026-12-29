@@ -20,12 +20,20 @@ jobs:
         run: python3 scripts/test_test_rig.py
       - name: CI waiter tests
         run: python3 scripts/test_ci_waiter.py
+      - name: CI capacity retry tests
+        run: python3 scripts/test_retry_capacity_ci.py
       - name: Commit identity
         run: |
           bad=$(git log --format='%ae' | sort -u | grep -v '^ziliangdotme@gmail.com$' | grep -v 'noreply.github.com$' || true)
           if [ -n "$bad" ]; then echo "unexpected author emails: $bad"; exit 1; fi
   build-test:
-    runs-on: macos-15
+    # Keep the standard Apple Silicon image. GitHub's current macOS arm64
+    # capacity shortage also affects macos-latest and macos-26; macos-14 is
+    # retired. Fork pull requests always stay on the hosted image so untrusted
+    # code never runs on a self-hosted Mac. Set repository variable
+    # PRIME_FLEET_MACOS_RUNNER to a self-hosted label to opt in for pushes and
+    # same-repository pull requests.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-15' || (vars.PRIME_FLEET_MACOS_RUNNER || 'macos-15') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

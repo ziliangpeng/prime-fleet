@@ -1270,6 +1270,20 @@ func conversationMetricExportsOnItsOwn(_ name: String) async throws {
     #expect(constructions == 1)
 }
 
+private func waitUntilMetricsRequest(
+    _ receiver: LoopbackHTTPTestServer,
+    timeout: TimeInterval = OTLPMetricsExporter.defaultExportTimeout
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if !receiver.requests.isEmpty {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+    }
+    return !receiver.requests.isEmpty
+}
+
 @Test @MainActor func productionOTLPUsesOnlyExistingDaemonRequestsAndDemoStaysSilent() async throws {
     let receiver = try LoopbackHTTPTestServer()
     defer { receiver.stop() }
@@ -1290,7 +1304,9 @@ func conversationMetricExportsOnItsOwn(_ name: String) async throws {
             userDefaults: defaults
         )
         #expect(await vm.refreshNow().failure == nil)
-        vm.stopBlocking()
+        // This test checks that quit exports once over real HTTP. The production
+        // 0.25 s quit bound stays in `restartAndMonotonicTimestampSemanticsAndBoundedQuitFlush`.
+        vm.stopBlocking(metricsFlushTimeout: OTLPMetricsExporter.defaultExportTimeout)
         // Generated envelope IDs differ; compare every command payload and protocol field in order.
         return server.commands().map { envelope in
             .object(["command": envelope["command"] ?? .null, "protocol": envelope["protocol"] ?? .null])
@@ -1304,6 +1320,7 @@ func conversationMetricExportsOnItsOwn(_ name: String) async throws {
 
     defaults.set("http://localhost:\(receiver.port)/v1/metrics", forKey: DaemonRPCMetrics.endpointDefaultsKey)
     #expect(try await refreshAndFlush() == off)
+    #expect(await waitUntilMetricsRequest(receiver))
     let body = try #require(receiver.requests.first?.body)
     try checkOTLP(body, gauge: true, histograms: ["rpc.client.call.duration", "primefleet.daemon.client.phase.duration"],
                   conversation: ["primefleet.selection.phase.duration"])
