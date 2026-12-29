@@ -51,8 +51,9 @@ A command travels as an envelope:
     sessions. Rows carry `activeSessionId`, `sessionId`, `sessionName`,
     `activity` (`idle`/...), `lifecycle` (`live`/`draft`/`archived`),
     `attachedClients`, `sessionFile`, `rlmDepth` (0 for root sessions, 1+ for
-    subagents), `firstMessage`, `lastActivityAt`, and `modified` (offline rows
-    have no `lastActivityAt` but always a `modified`). A `workerState` value is
+    subagents), optional `parentSessionPath` (string), `firstMessage`,
+    `lastActivityAt`, and `modified` (saved rows have no `lastActivityAt` but
+    always have a `modified` value). A `workerState` value is
     present only while a live worker serves the session, so a client treats it
     as the online signal when listing with `all`. Rows also carry runtime
     status fields (all optional — decode them as optional so older daemons
@@ -60,7 +61,9 @@ A command travels as an envelope:
     (`off`/`low`/`medium`/`high`), `isStreaming`, `isRunningTools`,
     `isBashRunning`, `isCompacting`, `isQuotaParked`, `hasRunningSubagents`,
     `hasRegisteredCronJob`, `sessionActions` (`queuedCount` plus `steering` /
-    `followUps` arrays), and `usage` (`inputTokens`, `outputTokens`, `cost`).
+    `followUps` arrays), and `usage` (`inputTokens`, `outputTokens`, `cost`). See
+    [roster requirements](../requirements/system/roster.md) for how the app
+    distinguishes created-root lineage from subagent parent links.
   - `create` with `sessionPath` — opens a saved (offline) session through the
     daemon; this is exactly how the terminal UI resumes a saved session. The
     response's `data.activeSessionId` is the live id to attach to.
