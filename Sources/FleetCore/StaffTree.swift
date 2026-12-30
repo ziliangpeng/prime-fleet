@@ -7,13 +7,15 @@ import Foundation
 public struct StaffMember: Equatable, Sendable {
     public let name: String
     public let title: String?
+    public let badge: String?
     /// The manager's name; `nil` reports to the owner.
     public let reportsTo: String?
 
-    public init(name: String, title: String? = nil, reportsTo: String? = nil) {
+    public init(name: String, title: String? = nil, reportsTo: String? = nil, badge: String? = nil) {
         self.name = name
         self.title = title
         self.reportsTo = reportsTo
+        self.badge = badge
     }
 }
 
@@ -80,7 +82,8 @@ public struct StaffFile: Sendable {
             return StaffMember(
                 name: name,
                 title: member["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 },
-                reportsTo: member["reportsTo"]?.stringValue
+                reportsTo: member["reportsTo"]?.stringValue,
+                badge: member["badge"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
             )
         })
     }
@@ -92,6 +95,7 @@ public struct StaffTreeRow: Equatable, Sendable {
     /// 0 for the top level.
     public let depth: Int
     public let title: String?
+    public let badge: String?
     /// The manager this row is drawn under; `nil` at the top level.
     public let managerName: String?
     public let directReportCount: Int
@@ -126,7 +130,7 @@ func staffTreeRows(_ roster: StaffRoster, entriesByKey: [String: SidebarEntry]) 
         guard let entry = entriesByKey[member.name] else { return }
         let children = reports[member.name] ?? []
         rows.append(StaffTreeRow(
-            entry: entry, depth: depth, title: member.title,
+            entry: entry, depth: depth, title: member.title, badge: member.badge,
             managerName: managers[member.name], directReportCount: children.count
         ))
         for child in children { append(child, depth: depth + 1) }

@@ -37,6 +37,7 @@ Staff section.
 | `staff[].name` | string, required, unique | Exact, case-sensitive `name` of a bot in `fleet.json`. |
 | `staff[].reportsTo` | string or `null`, required | The manager's `name`; `null` is the top level. |
 | `staff[].title` | string, optional | Job title. |
+| `staff[].badge` | string, optional | Text for the [staff row badge](../ui/sidebar/rows.md#2-model). Missing, empty, and non-string values are ignored. |
 
 Unknown fields are ignored. An entry without a usable name is skipped, the first of two entries with
 the same name wins, and a missing or non-string `reportsTo` counts as `null`.
