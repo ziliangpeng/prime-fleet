@@ -176,14 +176,36 @@ private struct NoopAttacher: SessionAttacher {
         #expect(report.frame.minX - manager.frame.minX == QuietSidebarRow.indent(depth: 1))
     }
 
+    @Test func staffBadgePrefixesTheNameAndFollowsRosterRefresh() async throws {
+        let dir = makeTempDir("pf-staff-badge")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vm = try await makeViewModel(fixedBotNames: [], staffJSON: #"""
+            {"name": "bot-alpha", "badge": "[A]"}, {"name": "bot-beta"}
+        """#, dir: dir)
+        defer { vm.stop() }
+
+        let before = try renderedStaticTexts(of: vm)
+        _ = try uniqueText("[A] bot-alpha", in: before)
+        _ = try uniqueText("bot-beta", in: before)
+
+        try Data(#"""
+            {"version": 1, "staff": [{"name": "bot-alpha", "badge": ""}, {"name": "bot-beta", "badge": 12}]}
+        """#.utf8).write(to: dir.appendingPathComponent("fleet/staff.json"))
+        #expect(await vm.refreshNow().failure == nil)
+
+        let after = try renderedStaticTexts(of: vm)
+        _ = try uniqueText("bot-alpha", in: after)
+        _ = try uniqueText("bot-beta", in: after)
+    }
+
     // MARK: - Fixtures
 
     /// A Bots-tab view model with two fixed bots, one pinned bot, one session
     /// opted into Bots, and one ordinary session row.
     private func makeViewModel(
-        fixedBotNames: [String], staffJSON: String? = nil, includeLongRunning: Bool = false
+        fixedBotNames: [String], staffJSON: String? = nil, includeLongRunning: Bool = false,
+        dir: URL = makeTempDir("pf-staff-section")
     ) async throws -> FleetViewModel {
-        let dir = makeTempDir("pf-staff-section")
         let longRunningJSON = includeLongRunning ? #", {"name":"bot-long","sessionId":"s-long","status":"active","labels":["long-running"]}"# : ""
         let fleetFile = writeFleetJSON(dir, botsJSON: #"""
             {"name": "bot-alpha", "sessionId": "s-alpha", "status": "active"},

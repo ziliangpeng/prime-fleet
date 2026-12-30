@@ -258,7 +258,8 @@ struct QuietInstrumentSidebarView: View {
                 }
             },
             staffDepth: staff?.depth ?? 0,
-            staffDetails: staff?.details ?? []
+            staffDetails: staff?.details ?? [],
+            staffBadge: staff?.badge
         )
         .modifier(QuietInstrumentPinnedDragModifier(
             entryID: entry.listID,
@@ -746,12 +747,13 @@ struct QuietSidebarRow: View {
     let onRetireOrArchive: () -> Void
     var staffDepth = 0
     var staffDetails: [String] = []
+    var staffBadge: String? = nil
 
     private static let dotWidth: CGFloat = 7
     private static let itemSpacing: CGFloat = 8
     private static let maxIndentDepth = 3
 
-    /// One level puts a report's dot under the first letter of its manager's name.
+    /// One level puts a report's dot under the start of its manager's name label.
     static func indent(depth: Int) -> CGFloat {
         CGFloat(min(depth, maxIndentDepth)) * (dotWidth + itemSpacing)
     }
@@ -774,7 +776,7 @@ struct QuietSidebarRow: View {
         HStack(spacing: Self.itemSpacing) {
             statusDot
 
-            Text(entry.displayName)
+            Text(staffBadge.map { "\($0) \(entry.displayName)" } ?? entry.displayName)
                 .font(.system(size: 12.5))
                 .italic(entry.isDisplayNameDerived)
                 .fontWeight(isUnread ? .semibold : .regular)
