@@ -30,6 +30,12 @@ enum TestSocketError: Error, Equatable { case posix(Int32), failed, timeout }
 // Same stall guard as the view-model tests; this is not the production HTTP deadline.
 private let controlTestStallSeconds = 55
 
+private func onSocketIOQueue<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { resume in
+        DispatchQueue.global(qos: .userInitiated).async { resume.resume(with: Result(catching: operation)) }
+    }
+}
+
 struct ControlTestClient: Sendable {
     let fd: Int32
 
@@ -95,30 +101,33 @@ struct ControlTestClient: Sendable {
 
     func close() { Darwin.close(fd) }
 
-    static func connect(_ path: String) async throws -> Self {
-        try await onIOQueue { try Self(path) }
+    static func connect(_ path: String, sending text: String? = nil) async throws -> Self {
+        try await onSocketIOQueue {
+            let client = try Self(path)
+            do {
+                if let text { try client.sendBlocking(text) }
+                return client
+            } catch {
+                client.close()
+                throw error
+            }
+        }
     }
 
     func send(_ text: String) async throws {
-        try await Self.onIOQueue { try sendBlocking(text) }
+        try await onSocketIOQueue { try sendBlocking(text) }
     }
 
     func response() async throws -> String {
-        try await Self.onIOQueue { try responseBlocking() }
+        try await onSocketIOQueue { try responseBlocking() }
     }
 
     static func request(_ path: String, _ text: String = get) async throws -> String {
-        try await onIOQueue {
+        try await onSocketIOQueue {
             let client = try Self(path)
             defer { client.close() }
             try client.sendBlocking(text)
             return try client.responseBlocking()
-        }
-    }
-
-    private static func onIOQueue<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { resume in
-            DispatchQueue.global(qos: .userInitiated).async { resume.resume(with: Result(catching: operation)) }
         }
     }
 
@@ -268,9 +277,8 @@ struct ControlServerTests {
         let counted = CountingControlServer(path: dir.path, timeout: .milliseconds(700))
         try await counted.server.start()
         defer { counted.server.stop() }
-        let partial = try await ControlTestClient.connect(dir.path)
+        let partial = try await ControlTestClient.connect(dir.path, sending: "GET /v1/status HTTP/1.1\r\nHost: local")
         defer { partial.close() }
-        try await partial.send("GET /v1/status HTTP/1.1\r\nHost: local")
         #expect(try await ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
         #expect(try await partial.response().hasPrefix("HTTP/1.1 408 "))
         #expect(counted.received == [.status])
@@ -352,19 +360,24 @@ struct ControlServerTests {
         defer { later.server.stop() }
         #expect(await !canStart(later.server))
         #expect(identity(dir.path) == original.identity)
-        for _ in pending {
-            let draining = try #require(try accepted(original.fd))
-            close(draining)
+        let listenerFD = original.fd
+        let pendingCount = pending.count
+        try await onSocketIOQueue {
+            for _ in 0..<pendingCount {
+                let draining = try #require(try Self.accepted(listenerFD))
+                close(draining)
+            }
         }
-        let fresh = try await ControlTestClient.connect(dir.path)
+        let fresh = try await ControlTestClient.connect(dir.path, sending: ControlTestClient.get)
         defer { fresh.close() }
-        try await fresh.send(ControlTestClient.get)
-        let peer = try #require(try accepted(original.fd))
-        defer { close(peer) }
-        #expect(ControlSocketServer.configure(peer))
-        #expect(try ControlHTTP.read(peer, timeout: .seconds(1)) == .status)
-        ControlHTTP.sendResponse(peer, body: Data("{}".utf8))
-        shutdown(peer, SHUT_RDWR)
+        try await onSocketIOQueue {
+            let peer = try #require(try Self.accepted(listenerFD))
+            defer { close(peer) }
+            try #require(ControlSocketServer.configure(peer))
+            #expect(try ControlHTTP.read(peer, timeout: .seconds(1)) == .status)
+            ControlHTTP.sendResponse(peer, body: Data("{}".utf8))
+            shutdown(peer, SHUT_RDWR)
+        }
         #expect(try await fresh.response().hasPrefix("HTTP/1.1 200 "))
         #expect(later.received.isEmpty)
     }
@@ -600,7 +613,7 @@ struct ControlServerTests {
         statPath(path).map(ControlSocketLease.Identity.init)
     }
 
-    private func accepted(_ fd: Int32) throws -> Int32? {
+    private static func accepted(_ fd: Int32) throws -> Int32? {
         guard try ControlHTTP.ready(fd, events: Int16(POLLIN), by: .now.advanced(by: .seconds(controlTestStallSeconds))) else { return nil }
         let peer = accept(fd, nil, nil)
         return peer >= 0 ? peer : nil
