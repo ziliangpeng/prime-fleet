@@ -38,11 +38,15 @@ def control_path(env=None):
 
 
 class ControlConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=7)
+        self.path = path
+
     def connect(self):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.settimeout(self.timeout)
-            sock.connect(control_path())
+            sock.connect(self.path)
         except BaseException:
             sock.close()
             raise
@@ -62,16 +66,24 @@ def main(argv=None):
     query = {key: value for key, value in vars(args).items() if key != "command" and value is not None}
     if query:
         target += "?" + urlencode(query)
-    connection = ControlConnection("localhost", timeout=7)
+    try:
+        path = control_path()
+    except (OSError, ValueError):
+        print("fleetctl: invalid control socket path", file=sys.stderr)
+        return 1
+    connection = ControlConnection(path)
     try:
         connection.request("GET", target, headers={"Connection": "close"})
         with connection.getresponse() as response:
             if response.status != 200:
-                print("fleetctl: HTTP {} {}".format(response.status, response.reason), file=sys.stderr)
+                print("fleetctl: unexpected HTTP status {}".format(response.status), file=sys.stderr)
                 return 1
             print(json.dumps(json.load(response), ensure_ascii=False))
-    except (OSError, http.client.HTTPException, ValueError) as error:
-        print("fleetctl: {}".format(error), file=sys.stderr)
+    except (http.client.HTTPException, ValueError, RecursionError):
+        print("fleetctl: malformed response from control socket", file=sys.stderr)
+        return 1
+    except OSError:
+        print("fleetctl: could not read from control socket", file=sys.stderr)
         return 1
     finally:
         connection.close()

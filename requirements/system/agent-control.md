@@ -60,7 +60,8 @@ items use static summaries; daemon and UI diagnostic text is not returned.
 
 Success is 200. Bad HTTP or invalid query is 400, missing route 404, unsupported method 405,
 read deadline 408, and oversized framing or body declaration 413. The CLI prints JSON on success
-and reports errors on stderr with a nonzero exit status.
+and reports errors on stderr with a nonzero exit status. Error messages do not echo response
+text; for an unexpected HTTP status they include only the numeric code.
 
 ## 5. Edge cases and invariants
 

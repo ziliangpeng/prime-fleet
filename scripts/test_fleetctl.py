@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Test fleetctl path resolution without connecting to any local endpoint."""
+"""Test fleetctl path resolution and errors with no connection to a real app."""
 import os
 from pathlib import Path
 import pwd
 import runpy
+import socket
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
-control_path = runpy.run_path(str(Path(__file__).with_name("fleetctl")))["control_path"]
+FLEETCTL = Path(__file__).with_name("fleetctl")
+control_path = runpy.run_path(str(FLEETCTL))["control_path"]
 
 
 class FleetctlPathTests(unittest.TestCase):
@@ -48,6 +53,45 @@ class FleetctlPathTests(unittest.TestCase):
         self.assertEqual(control_path({"PRIME_FLEET_CONTROL_SOCKET": accepted}), accepted)
         with self.assertRaises(ValueError):
             control_path({"PRIME_FLEET_CONTROL_SOCKET": accepted + "x"})
+
+
+class FleetctlResponseTests(unittest.TestCase):
+    def test_response_errors_do_not_echo_peer_text(self):
+        canary = b"UNTRUSTED_CONTROL_ERROR_CANARY"
+        for reply in (
+            b"HTTP/1.1 500 " + canary + b"\r\nContent-Length: 0\r\n\r\n",
+            canary + b"\r\n",
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + b"\xff" + canary,
+        ):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory(prefix="pf-cli.", dir="/tmp") as tmp:
+                path = str(Path(tmp) / "control.sock")
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                    server.settimeout(5)
+                    server.bind(path)
+                    server.listen(1)
+                    with subprocess.Popen(
+                        [sys.executable, str(FLEETCTL), "status"],
+                        env={"PRIME_FLEET_CONTROL_SOCKET": path},
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    ) as client:
+                        try:
+                            peer, _ = server.accept()
+                            with peer:
+                                peer.settimeout(5)
+                                request = b""
+                                while b"\r\n\r\n" not in request:
+                                    chunk = peer.recv(4096)
+                                    self.assertTrue(chunk, "CLI disconnected before sending its request")
+                                    request += chunk
+                                peer.sendall(reply)
+                            out, err = client.communicate(timeout=5)
+                        finally:
+                            if client.poll() is None:
+                                client.kill()
+                    self.assertEqual(client.returncode, 1)
+                    self.assertEqual(out, b"")
+                    self.assertTrue(err.startswith(b"fleetctl: "))
+                    self.assertNotIn(canary, err)
 
 
 if __name__ == "__main__":
