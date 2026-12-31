@@ -14,7 +14,8 @@ class FleetctlPathTests(unittest.TestCase):
     def test_default_ignores_home_and_root_overrides(self):
         home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
         expected = home / "Library" / "Application Support" / "PrimeFleet" / "control.sock"
-        with patch.dict(os.environ, {"HOME": "/wrong-home"}, clear=True):
+        homes = {"HOME": "/wrong-home", "CFFIXED_USER_HOME": "/wrong-cf-home"}
+        with patch.dict(os.environ, homes, clear=True):
             self.assertNotEqual(Path.home(), home)
             self.assertEqual(control_path(), str(expected))
             os.environ["PRIME_FLEET_ROOT"] = "/some/fixture"

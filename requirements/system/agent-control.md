@@ -34,8 +34,8 @@ The client and server use HTTP/1.1 and JSON over a Unix domain socket, not TCP. 
 as `fleetctl status`, `fleetctl rows [--tab TAB]`, or `fleetctl conversation [--last N]`.
 The CLI resolves the same override, then `control.sock` beside `PRIME_FLEET_STATE`, then the
 real app's default socket path. That default uses the effective user's macOS home directory,
-not `$HOME`. For demo use set either path override explicitly; the CLI does not use
-`PRIME_FLEET_ROOT` to infer an instance. Both programs validate the raw, nonempty control
+not `$HOME` or `CFFIXED_USER_HOME`. For demo use set either path override explicitly; the CLI
+does not use `PRIME_FLEET_ROOT` to infer an instance. Both programs validate the raw, nonempty control
 or state override as an absolute path, with no NUL, empty, `.` or `..` components. There is no
 tilde expansion, percent decoding, or path normalization. The socket path must fit in 103 UTF-8 bytes.
 
@@ -72,7 +72,9 @@ and reports errors on stderr with a nonzero exit status.
   The app binds in a private staging directory under `/private/tmp` and publishes only the
   newly bound socket into the verified destination without overwriting another file. The
   destination must be on the same volume as `/private/tmp`; a cross-volume override fails
-  without starting the endpoint.
+  without starting the endpoint. If the app cannot verify the staged socket's identity after
+  binding (for example, because of a filesystem I/O error), it leaves that private entry alone
+  rather than deleting an unverified file.
 - The socket mode is `0600`. Admit only a peer with the app's effective UID. Limit to eight
   active connections, one request per connection, 16 KiB headers, at most 64 KiB declared body,
   and a 5-second total read deadline. Inputs require CRLF-framed HTTP/1.1 origin-form with a

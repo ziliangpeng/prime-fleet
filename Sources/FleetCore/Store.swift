@@ -39,13 +39,20 @@ public struct StateStore: Sendable {
     }
 
     public static func defaultURL() -> URL {
-        let env = ProcessInfo.processInfo.environment
-        if let override = env["PRIME_FLEET_STATE"], !override.isEmpty {
+        defaultURL(environment: ProcessInfo.processInfo.environment)
+    }
+
+    static func defaultURL(environment: [String: String]) -> URL {
+        if let override = environment["PRIME_FLEET_STATE"], !override.isEmpty {
             return URL(fileURLWithPath: override)
         }
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("PrimeFleet", isDirectory: true)
-            .appendingPathComponent("state.json")
+        // Match fleetctl without using HOME or Foundation's CFFIXED_USER_HOME override.
+        guard let account = getpwuid(geteuid()), let directory = account.pointee.pw_dir,
+              let home = String(validatingCString: directory), home.hasPrefix("/") else {
+            preconditionFailure("No home directory for the effective user")
+        }
+        return URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent("Library/Application Support/PrimeFleet/state.json")
     }
 
     public func load() -> AppState {

@@ -94,7 +94,7 @@ None.
 | Fleet roster | `<agent dir>/fleet/fleet.json` | Follows agent dir |
 | Session transcript | `<agent dir>/sessions/<sessionId>.jsonl` | Follows agent dir |
 | `prime-agent` CLI | Process `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` (a GUI launch inherits a minimal `PATH`) | `$PRIME_FLEET_CLI` (tests use a fake script) |
-| App state | `~/Library/Application Support/PrimeFleet/state.json` (via system API) | `$PRIME_FLEET_STATE` |
+| App state | `~/Library/Application Support/PrimeFleet/state.json` under the effective user's macOS account home | `$PRIME_FLEET_STATE` |
 
 ## 5. Edge cases and invariants
 
