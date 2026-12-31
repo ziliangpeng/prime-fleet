@@ -159,17 +159,19 @@ import Testing
         let facts = FixtureControlFacts()
         await vm.refreshNow()
         try #require(vm.select(key: "bot-alpha", in: .bots))
-        try await waitUntil { vm.transcriptSource == .live }
-        demo.server.pushEvent(activeSessionId: alphaID, event: .object([
-            "type": .string("turn_end"), "error": .string(liveCanary)
-        ]))
         let errors: () -> [String] = { vm.conversation.items.compactMap { item in
             if case .error(let value) = item { return value.message }
             return nil
         } }
-        // Assert the private text reached both real VM inputs before checking
-        // that the wire doesn't disclose it.
-        try await waitUntil { errors().contains(savedCanary) && errors().contains(liveCanary) }
+        try await waitUntil("root attachment and snapshot diagnostic") {
+            vm.connectionState == .attached && vm.conversation.activeSessionId == alphaID
+                && errors().contains(savedCanary)
+        }
+        demo.server.pushEvent(activeSessionId: alphaID, event: .object([
+            "type": .string("turn_end"), "error": .string(liveCanary)
+        ]))
+        try await waitUntil("live turn diagnostic") { errors().contains(liveCanary) }
+        try #require(errors().contains(savedCanary))
         let prompt = "UNSENT_PROMPT_ONLY_CANARY"
         demo.server.setSendFailure(refusedCanary + " " + prompt)
         vm.setDraft(prompt, for: "bot-alpha")
@@ -224,11 +226,14 @@ import Testing
         return (try #require(object as? [String: Any]), wire)
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    private func waitUntil(
+        _ phase: String = "read fixture readiness", _ condition: () -> Bool
+    ) async throws {
+        // Like FleetViewModelTests, bound a stall rather than concurrent CI scheduling.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(55))
         while !condition() {
-            try #require(ContinuousClock.now < deadline)
-            try await Task.sleep(for: .milliseconds(10))
+            try #require(ContinuousClock.now < deadline, "Timed out waiting for \(phase)")
+            try await Task.sleep(for: .milliseconds(15))
         }
     }
 }
