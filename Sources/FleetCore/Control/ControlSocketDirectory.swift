@@ -7,7 +7,7 @@ struct ControlSocketDirectory: Sendable {
     let fd: Int32
     let name: String
 
-    init(path: String) throws {
+    init(path: String, createMissing: Bool = true, allowStickyParent: Bool = false) throws {
         guard var parts = ControlSocketConfiguration.components(path), let name = parts.popLast()
         else { throw ControlSocketError.invalidPath }
         var current = open("/", Self.flags)
@@ -30,7 +30,7 @@ struct ControlSocketDirectory: Sendable {
             }
             for (index, part) in parts.enumerated() {
                 var next = openat(current, part, Self.flags)
-                if next < 0 && errno == ENOENT {
+                if next < 0 && errno == ENOENT && createMissing {
                     // Do not create in a shared writable ancestor. Its next
                     // component must already belong to a trusted UID.
                     guard value.st_mode & 0o022 == 0 else { throw ControlSocketError.unsafeDirectory }
@@ -42,7 +42,7 @@ struct ControlSocketDirectory: Sendable {
                 guard next >= 0 else { throw ControlSocketError.posix("open socket directory", errno) }
                 close(current)
                 current = next
-                value = try Self.verified(current, allowSticky: index < parts.count - 1)
+                value = try Self.verified(current, allowSticky: index < parts.count - 1 || allowStickyParent)
             }
         } catch {
             close(current)
@@ -52,9 +52,9 @@ struct ControlSocketDirectory: Sendable {
         self.name = name
     }
 
-    private static let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    static let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
 
-    private static func verified(_ fd: Int32, allowSticky: Bool) throws -> Darwin.stat {
+    static func verified(_ fd: Int32, allowSticky: Bool) throws -> Darwin.stat {
         var value = Darwin.stat()
         guard fstat(fd, &value) == 0, value.st_uid == 0 || value.st_uid == geteuid(),
               value.st_mode & 0o022 == 0 || (allowSticky && value.st_mode & S_ISVTX != 0),
@@ -76,6 +76,20 @@ struct ControlSocketDirectory: Sendable {
     }
 
     var socket: Darwin.stat? { Self.stat(fd, name) }
+
+    func matches(path: String) -> Bool {
+        guard let current = try? Self(path: path, createMissing: false) else { return false }
+        defer { close(current.fd) }
+        var pinned = Darwin.stat()
+        var visible = Darwin.stat()
+        return fstat(fd, &pinned) == 0 && fstat(current.fd, &visible) == 0
+            && ControlSocketLease.Identity(pinned) == ControlSocketLease.Identity(visible)
+    }
+
+    func removeSocket(matching identity: ControlSocketLease.Identity) -> Bool {
+        guard socket.map(ControlSocketLease.Identity.init) == identity else { return false }
+        return unlinkat(fd, name, 0) == 0
+    }
 
     static func stat(_ fd: Int32, _ name: String) -> Darwin.stat? {
         var value = Darwin.stat()

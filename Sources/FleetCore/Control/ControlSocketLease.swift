@@ -83,8 +83,7 @@ struct ControlSocketLease: Sendable {
         }
     }
 
-    func removeSocket(matching socket: Identity) -> Bool {
-        guard isCurrent, directory.socket.map(Identity.init) == socket else { return false }
-        return unlinkat(directory.fd, directory.name, 0) == 0
+    func removeStaleSocket(matching socket: Identity) -> Bool {
+        isCurrent && directory.removeSocket(matching: socket)
     }
 }

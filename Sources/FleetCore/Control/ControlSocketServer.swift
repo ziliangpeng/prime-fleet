@@ -34,8 +34,8 @@ public enum ControlSocketConfiguration {
     }
 }
 
-enum ControlSocketError: Error, CustomStringConvertible {
-    case invalidPath, unsafeDirectory, pathInUse, stopped
+enum ControlSocketError: Error, Equatable, CustomStringConvertible {
+    case invalidPath, unsafeDirectory, pathInUse, crossVolume, stopped
     case posix(String, Int32)
 
     var description: String {
@@ -43,6 +43,7 @@ enum ControlSocketError: Error, CustomStringConvertible {
         case .invalidPath: "Invalid or overlong control socket path"
         case .unsafeDirectory: "Unsafe control socket directory"
         case .pathInUse: "Control socket path ownership could not be established"
+        case .crossVolume: "Control socket must be on the same volume as /private/tmp"
         case .stopped: "Control server already stopped"
         case let .posix(step, code): "Control socket \(step) failed (errno \(code))"
         }
@@ -54,7 +55,7 @@ public final class ControlSocketServer: @unchecked Sendable {
     private struct Listener {
         let source: any DispatchSourceRead
         let identity: ControlSocketLease.Identity
-        let lease: ControlSocketLease
+        let directory: ControlSocketDirectory
     }
 
     private let queue = DispatchQueue(label: "prime-fleet-control")
@@ -62,6 +63,7 @@ public final class ControlSocketServer: @unchecked Sendable {
     private let path: String
     private let readTimeout: Duration
     private let snapshot: @MainActor @Sendable (ControlRoute) -> ControlSnapshot
+    private let willBind: @Sendable (String) throws -> Void
     private let didParse: @Sendable () -> Void
     private let didEnqueue: @Sendable () -> Void
     private let didFinish: @Sendable () -> Void
@@ -74,12 +76,14 @@ public final class ControlSocketServer: @unchecked Sendable {
         self.init(path: path, readTimeout: .seconds(5), snapshot: reads.snapshot)
     }
 
-    init(path: String, readTimeout: Duration, didParse: @escaping @Sendable () -> Void = {},
+    init(path: String, readTimeout: Duration, willBind: @escaping @Sendable (String) throws -> Void = { _ in },
+         didParse: @escaping @Sendable () -> Void = {},
          didEnqueue: @escaping @Sendable () -> Void = {},
          didFinish: @escaping @Sendable () -> Void = {}, snapshot: @escaping @MainActor @Sendable (ControlRoute) -> ControlSnapshot) {
         self.path = path
         self.readTimeout = readTimeout
         self.snapshot = snapshot
+        self.willBind = willBind
         self.didParse = didParse
         self.didEnqueue = didEnqueue
         self.didFinish = didFinish
@@ -113,7 +117,7 @@ public final class ControlSocketServer: @unchecked Sendable {
 
     private func stopListening() {
         if let listener {
-            _ = listener.lease.removeSocket(matching: listener.identity)
+            _ = listener.directory.removeSocket(matching: listener.identity)
             listener.source.cancel() // Cancel handler alone closes fd and lease.
             self.listener = nil
         }
@@ -123,46 +127,52 @@ public final class ControlSocketServer: @unchecked Sendable {
     private func startListening() throws {
         guard !isStopped else { throw ControlSocketError.stopped }
         guard listener == nil else { return }
-        var address = try Self.address(path)
+        guard ControlSocketConfiguration.validSocketPath(path) else { throw ControlSocketError.invalidPath }
         let directory = try ControlSocketDirectory(path: path)
         var lease: ControlSocketLease?
         var fd: Int32 = -1
-        var bound: ControlSocketLease.Identity?
+        var published: ControlSocketLease.Identity?
         do {
             let held = try ControlSocketLease(directory: directory)
             lease = held
+            let stage = try ControlSocketStage()
+            defer { stage.closeDirectory() }
             if let existing = directory.socket {
                 let identity = ControlSocketLease.Identity(existing)
-                guard existing.st_mode & S_IFMT == S_IFSOCK, existing.st_uid == geteuid(),
-                      held.proves(identity), Self.probeRefused(&address),
-                      held.removeSocket(matching: identity) else { throw ControlSocketError.pathInUse }
+                guard existing.st_mode & S_IFMT == S_IFSOCK, existing.st_uid == geteuid(), held.proves(identity),
+                      try stage.probe(directory: directory, matching: identity, refused: Self.probeRefused),
+                      directory.matches(path: path), held.removeStaleSocket(matching: identity)
+                else { throw ControlSocketError.pathInUse }
             }
             fd = socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else { throw ControlSocketError.posix("create listener", errno) }
             guard Self.configure(fd) else { throw ControlSocketError.posix("configure listener", errno) }
-            guard held.isCurrent else { throw ControlSocketError.pathInUse }
-            // Darwin bind uses a pathname. The verified ancestors prevent
-            // another UID from replacing the namespace used by bind; all
-            // filesystem mutations below address the pinned parent directly.
+            guard held.isCurrent, directory.matches(path: path) else { throw ControlSocketError.pathInUse }
+            var address = try Self.address(stage.listenerPath)
+            try willBind(stage.listenerPath)
             let result = Self.withAddress(&address) { bind(fd, $0, $1) }
-            guard result == 0 else { throw ControlSocketError.posix("bind", errno) }
-            guard let value = directory.socket, value.st_mode & S_IFMT == S_IFSOCK,
-                  value.st_uid == geteuid() else { throw ControlSocketError.pathInUse }
-            let identity = ControlSocketLease.Identity(value)
-            bound = identity
-            guard held.isCurrent, fchmodat(directory.fd, directory.name, 0o600, AT_SYMLINK_NOFOLLOW) == 0,
-                  let checked = directory.socket, ControlSocketLease.Identity(checked) == identity,
-                  checked.st_mode & 0o7777 == 0o600 else { throw ControlSocketError.pathInUse }
-            try held.record(identity)
+            guard result == 0 else { throw ControlSocketError.posix("bind staged listener", errno) }
+            let identity = try stage.listenerIdentity()
+            defer { stage.removeListener(matching: identity) }
+            try stage.secureListener(matching: identity)
             guard listen(fd, 8) == 0 else { throw ControlSocketError.posix("listen", errno) }
+            guard held.isCurrent, directory.matches(path: path) else { throw ControlSocketError.pathInUse }
+            // Record before publishing so even a crash immediately after
+            // the rename leaves the named socket with a matching lease.
+            try held.record(identity)
+            try stage.publish(to: directory, matching: identity)
+            published = identity
+            guard held.isCurrent, directory.matches(path: path),
+                  directory.socket.map(ControlSocketLease.Identity.init) == identity
+            else { throw ControlSocketError.pathInUse }
             let handle = fd
             let source = DispatchSource.makeReadSource(fileDescriptor: handle, queue: queue)
             source.setEventHandler { [weak self] in self?.acceptBatch(handle) }
             source.setCancelHandler { close(handle); close(held.fd); close(directory.fd) }
-            listener = Listener(source: source, identity: identity, lease: held)
+            listener = Listener(source: source, identity: identity, directory: directory)
             source.activate()
         } catch {
-            if let bound { _ = lease?.removeSocket(matching: bound) }
+            if let published { _ = directory.removeSocket(matching: published) }
             if fd >= 0 { close(fd) }
             if let lease { close(lease.fd) }
             close(directory.fd)

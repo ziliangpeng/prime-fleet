@@ -1,16 +1,28 @@
 #!/usr/bin/env python3
 """Test fleetctl path resolution without connecting to any local endpoint."""
-import runpy
+import os
 from pathlib import Path
+import pwd
+import runpy
 import unittest
+from unittest.mock import patch
 
 control_path = runpy.run_path(str(Path(__file__).with_name("fleetctl")))["control_path"]
 
 
 class FleetctlPathTests(unittest.TestCase):
-    def test_root_alone_does_not_select_an_instance(self):
-        expected = Path.home() / "Library" / "Application Support" / "PrimeFleet" / "control.sock"
-        self.assertEqual(control_path({"PRIME_FLEET_ROOT": "/some/fixture"}), str(expected))
+    def test_default_ignores_home_and_root_overrides(self):
+        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        expected = home / "Library" / "Application Support" / "PrimeFleet" / "control.sock"
+        with patch.dict(os.environ, {"HOME": "/wrong-home"}, clear=True):
+            self.assertNotEqual(Path.home(), home)
+            self.assertEqual(control_path(), str(expected))
+            os.environ["PRIME_FLEET_ROOT"] = "/some/fixture"
+            self.assertEqual(control_path(), str(expected))
+            os.environ["PRIME_FLEET_STATE"] = "/tmp/explicit/state.json"
+            self.assertEqual(control_path(), "/tmp/explicit/control.sock")
+            os.environ["PRIME_FLEET_CONTROL_SOCKET"] = "/tmp/direct.sock"
+            self.assertEqual(control_path(), "/tmp/direct.sock")
 
     def test_socket_override_beats_state(self):
         self.assertEqual(control_path({

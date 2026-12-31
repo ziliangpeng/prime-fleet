@@ -107,12 +107,14 @@ private final class CountingControlServer: Sendable {
     private let routes: OSAllocatedUnfairLock<[ControlRoute]>
     var received: [ControlRoute] { routes.withLock { $0 } }
 
-    init(path: String, timeout: Duration = .seconds(5), didParse: @escaping @Sendable () -> Void = {},
+    init(path: String, timeout: Duration = .seconds(5), willBind: @escaping @Sendable (String) throws -> Void = { _ in },
+         didParse: @escaping @Sendable () -> Void = {},
          didEnqueue: @escaping @Sendable () -> Void = {},
          didFinish: @escaping @Sendable () -> Void = {}) {
         let routes = OSAllocatedUnfairLock(initialState: [ControlRoute]())
         self.routes = routes
-        server = ControlSocketServer(path: path, readTimeout: timeout, didParse: didParse, didEnqueue: didEnqueue, didFinish: didFinish) { route in
+        server = ControlSocketServer(path: path, readTimeout: timeout, willBind: willBind,
+                                     didParse: didParse, didEnqueue: didEnqueue, didFinish: didFinish) { route in
             routes.withLock { $0.append(route) }
             return .rows(.init(visibleTab: .bots, rows: []))
         }
@@ -405,6 +407,39 @@ struct ControlServerTests {
         #expect(await !canStart(CountingControlServer(path: unsafe.appendingPathComponent("control.sock").path).server))
         #expect(try FileManager.default.contentsOfDirectory(atPath: inside.path).isEmpty)
         #expect(try FileManager.default.contentsOfDirectory(atPath: unsafe.path) == ["private"])
+    }
+
+    @Test func replacementDuringBindPreservesUnrelatedSocketAndLeavesNoOrphan() async throws {
+        let dir = try ControlTestDirectory()
+        defer { dir.remove() }
+        let parent = dir.url.appendingPathComponent("initial", isDirectory: true)
+        let moved = dir.url.appendingPathComponent("moved", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+        let path = parent.appendingPathComponent("control.sock").path
+        let unrelatedPath = moved.appendingPathComponent("control.sock").path
+        let stagePath = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let unrelated = OSAllocatedUnfairLock<ProvenanceListener?>(initialState: nil)
+        defer { unrelated.withLock { $0?.crash() } }
+        let candidate = CountingControlServer(path: path, willBind: { stage in
+            try FileManager.default.moveItem(at: parent, to: moved)
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+            let other = try ProvenanceListener(path: unrelatedPath, marked: false)
+            unrelated.withLock { $0 = other }
+            try #require(chmod(unrelatedPath, 0o640) == 0)
+            stagePath.withLock { $0 = stage }
+        })
+        defer { candidate.server.stop() }
+        await #expect(throws: ControlSocketError.pathInUse) { try await candidate.server.start() }
+        let staged = try #require(stagePath.withLock { $0 })
+        let other = try #require(unrelated.withLock { $0 })
+        #expect(identity(path) == nil)
+        #expect(identity(path + ".lock") == nil)
+        #expect(identity(unrelatedPath) == other.identity)
+        #expect((statPath(unrelatedPath)?.st_mode ?? 0) & 0o7777 == 0o640)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: unrelatedPath + ".lock")).isEmpty)
+        #expect(identity(staged) == nil)
+        #expect(identity(URL(fileURLWithPath: staged).deletingLastPathComponent().path) == nil)
+        #expect(candidate.received.isEmpty)
     }
 
     @Test func cleanupDoesNotFollowReplacedParent() async throws {

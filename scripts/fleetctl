@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import pwd
 import socket
 import sys
 from urllib.parse import urlencode
@@ -25,7 +26,11 @@ def control_path(env=None):
         if state:
             path = "/" + "/".join(path_parts(state)[:-1] + ["control.sock"])
         else:
-            path = str(Path.home() / "Library" / "Application Support" / "PrimeFleet" / "control.sock")
+            try:
+                home = pwd.getpwuid(os.geteuid()).pw_dir
+            except KeyError as error:
+                raise ValueError("no home directory for the effective user") from error
+            path = str(Path(home) / "Library" / "Application Support" / "PrimeFleet" / "control.sock")
     path_parts(path)
     if len(path.encode("utf-8")) >= 104:  # Darwin sockaddr_un.sun_path, including its terminating NUL.
         raise ValueError("control socket path is too long")
