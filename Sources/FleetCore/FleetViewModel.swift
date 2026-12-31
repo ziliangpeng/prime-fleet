@@ -601,9 +601,9 @@ public final class FleetViewModel {
     private var staffRoster: StaffRoster?
     private var rosterBotIdentities: [FleetEntry] = []
     private var entriesByList: [SidebarListKind: [String: SidebarEntry]] = [:]
-    private var sectionsByList: [SidebarListKind: SidebarSections] = [:]
+    private(set) var sectionsByList: [SidebarListKind: SidebarSections] = [:]
     private var selectedKeys: [SidebarListKind: String] = [:]
-    private var unreadByList: [SidebarListKind: Set<String>] = [:]
+    private(set) var unreadByList: [SidebarListKind: Set<String>] = [:]
     private var baselineActivityAt: [SidebarEntryID: Date] = [:]
     private var previousWorking: [SidebarEntryID: Bool] = [:]
 
@@ -918,7 +918,7 @@ public final class FleetViewModel {
         presentedEntries(in: visibleList)
     }
 
-    private func presentedEntries(in list: SidebarListKind) -> [SidebarEntry] {
+    func presentedEntries(in list: SidebarListKind) -> [SidebarEntry] {
         let sections = sectionsByList[list] ?? .empty
         guard list == .bots else { return sections.presentedEntries() }
         return sections.presentedEntries(
@@ -956,7 +956,7 @@ public final class FleetViewModel {
         return bot
     }
 
-    private func selectedEntry(in list: SidebarListKind) -> SidebarEntry? {
+    func selectedEntry(in list: SidebarListKind) -> SidebarEntry? {
         selectedKeys[list].flatMap { presentedEntry(forKey: $0, in: list) }
     }
 

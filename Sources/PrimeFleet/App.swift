@@ -68,7 +68,7 @@ final class RecoveryAlerts {
 /// Owns the app-wide `FleetViewModel`, optional `--fixtures` demo server, and
 /// foreground/background notification hooks.
 @MainActor
-final class AppRuntime {
+final class AppRuntime: ControlAppFacts {
     let viewModel: FleetViewModel?
     let newSessionFlow = NewSessionFlow()
     let quickSearchFlow = QuickSearchFlow()
@@ -97,6 +97,7 @@ final class AppRuntime {
     let startupError: String?
     let buildStamp: BuildStamp?
     private let demoEnvironment: DemoEnvironment?
+    private var agentControl: AppControlRuntime?
     private var observers: [NSObjectProtocol] = []
     private var listToggleMonitor: ListToggleKeyMonitor?
     private var newSessionKeyMonitor: NewSessionKeyMonitor?
@@ -143,12 +144,14 @@ final class AppRuntime {
             || args.contains("--demo")
             || env["PRIME_FLEET_DEMO"] == "1"
 
+        let stateURL: URL
         if useDemo {
             do {
                 let demo = try DemoEnvironment(
                     resetFleetFile: args.contains("--reset-demo"),
                     includeRebirthFixture: true
                 )
+                stateURL = demo.stateURL
                 self.demoEnvironment = demo
                 self.viewModel = Self.makeStartupViewModel(
                     for: .demo(demo),
@@ -157,15 +160,17 @@ final class AppRuntime {
                 self.startupError = nil
             } catch {
                 // Never fall back to the real daemon when demo mode fails to start.
+                stateURL = StateStore.defaultURL()
                 self.demoEnvironment = nil
                 self.viewModel = nil
                 self.startupError = "Demo mode failed to start: \(error)"
             }
         } else {
+            stateURL = StateStore.defaultURL()
             self.demoEnvironment = nil
             self.viewModel = Self.makeStartupViewModel(
                 for: .production(
-                    stateURL: StateStore.defaultURL(),
+                    stateURL: stateURL,
                     agentDirectory: AgentPaths.agentDirectory(),
                     cliPath: DaemonDiscovery.cliPath,
                     userDefaults: .standard
@@ -176,6 +181,7 @@ final class AppRuntime {
         }
 
         guard let vm = self.viewModel else { return }
+        agentControl = AppControlRuntime(viewModel: vm, app: self, stateURL: stateURL, defaults: .standard)
         // Ctrl+Tab cycles the sidebar list forward and Cmd+Shift+E cycles it
         // in reverse (issues #24, #272); installed here so both work no matter
         // which view has focus, the composer included. Both are inert while
@@ -243,6 +249,7 @@ final class AppRuntime {
                 // run before the process exits, so the polite `detach` frames
                 // must be flushed here, bounded by `stopBlocking`'s timeout.
                 MainActor.assumeIsolated {
+                    self.agentControl?.stop()
                     vm.stopBlocking()
                     demo?.stop()
                     self.listToggleMonitor?.stop()
@@ -266,6 +273,24 @@ final class AppRuntime {
         guard let viewModel else { return }
         viewModel.setAppActive(NSApp?.isActive ?? true)
         viewModel.start()
+        agentControl?.start()
+    }
+
+    var controlBuildCommit: String? {
+        guard case let .git(commit, _)? = buildStamp?.provenance else { return nil }
+        return commit
+    }
+
+    var controlFrontmost: Bool { NSApp?.isActive == true }
+
+    var controlOpenDialog: String? {
+        if rebirthDialog.blocksMainWindow { return "rebirth" }
+        if viewModel?.pendingRetireBot != nil { return "retire" }
+        if viewModel?.pendingModelSwitch != nil { return "modelSwitch" }
+        if newSessionFlow.isPresented { return "newSession" }
+        if recoveryAlerts.isBlocking { return "recovery" }
+        let gate = shortcutGate.state
+        return gate.hasAttachedSheet || gate.hasAppKitModalWindow ? "other" : nil
     }
 
     /// Issue #49: the menu/monitor entry point for New Session — create right

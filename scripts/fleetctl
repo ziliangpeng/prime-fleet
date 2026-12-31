@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Read the local Prime Fleet app's state over its control socket."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+from urllib.parse import urlencode
+
+
+def control_path(env=None):
+    env = os.environ if env is None else env
+    override = env.get("PRIME_FLEET_CONTROL_SOCKET")
+    if override:
+        return os.path.abspath(override)
+    state = env.get("PRIME_FLEET_STATE")
+    if state:
+        return str(Path(os.path.abspath(state)).with_name("control.sock"))
+    return str(Path.home() / "Library" / "Application Support" / "PrimeFleet" / "control.sock")
+
+
+class ControlConnection(http.client.HTTPConnection):
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(control_path())
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status")
+    rows = commands.add_parser("rows")
+    rows.add_argument("--tab", choices=("bots", "sessions", "longRunning", "cron"))
+    conversation = commands.add_parser("conversation")
+    conversation.add_argument("--last", type=int, metavar="N")
+    args = parser.parse_args(argv)
+    target = "/v1/" + args.command
+    query = {key: value for key, value in vars(args).items() if key != "command" and value is not None}
+    if query:
+        target += "?" + urlencode(query)
+    connection = ControlConnection("localhost", timeout=7)
+    try:
+        connection.request("GET", target, headers={"Connection": "close"})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                print("fleetctl: HTTP {} {}".format(response.status, response.reason), file=sys.stderr)
+                return 1
+            print(json.dumps(json.load(response), ensure_ascii=False))
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        print("fleetctl: {}".format(error), file=sys.stderr)
+        return 1
+    finally:
+        connection.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

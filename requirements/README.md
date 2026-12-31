@@ -82,6 +82,7 @@ when behaviour, architecture, protocol, or persistence changes.
 |---|---|
 | [system/platform.md](system/platform.md) | Targets, build, test, signing, runtime paths and overrides |
 | [system/platform/deployment.md](system/platform/deployment.md) | Install/swap/rollback via `scripts/deploy.sh`: recording-safe deploy, backups, status, rollback scope |
+| [system/agent-control.md](system/agent-control.md) | Local app control socket, read endpoints, CLI |
 | [system/daemon-client.md](system/daemon-client.md) | Discovery and cache, connection, attach/detach, protocol baseline |
 | [system/roster.md](system/roster.md) | Bot and session classification, row state, row fields, refresh cadence, failure rule |
 | [system/staff-roster.md](system/staff-roster.md) | `staff.json` schema, failure rule, reporting tree |

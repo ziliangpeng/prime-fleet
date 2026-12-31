@@ -95,6 +95,7 @@ None.
 | Session transcript | `<agent dir>/sessions/<sessionId>.jsonl` | Follows agent dir |
 | `prime-agent` CLI | Process `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` (a GUI launch inherits a minimal `PATH`) | `$PRIME_FLEET_CLI` (tests use a fake script) |
 | App state | `~/Library/Application Support/PrimeFleet/state.json` (via system API) | `$PRIME_FLEET_STATE` |
+| [Local agent control socket](agent-control.md) | `control.sock` beside app state when enabled | `$PRIME_FLEET_CONTROL_SOCKET` |
 
 ## 5. Edge cases and invariants
 
@@ -116,6 +117,7 @@ None.
 
 - [system](../system.md) — layer dependency direction between `PrimeFleet`, `fleet-daemon-probe`, and `FleetCore`.
 - [invariants](../invariants.md) — permissions, path, and fake-data invariants.
+- [agent-control](agent-control.md) — app control socket path and startup.
 - [daemon-client](daemon-client.md) — uses the resolved `prime-agent` CLI path and `fleet-daemon-probe`.
 - [persistence](persistence.md) — owns the `state.json` schema stored at the app state path.
 - [deployment](platform/deployment.md) — installs, swaps, and rolls back the built app.
