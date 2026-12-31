@@ -52,6 +52,12 @@ requests still use GitHub-hosted `macos-15`.
 only `swift` and `iconutil` from the Command Line Tools). The icns is committed, so a normal build
 does not need to re-render the icon.
 
+## Local agent control
+
+Use [`scripts/fleetctl`](requirements/system/agent-control.md) to read status, sidebar rows, or the
+selected root conversation from a running instance. For a fixture instance launched as above, use
+`PRIME_FLEET_STATE="$fixture_root/state.json" scripts/fleetctl status`.
+
 ## Voice recordings
 
 Voice clips are kept locally as clip history, including after they are sent or discarded, and

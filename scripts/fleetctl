@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Read the local Prime Fleet app's state over its control socket."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import pwd
+import socket
+import sys
+from urllib.parse import urlencode
+
+
+def path_parts(path):
+    parts = path.split("/")
+    if parts[0] != "" or len(parts) < 2 or "\0" in path or any(p in ("", ".", "..") for p in parts[1:]):
+        raise ValueError("control and state paths must be absolute without empty, dot, or dot-dot components")
+    return parts[1:]
+
+
+def control_path(env=None):
+    env = os.environ if env is None else env
+    path = env.get("PRIME_FLEET_CONTROL_SOCKET")
+    if not path:
+        state = env.get("PRIME_FLEET_STATE")
+        if state:
+            path = "/" + "/".join(path_parts(state)[:-1] + ["control.sock"])
+        else:
+            try:
+                home = pwd.getpwuid(os.geteuid()).pw_dir
+            except KeyError as error:
+                raise ValueError("no home directory for the effective user") from error
+            path = str(Path(home) / "Library" / "Application Support" / "PrimeFleet" / "control.sock")
+    path_parts(path)
+    if len(path.encode("utf-8")) >= 104:  # Darwin sockaddr_un.sun_path, including its terminating NUL.
+        raise ValueError("control socket path is too long")
+    return path
+
+
+class ControlConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=7)
+        self.path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self.path)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status")
+    rows = commands.add_parser("rows")
+    rows.add_argument("--tab", choices=("bots", "sessions", "longRunning", "cron"))
+    conversation = commands.add_parser("conversation")
+    conversation.add_argument("--last", type=int, metavar="N")
+    args = parser.parse_args(argv)
+    target = "/v1/" + args.command
+    query = {key: value for key, value in vars(args).items() if key != "command" and value is not None}
+    if query:
+        target += "?" + urlencode(query)
+    try:
+        path = control_path()
+    except (OSError, ValueError):
+        print("fleetctl: invalid control socket path", file=sys.stderr)
+        return 1
+    connection = ControlConnection(path)
+    try:
+        connection.request("GET", target, headers={"Connection": "close"})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                print("fleetctl: unexpected HTTP status {}".format(response.status), file=sys.stderr)
+                return 1
+            print(json.dumps(json.load(response), ensure_ascii=False))
+    except (http.client.HTTPException, ValueError, RecursionError):
+        print("fleetctl: malformed response from control socket", file=sys.stderr)
+        return 1
+    except OSError:
+        print("fleetctl: could not read from control socket", file=sys.stderr)
+        return 1
+    finally:
+        connection.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

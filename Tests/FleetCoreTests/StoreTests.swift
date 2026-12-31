@@ -1015,12 +1015,20 @@ func blockedFutureVersionBackupStaysBlockedOnRepeatSave() throws {
     #expect(loaded.lastSentAt["bot-retired"] == date("2026-01-01T00:00:00Z"))
 }
 
-@Test func defaultURLHonorsPrimeFleetStateOverride() {
-    let override = FileManager.default.temporaryDirectory
-        .appendingPathComponent("prime-fleet-tests-override-state.json").path
-    setenv("PRIME_FLEET_STATE", override, 1)
-    defer { unsetenv("PRIME_FLEET_STATE") }
-    #expect(StateStore.defaultURL().path == override)
+@Test func defaultURLUsesTheEffectiveAccountAndHonorsExplicitStateOverride() throws {
+    let account = try #require(getpwuid(geteuid()))
+    let home = try #require(account.pointee.pw_dir.map { String(cString: $0) })
+    let expected = URL(fileURLWithPath: home, isDirectory: true)
+        .appendingPathComponent("Library/Application Support/PrimeFleet/state.json")
+    let homes = ["HOME": "/tmp/other-home", "CFFIXED_USER_HOME": "/tmp/other-cf-home"]
+    #expect(StateStore.defaultURL(environment: [:]) == expected)
+    #expect(StateStore.defaultURL(environment: homes) == expected)
+    var environment = homes
+    environment["PRIME_FLEET_STATE"] = ""
+    #expect(StateStore.defaultURL(environment: environment) == expected)
+    let override = temporaryStateURL()
+    environment["PRIME_FLEET_STATE"] = override.path
+    #expect(StateStore.defaultURL(environment: environment) == override)
 }
 
 @Test func saveThrowsOnUnwritablePath() {
