@@ -27,8 +27,13 @@ import Foundation
             let tabCounts = Dictionary(uniqueKeysWithValues: SidebarListKind.allCases.map { list in
                 (list.rawValue, ControlStatus.Counts(vm.tabCounts(for: list)))
             })
-            let notices = [vm.lifecycleError, vm.botLinkNotice, vm.childViewNotice, vm.currentSendError,
-                           vm.selectedRebirthNotice?.text, vm.savedTranscriptRefreshError].compactMap { $0 }
+            var notices: [ControlStatus.Notice] = []
+            if vm.lifecycleError != nil { notices.append(.lifecycle) }
+            if vm.botLinkNotice != nil { notices.append(.botLink) }
+            if vm.childViewNotice != nil { notices.append(.childView) }
+            if vm.currentSendError != nil { notices.append(.send) }
+            if vm.selectedRebirthNotice != nil { notices.append(.rebirth) }
+            if vm.savedTranscriptRefreshError != nil { notices.append(.savedTranscriptRefresh) }
             return .status(ControlStatus(
                 mode: vm.isDemoMode ? .demo : .real, pid: ProcessInfo.processInfo.processIdentifier,
                 buildCommit: .init(app?.controlBuildCommit),
@@ -116,6 +121,7 @@ struct ControlSelection: Encodable, Sendable {
 
 struct ControlStatus: Encodable, Sendable {
     enum Mode: String, Encodable, Sendable { case demo, real }
+    enum Notice: String, Encodable, Sendable { case lifecycle, botLink, childView, send, rebirth, savedTranscriptRefresh }
 
     struct Permission: Encodable, Sendable {
         let state: String
@@ -144,7 +150,7 @@ struct ControlStatus: Encodable, Sendable {
     let tabCounts: [String: Counts]
     let rosterFailure: ControlNullable<String>
     let openDialog: ControlNullable<String>
-    let notices: [String]
+    let notices: [Notice]
     let frontmost: Bool
 }
 
@@ -201,7 +207,7 @@ struct ControlItem: Encodable, Sendable {
         case .assistant(let value): (kind, raw) = ("assistant", value.text)
         case .activityGroup(let value): (kind, raw) = ("activityGroup", value.summary)
         case .compaction: (kind, raw) = ("compaction", "Context compacted")
-        case .error(let value): (kind, raw) = ("error", value.message)
+        case .error(let value): (kind, raw) = ("error", value.isAborted ? "Turn aborted" : "Turn failed")
         case .spawnLine(let value): (kind, raw) = ("spawnLine", value.name)
         case .voiceClip: (kind, raw) = ("voiceClip", "Voice clip")
         }

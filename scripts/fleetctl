@@ -10,15 +10,26 @@ import sys
 from urllib.parse import urlencode
 
 
+def path_parts(path):
+    parts = path.split("/")
+    if parts[0] != "" or len(parts) < 2 or "\0" in path or any(p in ("", ".", "..") for p in parts[1:]):
+        raise ValueError("control and state paths must be absolute without empty, dot, or dot-dot components")
+    return parts[1:]
+
+
 def control_path(env=None):
     env = os.environ if env is None else env
-    override = env.get("PRIME_FLEET_CONTROL_SOCKET")
-    if override:
-        return os.path.abspath(override)
-    state = env.get("PRIME_FLEET_STATE")
-    if state:
-        return str(Path(os.path.abspath(state)).with_name("control.sock"))
-    return str(Path.home() / "Library" / "Application Support" / "PrimeFleet" / "control.sock")
+    path = env.get("PRIME_FLEET_CONTROL_SOCKET")
+    if not path:
+        state = env.get("PRIME_FLEET_STATE")
+        if state:
+            path = "/" + "/".join(path_parts(state)[:-1] + ["control.sock"])
+        else:
+            path = str(Path.home() / "Library" / "Application Support" / "PrimeFleet" / "control.sock")
+    path_parts(path)
+    if len(path.encode("utf-8")) >= 104:  # Darwin sockaddr_un.sun_path, including its terminating NUL.
+        raise ValueError("control socket path is too long")
+    return path
 
 
 class ControlConnection(http.client.HTTPConnection):

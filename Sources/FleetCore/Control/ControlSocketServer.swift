@@ -10,21 +10,38 @@ public enum ControlSocketConfiguration {
 
     public static func path(
         stateURL: URL, environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> String {
+    ) -> String? {
         if let override = environment["PRIME_FLEET_CONTROL_SOCKET"], !override.isEmpty {
-            return URL(fileURLWithPath: override).path
+            return validSocketPath(override) ? override : nil
         }
-        return stateURL.deletingLastPathComponent().appendingPathComponent("control.sock").path
+        let state = environment["PRIME_FLEET_STATE"].flatMap { $0.isEmpty ? nil : $0 } ?? stateURL.path
+        guard let parts = components(state) else { return nil }
+        let path = "/" + (parts.dropLast() + ["control.sock"]).joined(separator: "/")
+        return validSocketPath(path) ? path : nil
+    }
+
+    static func components(_ path: String) -> [String]? {
+        let bytes = path.utf8
+        guard bytes.first == 47, !bytes.contains(0) else { return nil }
+        let parts = bytes.dropFirst().split(separator: 47, omittingEmptySubsequences: false)
+        guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && !$0.elementsEqual([46]) && !$0.elementsEqual([46, 46]) })
+        else { return nil }
+        return parts.map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    static func validSocketPath(_ path: String) -> Bool {
+        path.utf8.count < MemoryLayout.size(ofValue: sockaddr_un().sun_path) && components(path) != nil
     }
 }
 
 enum ControlSocketError: Error, CustomStringConvertible {
-    case invalidPath, pathInUse, stopped
+    case invalidPath, unsafeDirectory, pathInUse, stopped
     case posix(String, Int32)
 
     var description: String {
         switch self {
         case .invalidPath: "Invalid or overlong control socket path"
+        case .unsafeDirectory: "Unsafe control socket directory"
         case .pathInUse: "Control socket path ownership could not be established"
         case .stopped: "Control server already stopped"
         case let .posix(step, code): "Control socket \(step) failed (errno \(code))"
@@ -46,6 +63,7 @@ public final class ControlSocketServer: @unchecked Sendable {
     private let readTimeout: Duration
     private let snapshot: @MainActor @Sendable (ControlRoute) -> ControlSnapshot
     private let didParse: @Sendable () -> Void
+    private let didEnqueue: @Sendable () -> Void
     private let didFinish: @Sendable () -> Void
     private let stopped = NSLock()
     private var stoppedValue = false  // guarded by stopped, including inside the MainActor hop
@@ -57,11 +75,13 @@ public final class ControlSocketServer: @unchecked Sendable {
     }
 
     init(path: String, readTimeout: Duration, didParse: @escaping @Sendable () -> Void = {},
+         didEnqueue: @escaping @Sendable () -> Void = {},
          didFinish: @escaping @Sendable () -> Void = {}, snapshot: @escaping @MainActor @Sendable (ControlRoute) -> ControlSnapshot) {
         self.path = path
         self.readTimeout = readTimeout
         self.snapshot = snapshot
         self.didParse = didParse
+        self.didEnqueue = didEnqueue
         self.didFinish = didFinish
         queue.setSpecific(key: queueKey, value: 1)
     }
@@ -93,7 +113,7 @@ public final class ControlSocketServer: @unchecked Sendable {
 
     private func stopListening() {
         if let listener {
-            _ = listener.lease.removeSocket(path, matching: listener.identity)
+            _ = listener.lease.removeSocket(matching: listener.identity)
             listener.source.cancel() // Cancel handler alone closes fd and lease.
             self.listener = nil
         }
@@ -104,45 +124,48 @@ public final class ControlSocketServer: @unchecked Sendable {
         guard !isStopped else { throw ControlSocketError.stopped }
         guard listener == nil else { return }
         var address = try Self.address(path)
-        try FileManager.default.createDirectory(
-            at: URL(fileURLWithPath: path).deletingLastPathComponent(), withIntermediateDirectories: true
-        )
-        let lease = try ControlSocketLease(socketPath: path)
+        let directory = try ControlSocketDirectory(path: path)
+        var lease: ControlSocketLease?
         var fd: Int32 = -1
         var bound: ControlSocketLease.Identity?
         do {
-            if let existing = ControlSocketLease.statPath(path) {
+            let held = try ControlSocketLease(directory: directory)
+            lease = held
+            if let existing = directory.socket {
                 let identity = ControlSocketLease.Identity(existing)
                 guard existing.st_mode & S_IFMT == S_IFSOCK, existing.st_uid == geteuid(),
-                      lease.proves(identity), Self.probeRefused(&address),
-                      lease.removeSocket(path, matching: identity) else { throw ControlSocketError.pathInUse }
+                      held.proves(identity), Self.probeRefused(&address),
+                      held.removeSocket(matching: identity) else { throw ControlSocketError.pathInUse }
             }
             fd = socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else { throw ControlSocketError.posix("create listener", errno) }
-            guard Self.configure(fd), lease.isCurrent else {
-                throw ControlSocketError.posix("configure listener", errno)
-            }
+            guard Self.configure(fd) else { throw ControlSocketError.posix("configure listener", errno) }
+            guard held.isCurrent else { throw ControlSocketError.pathInUse }
+            // Darwin bind uses a pathname. The verified ancestors prevent
+            // another UID from replacing the namespace used by bind; all
+            // filesystem mutations below address the pinned parent directly.
             let result = Self.withAddress(&address) { bind(fd, $0, $1) }
             guard result == 0 else { throw ControlSocketError.posix("bind", errno) }
-            guard let value = ControlSocketLease.statPath(path), value.st_mode & S_IFMT == S_IFSOCK,
+            guard let value = directory.socket, value.st_mode & S_IFMT == S_IFSOCK,
                   value.st_uid == geteuid() else { throw ControlSocketError.pathInUse }
             let identity = ControlSocketLease.Identity(value)
             bound = identity
-            try lease.record(identity)
-            guard lease.isCurrent, chmod(path, 0o600) == 0,
-                  let checked = ControlSocketLease.statPath(path), ControlSocketLease.Identity(checked) == identity,
+            guard held.isCurrent, fchmodat(directory.fd, directory.name, 0o600, AT_SYMLINK_NOFOLLOW) == 0,
+                  let checked = directory.socket, ControlSocketLease.Identity(checked) == identity,
                   checked.st_mode & 0o7777 == 0o600 else { throw ControlSocketError.pathInUse }
+            try held.record(identity)
             guard listen(fd, 8) == 0 else { throw ControlSocketError.posix("listen", errno) }
             let handle = fd
             let source = DispatchSource.makeReadSource(fileDescriptor: handle, queue: queue)
             source.setEventHandler { [weak self] in self?.acceptBatch(handle) }
-            source.setCancelHandler { close(handle); close(lease.fd) }
-            listener = Listener(source: source, identity: identity, lease: lease)
+            source.setCancelHandler { close(handle); close(held.fd); close(directory.fd) }
+            listener = Listener(source: source, identity: identity, lease: held)
             source.activate()
         } catch {
-            if let bound { _ = lease.removeSocket(path, matching: bound) }
+            if let bound { _ = lease?.removeSocket(matching: bound) }
             if fd >= 0 { close(fd) }
-            close(lease.fd)
+            if let lease { close(lease.fd) }
+            close(directory.fd)
             throw error
         }
     }
@@ -180,6 +203,7 @@ public final class ControlSocketServer: @unchecked Sendable {
                     self.finish(fd)
                 }
             }
+            didEnqueue()
         } catch {
             if !isStopped { sendError(error as? ControlHTTPError ?? .badRequest, to: fd) }
             finish(fd)
@@ -203,8 +227,7 @@ public final class ControlSocketServer: @unchecked Sendable {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
-        guard !bytes.isEmpty, bytes[0] == 47, !bytes.contains(0),
-              bytes.count < MemoryLayout.size(ofValue: address.sun_path) else {
+        guard ControlSocketConfiguration.validSocketPath(path) else {
             throw ControlSocketError.invalidPath
         }
         address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)

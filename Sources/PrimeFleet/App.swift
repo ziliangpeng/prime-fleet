@@ -136,10 +136,18 @@ final class AppRuntime: ControlAppFacts {
         }
     }
 
-    init() {
+    init(
+        arguments args: [String] = ProcessInfo.processInfo.arguments,
+        environment env: [String: String] = ProcessInfo.processInfo.environment,
+        stateURL productionState: @autoclosure () -> URL = StateStore.defaultURL(),
+        defaults: UserDefaults = .standard,
+        notificationCenter center: NotificationCenter = .default,
+        makeDemo: (Bool) throws -> DemoEnvironment = {
+            try DemoEnvironment(resetFleetFile: $0, includeRebirthFixture: true)
+        },
+        makeViewModel: @MainActor (StartupInput, RecoveryAlerts) -> FleetViewModel = AppRuntime.makeStartupViewModel
+    ) {
         self.buildStamp = Bundle.main.infoDictionary.flatMap(BuildStamp.init(info:))
-        let args = ProcessInfo.processInfo.arguments
-        let env = ProcessInfo.processInfo.environment
         let useDemo = args.contains("--fixtures")
             || args.contains("--demo")
             || env["PRIME_FLEET_DEMO"] == "1"
@@ -147,41 +155,32 @@ final class AppRuntime: ControlAppFacts {
         let stateURL: URL
         if useDemo {
             do {
-                let demo = try DemoEnvironment(
-                    resetFleetFile: args.contains("--reset-demo"),
-                    includeRebirthFixture: true
-                )
+                let demo = try makeDemo(args.contains("--reset-demo"))
                 stateURL = demo.stateURL
                 self.demoEnvironment = demo
-                self.viewModel = Self.makeStartupViewModel(
-                    for: .demo(demo),
-                    recoveryAlerts: recoveryAlerts
-                )
+                self.viewModel = makeViewModel(.demo(demo), recoveryAlerts)
                 self.startupError = nil
             } catch {
                 // Never fall back to the real daemon when demo mode fails to start.
-                stateURL = StateStore.defaultURL()
                 self.demoEnvironment = nil
                 self.viewModel = nil
                 self.startupError = "Demo mode failed to start: \(error)"
+                return
             }
         } else {
-            stateURL = StateStore.defaultURL()
+            stateURL = productionState()
             self.demoEnvironment = nil
-            self.viewModel = Self.makeStartupViewModel(
-                for: .production(
-                    stateURL: stateURL,
-                    agentDirectory: AgentPaths.agentDirectory(),
-                    cliPath: DaemonDiscovery.cliPath,
-                    userDefaults: .standard
-                ),
-                recoveryAlerts: recoveryAlerts
+            self.viewModel = makeViewModel(
+                .production(stateURL: stateURL, agentDirectory: AgentPaths.agentDirectory(),
+                            cliPath: DaemonDiscovery.cliPath, userDefaults: defaults),
+                recoveryAlerts
             )
             self.startupError = nil
         }
 
         guard let vm = self.viewModel else { return }
-        agentControl = AppControlRuntime(viewModel: vm, app: self, stateURL: stateURL, defaults: .standard)
+        agentControl = AppControlRuntime(viewModel: vm, app: self, stateURL: stateURL,
+                                         defaults: defaults, environment: env)
         // Ctrl+Tab cycles the sidebar list forward and Cmd+Shift+E cycles it
         // in reverse (issues #24, #272); installed here so both work no matter
         // which view has focus, the composer included. Both are inert while
@@ -219,7 +218,6 @@ final class AppRuntime: ControlAppFacts {
                 vm.currentDraft = "/"
             }
         }
-        let center = NotificationCenter.default
         let demo = self.demoEnvironment
         observers.append(
             center.addObserver(
@@ -244,11 +242,12 @@ final class AppRuntime: ControlAppFacts {
                 forName: NSApplication.willTerminateNotification,
                 object: nil,
                 queue: .main
-            ) { _ in
+            ) { [weak self, weak center] _ in
                 // Synchronous on purpose (#170): a scheduled Task would never
                 // run before the process exits, so the polite `detach` frames
                 // must be flushed here, bounded by `stopBlocking`'s timeout.
                 MainActor.assumeIsolated {
+                    guard let self else { return }
                     self.agentControl?.stop()
                     vm.stopBlocking()
                     demo?.stop()
@@ -256,6 +255,8 @@ final class AppRuntime: ControlAppFacts {
                     self.newSessionKeyMonitor?.stop()
                     self.composerFocusMonitor?.stop()
                     self.commandKeyMonitor.stop()
+                    if let center { self.observers.forEach(center.removeObserver) }
+                    self.observers.removeAll()
                 }
             }
         )
@@ -269,11 +270,12 @@ final class AppRuntime: ControlAppFacts {
         viewModel.quoteSelection(text)
     }
 
-    func start() {
-        guard let viewModel else { return }
+    @discardableResult
+    func start() -> Task<Void, Never>? {
+        guard let viewModel else { return nil }
         viewModel.setAppActive(NSApp?.isActive ?? true)
         viewModel.start()
-        agentControl?.start()
+        return agentControl?.start()
     }
 
     var controlBuildCommit: String? {

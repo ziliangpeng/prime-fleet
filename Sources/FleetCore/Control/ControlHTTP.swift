@@ -9,17 +9,19 @@ enum ControlRoute: Equatable, Sendable {
 
     static func parse(_ target: String) -> Result<Self, ControlHTTPError> {
         guard let url = URLComponents(string: target) else { return .failure(.badRequest) }
+        let hasQuery = url.percentEncodedQuery != nil
+        if hasQuery && url.query == nil { return .failure(.badRequest) }
         let query = url.queryItems ?? []
         switch url.percentEncodedPath {
         case "/v1/status":
-            return url.query == nil ? .success(.status) : .failure(.badRequest)
+            return !hasQuery ? .success(.status) : .failure(.badRequest)
         case "/v1/rows":
-            if url.query == nil { return .success(.rows(nil)) }
+            if !hasQuery { return .success(.rows(nil)) }
             guard query.count == 1, query[0].name == "tab", let value = query[0].value,
                   let tab = SidebarListKind(rawValue: value) else { return .failure(.badRequest) }
             return .success(.rows(tab))
         case "/v1/conversation":
-            if url.query == nil { return .success(.conversation(20)) }
+            if !hasQuery { return .success(.conversation(20)) }
             guard query.count == 1, query[0].name == "last", let value = query[0].value,
                   !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) else {
                 return .failure(.badRequest)

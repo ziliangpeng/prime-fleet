@@ -34,7 +34,9 @@ The client and server use HTTP/1.1 and JSON over a Unix domain socket, not TCP. 
 as `fleetctl status`, `fleetctl rows [--tab TAB]`, or `fleetctl conversation [--last N]`.
 The CLI resolves the same override, then `control.sock` beside `PRIME_FLEET_STATE`, then the
 real app's default socket path. For demo use set either path override explicitly; the CLI does
-not use `PRIME_FLEET_ROOT` to infer an instance.
+not use `PRIME_FLEET_ROOT` to infer an instance. Both programs validate the raw, nonempty control
+or state override as an absolute path, with no NUL, empty, `.` or `..` components. There is no
+tilde expansion, percent decoding, or path normalization. The socket path must fit in 103 UTF-8 bytes.
 
 | Request | Response |
 |---|---|
@@ -51,7 +53,9 @@ root work; it is not a copy of the sidebar tint, which also considers descendant
 root projection even when a child is on screen; local voice clips merged only by the UI are not
 included. Each text field in an item is limited to 4,000 characters. Activity groups are one-line
 summaries; no tool arguments or outputs, draft text, pending messages, or audio paths are returned.
-An unselected instance returns null selection and no conversation items.
+An unselected instance returns null selection and no conversation items. Notice codes are
+`lifecycle`, `botLink`, `childView`, `send`, `rebirth`, and `savedTranscriptRefresh`. Turn error
+items use static summaries; daemon and UI diagnostic text is not returned.
 
 Success is 200. Bad HTTP or invalid query is 400, missing route 404, unsupported method 405,
 read deadline 408, and oversized framing or body declaration 413. The CLI prints JSON on success
@@ -59,6 +63,11 @@ and reports errors on stderr with a nonzero exit status.
 
 ## 5. Edge cases and invariants
 
+- The app creates a socket only in a directory where untrusted UIDs cannot change entries or
+  replace path components. Root or app-UID ownership, safe modes and no granting ACLs are
+  required. A sticky shared ancestor is permitted only above a trusted child. Standard macOS
+  `/tmp` and `/var` aliases are allowed; other symlink components are not. The lease accepts an
+  empty file or an exact versioned identity record and is held in the same verified directory.
 - The socket mode is `0600`. Admit only a peer with the app's effective UID. Limit to eight
   active connections, one request per connection, 16 KiB headers, at most 64 KiB declared body,
   and a 5-second total read deadline. Inputs require CRLF-framed HTTP/1.1 origin-form with a

@@ -37,6 +37,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fleetctl system Python tests
+        run: /usr/bin/python3 scripts/test_fleetctl.py
       - name: Build and test
         run: |
           if [ -f Package.swift ]; then swift build && scripts/test.sh; else echo "no package yet"; fi

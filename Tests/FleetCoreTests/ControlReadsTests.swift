@@ -139,6 +139,59 @@ import Testing
         }
     }
 
+    @Test func daemonDiagnosticsAreNeverReturned() async throws {
+        let dir = try ControlTestDirectory()
+        defer { dir.remove() }
+        var sessions = DemoFixtures.defaultSessions()
+        let alphaID = "fake-session-alpha"
+        let alpha = try #require(sessions.firstIndex { $0.activeSessionId == alphaID })
+        let savedCanary = "SNAPSHOT_ERROR_ONLY_CANARY"
+        let liveCanary = "TURN_ERROR_ONLY_CANARY"
+        let refusedCanary = "DAEMON_REFUSAL_ONLY_CANARY"
+        sessions[alpha].messages.append(.object([
+            "role": .string("assistant"), "stopReason": .string("aborted"), "errorMessage": .string(savedCanary)
+        ]))
+        let demo = try DemoEnvironment(agentDirectory: dir.url, stateURL: dir.stateURL, sessions: sessions,
+                                       resetFleetFile: true, enablePeriodicDemoEvents: false)
+        defer { demo.stop() }
+        let vm = demo.makeViewModel()
+        defer { vm.stopBlocking() }
+        let facts = FixtureControlFacts()
+        await vm.refreshNow()
+        try #require(vm.select(key: "bot-alpha", in: .bots))
+        try await waitUntil { vm.transcriptSource == .live }
+        demo.server.pushEvent(activeSessionId: alphaID, event: .object([
+            "type": .string("turn_end"), "error": .string(liveCanary)
+        ]))
+        let errors: () -> [String] = { vm.conversation.items.compactMap { item in
+            if case .error(let value) = item { return value.message }
+            return nil
+        } }
+        // Assert the private text reached both real VM inputs before checking
+        // that the wire doesn't disclose it.
+        try await waitUntil { errors().contains(savedCanary) && errors().contains(liveCanary) }
+        let prompt = "UNSENT_PROMPT_ONLY_CANARY"
+        demo.server.setSendFailure(refusedCanary + " " + prompt)
+        vm.setDraft(prompt, for: "bot-alpha")
+        await vm.sendMessage()
+        try #require(vm.currentSendError?.contains(refusedCanary) == true)
+        try #require(vm.currentSendError?.contains(prompt) == true)
+        let control = ControlSocketServer(path: dir.path, reads: .init(viewModel: vm, app: facts))
+        try await control.start()
+        defer { control.stop() }
+        let (status, statusWire) = try await request(dir.path, "/v1/status")
+        let (conversation, conversationWire) = try await request(dir.path, "/v1/conversation")
+        #expect((status["notices"] as? [String])?.contains("send") == true)
+        let items = try #require(conversation["items"] as? [[String: Any]])
+        let summaries = items.filter { $0["kind"] as? String == "error" }.compactMap { $0["text"] as? String }
+        #expect(summaries.contains("Turn failed"))
+        #expect(summaries.contains("Turn aborted"))
+        for canary in [savedCanary, liveCanary, refusedCanary, prompt] {
+            #expect(!statusWire.contains(canary))
+            #expect(!conversationWire.contains(canary))
+        }
+    }
+
     @Test func freshViewHasNullSelectionAndDoesNotLoadOnDemand() async throws {
         let dir = try ControlTestDirectory()
         defer { dir.remove() }

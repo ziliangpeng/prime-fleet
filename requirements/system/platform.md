@@ -95,7 +95,6 @@ None.
 | Session transcript | `<agent dir>/sessions/<sessionId>.jsonl` | Follows agent dir |
 | `prime-agent` CLI | Process `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` (a GUI launch inherits a minimal `PATH`) | `$PRIME_FLEET_CLI` (tests use a fake script) |
 | App state | `~/Library/Application Support/PrimeFleet/state.json` (via system API) | `$PRIME_FLEET_STATE` |
-| [Local agent control socket](agent-control.md) | `control.sock` beside app state when enabled | `$PRIME_FLEET_CONTROL_SOCKET` |
 
 ## 5. Edge cases and invariants
 

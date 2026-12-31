@@ -20,6 +20,11 @@ struct ControlTestDirectory {
     func remove() { try? FileManager.default.removeItem(at: url) }
 }
 
+private func statPath(_ path: String) -> stat? {
+    var value = stat()
+    return lstat(path, &value) == 0 ? value : nil
+}
+
 enum TestSocketError: Error, Equatable { case posix(Int32), failed, timeout }
 
 struct ControlTestClient {
@@ -103,10 +108,11 @@ private final class CountingControlServer: Sendable {
     var received: [ControlRoute] { routes.withLock { $0 } }
 
     init(path: String, timeout: Duration = .seconds(5), didParse: @escaping @Sendable () -> Void = {},
+         didEnqueue: @escaping @Sendable () -> Void = {},
          didFinish: @escaping @Sendable () -> Void = {}) {
         let routes = OSAllocatedUnfairLock(initialState: [ControlRoute]())
         self.routes = routes
-        server = ControlSocketServer(path: path, readTimeout: timeout, didParse: didParse, didFinish: didFinish) { route in
+        server = ControlSocketServer(path: path, readTimeout: timeout, didParse: didParse, didEnqueue: didEnqueue, didFinish: didFinish) { route in
             routes.withLock { $0.append(route) }
             return .rows(.init(visibleTab: .bots, rows: []))
         }
@@ -120,12 +126,14 @@ private struct ProvenanceListener {
 
     init(path: String, marked: Bool) throws {
         var address = try ControlSocketServer.address(path)
-        let lease = try marked ? ControlSocketLease(socketPath: path) : nil
+        let directory = try ControlSocketDirectory(path: path)
+        defer { close(directory.fd) }
+        let lease = try marked ? ControlSocketLease(directory: directory) : nil
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         do {
             guard fd >= 0, ControlSocketServer.configure(fd),
                   ControlSocketServer.withAddress(&address, { bind(fd, $0, $1) }) == 0,
-                  let stat = ControlSocketLease.statPath(path), chmod(path, 0o600) == 0 else {
+                  let stat = statPath(path), chmod(path, 0o600) == 0 else {
                 throw TestSocketError.posix(errno)
             }
             let identity = ControlSocketLease.Identity(stat)
@@ -162,6 +170,9 @@ struct ControlServerTests {
             ("version", "GET /v1/status HTTP/1.0\r\nHost: localhost\r\n\r\n", 400),
             ("absolute URL", "GET http://localhost/v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n", 400),
             ("bad percent escape", framed("Host: localhost", target: "/v1/rows?tab=%6Q"), 400),
+            ("invalid status query UTF-8", framed("Host: localhost", target: "/v1/status?%FF"), 400),
+            ("invalid rows query UTF-8", framed("Host: localhost", target: "/v1/rows?tab=%FF"), 400),
+            ("invalid conversation query UTF-8", framed("Host: localhost", target: "/v1/conversation?last=%C3"), 400),
             ("non-origin target", framed("Host: localhost", target: "//localhost/v1/status"), 400),
             ("missing host", "GET /v1/status HTTP/1.1\r\n\r\n", 400),
             ("duplicate host", framed("Host: localhost\r\nhOSt: localhost"), 400),
@@ -280,7 +291,7 @@ struct ControlServerTests {
         let first = CountingControlServer(path: dir.path)
         try await first.server.start()
         defer { first.server.stop() }
-        let value = try #require(ControlSocketLease.statPath(dir.path))
+        let value = try #require(statPath(dir.path))
         #expect(value.st_mode & 0o7777 == 0o600)
         #expect(try ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
         let other = CountingControlServer(path: dir.path)
@@ -369,6 +380,52 @@ struct ControlServerTests {
         #expect(try Data(contentsOf: file) == bytes)
     }
 
+    @Test func refusesUnsafeParentAndLeavesUnrelatedLeaseUnchanged() async throws {
+        let dir = try ControlTestDirectory()
+        defer { dir.remove() }
+        let unsafe = dir.url.appendingPathComponent("shared", isDirectory: true)
+        let inside = unsafe.appendingPathComponent("private", isDirectory: true)
+        try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+        let originalBytes = Data("unrelated file, not a lease".utf8)
+        let original = URL(fileURLWithPath: dir.path + ".lock")
+        try originalBytes.write(to: original)
+        try #require(chmod(original.path, 0o600) == 0)
+        let leaseIdentity = identity(original.path)
+        #expect(await !canStart(CountingControlServer(path: dir.path).server))
+        #expect(try Data(contentsOf: original) == originalBytes)
+        #expect(identity(original.path) == leaseIdentity)
+        #expect(identity(dir.path) == nil)
+
+        let alias = dir.url.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: inside)
+        #expect(await !canStart(CountingControlServer(path: alias.appendingPathComponent("control.sock").path).server))
+        try #require(chmod(unsafe.path, 0o777) == 0)
+        #expect(await !canStart(CountingControlServer(path: inside.appendingPathComponent("control.sock").path).server))
+        try #require(chmod(unsafe.path, 0o1777) == 0)
+        #expect(await !canStart(CountingControlServer(path: unsafe.appendingPathComponent("control.sock").path).server))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: inside.path).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: unsafe.path) == ["private"])
+    }
+
+    @Test func cleanupDoesNotFollowReplacedParent() async throws {
+        let dir = try ControlTestDirectory()
+        defer { dir.remove() }
+        let parent = dir.url.appendingPathComponent("initial", isDirectory: true)
+        let moved = dir.url.appendingPathComponent("moved", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+        let path = parent.appendingPathComponent("control.sock").path
+        let original = CountingControlServer(path: path)
+        try await original.server.start()
+        defer { original.server.stop() }
+        try FileManager.default.moveItem(at: parent, to: moved)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+        let replacement = try ProvenanceListener(path: path, marked: true)
+        defer { replacement.crash() }
+        original.server.stop()
+        #expect(identity(path) == replacement.identity)
+        #expect(identity(moved.appendingPathComponent("control.sock").path) == nil)
+    }
+
     @Test func racingStartsOnlyAdmitOneOwner() async throws {
         let dir = try ControlTestDirectory()
         defer { dir.remove() }
@@ -393,29 +450,24 @@ struct ControlServerTests {
         #expect(identity(dir.path) == identityBefore)
     }
 
-    @Test func stopUnlinksBeforeWaitingForAParsedRequest() async throws {
+    @MainActor @Test func stopUnlinksBeforeQueuedMainActorReadRuns() async throws {
         let dir = try ControlTestDirectory()
         defer { dir.remove() }
-        let parsed = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
+        let queued = DispatchSemaphore(value: 0)
         let finished = DispatchSemaphore(value: 0)
-        let counted = CountingControlServer(path: dir.path, didParse: {
-            parsed.signal()
-            _ = release.wait(timeout: .now() + 5)
-        }, didFinish: { finished.signal() })
+        let counted = CountingControlServer(path: dir.path, didEnqueue: { queued.signal() },
+                                           didFinish: { finished.signal() })
         try await counted.server.start()
-        defer { release.signal(); counted.server.stop() }
+        defer { counted.server.stop() }
         let idle = try ControlTestClient(dir.path)
         defer { idle.close() }
         let inFlight = try ControlTestClient(dir.path)
         defer { inFlight.close() }
         try inFlight.send(ControlTestClient.get)
-        try #require(await signalReceived(parsed))
-        counted.server.stop()
+        try stopWithQueuedRead(counted.server, queued: queued)
         #expect(identity(dir.path) == nil)
         #expect(try idle.response().isEmpty)
         #expect(try inFlight.response().isEmpty)
-        release.signal()
         try #require(await signalReceived(finished)) // Idle client.
         try #require(await signalReceived(finished)) // Parsed request's MainActor hop completed.
         #expect(counted.received.isEmpty)
@@ -428,8 +480,16 @@ struct ControlServerTests {
             await Task.yield()
         }
         defer { successor.server.stop() }
-        #expect(try ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
+        let successorReply = try await Task.detached { try ControlTestClient.request(dir.path) }.value
+        #expect(successorReply.hasPrefix("HTTP/1.1 200 "))
         #expect(counted.received.isEmpty)
+    }
+
+    @MainActor private func stopWithQueuedRead(_ server: ControlSocketServer, queued: DispatchSemaphore) throws {
+        // The worker signals after creating the task. This synchronous actor
+        // segment prevents the queued task from entering the provider.
+        try #require(queued.wait(timeout: .now() + 2) == .success)
+        server.stop()
     }
 
     private func signalReceived(_ semaphore: DispatchSemaphore) async -> Bool {
@@ -461,7 +521,7 @@ struct ControlServerTests {
     }
 
     private func identity(_ path: String) -> ControlSocketLease.Identity? {
-        ControlSocketLease.statPath(path).map(ControlSocketLease.Identity.init)
+        statPath(path).map(ControlSocketLease.Identity.init)
     }
 
     private func accepted(_ fd: Int32) throws -> Int32? {
