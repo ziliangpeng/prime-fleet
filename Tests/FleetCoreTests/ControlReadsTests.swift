@@ -217,9 +217,7 @@ import Testing
     }
 
     private func request(_ path: String, _ target: String) async throws -> ([String: Any], String) {
-        let wire = try await Task.detached {
-            try ControlTestClient.request(path, "GET \(target) HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        }.value
+        let wire = try await ControlTestClient.request(path, "GET \(target) HTTP/1.1\r\nHost: localhost\r\n\r\n")
         #expect(wire.hasPrefix("HTTP/1.1 200 "))
         let split = try #require(wire.range(of: "\r\n\r\n"))
         let object = try JSONSerialization.jsonObject(with: Data(wire[split.upperBound...].utf8))

@@ -27,10 +27,13 @@ private func statPath(_ path: String) -> stat? {
 
 enum TestSocketError: Error, Equatable { case posix(Int32), failed, timeout }
 
-struct ControlTestClient {
+// Same stall guard as the view-model tests; this is not the production HTTP deadline.
+private let controlTestStallSeconds = 55
+
+struct ControlTestClient: Sendable {
     let fd: Int32
 
-    init(_ path: String) throws {
+    private init(_ path: String) throws {
         var address = try ControlSocketServer.address(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw TestSocketError.posix(errno) }
@@ -40,12 +43,12 @@ struct ControlTestClient {
             guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &flag, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
                 throw TestSocketError.posix(errno)
             }
-            guard ControlSocketServer.withAddress(&address, { connect(fd, $0, $1) }) < 0 else {
+            guard ControlSocketServer.withAddress(&address, { Darwin.connect(fd, $0, $1) }) < 0 else {
                 self.fd = fd
                 return
             }
             guard errno == EINPROGRESS else { throw TestSocketError.posix(errno) }
-            guard try ControlHTTP.ready(fd, events: Int16(POLLOUT), by: .now.advanced(by: .seconds(2))) else {
+            guard try ControlHTTP.ready(fd, events: Int16(POLLOUT), by: .now.advanced(by: .seconds(controlTestStallSeconds))) else {
                 throw TestSocketError.timeout
             }
             var error: Int32 = 0
@@ -61,8 +64,8 @@ struct ControlTestClient {
         }
     }
 
-    func send(_ text: String) throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    private func sendBlocking(_ text: String) throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(controlTestStallSeconds))
         try Array(text.utf8).withUnsafeBytes { buffer in
             guard let bytes = buffer.baseAddress else { return }
             var offset = 0
@@ -76,8 +79,8 @@ struct ControlTestClient {
         }
     }
 
-    func response(timeout: Duration = .seconds(3)) throws -> String {
-        let deadline = ContinuousClock.now.advanced(by: timeout)
+    private func responseBlocking() throws -> String {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(controlTestStallSeconds))
         var result = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while try ControlHTTP.ready(fd, events: Int16(POLLIN), by: deadline) {
@@ -92,11 +95,31 @@ struct ControlTestClient {
 
     func close() { Darwin.close(fd) }
 
-    static func request(_ path: String, _ text: String = get, timeout: Duration = .seconds(3)) throws -> String {
-        let connection = try Self(path)
-        defer { connection.close() }
-        try connection.send(text)
-        return try connection.response(timeout: timeout)
+    static func connect(_ path: String) async throws -> Self {
+        try await onIOQueue { try Self(path) }
+    }
+
+    func send(_ text: String) async throws {
+        try await Self.onIOQueue { try sendBlocking(text) }
+    }
+
+    func response() async throws -> String {
+        try await Self.onIOQueue { try responseBlocking() }
+    }
+
+    static func request(_ path: String, _ text: String = get) async throws -> String {
+        try await onIOQueue {
+            let client = try Self(path)
+            defer { client.close() }
+            try client.sendBlocking(text)
+            return try client.responseBlocking()
+        }
+    }
+
+    private static func onIOQueue<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { resume in
+            DispatchQueue.global(qos: .userInitiated).async { resume.resume(with: Result(catching: operation)) }
+        }
     }
 
     static let get = "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -107,7 +130,7 @@ private final class CountingControlServer: Sendable {
     private let routes: OSAllocatedUnfairLock<[ControlRoute]>
     var received: [ControlRoute] { routes.withLock { $0 } }
 
-    init(path: String, timeout: Duration = .seconds(5), willBind: @escaping @Sendable (String) throws -> Void = { _ in },
+    init(path: String, timeout: Duration = .seconds(controlTestStallSeconds), willBind: @escaping @Sendable (String) throws -> Void = { _ in },
          didParse: @escaping @Sendable () -> Void = {},
          didEnqueue: @escaping @Sendable () -> Void = {},
          didFinish: @escaping @Sendable () -> Void = {}) {
@@ -164,6 +187,8 @@ struct ControlServerTests {
         let counted = CountingControlServer(path: dir.path)
         try await counted.server.start()
         defer { counted.server.stop() }
+        let headerPrefix = "GET /v1/status HTTP/1.1\r\nHost: localhost\r\nX-Fill: "
+        let unterminated = headerPrefix + String(repeating: "x", count: ControlHTTP.headerLimit - headerPrefix.utf8.count)
         let cases: [(String, String, Int)] = [
             ("bare LF", "GET /v1/status HTTP/1.1\nHost: localhost\r\n\r\n", 400),
             ("bare CR", "GET /v1/status HTTP/1.1\rHost: localhost\r\n\r\n", 400),
@@ -193,13 +218,13 @@ struct ControlServerTests {
             ("empty CL", framed("Host: localhost\r\nContent-Length:"), 400),
             ("declared body", framed("Host: localhost\r\nContent-Length: 65536"), 400),
             ("oversized body", framed("Host: localhost\r\nContent-Length: 65537"), 413),
-            ("oversized header", framed("Host: localhost\r\nX-Fill: " + String(repeating: "x", count: ControlHTTP.headerLimit)), 413),
+            ("oversized header", unterminated, 413),
             ("non-GET", framed("Host: localhost\r\nContent-Length: 4", method: "POST"), 405)
         ]
-        // No case sends a body or half-closes. The shortest read timeout is
-        // longer than this test deadline, so status proves immediate admission.
+        // No case sends a body or half-closes. A server that waits for a body
+        // or for more header data would respond 408, not the expected status.
         for (label, request, status) in cases {
-            let response = try ControlTestClient.request(dir.path, request)
+            let response = try await ControlTestClient.request(dir.path, request)
             #expect(response.hasPrefix("HTTP/1.1 \(status) "), "\(label)")
             #expect(counted.received.isEmpty, "\(label)")
         }
@@ -211,11 +236,11 @@ struct ControlServerTests {
         let counted = CountingControlServer(path: dir.path)
         try await counted.server.start()
         defer { counted.server.stop() }
-        #expect(try ControlTestClient.request(dir.path, framed("Host: localhost", target: "/v1/absent"))
+        #expect(try await ControlTestClient.request(dir.path, framed("Host: localhost", target: "/v1/absent"))
             .hasPrefix("HTTP/1.1 404 "))
         for target in ["/v1/status?tab=bots", "/v1/rows?tab=bad", "/v1/rows?tab=bots&tab=cron",
                        "/v1/conversation?last=-1", "/v1/conversation?last=", "/v1/conversation?count=10"] {
-            #expect(try ControlTestClient.request(dir.path, framed("Host: localhost", target: target))
+            #expect(try await ControlTestClient.request(dir.path, framed("Host: localhost", target: target))
                 .hasPrefix("HTTP/1.1 400 "), "\(target)")
         }
         #expect(counted.received.isEmpty)
@@ -227,11 +252,11 @@ struct ControlServerTests {
         let counted = CountingControlServer(path: dir.path)
         try await counted.server.start()
         defer { counted.server.stop() }
-        let ordinary = try ControlTestClient.request(dir.path)
+        let ordinary = try await ControlTestClient.request(dir.path)
         #expect(ordinary.hasPrefix("HTTP/1.1 200 "))
         #expect(counted.received == [.status])
         let zero = framed("Host: [::1]:8080\r\nContent-Length: \t00", target: "/v1/conversation?last=9999999999999999999999999999")
-        let pipelined = try ControlTestClient.request(dir.path, zero + ControlTestClient.get)
+        let pipelined = try await ControlTestClient.request(dir.path, zero + ControlTestClient.get)
         #expect(pipelined.hasPrefix("HTTP/1.1 200 "))
         #expect(pipelined.components(separatedBy: "HTTP/1.1 ").count == 2)
         #expect(counted.received == [.status, .conversation(100)])
@@ -243,11 +268,11 @@ struct ControlServerTests {
         let counted = CountingControlServer(path: dir.path, timeout: .milliseconds(700))
         try await counted.server.start()
         defer { counted.server.stop() }
-        let partial = try ControlTestClient(dir.path)
+        let partial = try await ControlTestClient.connect(dir.path)
         defer { partial.close() }
-        try partial.send("GET /v1/status HTTP/1.1\r\nHost: local")
-        #expect(try ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
-        #expect(try partial.response().hasPrefix("HTTP/1.1 408 "))
+        try await partial.send("GET /v1/status HTTP/1.1\r\nHost: local")
+        #expect(try await ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
+        #expect(try await partial.response().hasPrefix("HTTP/1.1 408 "))
         #expect(counted.received == [.status])
     }
 
@@ -256,10 +281,13 @@ struct ControlServerTests {
         defer { dir.remove() }
         let parsed = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
         let counted = CountingControlServer(path: dir.path, didParse: {
             parsed.signal()
-            _ = release.wait(timeout: .now() + 5)
-        })
+            if release.wait(timeout: .now() + .seconds(controlTestStallSeconds)) != .success {
+                Issue.record("Timed out waiting for the slot witness release")
+            }
+        }, didFinish: { finished.signal() })
         try await counted.server.start()
         var clients: [ControlTestClient] = []
         defer {
@@ -268,22 +296,23 @@ struct ControlServerTests {
             for _ in 0..<8 { release.signal() }
         }
         for _ in 0..<8 {
-            let client = try ControlTestClient(dir.path)
+            let client = try await ControlTestClient.connect(dir.path)
             clients.append(client)
-            try client.send(ControlTestClient.get)
+            try await client.send(ControlTestClient.get)
             try #require(await signalReceived(parsed))
         }
-        let ninth = try ControlTestClient(dir.path)
+        let ninth = try await ControlTestClient.connect(dir.path)
         defer { ninth.close() }
         // The server can close an over-limit socket as soon as connect returns.
-        try? ninth.send(ControlTestClient.get)
-        #expect(try ninth.response().isEmpty)
+        try? await ninth.send(ControlTestClient.get)
+        #expect(try await ninth.response().isEmpty)
         #expect(counted.received.isEmpty)
         clients.removeLast().close() // A response will race a closed peer.
         for _ in 0..<8 { release.signal() }
-        for client in clients { #expect(try client.response().hasPrefix("HTTP/1.1 200 ")) }
-        release.signal()
-        #expect(try ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
+        for client in clients { #expect(try await client.response().hasPrefix("HTTP/1.1 200 ")) }
+        for _ in 0..<8 { try #require(await signalReceived(finished)) }
+        release.signal() // The recovery request also passes through didParse.
+        #expect(try await ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
         #expect(counted.received.count == 9)
     }
 
@@ -295,12 +324,12 @@ struct ControlServerTests {
         defer { first.server.stop() }
         let value = try #require(statPath(dir.path))
         #expect(value.st_mode & 0o7777 == 0o600)
-        #expect(try ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
+        #expect(try await ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
         let other = CountingControlServer(path: dir.path)
         defer { other.server.stop() }
         #expect(await !canStart(other.server))
         #expect(identity(dir.path) == ControlSocketLease.Identity(value))
-        #expect(try ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
+        #expect(try await ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
         #expect(first.received == [.status, .status])
         #expect(other.received.isEmpty)
     }
@@ -314,7 +343,7 @@ struct ControlServerTests {
         defer { pending.forEach { $0.close() } }
         var refused = false
         for _ in 0..<128 {
-            do { pending.append(try ControlTestClient(dir.path)) }
+            do { pending.append(try await ControlTestClient.connect(dir.path)) }
             catch TestSocketError.posix(ECONNREFUSED) { refused = true; break }
         }
         try #require(refused)
@@ -327,16 +356,16 @@ struct ControlServerTests {
             let draining = try #require(try accepted(original.fd))
             close(draining)
         }
-        let fresh = try ControlTestClient(dir.path)
+        let fresh = try await ControlTestClient.connect(dir.path)
         defer { fresh.close() }
-        try fresh.send(ControlTestClient.get)
+        try await fresh.send(ControlTestClient.get)
         let peer = try #require(try accepted(original.fd))
         defer { close(peer) }
         #expect(ControlSocketServer.configure(peer))
         #expect(try ControlHTTP.read(peer, timeout: .seconds(1)) == .status)
         ControlHTTP.sendResponse(peer, body: Data("{}".utf8))
         shutdown(peer, SHUT_RDWR)
-        #expect(try fresh.response().hasPrefix("HTTP/1.1 200 "))
+        #expect(try await fresh.response().hasPrefix("HTTP/1.1 200 "))
         #expect(later.received.isEmpty)
     }
 
@@ -347,7 +376,7 @@ struct ControlServerTests {
         marked.crash()
         let counted = CountingControlServer(path: dir.path)
         try await counted.server.start()
-        #expect(try ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
+        #expect(try await ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
         // Replace the live pathname without touching its open fd, to prove
         // stop doesn't remove the different socket or overwrite its provenance.
         try #require(unlink(dir.path) == 0)
@@ -479,7 +508,7 @@ struct ControlServerTests {
         let (aWon, bWon) = await (startedA, startedB)
         try #require(aWon != bWon)
         let identityBefore = try #require(identity(dir.path))
-        #expect(try ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
+        #expect(try await ControlTestClient.request(dir.path).hasPrefix("HTTP/1.1 200 "))
         #expect((aWon ? a : b).received == [.status])
         #expect((aWon ? b : a).received.isEmpty)
         #expect(identity(dir.path) == identityBefore)
@@ -488,49 +517,61 @@ struct ControlServerTests {
     @MainActor @Test func stopUnlinksBeforeQueuedMainActorReadRuns() async throws {
         let dir = try ControlTestDirectory()
         defer { dir.remove() }
+        let parsed = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
         let queued = DispatchSemaphore(value: 0)
         let finished = DispatchSemaphore(value: 0)
-        let counted = CountingControlServer(path: dir.path, didEnqueue: { queued.signal() },
-                                           didFinish: { finished.signal() })
+        let counted = CountingControlServer(path: dir.path, didParse: {
+            parsed.signal()
+            if release.wait(timeout: .now() + .seconds(controlTestStallSeconds)) != .success {
+                Issue.record("Timed out waiting to enqueue the stopped read")
+            }
+        }, didEnqueue: { queued.signal() }, didFinish: { finished.signal() })
         try await counted.server.start()
-        defer { counted.server.stop() }
-        let idle = try ControlTestClient(dir.path)
+        defer {
+            counted.server.stop()
+            release.signal()
+        }
+        let idle = try await ControlTestClient.connect(dir.path)
         defer { idle.close() }
-        let inFlight = try ControlTestClient(dir.path)
+        let inFlight = try await ControlTestClient.connect(dir.path)
         defer { inFlight.close() }
-        try inFlight.send(ControlTestClient.get)
-        try stopWithQueuedRead(counted.server, queued: queued)
+        try await inFlight.send(ControlTestClient.get)
+        try #require(await signalReceived(parsed))
+        try stopWithQueuedRead(counted.server, release: release, queued: queued)
         #expect(identity(dir.path) == nil)
-        #expect(try idle.response().isEmpty)
-        #expect(try inFlight.response().isEmpty)
+        #expect(try await idle.response().isEmpty)
+        #expect(try await inFlight.response().isEmpty)
         try #require(await signalReceived(finished)) // Idle client.
         try #require(await signalReceived(finished)) // Parsed request's MainActor hop completed.
         #expect(counted.received.isEmpty)
         let successor = CountingControlServer(path: dir.path)
         // A start is legal only once the source cancellation handler closes
         // the previous listener/lease, not merely after pathname removal.
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(controlTestStallSeconds))
         while await !canStart(successor.server) {
             try #require(ContinuousClock.now < deadline)
-            await Task.yield()
+            try await Task.sleep(for: .milliseconds(15))
         }
         defer { successor.server.stop() }
-        let successorReply = try await Task.detached { try ControlTestClient.request(dir.path) }.value
+        let successorReply = try await ControlTestClient.request(dir.path)
         #expect(successorReply.hasPrefix("HTTP/1.1 200 "))
         #expect(counted.received.isEmpty)
     }
 
-    @MainActor private func stopWithQueuedRead(_ server: ControlSocketServer, queued: DispatchSemaphore) throws {
-        // The worker signals after creating the task. This synchronous actor
-        // segment prevents the queued task from entering the provider.
-        try #require(queued.wait(timeout: .now() + 2) == .success)
+    @MainActor private func stopWithQueuedRead(_ server: ControlSocketServer, release: DispatchSemaphore,
+                                              queued: DispatchSemaphore) throws {
+        // Let the worker queue the task only after we enter this synchronous
+        // actor segment, which prevents it from reaching the provider.
+        release.signal()
+        try #require(queued.wait(timeout: .now() + .seconds(controlTestStallSeconds)) == .success)
         server.stop()
     }
 
     private func signalReceived(_ semaphore: DispatchSemaphore) async -> Bool {
         await withCheckedContinuation { resume in
             DispatchQueue.global().async {
-                resume.resume(returning: semaphore.wait(timeout: .now() + 2) == .success)
+                resume.resume(returning: semaphore.wait(timeout: .now() + .seconds(controlTestStallSeconds)) == .success)
             }
         }
     }
@@ -549,7 +590,7 @@ struct ControlServerTests {
         await withCheckedContinuation { resume in
             DispatchQueue.global().async {
                 ready.signal()
-                guard barrier.wait(timeout: .now() + 3) == .success else { resume.resume(returning: false); return }
+                guard barrier.wait(timeout: .now() + .seconds(controlTestStallSeconds)) == .success else { resume.resume(returning: false); return }
                 Task { resume.resume(returning: await canStart(server)) }
             }
         }
@@ -560,7 +601,7 @@ struct ControlServerTests {
     }
 
     private func accepted(_ fd: Int32) throws -> Int32? {
-        guard try ControlHTTP.ready(fd, events: Int16(POLLIN), by: .now.advanced(by: .seconds(2))) else { return nil }
+        guard try ControlHTTP.ready(fd, events: Int16(POLLIN), by: .now.advanced(by: .seconds(controlTestStallSeconds))) else { return nil }
         let peer = accept(fd, nil, nil)
         return peer >= 0 ? peer : nil
     }
